@@ -1,25 +1,153 @@
-//! What there is to tell about the disk a folder is on: the mount it is under, from the
-//! kernel's list of mounts, and the volume and the drive behind that, from UDisks.
+//! Mounted filesystems, disk space, UDisks2 block devices, and system summary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use gettextrs::gettext;
+use crate::tr;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::{gio, glib};
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceGroup {
+    Local,
+    Removable,
+    Network,
+}
 
-const UDISKS: &str = "org.freedesktop.UDisks2";
-const BLOCK: &str = "org.freedesktop.UDisks2.Block";
-const PARTITION: &str = "org.freedesktop.UDisks2.Partition";
-const TABLE: &str = "org.freedesktop.UDisks2.PartitionTable";
-const DRIVE: &str = "org.freedesktop.UDisks2.Drive";
-const NVME: &str = "org.freedesktop.UDisks2.NVMe.Controller";
-/// UDisks answers at once or not at all; the page does without it after this long.
-const TIMEOUT_MS: i32 = 2_000;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskDevice {
+    /// Stable identifier: `uuid:UUID`, `device:/dev/...`, or `file://...`.
+    pub id: String,
+    /// UDisks2 object path when backed by a block device.
+    pub object_path: Option<String>,
+    pub name: String,
+    pub mount_point: Option<PathBuf>,
+    pub device_path: Option<String>,
+    pub fs_type: String,
+    pub icon_name: String,
+    pub group: DeviceGroup,
+    pub is_system: bool,
+    pub is_mounted: bool,
+    pub is_encrypted: bool,
+    pub can_eject: bool,
+    pub protocol_tag: Option<String>,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
 
-/// A mount as the kernel lists it.
+impl DiskDevice {
+    pub fn used_fraction(&self) -> Option<f32> {
+        let total = self.total_bytes.filter(|&t| t > 0)?;
+        let free = self.free_bytes?;
+        let used = total.saturating_sub(free);
+        Some((used as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    pub fn tooltip(&self) -> String {
+        if let Some(mp) = &self.mount_point {
+            if self.fs_type.is_empty() {
+                mp.display().to_string()
+            } else {
+                format!("{} ({})", mp.display(), self.fs_type)
+            }
+        } else if let Some(dev) = &self.device_path {
+            dev.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsSummary {
+    pub logo: String,
+    pub hostname: String,
+    pub pretty_os: String,
+}
+
+pub fn os_summary() -> OsSummary {
+    let os_release = fs::read_to_string("/etc/os-release")
+        .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
+        .unwrap_or_default();
+    let mut pretty_os = "Linux".to_owned();
+    for line in os_release.lines() {
+        if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
+            let trimmed = v.trim_matches('"').trim();
+            if !trimmed.is_empty() {
+                pretty_os = trimmed.to_owned();
+            }
+        }
+    }
+    let hostname = fs::read_to_string("/etc/machine-info")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_HOSTNAME="))
+                .map(|v| v.trim_matches('"').trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| {
+            fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| tr!("computer"));
+    OsSummary {
+        logo: system_logo(&os_release),
+        hostname,
+        pretty_os,
+    }
+}
+
+/// The icon of the distribution's logo that `os_release` names, where an icon
+/// theme has it, else a computer's. Never both names: the theme in use would
+/// give its computer before the logo is looked for in the theme holding it.
+fn system_logo(os_release: &str) -> String {
+    static LOGO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        os_release
+            .lines()
+            .find_map(|line| line.strip_prefix("LOGO="))
+            .map(|logo| logo.trim_matches('"').trim())
+            .filter(|logo| {
+                !logo.is_empty() && crate::icon_themes::has_icon(logo, &crate::icon_themes::bases())
+            })
+            .unwrap_or("computer")
+            .to_owned()
+    })
+    .clone()
+}
+
+/// Free and total bytes on the filesystem containing `path`.
+pub fn space(path: &Path) -> Option<(u64, u64)> {
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: libc::statvfs fills our zeroed struct for a valid NUL-terminated path.
+    unsafe {
+        let mut st = std::mem::zeroed::<libc::statvfs>();
+        if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        let frsize = if st.f_frsize > 0 {
+            st.f_frsize
+        } else {
+            st.f_bsize
+        };
+        let total = st.f_blocks.saturating_mul(frsize);
+        let avail = st.f_bavail.saturating_mul(frsize);
+        Some((avail, total))
+    }
+}
+
+/// The disk tool a drive's facts offer to open it in, where it is installed.
+pub const DISK_TOOL: &str = "gnome-disks";
+
+/// A filesystem in the mount table: what is mounted, where, as what, and
+/// with which options.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
-    /// What is mounted: a device node for a disk, a name for the rest ("tmpfs").
     pub source: String,
     pub point: PathBuf,
     pub fstype: String,
@@ -27,22 +155,25 @@ pub struct Mount {
 }
 
 impl Mount {
-    /// The value of `key=value` among the options.
-    pub fn option(&self, key: &str) -> Option<&str> {
+    /// The value of the option `name=value`.
+    pub fn option(&self, name: &str) -> Option<&str> {
         self.options
             .iter()
-            .find_map(|o| o.strip_prefix(key)?.strip_prefix('='))
+            .find_map(|option| option.strip_prefix(name)?.strip_prefix('='))
     }
 
     pub fn read_only(&self) -> bool {
-        self.options.iter().any(|o| o == "ro")
+        self.options.iter().any(|option| option == "ro")
     }
 }
 
-/// The mount `path` is under: the one whose mount point is the longest leading part of
-/// it, the last listed where one is mounted over another.
+/// The mount `path` is under: the one mounted deepest of those it is in.
 pub fn mount_of(path: &Path) -> Option<Mount> {
-    let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    mount_in(&fs::read_to_string("/proc/self/mounts").ok()?, path)
+}
+
+/// The mount `path` is under in the mount table `mounts`.
+fn mount_in(mounts: &str, path: &Path) -> Option<Mount> {
     // Spaces and the like come escaped as octal, "\040" for a space.
     let unescape = |s: &str| s.replace("\\040", " ").replace("\\011", "\t");
     mounts
@@ -51,7 +182,7 @@ pub fn mount_of(path: &Path) -> Option<Mount> {
             let mut fields = line.split(' ');
             let source = unescape(fields.next()?);
             let point = PathBuf::from(unescape(fields.next()?));
-            let fstype = fields.next()?.to_string();
+            let fstype = fields.next()?.to_owned();
             let options = fields.next()?.split(',').map(String::from).collect();
             path.starts_with(&point).then_some(Mount {
                 source,
@@ -60,230 +191,973 @@ pub fn mount_of(path: &Path) -> Option<Mount> {
                 options,
             })
         })
-        .max_by_key(|m| m.point.as_os_str().len())
+        .max_by_key(|mount| mount.point.as_os_str().len())
+}
+
+/// The disk a folder is on, as its Disk page tells it: how full it is, then
+/// the facts of the volume and of the drive that holds it, each a title and
+/// a value, and the drive's device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskFacts {
+    pub used: u64,
+    pub free: u64,
+    pub size: u64,
+    pub volume: Vec<(String, String)>,
+    pub drive: Vec<(String, String)>,
+    pub device: Option<String>,
+}
+
+/// What the Disk page of `dir` tells, from the filesystem, the mount table
+/// and UDisks; `None` where the filesystem cannot say how big it is.
+/// Blocking.
+pub fn disk_facts(dir: &Path) -> Option<DiskFacts> {
+    let (used, free, size) = usage(dir)?;
+    let mount = mount_of(dir);
+    let device = mount
+        .as_ref()
+        .map(|m| m.source.clone())
+        .filter(|source| source.starts_with("/dev/"));
+    let volume = device
+        .as_deref()
+        .and_then(|device| volume_of(device).ok().flatten())
+        .unwrap_or_default();
+    let mut facts = DiskFacts {
+        used,
+        free,
+        size,
+        ..DiskFacts::default()
+    };
+    let format = volume
+        .format
+        .clone()
+        .or_else(|| mount.as_ref().map(|m| m.fstype.clone()));
+    if let Some(format) = format {
+        facts.volume.push((tr!("format"), format));
+    }
+    if let Some(label) = volume.label {
+        facts.volume.push((tr!("label"), label));
+    }
+    if let Some(mount) = &mount {
+        facts
+            .volume
+            .push((tr!("mounted-at"), mount.point.display().to_string()));
+        if let Some(device) = &device {
+            facts.volume.push((tr!("device"), device.clone()));
+        }
+        if let Some(subvolume) = mount.option("subvol") {
+            facts.volume.push((tr!("subvolume"), subvolume.to_owned()));
+        }
+        if let Some(compression) = mount
+            .option("compress")
+            .or_else(|| mount.option("compress-force"))
+        {
+            facts
+                .volume
+                .push((tr!("compression"), compression.to_owned()));
+        }
+        if mount.read_only() {
+            facts.volume.push((tr!("access"), tr!("read-only")));
+        }
+    }
+    if let Some(encryption) = volume.encryption {
+        facts.volume.push((tr!("encryption"), encryption));
+    }
+    if let Some(drive) = volume.drive {
+        if !drive.model.is_empty() {
+            facts.drive.push((tr!("model"), drive.model));
+        }
+        facts.drive.push((tr!("type"), drive.kind));
+        if drive.size > 0 {
+            facts
+                .drive
+                .push((tr!("size"), crate::prefs::size(drive.size)));
+        }
+        if let Some(table) = volume.table {
+            facts.drive.push((tr!("partition-table"), table));
+        }
+        if let Some((number, name)) = volume.partition {
+            let text = if name.is_empty() {
+                number.to_string()
+            } else {
+                format!("{number} ({name})")
+            };
+            facts.drive.push((tr!("partition"), text));
+        }
+        facts.device = device;
+    }
+    Some(facts)
+}
+
+/// Used, free and whole bytes of the filesystem `path` is on, free being
+/// what an unprivileged user may still write.
+fn usage(path: &Path) -> Option<(u64, u64, u64)> {
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: libc::statvfs fills our zeroed struct for a valid NUL-terminated path.
+    let st = unsafe {
+        let mut st = std::mem::zeroed::<libc::statvfs>();
+        if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        st
+    };
+    let block = if st.f_frsize > 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    };
+    let size = st.f_blocks.saturating_mul(block);
+    let used = st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(block);
+    let free = st.f_bavail.saturating_mul(block);
+    (size > 0).then_some((used, free, size))
 }
 
 /// The volume behind a device, as UDisks knows it.
-#[derive(Default)]
-pub struct Volume {
+#[derive(Debug, Default)]
+struct Volume {
     /// "btrfs", "ext4", "FAT32" and the like.
-    pub format: Option<String>,
-    pub label: Option<String>,
+    format: Option<String>,
+    label: Option<String>,
     /// "LUKS2" for a volume that is an unlocked encrypted one.
-    pub encryption: Option<String>,
+    encryption: Option<String>,
     /// The number of the partition that holds it, and the name the table gives it.
-    pub partition: Option<(u32, String)>,
+    partition: Option<(u32, String)>,
     /// "GPT" or "MBR".
-    pub table: Option<String>,
-    pub drive: Option<Drive>,
+    table: Option<String>,
+    drive: Option<Drive>,
 }
 
-pub struct Drive {
-    pub model: String,
+#[derive(Debug)]
+struct Drive {
+    model: String,
     /// What kind of drive, in words: "NVMe", "HDD", "USB flash drive".
-    pub kind: String,
-    pub size: u64,
+    kind: String,
+    size: u64,
 }
 
-type Props = HashMap<String, glib::Variant>;
-type Objects = HashMap<String, HashMap<String, Props>>;
+type Props = HashMap<String, OwnedValue>;
 
-/// What UDisks knows of the volume `device` is. `None` without UDisks, or for a device it
-/// does not list, which is anything that is not a block device.
-pub async fn volume_of(device: &str) -> Option<Volume> {
-    let bus = gio::bus_get_future(gio::BusType::System).await.ok()?;
-    let reply = bus
-        .call_future(
-            Some(UDISKS),
-            "/org/freedesktop/UDisks2",
-            "org.freedesktop.DBus.ObjectManager",
-            "GetManagedObjects",
-            None,
-            None,
-            gio::DBusCallFlags::NONE,
-            TIMEOUT_MS,
-        )
-        .await
-        .ok()?;
-    let objects = objects(&reply.child_value(0));
+fn prop_string(props: &Props, key: &str) -> Option<String> {
+    props
+        .get(key)
+        .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// An object path property that points at something.
+fn prop_path(props: &Props, key: &str) -> Option<String> {
+    props
+        .get(key)
+        .and_then(|v| OwnedObjectPath::try_from(v.try_clone().ok()?).ok())
+        .map(|p| p.to_string())
+        .filter(|p| p != "/")
+}
+
+/// A NUL-terminated byte string, as UDisks gives device names.
+fn bytestring(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    (!bytes.is_empty()).then(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// What UDisks knows of the volume `device` is: `None` for a device it does
+/// not list, which is anything that is not a block device.
+fn volume_of(device: &str) -> zbus::Result<Option<Volume>> {
+    let conn = zbus::blocking::Connection::system()?;
+    let reply = conn.call_method(
+        Some("org.freedesktop.UDisks2"),
+        "/org/freedesktop/UDisks2",
+        Some("org.freedesktop.DBus.ObjectManager"),
+        "GetManagedObjects",
+        &(),
+    )?;
+    let objects: ManagedObjects = reply.body().deserialize()?;
+    let objects: HashMap<String, &HashMap<String, Props>> = objects
+        .iter()
+        .map(|(path, ifaces)| (path.to_string(), ifaces))
+        .collect();
+    const BLOCK: &str = "org.freedesktop.UDisks2.Block";
     // The node the mount names is often a link, /dev/mapper/name to /dev/dm-2.
-    let real = std::fs::canonicalize(device)
+    let real = fs::canonicalize(device)
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
     let names_it = |block: &Props| {
-        ["Device", "PreferredDevice"]
-            .iter()
-            .filter_map(|key| bytestring(block.get(*key)?))
-            .chain(
-                block
-                    .get("Symlinks")
-                    .into_iter()
-                    .flat_map(|v| v.iter().filter_map(|s| bytestring(&s)).collect::<Vec<_>>()),
-            )
-            .any(|n| n == device || Some(&n) == real.as_ref())
+        let one = |key: &str| {
+            block
+                .get(key)
+                .and_then(|v| Vec::<u8>::try_from(v.try_clone().ok()?).ok())
+                .and_then(|b| bytestring(&b))
+        };
+        let links = block
+            .get("Symlinks")
+            .and_then(|v| Vec::<Vec<u8>>::try_from(v.try_clone().ok()?).ok())
+            .unwrap_or_default();
+        [one("Device"), one("PreferredDevice")]
+            .into_iter()
+            .flatten()
+            .chain(links.iter().filter_map(|b| bytestring(b)))
+            .any(|name| name == device || Some(&name) == real.as_ref())
     };
-    let ifaces = objects
+    let Some(ifaces) = objects
         .values()
-        .find(|ifaces| ifaces.get(BLOCK).is_some_and(names_it))?;
+        .find(|ifaces| ifaces.get(BLOCK).is_some_and(names_it))
+    else {
+        return Ok(None);
+    };
     let block = &ifaces[BLOCK];
     let mut volume = Volume {
-        format: format(block),
-        label: string(block, "IdLabel"),
-        ..Default::default()
+        format: format_of(block),
+        label: prop_string(block, "IdLabel"),
+        ..Volume::default()
     };
-    // An unlocked encrypted volume sits on the one that holds it, which is what is on a
-    // partition of a drive.
-    let mut holder = ifaces;
-    if let Some(backing) = path(block, "CryptoBackingDevice").and_then(|p| objects.get(&p))
+    // An unlocked encrypted volume sits on the one that holds it, which is
+    // what is on a partition of a drive.
+    let mut holder = *ifaces;
+    if let Some(backing) = prop_path(block, "CryptoBackingDevice").and_then(|p| objects.get(&p))
         && let Some(backing_block) = backing.get(BLOCK)
     {
-        volume.encryption = Some(match string(backing_block, "IdVersion") {
+        volume.encryption = Some(match prop_string(backing_block, "IdVersion") {
             Some(version) => format!("LUKS{version}"),
-            None => "LUKS".to_string(),
+            None => "LUKS".to_owned(),
         });
         holder = backing;
     }
-    if let Some(partition) = holder.get(PARTITION) {
+    if let Some(partition) = holder.get("org.freedesktop.UDisks2.Partition") {
         let number = partition
             .get("Number")
-            .and_then(|v| v.get::<u32>())
+            .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
-        volume.partition = Some((number, string(partition, "Name").unwrap_or_default()));
-        volume.table = path(partition, "Table")
+        volume.partition = Some((number, prop_string(partition, "Name").unwrap_or_default()));
+        volume.table = prop_path(partition, "Table")
             .and_then(|t| objects.get(&t))
-            .and_then(|i| i.get(TABLE))
-            .and_then(|t| string(t, "Type"))
+            .and_then(|i| i.get("org.freedesktop.UDisks2.PartitionTable"))
+            .and_then(|t| prop_string(t, "Type"))
             .map(|t| match t.as_str() {
-                "dos" => "MBR".to_string(),
+                "dos" => "MBR".to_owned(),
                 other => other.to_uppercase(),
             });
     }
     volume.drive = holder
         .get(BLOCK)
-        .and_then(|b| path(b, "Drive"))
+        .and_then(|b| prop_path(b, "Drive"))
         .and_then(|d| objects.get(&d))
-        .and_then(drive);
-    Some(volume)
+        .and_then(|ifaces| drive_of(ifaces));
+    Ok(Some(volume))
 }
 
-fn drive(ifaces: &HashMap<String, Props>) -> Option<Drive> {
-    let d = ifaces.get(DRIVE)?;
-    let model = [string(d, "Vendor"), string(d, "Model")]
+fn drive_of(ifaces: &HashMap<String, Props>) -> Option<Drive> {
+    let d = ifaces.get("org.freedesktop.UDisks2.Drive")?;
+    let model = [prop_string(d, "Vendor"), prop_string(d, "Model")]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" ");
-    let media = string(d, "Media").unwrap_or_default();
-    let bus = string(d, "ConnectionBus").unwrap_or_default();
-    // Revolutions per minute, -1 for a disk that spins at a rate it does not tell, 0 for
-    // one that does not spin.
+    let media = prop_string(d, "Media").unwrap_or_default();
+    let bus = prop_string(d, "ConnectionBus").unwrap_or_default();
+    // Revolutions per minute, -1 for a disk that spins at a rate it does not
+    // tell, 0 for one that does not spin.
     let rate = d
         .get("RotationRate")
-        .and_then(|v| v.get::<i32>())
+        .and_then(|v| i32::try_from(v).ok())
         .unwrap_or(0);
-    let kind = if ifaces.contains_key(NVME) {
-        gettext("NVMe")
+    let kind = if ifaces.contains_key("org.freedesktop.UDisks2.NVMe.Controller") {
+        tr!("nvme")
     } else if media.starts_with("optical") {
-        gettext("Optical drive")
+        tr!("optical-drive")
     } else if media.starts_with("flash_sd") || bus == "sdio" {
-        gettext("SD card")
+        tr!("sd-card")
     } else if bus == "usb" && media == "thumb" {
-        gettext("USB flash drive")
+        tr!("usb-flash-drive")
     } else if bus == "usb" {
-        gettext("USB drive")
+        tr!("usb-drive")
     } else if rate != 0 {
-        gettext("HDD")
+        tr!("hdd")
     } else {
-        gettext("SSD")
+        tr!("ssd")
     };
-    let size = d.get("Size").and_then(|v| v.get::<u64>()).unwrap_or(0);
+    let size = d
+        .get("Size")
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
     Some(Drive { model, kind, size })
 }
 
-/// The format of what is on a block: its filesystem, with the version where that is the
-/// part people know it by (FAT32).
-fn format(block: &Props) -> Option<String> {
-    let kind = string(block, "IdType")?;
-    Some(match (kind.as_str(), string(block, "IdVersion")) {
+/// The format of what is on a block: its filesystem, with the version where
+/// that is the part people know it by (FAT32).
+fn format_of(block: &Props) -> Option<String> {
+    let kind = prop_string(block, "IdType")?;
+    Some(match (kind.as_str(), prop_string(block, "IdVersion")) {
         ("vfat", Some(version)) => version,
-        ("vfat", None) => "FAT".to_string(),
+        ("vfat", None) => "FAT".to_owned(),
         _ => kind,
     })
 }
 
-/// `a{oa{sa{sv}}}` as maps.
-fn objects(v: &glib::Variant) -> Objects {
-    let entries = |v: &glib::Variant| -> Vec<(String, glib::Variant)> {
-        v.iter()
-            .filter_map(|e| Some((e.child_value(0).str()?.to_string(), e.child_value(1))))
-            .collect()
+/// Discover mounted and unmounted disks from `/proc/self/mounts` and UDisks2.
+pub fn list_devices() -> Vec<DiskDevice> {
+    let mut devices = Vec::new();
+    let mut seen_mounts = HashSet::new();
+    let places = Places::read();
+
+    if let Ok(udisks) = list_udisks2(&places) {
+        for dev in udisks {
+            if let Some(mp) = &dev.mount_point {
+                seen_mounts.insert(mp.clone());
+            }
+            devices.push(dev);
+        }
+    }
+
+    for m in parse_proc_mounts() {
+        if seen_mounts.contains(&m.mount_point) {
+            continue;
+        }
+        if m.mount_point != Path::new("/") && !places.shows(&m.mount_point, &m.fs_type, &m.options)
+        {
+            continue;
+        }
+        let is_system = m.mount_point == Path::new("/");
+        let (group, protocol_tag) = classify_mount(&m);
+        let can_eject = can_user_unmount(&m);
+        let name = if is_system {
+            tr!("system")
+        } else {
+            m.mount_point
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| m.mount_point.display().to_string())
+        };
+        let icon_name = match group {
+            DeviceGroup::Network => "folder-remote".to_owned(),
+            DeviceGroup::Removable => "drive-removable-media".to_owned(),
+            DeviceGroup::Local => "drive-harddisk".to_owned(),
+        };
+        let (free_bytes, total_bytes) = space(&m.mount_point)
+            .map(|(f, t)| (Some(f), Some(t)))
+            .unwrap_or((None, None));
+        let id = if m.source.starts_with("/dev/") {
+            format!("device:{}", m.source)
+        } else {
+            meridian_desktop::exec::uri_of_path(&m.mount_point)
+        };
+        seen_mounts.insert(m.mount_point.clone());
+        devices.push(DiskDevice {
+            id,
+            object_path: None,
+            name,
+            mount_point: Some(m.mount_point),
+            device_path: m.source.starts_with("/dev/").then_some(m.source),
+            fs_type: m.fs_type,
+            icon_name,
+            group,
+            is_system,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject,
+            protocol_tag,
+            free_bytes,
+            total_bytes,
+        });
+    }
+
+    devices.sort_by(|a, b| {
+        b.is_system
+            .cmp(&a.is_system)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    devices
+}
+
+struct ProcMount {
+    source: String,
+    mount_point: PathBuf,
+    fs_type: String,
+    options: String,
+}
+
+fn parse_proc_mounts() -> Vec<ProcMount> {
+    let Ok(text) = fs::read_to_string("/proc/self/mounts") else {
+        return Vec::new();
     };
-    entries(v)
-        .into_iter()
-        .map(|(path, ifaces)| {
-            let ifaces = entries(&ifaces)
-                .into_iter()
-                .map(|(name, props)| {
-                    let props = entries(&props)
-                        .into_iter()
-                        .map(|(key, value)| (key, value.as_variant().unwrap_or(value)))
-                        .collect();
-                    (name, props)
-                })
-                .collect();
-            (path, ifaces)
+    text.lines()
+        .filter_map(|line| {
+            let mut cols = line.split(' ');
+            let source = cols.next()?.to_owned();
+            let mp = unescape_mount(cols.next()?);
+            let fs_type = cols.next()?.to_owned();
+            let options = cols.next()?.to_owned();
+            Some(ProcMount {
+                source,
+                mount_point: mp,
+                fs_type,
+                options,
+            })
         })
         .collect()
 }
 
-/// A string property, when it is there and says something.
-fn string(props: &Props, key: &str) -> Option<String> {
-    props
-        .get(key)?
-        .str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+fn unescape_mount(s: &str) -> PathBuf {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..=i + 3]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val =
+                (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// An object path property that points at something.
-fn path(props: &Props, key: &str) -> Option<String> {
-    string(props, key).filter(|p| p != "/")
+const IGNORED_FS: &[&str] = &[
+    "autofs",
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nfsd",
+    "nsfs",
+    "overlay",
+    "proc",
+    "pstore",
+    "rootfs",
+    "rpc_pipefs",
+    "securityfs",
+    "selinuxfs",
+    "squashfs",
+    "sysfs",
+    "tmpfs",
+    "tracefs",
+    "fuse.portal",
+    "fuse.gvfsd-fuse",
+];
+
+/// What decides which mounts are the user's to see: where their home is, who they are
+/// and what the fstab marks.
+struct Places {
+    home: PathBuf,
+    user: Option<String>,
+    fstab: String,
 }
 
-/// A NUL-terminated byte string property, as UDisks gives device names.
-fn bytestring(v: &glib::Variant) -> Option<String> {
-    let bytes = v.fixed_array::<u8>().ok()?;
-    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
-    (!bytes.is_empty()).then(|| String::from_utf8_lossy(bytes).into_owned())
+impl Places {
+    fn read() -> Self {
+        Self {
+            home: meridian_files::user::home(),
+            user: user_name(),
+            fstab: fs::read_to_string("/etc/fstab").unwrap_or_default(),
+        }
+    }
+
+    /// The options the fstab gives what is mounted at `mount_point`.
+    fn fstab_options(&self, mount_point: &Path) -> &str {
+        self.fstab
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .find_map(|line| {
+                let mut fields = line.split_whitespace().skip(1);
+                let file = fields.next()?;
+                let options = fields.nth(1).unwrap_or("defaults");
+                (unescape_mount(file) == mount_point).then_some(options)
+            })
+            .unwrap_or("")
+    }
+
+    /// Whether the mount at `mount_point` is shown, and the user can open it.
+    fn shows(&self, mount_point: &Path, fs_type: &str, options: &str) -> bool {
+        let options = format!("{options},{}", self.fstab_options(mount_point));
+        shown(
+            mount_point,
+            fs_type,
+            &options,
+            &self.home,
+            self.user.as_deref(),
+        ) && rustix::fs::access(
+            mount_point,
+            rustix::fs::Access::READ_OK | rustix::fs::Access::EXEC_OK,
+        )
+        .is_ok()
+    }
+}
+
+/// The name of the user running this, as the system's user database has it.
+fn user_name() -> Option<String> {
+    let uid = rustix::process::getuid().as_raw();
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: entry and buf outlive the call, buf.len() is the room getpwuid_r may use,
+    // and pw_name is read only when it found an entry, pointing into buf.
+    unsafe {
+        let rc = libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut found,
+        );
+        if rc != 0 || found.is_null() {
+            return std::env::var("USER").ok();
+        }
+        let name = std::ffi::CStr::from_ptr((*found).pw_name);
+        Some(name.to_string_lossy().into_owned())
+    }
+}
+
+/// Whether a mount is one the user sees among the drives, by the rules file managers
+/// share: one of the system's own never, nor one in a hidden folder; one the fstab marks
+/// `x-gvfs-hide` neither, and one it marks `x-gvfs-show` always; else what is mounted in
+/// /media, in the user's own folder of /run/media, or in their home.
+fn shown(
+    mount_point: &Path,
+    fs_type: &str,
+    options: &str,
+    home: &Path,
+    user: Option<&str>,
+) -> bool {
+    if IGNORED_FS.contains(&fs_type) {
+        return false;
+    }
+    if mount_point
+        .components()
+        .any(|c| c.as_os_str().as_bytes().starts_with(b"."))
+    {
+        return false;
+    }
+    let marked = |mark: &str| options.split(',').any(|o| o == mark);
+    if marked("x-gvfs-hide") {
+        return false;
+    }
+    if marked("x-gvfs-show") {
+        return true;
+    }
+    let in_run_media = user.is_some_and(|user| {
+        mount_point.starts_with(Path::new("/run/media").join(user))
+            && mount_point.components().count() > 4
+    });
+    let in_media = mount_point.starts_with("/media") && mount_point != Path::new("/media");
+    let in_home = mount_point.starts_with(home) && mount_point != home;
+    in_run_media || in_media || in_home
+}
+
+fn network_tag(fs_type: &str) -> Option<&'static str> {
+    match fs_type {
+        "cifs" | "smb3" => Some("SMB"),
+        "nfs" | "nfs4" => Some("NFS"),
+        "fuse.sshfs" => Some("SFTP"),
+        "fuse.rclone" => Some("rclone"),
+        "fuse.davfs" | "davfs" => Some("DAV"),
+        _ => None,
+    }
+}
+
+fn classify_mount(m: &ProcMount) -> (DeviceGroup, Option<String>) {
+    if let Some(tag) = network_tag(&m.fs_type) {
+        return (DeviceGroup::Network, Some(tag.to_owned()));
+    }
+    let s = m.mount_point.to_string_lossy();
+    if s.starts_with("/run/media/") || s.starts_with("/media/") {
+        return (DeviceGroup::Removable, None);
+    }
+    (DeviceGroup::Local, None)
+}
+
+fn can_user_unmount(m: &ProcMount) -> bool {
+    let s = m.mount_point.to_string_lossy();
+    s.starts_with("/run/media/")
+        || s.starts_with("/media/")
+        || m.fs_type.starts_with("fuse.")
+        || m.options.split(',').any(|o| o == "user" || o == "users")
+}
+
+type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+/// Whether a block is an encrypted container already unlocked: its
+/// cleartext block is the one listed, mounted or not.
+fn unlocked(ifaces: &HashMap<String, HashMap<String, OwnedValue>>) -> bool {
+    ifaces
+        .get("org.freedesktop.UDisks2.Encrypted")
+        .and_then(|encrypted| encrypted.get("CleartextDevice"))
+        .and_then(|v| OwnedObjectPath::try_from(v.try_clone().ok()?).ok())
+        .is_some_and(|cleartext| cleartext.as_str() != "/")
+}
+
+fn list_udisks2(places: &Places) -> zbus::Result<Vec<DiskDevice>> {
+    let conn = zbus::blocking::Connection::system()?;
+    let reply = conn.call_method(
+        Some("org.freedesktop.UDisks2"),
+        "/org/freedesktop/UDisks2",
+        Some("org.freedesktop.DBus.ObjectManager"),
+        "GetManagedObjects",
+        &(),
+    )?;
+    let objects: ManagedObjects = reply.body().deserialize()?;
+
+    let mut drives: HashMap<String, (bool, String)> = HashMap::new();
+    for (path, ifaces) in &objects {
+        if let Some(drive) = ifaces.get("org.freedesktop.UDisks2.Drive") {
+            let removable = drive
+                .get("Removable")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false)
+                || drive
+                    .get("Ejectable")
+                    .and_then(|v| bool::try_from(v).ok())
+                    .unwrap_or(false);
+            let model = drive
+                .get("Model")
+                .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+                .unwrap_or_default();
+            drives.insert(path.to_string(), (removable, model));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (path, ifaces) in &objects {
+        let Some(block) = ifaces.get("org.freedesktop.UDisks2.Block") else {
+            continue;
+        };
+        let hint_ignore = block
+            .get("HintIgnore")
+            .and_then(|v| bool::try_from(v).ok())
+            .unwrap_or(false);
+        if hint_ignore {
+            continue;
+        }
+        let is_fs = ifaces.contains_key("org.freedesktop.UDisks2.Filesystem");
+        let is_encrypted = ifaces.contains_key("org.freedesktop.UDisks2.Encrypted");
+        if !is_fs && !is_encrypted || unlocked(ifaces) {
+            continue;
+        }
+        let device_path = block
+            .get("Device")
+            .and_then(|v| Vec::<u8>::try_from(v.try_clone().ok()?).ok())
+            .map(|b| {
+                String::from_utf8_lossy(b.split(|&x| x == 0).next().unwrap_or(&[])).into_owned()
+            })
+            .filter(|s| !s.is_empty());
+        let uuid = block
+            .get("IdUUID")
+            .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+            .filter(|s| !s.is_empty());
+        let label = block
+            .get("IdLabel")
+            .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+            .filter(|s| !s.is_empty());
+        let fs_type = block
+            .get("IdType")
+            .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+            .unwrap_or_default();
+        let size = block
+            .get("Size")
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&s| s > 0);
+        let drive_path = block
+            .get("Drive")
+            .and_then(|v| OwnedObjectPath::try_from(v.try_clone().ok()?).ok())
+            .map(|p| p.to_string());
+        let (removable, model) = drive_path
+            .as_ref()
+            .and_then(|p| drives.get(p))
+            .cloned()
+            .unwrap_or((false, String::new()));
+
+        let mount_point = ifaces
+            .get("org.freedesktop.UDisks2.Filesystem")
+            .and_then(|fs| fs.get("MountPoints"))
+            .and_then(|v| Vec::<Vec<u8>>::try_from(v.try_clone().ok()?).ok())
+            .and_then(|mps| mps.into_iter().next())
+            .map(|b| {
+                let slice = b.split(|&x| x == 0).next().unwrap_or(&[]);
+                PathBuf::from(String::from_utf8_lossy(slice).into_owned())
+            });
+
+        let is_system = mount_point.as_deref() == Some(Path::new("/"));
+        let is_mounted = mount_point.is_some();
+        if let Some(mp) = &mount_point
+            && !is_system
+            && !places.shows(mp, &fs_type, "")
+        {
+            continue;
+        }
+        let id = uuid
+            .map(|u| format!("uuid:{u}"))
+            .or_else(|| device_path.as_ref().map(|d| format!("device:{d}")))
+            .unwrap_or_else(|| path.to_string());
+        let name = if is_system {
+            tr!("system")
+        } else if let Some(l) = label {
+            l
+        } else if !model.is_empty() {
+            model
+        } else if let Some(mp) = &mount_point {
+            mp.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| mp.display().to_string())
+        } else if let Some(s) = size {
+            tr!("size-volume", size = crate::prefs::size(s))
+        } else {
+            tr!("volume")
+        };
+
+        let group = if removable {
+            DeviceGroup::Removable
+        } else {
+            DeviceGroup::Local
+        };
+        let icon_name = if is_encrypted && !is_mounted {
+            "drive-harddisk-encrypted".to_owned()
+        } else if removable {
+            "drive-removable-media".to_owned()
+        } else {
+            "drive-harddisk".to_owned()
+        };
+        let (free_bytes, total_bytes) = mount_point
+            .as_deref()
+            .and_then(space)
+            .map(|(f, t)| (Some(f), Some(t)))
+            .unwrap_or((None, size));
+        let can_eject = !is_system
+            && (removable
+                || mount_point
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("/run/media") || p.starts_with("/media")));
+
+        out.push(DiskDevice {
+            id,
+            object_path: Some(path.to_string()),
+            name,
+            mount_point,
+            device_path,
+            fs_type,
+            icon_name,
+            group,
+            is_system,
+            is_mounted,
+            is_encrypted,
+            can_eject,
+            protocol_tag: None,
+            free_bytes,
+            total_bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// Enumerate devices asynchronously on a blocking pool thread.
+pub async fn list_devices_async() -> Vec<DiskDevice> {
+    blocking::unblock(list_devices).await
+}
+
+/// Mount a UDisks2 filesystem object, returning its mount point.
+pub async fn mount_device(object_path: &str) -> Result<PathBuf, String> {
+    let conn = zbus::Connection::system()
+        .await
+        .map_err(|e| e.to_string())?;
+    let opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.UDisks2"),
+            object_path,
+            Some("org.freedesktop.UDisks2.Filesystem"),
+            "Mount",
+            &(opts,),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mp: String = reply.body().deserialize().map_err(|e| e.to_string())?;
+    Ok(PathBuf::from(mp))
+}
+
+/// Unmount a UDisks2 filesystem object (or fallback to `umount` for FUSE/user mounts).
+pub async fn unmount_device(device: &DiskDevice) -> Result<(), String> {
+    if let Some(mp) = &device.mount_point {
+        crate::trash::empty_drive(mp);
+    }
+    if let Some(obj) = &device.object_path {
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(|e| e.to_string())?;
+        let opts: HashMap<&str, Value<'_>> = HashMap::new();
+        conn.call_method(
+            Some("org.freedesktop.UDisks2"),
+            obj.as_str(),
+            Some("org.freedesktop.UDisks2.Filesystem"),
+            "Unmount",
+            &(opts,),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if let Some(mp) = &device.mount_point {
+        let mp = mp.clone();
+        blocking::unblock(move || {
+            let status = std::process::Command::new("fusermount3")
+                .arg("-u")
+                .arg(&mp)
+                .status()
+                .or_else(|_| std::process::Command::new("umount").arg(&mp).status())
+                .map_err(|e| e.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("unmount exited with {status}"))
+            }
+        })
+        .await
+    } else {
+        Err(tr!("device-is-not-mounted"))
+    }
+}
+
+/// Unlock an encrypted LUKS device with `passphrase`, returning the cleartext UDisks2 object path.
+pub async fn unlock_device(object_path: &str, passphrase: &str) -> Result<String, String> {
+    let conn = zbus::Connection::system()
+        .await
+        .map_err(|e| e.to_string())?;
+    let opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.UDisks2"),
+            object_path,
+            Some("org.freedesktop.UDisks2.Encrypted"),
+            "Unlock",
+            &(passphrase, opts),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let cleartext: OwnedObjectPath = reply.body().deserialize().map_err(|e| e.to_string())?;
+    Ok(cleartext.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glib::prelude::*;
 
-    fn kind(rate: i32, bus: &str, nvme: bool) -> String {
-        let drive: Props = [
-            ("RotationRate".to_string(), rate.to_variant()),
-            ("ConnectionBus".to_string(), bus.to_variant()),
-        ]
-        .into();
-        let mut ifaces = HashMap::from([(DRIVE.to_string(), drive)]);
-        if nvme {
-            ifaces.insert(NVME.to_string(), Props::new());
-        }
-        super::drive(&ifaces).unwrap().kind
+    #[test]
+    fn a_folder_s_disk_says_how_full_it_is_and_where_it_is_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = disk_facts(dir.path()).expect("the filesystem's size");
+        assert!(facts.size > 0 && facts.used <= facts.size && facts.free <= facts.size);
+        let mount = mount_of(dir.path()).expect("a mount over every folder");
+        assert!(dir.path().starts_with(&mount.point));
+        assert!(
+            facts
+                .volume
+                .contains(&(tr!("mounted-at"), mount.point.display().to_string())),
+            "{:?}",
+            facts.volume
+        );
     }
 
     #[test]
-    fn drive_kinds() {
-        assert_eq!(kind(0, "", true), "NVMe");
-        assert_eq!(kind(0, "", false), "SSD");
-        assert_eq!(kind(-1, "", false), "HDD");
-        assert_eq!(kind(7200, "", false), "HDD");
-        assert_eq!(kind(5400, "usb", false), "USB drive");
-        assert_eq!(kind(-1, "usb", false), "USB drive");
-        assert_eq!(kind(0, "usb", false), "USB drive");
+    fn a_path_is_under_the_mount_deepest_in_it() {
+        let table = "/dev/a / btrfs rw 0 0\n/dev/b /home ext4 rw 0 0\n\
+                     tmpfs /home/x\\040y tmpfs ro,size=1k 0 0\n";
+        let mount = mount_in(table, Path::new("/home/x y/z")).unwrap();
+        assert_eq!(mount.point, Path::new("/home/x y"));
+        assert_eq!(mount.fstype, "tmpfs");
+        assert_eq!(mount.option("size"), Some("1k"));
+        let mount = mount_in(table, Path::new("/home/xy")).unwrap();
+        assert_eq!(mount.source, "/dev/b");
+        assert_eq!(
+            mount_in(table, Path::new("/usr")).unwrap().point,
+            Path::new("/")
+        );
+    }
+
+    #[test]
+    fn a_mount_s_options_are_read_by_name() {
+        let mount = Mount {
+            source: "/dev/sda1".to_owned(),
+            point: PathBuf::from("/"),
+            fstype: "btrfs".to_owned(),
+            options: vec![
+                "ro".to_owned(),
+                "compress=zstd:1".to_owned(),
+                "subvol=/root".to_owned(),
+            ],
+        };
+        assert_eq!(mount.option("compress"), Some("zstd:1"));
+        assert_eq!(mount.option("subvol"), Some("/root"));
+        assert_eq!(mount.option("sub"), None);
+        assert!(mount.read_only());
+    }
+
+    #[test]
+    fn an_encrypted_container_is_unlocked_once_it_has_a_cleartext_block() {
+        let container = |cleartext: &str| {
+            let path = zbus::zvariant::ObjectPath::try_from(cleartext).unwrap();
+            let encrypted = HashMap::from([(
+                "CleartextDevice".to_owned(),
+                OwnedValue::try_from(Value::from(path)).unwrap(),
+            )]);
+            HashMap::from([("org.freedesktop.UDisks2.Encrypted".to_owned(), encrypted)])
+        };
+        assert!(unlocked(&container(
+            "/org/freedesktop/UDisks2/block_devices/dm_2d0"
+        )));
+        assert!(!unlocked(&container("/")));
+        assert!(!unlocked(&HashMap::new()));
+    }
+
+    #[test]
+    fn a_mount_shows_in_media_the_user_s_run_media_and_home_or_when_marked() {
+        let home = Path::new("/home/ada");
+        let shows =
+            |at: &str, options: &str| shown(Path::new(at), "ext4", options, home, Some("ada"));
+        assert!(shows("/media/usb", ""));
+        assert!(shows("/run/media/ada/STICK", ""));
+        assert!(shows("/home/ada/remote", ""));
+        assert!(!shows("/run/media/bob/STICK", ""));
+        assert!(!shows("/mnt/data", ""));
+        assert!(!shows("/home/ada", ""));
+        assert!(!shows("/home/ada/.cache/fuse", ""));
+        assert!(shows("/mnt/data", "rw,x-gvfs-show"));
+        assert!(!shows("/media/usb", "x-gvfs-hide"));
+        assert!(!shown(
+            Path::new("/media/ram"),
+            "tmpfs",
+            "",
+            home,
+            Some("ada")
+        ));
+    }
+
+    #[test]
+    fn the_user_running_this_is_named() {
+        assert!(user_name().is_some_and(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn fstab_options_are_found_by_the_mount_point() {
+        let places = Places {
+            home: PathBuf::from("/home/ada"),
+            user: Some("ada".into()),
+            fstab: "# comment\nUUID=1 /mnt/my\\040data ext4 defaults,x-gvfs-show 0 2\n".into(),
+        };
+        assert_eq!(
+            places.fstab_options(Path::new("/mnt/my data")),
+            "defaults,x-gvfs-show"
+        );
+        assert_eq!(places.fstab_options(Path::new("/mnt/other")), "");
     }
 }

@@ -1,28 +1,28 @@
 //! Extract and create archives with whatever command line tools are installed: 7-Zip,
 //! bsdtar, GNU tar, unzip/zip, unrar/unar. Nothing is linked; a missing tool only removes
-//! the formats it would have handled. Tools run inside the same bwrap sandbox as
-//! thumbnailers when it is available. Passwords are never written down or logged. 7-Zip is
-//! told them on its standard input; the other tools only take one on the command line,
-//! where other processes can read it while they run, so 7-Zip is used wherever it can be.
+//! the formats it would have handled. Tools run inside the bubblewrap sandbox, and not at
+//! all without it: an archive is a file from anywhere and its tool is a parser. Passwords
+//! are never written down or logged. 7-Zip is told them on its standard input; the other
+//! tools only take one on the command line, where other processes can read it while they
+//! run, so 7-Zip is used wherever it can be.
 
 use std::collections::HashMap;
-use std::io::Seek;
-use std::os::fd::OwnedFd;
+use std::fs::{self, File};
+use std::io::{Read, Seek, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
-use futures_util::future::{Either, select};
-use gettextrs::gettext;
+use crate::tr;
 
-use crate::adw::prelude::*;
-use crate::gtk::subclass::prelude::ObjectSubclassIsExt;
-use crate::ops::job::{Job, name};
-use crate::ops::manager::JobManager;
-use crate::ops::walk::Fail;
-use crate::{adw, gio, glib, gtk};
+use crate::file_utils::find_program_in_path;
+use meridian_toolkit::Secret;
 
-const PRIO: glib::Priority = glib::Priority::DEFAULT;
+use crate::ops::job::name;
+use crate::ops::question::Question;
+use crate::ops::walk::{Fail, Run, describe};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tool {
@@ -36,38 +36,50 @@ enum Tool {
 }
 
 impl Tool {
-    /// Executable path, first candidate name found in PATH.
+    /// The executable, the first of its names found on the path.
     fn path(self) -> Option<PathBuf> {
         let names: &[&str] = match self {
-            Tool::SevenZip => &["7zz", "7z", "7za"],
-            Tool::Bsdtar => &["bsdtar"],
-            Tool::Tar => &["tar"],
-            Tool::Unzip => &["unzip"],
-            Tool::Zip => &["zip"],
-            Tool::Unrar => &["unrar"],
-            Tool::Unar => &["unar"],
+            Self::SevenZip => &["7zz", "7z", "7za"],
+            Self::Bsdtar => &["bsdtar"],
+            Self::Tar => &["tar"],
+            Self::Unzip => &["unzip"],
+            Self::Zip => &["zip"],
+            Self::Unrar => &["unrar"],
+            Self::Unar => &["unar"],
         };
-        names.iter().find_map(glib::find_program_in_path)
+        names.iter().find_map(|n| find_program_in_path(n))
     }
 
-    /// Package hint for the toast when nothing can open a format.
+    /// What to install, for when nothing can open a format.
     fn hint(self) -> &'static str {
         match self {
-            Tool::SevenZip => "7-Zip (7zz)",
-            Tool::Bsdtar => "bsdtar",
-            Tool::Tar => "tar",
-            Tool::Unzip => "unzip",
-            Tool::Zip => "zip",
-            Tool::Unrar => "unrar",
-            Tool::Unar => "unar",
+            Self::SevenZip => "7-Zip (7zz)",
+            Self::Bsdtar => "bsdtar",
+            Self::Tar => "tar",
+            Self::Unzip => "unzip",
+            Self::Zip => "zip",
+            Self::Unrar => "unrar",
+            Self::Unar => "unar",
         }
     }
 }
 
-/// Extractors able to read `mime`, in order of preference.
+/// How the folders an archive is unpacked into, and packed in, start their names: beside
+/// where the result goes, so it gets there by a rename.
+const EXTRACT_WORK: &str = ".spiral-extract-";
+const COMPRESS_WORK: &str = ".spiral-compress-";
+
+/// Whether `name` is one of those folders, which are not worth showing, hidden files or
+/// not: they come and go with the operation.
+pub fn is_work_folder_name(name: &str) -> bool {
+    name.starts_with(EXTRACT_WORK) || name.starts_with(COMPRESS_WORK)
+}
+
+/// The extractors able to read `mime`, in order of preference.
 fn extractors(mime: &str) -> &'static [Tool] {
     const TAR: &[Tool] = &[Tool::Tar, Tool::Bsdtar];
-    let is = |t: &str| gio::content_type_is_a(mime, t);
+    let db = crate::file_utils::mime_db();
+    let is = |t: &str| db.is_a(mime, t);
     if is("application/zip") {
         &[Tool::SevenZip, Tool::Bsdtar, Tool::Unzip]
     } else if is("application/x-7z-compressed") {
@@ -120,70 +132,56 @@ fn extractors(mime: &str) -> &'static [Tool] {
     }
 }
 
-/// Whether `mime` is an archive format Spiral knows how to extract, tools permitting.
-/// How the folders an archive is unpacked into, and packed in, start their names: beside
-/// where the result goes, so it gets there by a rename.
-const EXTRACT_WORK: &str = ".spiral-extract-";
-const COMPRESS_WORK: &str = ".spiral-compress-";
-
-/// Whether `info` is one of those folders, which are not worth showing, hidden files or
-/// not: they come and go with the operation.
-pub fn is_work_folder(info: &gio::FileInfo) -> bool {
-    let name = info.name();
-    let name = name.to_string_lossy();
-    info.file_type() == gio::FileType::Directory
-        && (name.starts_with(EXTRACT_WORK) || name.starts_with(COMPRESS_WORK))
-}
-
+/// Whether `mime` is a format Spiral knows how to extract, tools permitting.
 pub fn is_archive(mime: &str) -> bool {
     !extractors(mime).is_empty()
 }
 
-/// An archive format that can be created with the installed tools.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Format {
     pub extension: &'static str,
     pub description: String,
 }
 
+/// The formats an archive can be created in with the tools installed.
 pub fn creatable_formats() -> Vec<Format> {
     let has = |t: Tool| t.path().is_some();
-    let compressor = |n: &str| glib::find_program_in_path(n).is_some();
+    let filter = |n: &str| find_program_in_path(n).is_some();
     let mut out = Vec::new();
     if has(Tool::Zip) || has(Tool::SevenZip) {
         out.push(Format {
             extension: ".zip",
-            description: gettext("Opens on any system without extra software"),
+            description: tr!("opens-on-any-system-without-extra"),
         });
     }
-    if has(Tool::Tar) && compressor("xz") {
+    if has(Tool::Tar) && filter("xz") {
         out.push(Format {
             extension: ".tar.xz",
-            description: gettext("Small archives, slower to create"),
+            description: tr!("small-archives-slower-to-create"),
         });
     }
-    if has(Tool::Tar) && compressor("zstd") {
+    if has(Tool::Tar) && filter("zstd") {
         out.push(Format {
             extension: ".tar.zst",
-            description: gettext("Fast to create and to extract"),
+            description: tr!("fast-to-create-and-to-extract"),
         });
     }
     if has(Tool::SevenZip) {
         out.push(Format {
             extension: ".7z",
-            description: gettext("Small archives, may need an extra program to open"),
+            description: tr!("small-archives-may-need-an-extra"),
         });
     }
-    if has(Tool::Tar) && compressor("gzip") {
+    if has(Tool::Tar) && filter("gzip") {
         out.push(Format {
             extension: ".tar.gz",
-            description: gettext("Widely supported, larger archives"),
+            description: tr!("widely-supported-larger-archives"),
         });
     }
     out
 }
 
-/// The archive's name without its (possibly double) extension.
+/// The archive's name without its extension, a double one included.
 pub fn stem(file_name: &str) -> &str {
     let mut stem = file_name;
     if let Some(i) = stem.rfind('.').filter(|&i| i > 0) {
@@ -195,41 +193,30 @@ pub fn stem(file_name: &str) -> &str {
     stem
 }
 
-/// Name in `dir` not taken yet: `name`, then `name (2)`, `name (3)`, ...
+/// A name in `dir` not taken yet: `name`, then `name (2)`, `name (3)`, …
 fn unique_name(dir: &Path, name: &str, ext: &str) -> String {
-    let mut n = 1;
-    loop {
-        let candidate = if n == 1 {
-            format!("{name}{ext}")
-        } else {
-            format!("{name} ({n}){ext}")
-        };
-        if !dir.join(&candidate).exists() {
-            return candidate;
-        }
-        n += 1;
-    }
+    (1..)
+        .map(|n| {
+            if n == 1 {
+                format!("{name}{ext}")
+            } else {
+                format!("{name} ({n}){ext}")
+            }
+        })
+        .find(|candidate| fs::symlink_metadata(dir.join(candidate)).is_err())
+        .unwrap_or_else(|| format!("{name}{ext}"))
 }
 
-/// Kills the child and removes the work directory if the job is dropped mid-way.
-struct Guard {
-    child: Option<gio::Subprocess>,
-    work: PathBuf,
-}
+/// A folder the tool works in, removed with whatever is left in it once it goes.
+struct WorkDir(PathBuf);
 
-impl Drop for Guard {
+impl Drop for WorkDir {
     fn drop(&mut self) {
-        if let Some(child) = self.child.take()
-            && !child.has_exited()
-        {
-            child.force_exit();
-        }
-        let work = self.work.clone();
-        std::thread::spawn(move || std::fs::remove_dir_all(work));
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-/// One child process: argv, extra sandbox binds, and working directory outside the sandbox.
+/// One run of a tool: what it is run with, what it may see, and where.
 struct Command {
     argv: Vec<String>,
     /// (host path, sandbox path, writable)
@@ -238,7 +225,7 @@ struct Command {
     /// What the tool reads on its standard input: a password, for 7-Zip.
     stdin: Option<String>,
     /// A file for its standard input instead: the archive, for tar.
-    input: Option<OwnedFd>,
+    input: Option<File>,
 }
 
 /// What one of tar's checkpoints stands for, a record.
@@ -254,177 +241,128 @@ fn checkpoint(line: &str) -> Option<u64> {
     line.rsplit_once(": #")?.1.parse().ok()
 }
 
-/// Run `cmd`; every output line goes to `progress`, and those it does not claim are kept as
-/// the error text. `read` is called about ten times a second with the bytes the tool has
-/// read so far, zero where the kernel does not say, which is progress for a tool that
-/// reports none of its own and a floor under one that reports it coarsely.
-async fn run(
+/// Runs `cmd`; each line it prints goes to `progress`, and those it does not claim are
+/// kept as the error text. `read` is called about ten times a second with the bytes the
+/// tool has read so far, zero where the kernel does not say, which is progress for a tool
+/// that reports none of its own and a floor under one that reports it coarsely.
+fn run_tool(
+    job: &mut Run,
     cmd: Command,
-    guard: &mut Guard,
-    progress: &mut dyn FnMut(&str) -> bool,
-    read: &mut dyn FnMut(u64),
+    progress: &mut dyn FnMut(&mut Run, &str) -> bool,
+    read: &mut dyn FnMut(&mut Run, u64),
 ) -> Result<(), Fail> {
-    let mut argv: Vec<String> = Vec::new();
-    let mut flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_MERGE;
-    if cmd.stdin.is_some() {
-        flags |= gio::SubprocessFlags::STDIN_PIPE;
-    }
-    let launcher = gio::SubprocessLauncher::new(flags);
-    if let Some(input) = cmd.input {
-        launcher.take_stdin_fd(Some(input));
-    }
-    // An archive is a file from anywhere and its tool is a parser: no sandbox, no run.
     let Some(sandbox) = crate::sandbox::command(&cmd.argv[0]) else {
-        return Err(Fail::Failed(gettext(
-            "bubblewrap is not installed, so archive tools cannot be run safely",
-        )));
+        return Err(Fail::Failed(tr!("bubblewrap-is-not-installed-so-archive")));
     };
-    argv.extend(sandbox.argv);
+    let failed = |e: std::io::Error| Fail::Failed(describe(&e));
+    let mut command = std::process::Command::new(&sandbox.argv[0]);
+    command.args(&sandbox.argv[1..]);
     for (host, inner, writable) in &cmd.binds {
-        argv.push(if *writable { "--bind" } else { "--ro-bind" }.into());
-        argv.push(host.to_string_lossy().into_owned());
-        argv.push(inner.to_string_lossy().into_owned());
+        command
+            .arg(if *writable { "--bind" } else { "--ro-bind" })
+            .arg(host)
+            .arg(inner);
     }
-    argv.push("--chdir".into());
-    argv.push(cmd.cwd.to_string_lossy().into_owned());
-    argv.push("--".into());
-    let seccomp = OwnedFd::from(sandbox.seccomp);
-    launcher.take_fd(
-        seccomp
-            .try_clone()
-            .map_err(|e| Fail::Failed(e.to_string()))?,
-        &seccomp,
-    );
-    argv.extend(cmd.argv);
-    let os_argv: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsStr::new).collect();
-    let child = launcher
-        .spawn(&os_argv)
-        .map_err(|e| Fail::Failed(e.message().to_string()))?;
-    drop(seccomp);
-    guard.child = Some(child.clone());
-    if let (Some(input), Some(stdin)) = (&cmd.stdin, child.stdin_pipe()) {
-        let _ = stdin
-            .write_all_future(input.clone().into_bytes(), glib::Priority::DEFAULT)
-            .await;
-        let _ = stdin.close_future(glib::Priority::DEFAULT).await;
+    command
+        .arg("--chdir")
+        .arg(&cmd.cwd)
+        .arg("--")
+        .args(&cmd.argv);
+    let (output, writer) = std::io::pipe().map_err(failed)?;
+    command
+        .stdout(writer.try_clone().map_err(failed)?)
+        .stderr(writer);
+    match (&cmd.stdin, cmd.input) {
+        (Some(_), _) => command.stdin(Stdio::piped()),
+        (None, Some(input)) => command.stdin(input),
+        (None, None) => command.stdin(Stdio::null()),
+    };
+    let mut child = command.spawn().map_err(failed)?;
+    // The writing ends go with the command, so the output ends when the tool does.
+    drop(command);
+    drop(sandbox.seccomp);
+    crate::sandbox::stand_aside(child.id());
+    if let (Some(text), Some(mut stdin)) = (&cmd.stdin, child.stdin.take()) {
+        let _ = stdin.write_all(text.as_bytes());
     }
+    let lines = read_lines(output);
+    let mut meter = crate::sandbox::ReadMeter::new(child.id());
+    let mut tail: Vec<String> = Vec::new();
+    let mut ticked = Instant::now();
+    loop {
+        match lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                if !progress(job, &line) {
+                    tail.push(line);
+                    if tail.len() > 20 {
+                        tail.remove(0);
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if ticked.elapsed() >= Duration::from_millis(100) {
+            ticked = Instant::now();
+            read(job, meter.bytes().unwrap_or(0));
+            if job.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Fail::Cancelled);
+            }
+        }
+    }
+    let status = child.wait().map_err(failed)?;
+    if status.success() {
+        return Ok(());
+    }
+    if status.signal().is_some() && job.is_cancelled() {
+        return Err(Fail::Cancelled);
+    }
+    let said = tail
+        .iter()
+        .rev()
+        .find(|l| !l.starts_with("Scanning") && !l.chars().all(|c| c.is_ascii_digit()))
+        .cloned()
+        .unwrap_or_else(|| status.to_string());
+    Err(Fail::Failed(said))
+}
 
-    let mut meter = child
-        .identifier()
-        .and_then(|pid| pid.parse().ok())
-        .map(crate::sandbox::ReadMeter::new);
-
-    // Merged output: progress lines, everything else kept as the error text.
-    let reading = async {
-        let mut tail: Vec<String> = Vec::new();
+/// The lines of `output`, read on a thread of their own. 7-Zip redraws its percentage
+/// with backspaces, which end a line here as returns do.
+fn read_lines(mut output: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut pending = String::new();
-        if let Some(stdout) = child.stdout_pipe() {
-            let mut buf = vec![0u8; 4096];
-            loop {
-                let (b, n) = match stdout.read_future(buf, PRIO).await {
-                    Ok(r) => r,
-                    Err(_) => break,
-                };
-                buf = b;
-                if n == 0 {
-                    break;
-                }
-                // 7-Zip redraws its percentage with backspaces; treat those as line breaks.
-                pending.push_str(&String::from_utf8_lossy(&buf[..n]).replace('\u{8}', "\n"));
-                // The last piece may be a partial line; keep it for the next read.
-                let Some(cut) = pending.rfind(['\r', '\n']) else {
-                    continue;
-                };
-                let rest = pending.split_off(cut + 1);
-                for piece in pending.split(['\r', '\n']) {
-                    let line = piece.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if !progress(line) {
-                        tail.push(line.to_string());
-                        if tail.len() > 20 {
-                            tail.remove(0);
-                        }
-                    }
-                }
-                pending = rest;
+        let mut buffer = [0u8; 4096];
+        while let Ok(read) = output.read(&mut buffer) {
+            if read == 0 {
+                break;
             }
-            if !pending.trim().is_empty() {
-                tail.push(pending.trim().to_string());
+            pending.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            while let Some(cut) = pending.find(['\r', '\n', '\u{8}']) {
+                let line = pending[..cut].trim().to_owned();
+                pending.drain(..=cut);
+                if !line.is_empty() && tx.send(line).is_err() {
+                    return;
+                }
             }
         }
-        tail
-    };
-    // A tool that prints nothing until it is done would otherwise be read from only once,
-    // so the meter runs on a clock of its own beside the output.
-    let ticks = glib::interval_stream(Duration::from_millis(100)).for_each(|()| {
-        read(meter.as_mut().and_then(|m| m.bytes()).unwrap_or(0));
-        std::future::ready(())
+        let rest = pending.trim();
+        if !rest.is_empty() {
+            let _ = tx.send(rest.to_owned());
+        }
     });
-    futures_util::pin_mut!(reading);
-    let tail = match select(reading, ticks).await {
-        Either::Left((tail, _)) => tail,
-        Either::Right(((), reading)) => reading.await,
-    };
-    match child.wait_check_future().await {
-        Ok(()) => Ok(()),
-        Err(_) if child.has_signaled() => Err(Fail::Cancelled),
-        Err(e) => {
-            let msg = tail
-                .iter()
-                .rev()
-                .find(|l| !l.starts_with("Scanning") && !l.chars().all(|c| c.is_ascii_digit()))
-                .cloned()
-                .unwrap_or_else(|| e.message().to_string());
-            Err(Fail::Failed(msg))
-        }
-    }
+    rx
 }
 
-fn no_tool(file: &gio::File, tools: &[Tool]) -> Fail {
+fn no_tool(file: &Path, tools: &[Tool]) -> Fail {
     let hints: Vec<&str> = tools.iter().map(|t| t.hint()).collect();
-    Fail::Failed(super::fill(
-        &gettext("Cannot extract “%s”: install %t"),
-        &[("%s", &name(file)), ("%t", &hints.join(", "))],
+    Fail::Failed(tr!(
+        "cannot-extract-name-install-programs",
+        name = name(file),
+        programs = hints.join(", ")
     ))
-}
-
-/// Ask for the password of `archive`; None if cancelled.
-async fn ask_password(parent: &gtk::Window, archive: &gio::File) -> Option<String> {
-    let entry = adw::PasswordEntryRow::builder()
-        .title(gettext("_Password"))
-        .use_underline(true)
-        .build();
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
-    list.append(&entry);
-    let dialog = adw::AlertDialog::builder()
-        .heading(gettext("Enter Password"))
-        .body(gettext("“%s” is password protected").replace("%s", &name(archive)))
-        .extra_child(&list)
-        .close_response("cancel")
-        .default_response("extract")
-        .build();
-    dialog.add_responses(&[
-        ("cancel", &gettext("_Cancel")),
-        ("extract", &gettext("_Extract")),
-    ]);
-    dialog.set_response_appearance("extract", adw::ResponseAppearance::Suggested);
-    entry.connect_entry_activated(glib::clone!(
-        #[weak]
-        dialog,
-        move |_| {
-            dialog.emit_by_name::<()>("response", &[&"extract"]);
-            dialog.close();
-        }
-    ));
-    if dialog.choose_future(Some(parent)).await != "extract" {
-        return None;
-    }
-    Some(entry.text().to_string())
 }
 
 /// What tells GNU tar how an archive of `mime` is compressed, which it does not find out
@@ -440,9 +378,10 @@ fn tar_filter(mime: &str) -> Option<&'static [&'static str]> {
         ("application/x-lz4-compressed-tar", &["-I", "lz4"]),
         ("application/x-tar", &[]),
     ];
+    let db = crate::file_utils::mime_db();
     FILTERS
         .iter()
-        .find(|(t, _)| gio::content_type_is_a(mime, t))
+        .find(|(t, _)| db.is_a(mime, t))
         .map(|(_, filter)| *filter)
 }
 
@@ -454,299 +393,213 @@ fn wants_password(line: &str) -> bool {
         .any(|w| line.contains(w))
 }
 
-/// Extract each archive into `dest`. A single top-level entry lands as itself, anything
-/// else inside a folder named after the archive; existing names are never overwritten.
-/// An encrypted archive asks for its password and is retried until it opens or the user
-/// gives up.
-pub async fn extract(
-    job: &Job,
-    mgr: &JobManager,
-    archives: Vec<gio::File>,
-    dest: gio::File,
-) -> Result<(), Fail> {
-    let Some(dest_path) = dest.path() else {
-        return Err(Fail::Failed(gettext(
-            "Archives can only be extracted to local folders",
-        )));
-    };
-    // Progress is by the bytes of the archives themselves, as far as the tool has read.
-    let mut sizes = Vec::new();
-    for archive in &archives {
-        let info = archive
-            .query_info_future("standard::size", gio::FileQueryInfoFlags::NONE, PRIO)
-            .await;
-        sizes.push(info.map_or(0, |i| crate::file_utils::size_of(&i)));
+/// The arguments `tool` extracts `input` into `out` with, told `password` up front, an
+/// empty one on the first try, so an encrypted archive fails at once instead of waiting on
+/// a terminal that is not there. What it says on the way out is what asks for the password.
+fn extract_argv(
+    tool: Tool,
+    exe: &str,
+    (input, out): (&str, &str),
+    filter: Option<&[&str]>,
+    password: Option<&str>,
+) -> Vec<String> {
+    let pass = password.unwrap_or("");
+    let strings = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    match tool {
+        // No -p: the password comes on standard input.
+        Tool::SevenZip => strings(&[exe, "x", "-y", "-bso0", "-bsp1", &format!("-o{out}"), input]),
+        Tool::Tar if filter.is_some() => {
+            let mut argv = strings(&[exe, "-x"]);
+            argv.extend(filter.into_iter().flatten().map(|f| (*f).to_owned()));
+            argv.extend(strings(&["-f", "-", "-C", out]));
+            argv
+        }
+        Tool::Bsdtar | Tool::Tar => {
+            let mut argv = strings(&[exe, "-xf", input, "-C", out]);
+            if let (Tool::Bsdtar, Some(pass)) = (tool, password) {
+                argv.extend(strings(&["--passphrase", pass]));
+            }
+            argv
+        }
+        // Not -q: the "incorrect password" line is the one thing worth reading.
+        Tool::Unzip => strings(&[exe, "-o", "-P", pass, input, "-d", out]),
+        Tool::Unrar => {
+            let pass = password.map_or_else(|| "-p-".to_owned(), |p| format!("-p{p}"));
+            strings(&[exe, "x", "-o+", "-idq", &pass, input, &format!("{out}/")])
+        }
+        Tool::Unar => strings(&[exe, "-q", "-D", "-p", pass, "-o", out, input]),
+        Tool::Zip => Vec::new(),
     }
-    job.set_bytes_total(sizes.iter().sum::<u64>());
+}
+
+/// Whether `tool` is given a password among its arguments, which any program can read
+/// while it runs, rather than on its standard input.
+fn takes_password_in_arguments(tool: Tool) -> bool {
+    const MARK: &str = "\u{1}password\u{1}";
+    extract_argv(tool, "tool", ("in", "out"), None, Some(MARK))
+        .iter()
+        .any(|argument| argument.contains(MARK))
+}
+
+/// Extracts each archive into `dest`. A single top-level entry lands as itself, anything
+/// else inside a folder named after the archive; names already taken are never
+/// overwritten. An encrypted archive asks for its password and is tried again until it
+/// opens or the asking is given up.
+pub(super) fn extract(job: &mut Run, archives: &[PathBuf], dest: &Path) -> Result<(), Fail> {
+    // Progress is by the bytes of the archives themselves, as far as the tool has read.
+    let sizes: Vec<u64> = archives
+        .iter()
+        .map(|a| fs::metadata(a).map_or(0, |m| m.len()))
+        .collect();
+    job.bytes_total = sizes.iter().sum();
     job.start_clock();
     let mut before = 0u64;
-    for (i, archive) in archives.iter().enumerate() {
-        let size = sizes[i];
-        let Some(path) = archive.path() else {
-            before += size;
-            continue;
-        };
-        let info = archive
-            .query_info_future(
-                "standard::content-type",
-                gio::FileQueryInfoFlags::NONE,
-                PRIO,
-            )
-            .await
-            .map_err(|e| Fail::Failed(e.message().to_string()))?;
-        let mime = crate::file_utils::content_type_of(&info).unwrap_or_default();
+    for (at, (archive, &size)) in archives.iter().zip(&sizes).enumerate() {
+        job.check()?;
+        let mime = crate::file_utils::mime_db().guess_file(archive);
         let tools = extractors(&mime);
         let Some((tool, exe)) = tools.iter().find_map(|t| t.path().map(|p| (*t, p))) else {
             return Err(no_tool(archive, tools));
         };
-        job.set_detail(gettext("Extracting “%s”").replace("%s", &name(archive)));
-        // tar reads the archive on its standard input, a file of ours, and where that
-        // file stands is how far tar is.
+        job.set_detail(Some(tr!("extracting-name", name = name(archive))));
+        // tar reads the archive on its standard input, a file of ours, and where that file
+        // stands is how far tar is.
         let filter = (tool == Tool::Tar).then(|| tar_filter(&mime)).flatten();
-
-        let work = dest_path.join(format!("{EXTRACT_WORK}{}-{i}", std::process::id()));
-        on_disk({
-            let work = work.clone();
-            move || std::fs::create_dir(work)
-        })
-        .await?;
-        let mut guard = Guard {
-            child: None,
-            work: work.clone(),
-        };
-        let sandboxed = glib::find_program_in_path("bwrap").is_some();
+        let work = WorkDir(dest.join(format!("{EXTRACT_WORK}{}-{at}", std::process::id())));
+        fs::create_dir(&work.0).map_err(|e| Fail::Failed(describe(&e)))?;
         let file_name = name(archive);
-        let (input, out) = if sandboxed {
-            (
-                PathBuf::from("/tmp/in").join(&file_name),
-                PathBuf::from("/tmp/out"),
-            )
-        } else {
-            (path.clone(), work.clone())
-        };
+        let input = PathBuf::from("/tmp/in").join(&file_name);
+        let out = PathBuf::from("/tmp/out");
         let exe = exe.to_string_lossy().into_owned();
         let (input_s, out_s) = (
             input.to_string_lossy().into_owned(),
             out.to_string_lossy().into_owned(),
         );
-        // Every tool is told the password up front, an empty one on the first try, so an
-        // encrypted archive fails at once instead of waiting on a terminal that is not
-        // there. What it says on the way out is what triggers the prompt.
-        let argv = |password: Option<&str>| -> Vec<String> {
-            let pass = password.unwrap_or("");
-            match tool {
-                // No -p: the password comes on standard input, see `stdin` below.
-                Tool::SevenZip => vec![
-                    exe.clone(),
-                    "x".into(),
-                    "-y".into(),
-                    "-bso0".into(),
-                    "-bsp1".into(),
-                    format!("-o{out_s}"),
-                    input_s.clone(),
-                ],
-                Tool::Tar if filter.is_some() => {
-                    let mut argv = vec![exe.clone(), "-x".into()];
-                    argv.extend(filter.into_iter().flatten().map(|f| f.to_string()));
-                    argv.extend(["-f".into(), "-".into(), "-C".into(), out_s.clone()]);
-                    argv
-                }
-                Tool::Bsdtar | Tool::Tar => {
-                    let mut argv = vec![
-                        exe.clone(),
-                        "-xf".into(),
-                        input_s.clone(),
-                        "-C".into(),
-                        out_s.clone(),
-                    ];
-                    if let (Tool::Bsdtar, Some(pass)) = (tool, password) {
-                        argv.extend(["--passphrase".into(), pass.into()]);
-                    }
-                    argv
-                }
-                // Not -q: the "incorrect password" line is the one thing worth reading.
-                Tool::Unzip => vec![
-                    exe.clone(),
-                    "-o".into(),
-                    "-P".into(),
-                    pass.into(),
-                    input_s.clone(),
-                    "-d".into(),
-                    out_s.clone(),
-                ],
-                Tool::Unrar => vec![
-                    exe.clone(),
-                    "x".into(),
-                    "-o+".into(),
-                    "-idq".into(),
-                    password.map_or("-p-".into(), |p| format!("-p{p}")),
-                    input_s.clone(),
-                    format!("{out_s}/"),
-                ],
-                Tool::Unar => vec![
-                    exe.clone(),
-                    "-q".into(),
-                    "-D".into(),
-                    "-p".into(),
-                    pass.into(),
-                    "-o".into(),
-                    out_s.clone(),
-                    input_s.clone(),
-                ],
-                Tool::Zip => unreachable!(),
-            }
-        };
-        let mut password: Option<String> = None;
+        let mut password: Option<Secret> = None;
         loop {
             let reading = match filter {
-                Some(_) => Some(
-                    on_disk({
-                        let path = path.clone();
-                        move || std::fs::File::open(path)
-                    })
-                    .await?,
-                ),
+                Some(_) => Some(File::open(archive).map_err(|e| Fail::Failed(describe(&e)))?),
                 None => None,
             };
             let handed = match &reading {
-                Some(file) => Some(OwnedFd::from(
-                    file.try_clone().map_err(|e| Fail::Failed(e.to_string()))?,
-                )),
+                Some(file) => Some(file.try_clone().map_err(|e| Fail::Failed(describe(&e)))?),
                 None => None,
             };
+            let pass = password.as_ref().map(Secret::as_str);
             let cmd = Command {
-                argv: argv(password.as_deref()),
+                argv: extract_argv(tool, &exe, (&input_s, &out_s), filter, pass),
                 binds: vec![
-                    (path.clone(), input.clone(), false),
-                    (work.clone(), out.clone(), true),
+                    (archive.clone(), input.clone(), false),
+                    (work.0.clone(), out.clone(), true),
                 ],
                 cwd: out.clone(),
                 // 7-Zip asks for the password when it finds the archive wants one, and
                 // reads it here; an empty one fails at once, as on the command line.
-                stdin: (tool == Tool::SevenZip)
-                    .then(|| format!("{}\n", password.as_deref().unwrap_or(""))),
+                stdin: (tool == Tool::SevenZip).then(|| format!("{}\n", pass.unwrap_or(""))),
                 input: handed,
             };
             let mut encrypted = false;
             // What the tool says of itself and how much of the archive it has read, the
             // further of the two, never backwards and never past the archive.
-            let done = std::cell::Cell::new(before);
-            let advance = |at: u64| {
+            let advance = |job: &mut Run, at: u64| {
                 let at = at.min(before + size);
-                if at > done.get() {
-                    done.set(at);
-                    job.set_bytes_done(at);
+                if at > job.bytes_done {
+                    job.bytes_done = at;
                     job.report(false);
                 }
             };
             let result = {
-                let mut progress = |line: &str| {
+                let mut progress = |job: &mut Run, line: &str| {
                     encrypted |= wants_password(line);
-                    percent(line)
-                        .map(|p| advance(before + (size as f64 * p.min(100.0) / 100.0) as u64))
-                        .is_some()
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss,
+                        reason = "a share of the archive's size"
+                    )]
+                    let at =
+                        percent(line).map(|p| before + (size as f64 * p.min(100.0) / 100.0) as u64);
+                    at.inspect(|&at| advance(job, at)).is_some()
                 };
-                // tar reads the archive on its standard input, a file of ours, so where
-                // that file stands says how far it is. What a tool has read is only asked
-                // of those that say nothing themselves: 7-Zip reads a block ahead of what
-                // it has unpacked, and the bar would be there before the files are.
-                let mut read = |n: u64| {
+                // What a tool has read is only asked of those that say nothing
+                // themselves: 7-Zip reads a block ahead of what it has unpacked, and the
+                // bar would be there before the files are.
+                let mut read = |job: &mut Run, n: u64| {
                     let read = match reading.as_ref() {
                         Some(mut file) => file.stream_position().unwrap_or(0),
                         None if tool == Tool::SevenZip => 0,
                         None => n,
                     };
-                    advance(before + read);
+                    advance(job, before + read);
                 };
-                run(cmd, &mut guard, &mut progress, &mut read).await
+                run_tool(job, cmd, &mut progress, &mut read)
             };
             match result {
                 Ok(()) => break,
                 Err(Fail::Failed(_)) if encrypted => {}
                 Err(e) => return Err(e),
             }
-            guard.child = None;
             // A wrong password can leave empty or garbled files behind.
-            on_disk({
-                let work = work.clone();
-                move || std::fs::remove_dir_all(&work).and_then(|()| std::fs::create_dir(&work))
-            })
-            .await?;
+            fs::remove_dir_all(&work.0)
+                .and_then(|()| fs::create_dir(&work.0))
+                .map_err(|e| Fail::Failed(describe(&e)))?;
             // The next attempt starts this archive over, and so does the bar.
-            job.set_bytes_done(before);
-            let window = mgr.parent_window(job);
-            let waiting = job.waiting();
-            let answer = ask_password(&window, archive).await;
-            drop(waiting);
-            job.set_detail(gettext("Extracting “%s”").replace("%s", &name(archive)));
-            password = Some(answer.ok_or(Fail::Cancelled)?);
+            job.bytes_done = before;
+            let asked = archive.clone();
+            let exposed_to = takes_password_in_arguments(tool).then(|| tool.hint());
+            let answer = job.ask(|reply| Question::Password {
+                archive: asked,
+                exposed_to,
+                reply,
+            });
+            job.set_detail(Some(tr!("extracting-name", name = name(archive))));
+            password = Some(answer.flatten().ok_or(Fail::Cancelled)?);
         }
-        guard.child = None;
-
-        let created = on_disk({
-            let (work, dest_path) = (work.clone(), dest_path.clone());
-            move || place(&work, &dest_path, &file_name)
-        })
-        .await?;
-        drop(guard);
-        job.imp()
-            .outcome
-            .borrow_mut()
-            .created
-            .push(gio::File::for_path(created));
-        job.set_files_done(i as u64 + 1);
+        let created = place(&work.0, dest, &file_name).map_err(|e| Fail::Failed(describe(&e)))?;
+        job.outcome.created.push(created);
+        job.files_done = at as u64 + 1;
         before += size;
-        job.set_bytes_done(before);
+        job.bytes_done = before;
         job.report(true);
     }
+    job.set_detail(None);
     Ok(())
 }
 
-/// Move what an archive left in `work` to its final name in `dest`: a single entry
+/// Moves what an archive left in `work` to its final name in `dest`: a single entry
 /// keeps its own name, anything else is a folder named after the archive.
 fn place(work: &Path, dest: &Path, file_name: &str) -> std::io::Result<PathBuf> {
-    let entries: Vec<PathBuf> = std::fs::read_dir(work)?
+    let entries: Vec<PathBuf> = fs::read_dir(work)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
-    let target = match entries.as_slice() {
+    match entries.as_slice() {
         [single] => {
-            let entry_name = single.file_name().unwrap().to_string_lossy().into_owned();
+            let entry_name = name(single);
             let (base, ext) = match entry_name.rfind('.').filter(|&i| i > 0 && single.is_file()) {
                 Some(i) => (&entry_name[..i], &entry_name[i..]),
                 None => (entry_name.as_str(), ""),
             };
             let target = dest.join(unique_name(dest, base, ext));
-            std::fs::rename(single, &target)?;
-            target
+            fs::rename(single, &target)?;
+            Ok(target)
         }
         _ => {
             let target = dest.join(unique_name(dest, stem(file_name), ""));
-            std::fs::rename(work, &target)?;
-            target
+            fs::rename(work, &target)?;
+            Ok(target)
         }
-    };
-    Ok(target)
+    }
 }
 
-/// One step on the disk, off the main thread: the destination may be a network mount,
-/// where every call is a round trip the window should not wait on.
-async fn on_disk<T: Send + 'static>(
-    step: impl FnOnce() -> std::io::Result<T> + Send + 'static,
-) -> Result<T, Fail> {
-    gio::spawn_blocking(step)
-        .await
-        .unwrap_or_else(|_| Err(std::io::Error::other("interrupted")))
-        .map_err(|e| Fail::Failed(e.to_string()))
-}
-
+/// The size of every file under `path` by its path in the archive, folders as nothing.
 fn sizes(path: &Path, rel: String, out: &mut HashMap<String, u64>) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
     if meta.is_dir() {
-        for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
-            let rel = format!("{rel}/{}", e.file_name().to_string_lossy());
-            sizes(&e.path(), rel, out);
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            let rel = format!("{rel}/{}", entry.file_name().to_string_lossy());
+            sizes(&entry.path(), rel, out);
         }
         out.insert(rel, 0);
     } else {
@@ -754,110 +607,71 @@ fn sizes(path: &Path, rel: String, out: &mut HashMap<String, u64>) {
     }
 }
 
-/// What tar writes for an entry that holds `size` bytes: a header, and the file filled up
-/// to whole blocks. Its checkpoints count what it writes.
+/// What tar writes for an entry that holds `size` bytes: a header, and the file filled
+/// up to whole blocks. Its checkpoints count what it writes.
 fn in_tar(size: u64) -> u64 {
     512 + size.div_ceil(512) * 512
 }
 
-/// Pack `files` (siblings in one folder) into `dest/<file_name>`, encrypted with `password`
-/// if there is one.
-pub async fn compress(
-    job: &Job,
-    files: Vec<gio::File>,
-    dest: gio::File,
-    file_name: String,
-    password: Option<String>,
+/// Packs `files` (siblings in one folder) into `dest/file_name`, encrypted with
+/// `password` where there is one.
+pub(super) fn compress(
+    job: &mut Run,
+    files: &[PathBuf],
+    dest: &Path,
+    file_name: &str,
+    password: Option<&Secret>,
 ) -> Result<(), Fail> {
-    let (Some(dest_path), Some(first)) = (dest.path(), files.first()) else {
-        return Err(Fail::Failed(gettext(
-            "Archives can only be created in local folders",
-        )));
-    };
-    let Some(src_dir) = first.parent().and_then(|p| p.path()) else {
-        return Err(Fail::Failed(gettext(
-            "Archives can only be created from local files",
-        )));
-    };
-    let ext = &file_name[stem(&file_name).len()..];
+    if files.is_empty() {
+        return Ok(());
+    }
+    let ext = &file_name[stem(file_name).len()..];
     let seven = Tool::SevenZip.path();
     let (tool, exe) = match ext {
-        // With a password 7-Zip is preferred: it encrypts zips with AES, zip itself only
+        // With a password 7-Zip comes first: it encrypts zips with AES, zip itself only
         // knows the old PKWARE scheme.
         ".zip" => match (Tool::Zip.path(), &seven) {
             (Some(p), _) if password.is_none() => (Tool::Zip, p),
             (_, Some(p)) => (Tool::SevenZip, p.clone()),
             (Some(p), None) => (Tool::Zip, p),
-            _ => {
-                return Err(Fail::Failed(gettext(
-                    "Creating zip archives needs zip or 7-Zip",
-                )));
+            (None, None) => {
+                return Err(Fail::Failed(tr!("creating-zip-archives-needs-zip-or")));
             }
         },
         ".7z" => match seven {
             Some(p) => (Tool::SevenZip, p),
             None => {
-                return Err(Fail::Failed(gettext(
-                    "7-Zip is required to create 7z archives",
-                )));
+                return Err(Fail::Failed(tr!("n-7-zip-is-required-to-create-7z")));
             }
         },
         _ => match Tool::Tar.path() {
             Some(p) => (Tool::Tar, p),
             None => {
-                return Err(Fail::Failed(gettext(
-                    "tar is required to create tar archives",
-                )));
+                return Err(Fail::Failed(tr!("tar-is-required-to-create-tar")));
             }
         },
     };
-    job.set_detail(gettext("Compressing…"));
-    let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
-    let mut sizes = gio::spawn_blocking(move || {
-        let mut out = HashMap::new();
-        for p in &paths {
-            sizes(
-                p,
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                &mut out,
-            );
-        }
-        out
-    })
-    .await
-    .unwrap_or_default();
+    job.set_detail(Some(tr!("compressing")));
+    let mut sizes_of = HashMap::new();
+    for file in files {
+        sizes(file, name(file), &mut sizes_of);
+    }
     let total: u64 = match tool {
-        Tool::Tar => sizes.values().map(|size| in_tar(*size)).sum(),
-        _ => sizes.values().sum(),
+        Tool::Tar => sizes_of.values().map(|size| in_tar(*size)).sum(),
+        _ => sizes_of.values().sum(),
     };
-    job.set_bytes_total(total);
+    job.bytes_total = total;
+    job.set_detail(None);
     job.start_clock();
 
-    let work = dest_path.join(format!("{COMPRESS_WORK}{}", std::process::id()));
-    let final_name = on_disk({
-        let (work, dest_path, file_name) = (work.clone(), dest_path.clone(), file_name.clone());
-        move || {
-            std::fs::create_dir(&work)?;
-            let stem = stem(&file_name);
-            Ok(unique_name(&dest_path, stem, &file_name[stem.len()..]))
-        }
-    })
-    .await?;
-    let mut guard = Guard {
-        child: None,
-        work: work.clone(),
+    let work = WorkDir(dest.join(format!("{COMPRESS_WORK}{}", std::process::id())));
+    fs::create_dir(&work.0).map_err(|e| Fail::Failed(describe(&e)))?;
+    let final_name = {
+        let stem = stem(file_name);
+        unique_name(dest, stem, &file_name[stem.len()..])
     };
-    let sandboxed = glib::find_program_in_path("bwrap").is_some();
-    let (src_root, out_dir) = if sandboxed {
-        (PathBuf::from("/tmp/src"), PathBuf::from("/tmp/out"))
-    } else {
-        (src_dir.clone(), work.clone())
-    };
+    let (src_root, out_dir) = (PathBuf::from("/tmp/src"), PathBuf::from("/tmp/out"));
     let out = out_dir.join(&final_name).to_string_lossy().into_owned();
-    let names: Vec<String> = files.iter().map(name).collect();
     let exe = exe.to_string_lossy().into_owned();
     let mut argv: Vec<String> = match (tool, ext) {
         (Tool::Zip, _) => vec![exe, "-r".into(), "-y".into()],
@@ -878,8 +692,8 @@ pub async fn compress(
             "-caf".into(),
         ],
     };
-    match (&password, tool, ext) {
-        (Some(pass), Tool::Zip, _) => argv.extend(["-P".into(), pass.clone()]),
+    match (password, tool, ext) {
+        (Some(pass), Tool::Zip, _) => argv.extend(["-P".into(), pass.as_str().to_owned()]),
         // A bare -p makes 7-Zip read the password from standard input.
         (Some(_), Tool::SevenZip, ".zip") => argv.extend(["-p".into(), "-mem=AES256".into()]),
         (Some(_), Tool::SevenZip, _) => argv.push("-p".into()),
@@ -888,131 +702,114 @@ pub async fn compress(
     argv.push(out);
     // Names are the files' own: one that starts with a dash is a name, not an option.
     argv.push("--".into());
-    argv.extend(names.iter().cloned());
+    argv.extend(files.iter().map(|f| name(f)));
     let mut binds: Vec<(PathBuf, PathBuf, bool)> = files
         .iter()
-        .filter_map(|f| f.path())
-        .map(|p| {
-            let inner = src_root.join(p.file_name().unwrap_or_default());
-            (p, inner, false)
-        })
+        .map(|p| (p.clone(), src_root.join(name(p)), false))
         .collect();
-    binds.push((work.clone(), out_dir, true));
+    binds.push((work.0.clone(), out_dir, true));
     let cmd = Command {
         argv,
         binds,
         cwd: src_root,
         stdin: password
             .filter(|_| tool == Tool::SevenZip)
-            .map(|pass| format!("{pass}\n")),
+            .map(|pass| format!("{}\n", pass.as_str())),
         input: None,
     };
     // What a tool says of itself and what it has read of the sources, the further of the
     // two, never backwards and never past what there is to pack.
-    let done = std::cell::Cell::new(0u64);
-    let advance = |at: u64| {
+    let advance = |job: &mut Run, at: u64| {
         let at = at.min(total);
-        if at > done.get() {
-            done.set(at);
-            job.set_bytes_done(at);
+        if at > job.bytes_done {
+            job.bytes_done = at;
             job.report(false);
         }
     };
     // 7-Zip reports a percentage and tar the number of records written ("tar: #100"). zip
     // says nothing while it packs and names each entry once it is done with it ("adding:
-    // a/b (deflated 3%)"), which the size table turns into bytes; the dots it can be asked
-    // for count what it writes, which says nothing of how much is left to read.
-    let packed = std::cell::Cell::new(0u64);
-    let mut progress = |line: &str| {
+    // a/b (deflated 3%)"), which the size table turns into bytes.
+    let mut packed = 0u64;
+    let mut progress = |job: &mut Run, line: &str| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a share of the total"
+        )]
         let at = match tool {
             Tool::SevenZip => percent(line).map(|p| (total as f64 * p / 100.0) as u64),
             Tool::Tar => checkpoint(line).map(|records| records * RECORD),
-            _ => {
-                let entry = line
-                    .strip_prefix("adding: ")
-                    .and_then(|r| r.rsplit_once(" ("))
-                    .map(|(n, _)| n.trim_end_matches('/'));
-                entry.and_then(|n| sizes.remove(n)).map(|size| {
-                    packed.set(packed.get() + size);
-                    packed.get()
-                })
-            }
+            _ => line
+                .strip_prefix("adding: ")
+                .and_then(|r| r.rsplit_once(" ("))
+                .map(|(n, _)| n.trim_end_matches('/'))
+                .and_then(|n| sizes_of.remove(n))
+                .map(|size| {
+                    packed += size;
+                    packed
+                }),
         };
-        if let Some(at) = at {
-            advance(at);
-        }
-        at.is_some()
+        at.inspect(|&at| advance(job, at)).is_some()
     };
     // Only zip, which says nothing until an entry is packed; 7-Zip and tar report their
     // own progress, and both read further ahead than they have written.
-    let mut read = |n: u64| {
+    let mut read = |job: &mut Run, n: u64| {
         if tool == Tool::Zip {
-            advance(n);
+            advance(job, n);
         }
     };
-    run(cmd, &mut guard, &mut progress, &mut read).await?;
-    guard.child = None;
-    let target = dest_path.join(&final_name);
-    on_disk({
-        let (from, target) = (work.join(&final_name), target.clone());
-        move || std::fs::rename(from, target)
-    })
-    .await?;
-    drop(guard);
-    job.imp()
-        .outcome
-        .borrow_mut()
-        .created
-        .push(gio::File::for_path(target));
-    job.set_bytes_done(total);
+    run_tool(job, cmd, &mut progress, &mut read)?;
+    let target = dest.join(&final_name);
+    fs::rename(work.0.join(&final_name), &target).map_err(|e| Fail::Failed(describe(&e)))?;
+    job.outcome.created.push(target);
+    job.bytes_done = total;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::gio;
     #[test]
-    fn archive_mimes() {
-        assert!(super::is_archive("application/zip"));
-        assert!(super::is_archive("application/x-compressed-tar"));
-        assert!(!super::is_archive("text/plain"));
-        assert!(!super::is_archive("inode/directory"));
-        for t in [
-            "application/zip",
-            "application/x-7z-compressed",
-            "application/vnd.rar",
-            "application/x-tar",
-            "application/x-compressed-tar",
-            "application/gzip",
-            "application/x-iso9660-image",
-            "application/vnd.debian.binary-package",
-            "application/x-rpm",
-            "application/vnd.ms-cab-compressed",
-            "application/x-cpio",
-            "application/x-lha",
-            "application/x-arj",
-            "application/x-xar",
-            "application/x-lzma",
-            "application/zstd",
-            "application/x-lz4-compressed-tar",
-        ] {
-            assert!(!gio::content_type_is_a("inode/directory", t), "{t}");
+    fn only_7_zip_is_told_a_password_away_from_its_arguments() {
+        use super::{Tool, takes_password_in_arguments};
+        assert!(!takes_password_in_arguments(Tool::SevenZip));
+        for tool in [Tool::Bsdtar, Tool::Unzip, Tool::Unrar, Tool::Unar] {
+            assert!(takes_password_in_arguments(tool), "{tool:?}");
         }
-        assert_eq!(super::stem("a.tar.gz"), "a");
-        assert_eq!(super::stem("b.zip"), "b");
+    }
+
+    use super::*;
+
+    #[test]
+    fn archives_are_told_by_their_types() {
+        assert!(is_archive("application/zip"));
+        assert!(is_archive("application/x-compressed-tar"));
+        assert!(!is_archive("text/plain"));
+        assert!(!is_archive("inode/directory"));
+        assert_eq!(stem("a.tar.gz"), "a");
+        assert_eq!(stem("b.zip"), "b");
     }
 
     #[test]
     fn what_tar_says_and_is_told() {
-        assert_eq!(super::checkpoint("/usr/bin/tar: #300"), Some(300));
-        assert_eq!(super::checkpoint("tar: a #1: Cannot open"), None);
-        assert_eq!(super::in_tar(0), 512);
-        assert_eq!(super::in_tar(513), 512 + 1024);
+        assert_eq!(checkpoint("/usr/bin/tar: #300"), Some(300));
+        assert_eq!(checkpoint("tar: a #1: Cannot open"), None);
+        assert_eq!(in_tar(0), 512);
+        assert_eq!(in_tar(513), 512 + 1024);
         assert_eq!(
-            super::tar_filter("application/x-xz-compressed-tar"),
+            tar_filter("application/x-xz-compressed-tar"),
             Some(&["-J"][..])
         );
-        assert_eq!(super::tar_filter("application/x-tar"), Some(&[][..]));
-        assert_eq!(super::tar_filter("application/zip"), None);
+        assert_eq!(tar_filter("application/x-tar"), Some(&[][..]));
+        assert_eq!(tar_filter("application/zip"), None);
+    }
+
+    #[test]
+    fn a_tools_lines_end_at_returns_and_backspaces() {
+        let lines = read_lines(std::io::Cursor::new(
+            b"10%\x08\x08\x0820%\rdone\nlast".to_vec(),
+        ));
+        let got: Vec<String> = lines.iter().collect();
+        assert_eq!(got, ["10%", "20%", "done", "last"]);
     }
 }

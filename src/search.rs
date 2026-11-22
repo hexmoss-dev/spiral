@@ -1,92 +1,234 @@
-//! Search below a folder: names, and optionally file contents, filtered by kind and date.
-//! Everything is async GIO on the main loop; a run stops as soon as `alive` says no.
+//! Recursive filename and text-content search with kind and date filters.
 
 use std::collections::VecDeque;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use crate::gio::prelude::*;
-use crate::{file_utils, gio, glib};
+use jiff::{Span, Timestamp, tz::TimeZone};
 
-const PRIO: glib::Priority = glib::Priority::LOW;
-/// Files bigger than this are not read for content matches.
-const CONTENT_LIMIT: i64 = 10 << 20;
+use crate::file_utils::{self, FileEntry};
 
-/// What the text is matched against.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Match {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchKind {
+    #[default]
+    Any,
+    Folders,
+    Documents,
+    Images,
+    Audio,
+    Videos,
+    Pdf,
+    Text,
+    Spreadsheets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchDate {
+    #[default]
+    Any,
+    Today,
+    Yesterday,
+    LastWeek,
+    LastMonth,
+    LastYear,
+}
+
+impl SearchDate {
+    /// The start of the first day a file has to be changed on or after.
+    fn since(self) -> Option<Timestamp> {
+        let days = match self {
+            Self::Any => return None,
+            Self::Today => 0,
+            Self::Yesterday => 1,
+            Self::LastWeek => 7,
+            Self::LastMonth => 30,
+            Self::LastYear => 365,
+        };
+        let midnight = (Timestamp::now().to_zoned_datetime(TimeZone::system()))
+            .start_of_day()
+            .ok()?;
+        Some(
+            midnight
+                .checked_sub(Span::new().days(days))
+                .ok()?
+                .timestamp(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMatch {
     #[default]
     Name,
-    NameOrContent,
+    Both,
     Content,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Query {
-    /// Lower-cased needle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchQuery {
     pub text: String,
-    pub matching: Match,
-    /// One of the `KINDS` nicks; "any" means no restriction.
-    pub kind: String,
-    /// Only files modified after this instant.
-    pub since: Option<glib::DateTime>,
-    pub recursive: bool,
+    pub kind: SearchKind,
+    pub date: SearchDate,
+    pub match_mode: SearchMatch,
     pub show_hidden: bool,
+    pub recursive: bool,
 }
 
-/// File kinds offered by the filter popover: nick and mime check.
-pub const KINDS: [&str; 9] = [
-    "any",
-    "folders",
-    "documents",
-    "images",
-    "audio",
-    "videos",
-    "pdf",
-    "text",
-    "spreadsheets",
-];
-
-/// Date choices: nick and days back (0 is "since midnight today", -1 "any time").
-pub const DATES: [(&str, i64); 6] = [
-    ("any", -1),
-    ("today", 0),
-    ("yesterday", 1),
-    ("week", 7),
-    ("month", 30),
-    ("year", 365),
-];
-
-pub fn since_for(nick: &str) -> Option<glib::DateTime> {
-    let days = DATES.iter().find(|(n, _)| *n == nick)?.1;
-    if days < 0 {
-        return None;
+impl SearchQuery {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.kind == SearchKind::Any && self.date == SearchDate::Any
     }
-    let now = glib::DateTime::now_local().ok()?;
-    let midnight =
-        glib::DateTime::from_local(now.year(), now.month(), now.day_of_month(), 0, 0, 0.0).ok()?;
-    midnight.add_days(-(days as i32)).ok()
+
+    /// Whether `entry` passes the kind and date filters and its name holds
+    /// the words, without reading its contents.
+    pub fn matches_name(&self, entry: &FileEntry) -> bool {
+        let needle = self.text.trim().to_lowercase();
+        matches_kind(entry, self.kind)
+            && self
+                .date
+                .since()
+                .is_none_or(|since| entry.modified.is_some_and(|m| m >= since))
+            && entry.display_name.to_lowercase().contains(&needle)
+    }
 }
 
-fn kind_matches(kind: &str, info: &gio::FileInfo) -> bool {
-    let is = |t: &str| {
-        file_utils::content_type_of(info).is_some_and(|ct| gio::content_type_is_a(&ct, t))
-    };
-    let any = |types: &[&str]| types.iter().any(|t| is(t));
+/// How long typing has to pause before a search starts, so it does not
+/// start a walk per key.
+pub(crate) const SEARCH_WAIT: Duration = Duration::from_millis(150);
+/// How long a search holds what it finds before handing it over, after the
+/// first, so a walk finding thousands is not a redraw for each folder.
+const SEARCH_HANDOVER: Duration = Duration::from_millis(100);
+
+/// Searches `root` for `query` off the main thread once typing has paused,
+/// telling `found` on the main loop what it finds in batches, and with
+/// `true` once the walk ends; nothing more once `cancel` is set.
+pub(crate) fn start(
+    root: PathBuf,
+    query: SearchQuery,
+    cancel: Arc<AtomicBool>,
+    found: impl Fn(Vec<FileEntry>, bool) + 'static,
+) {
+    meridian_loop::Task::start(async move {
+        meridian_loop::sleep(SEARCH_WAIT).await;
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let (hits, arrived) = async_channel::bounded::<Vec<FileEntry>>(4);
+        let walk = blocking::unblock(move || {
+            let mut held = Vec::new();
+            let mut handed: Option<Instant> = None;
+            run(&root, &query, &cancel, |batch| {
+                held.extend(batch);
+                if handed.is_none_or(|at| at.elapsed() >= SEARCH_HANDOVER) {
+                    let _ = hits.send_blocking(std::mem::take(&mut held));
+                    handed = Some(Instant::now());
+                }
+            });
+            if !held.is_empty() {
+                let _ = hits.send_blocking(held);
+            }
+        });
+        while let Ok(entries) = arrived.recv().await {
+            found(entries, false);
+        }
+        walk.await;
+        found(Vec::new(), true);
+    })
+    .detach();
+}
+
+/// Files bigger than this are not read for content matches.
+const CONTENT_LIMIT: u64 = 10 << 20;
+/// How many directory entries are looked at between hands-over of what
+/// they matched.
+const BATCH: usize = 64;
+
+/// Walks `root` breadth-first and hands what matches to `found` in
+/// batches, until the walk ends or `cancel` is set. Folders linked to are
+/// found but not entered.
+pub fn run(
+    root: &Path,
+    query: &SearchQuery,
+    cancel: &AtomicBool,
+    mut found: impl FnMut(Vec<FileEntry>),
+) {
+    let needle = query.text.trim().to_lowercase();
+    let since = query.date.since();
+    let read_tags = crate::prefs::use_tags();
+    let mut queue = VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut read = read.flatten().peekable();
+        while read.peek().is_some() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut hits = Vec::new();
+            for item in read.by_ref().take(BATCH) {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if !query.show_hidden && name.starts_with('.') {
+                    continue;
+                }
+                let path = item.path();
+                if query.recursive && item.file_type().is_ok_and(|t| t.is_dir()) {
+                    queue.push_back(path.clone());
+                }
+                if query.match_mode == SearchMatch::Name && !name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let Some(entry) = file_utils::inspect_path(&path, read_tags) else {
+                    continue;
+                };
+                if !matches_kind(&entry, query.kind)
+                    || since.is_some_and(|since| entry.modified.is_none_or(|m| m < since))
+                {
+                    continue;
+                }
+                let by_name = query.match_mode != SearchMatch::Content
+                    && entry.display_name.to_lowercase().contains(&needle);
+                let hit = by_name
+                    || (query.match_mode != SearchMatch::Name
+                        && readable(&entry)
+                        && content_contains(&path, &needle));
+                if hit {
+                    hits.push(entry);
+                }
+            }
+            if !hits.is_empty() {
+                found(hits);
+            }
+        }
+    }
+}
+
+fn matches_kind(entry: &FileEntry, kind: SearchKind) -> bool {
+    let db = file_utils::mime_db();
+    let is = |of: &str| db.is_a(&entry.mime_type, of);
     match kind {
-        "folders" => file_utils::is_dir(info),
-        "images" => is("image/*"),
-        "audio" => is("audio/*"),
-        "videos" => is("video/*"),
-        "pdf" => is("application/pdf"),
-        "text" => is("text/plain"),
-        "spreadsheets" => any(&[
+        SearchKind::Any => true,
+        SearchKind::Folders => entry.is_dir,
+        SearchKind::Images => is("image/*"),
+        SearchKind::Audio => is("audio/*"),
+        SearchKind::Videos => is("video/*"),
+        SearchKind::Pdf => is("application/pdf"),
+        SearchKind::Text => is("text/plain"),
+        SearchKind::Spreadsheets => [
             "application/vnd.ms-excel",
             "application/vnd.oasis.opendocument.spreadsheet",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "application/x-gnumeric",
             "application/vnd.sun.xml.calc",
             "text/csv",
-        ]),
-        "documents" => any(&[
+        ]
+        .into_iter()
+        .any(is),
+        SearchKind::Documents => [
             "application/pdf",
             "application/rtf",
             "application/msword",
@@ -98,142 +240,121 @@ fn kind_matches(kind: &str, info: &gio::FileInfo) -> bool {
             "application/vnd.sun.xml.writer",
             "application/x-abiword",
             "application/epub+zip",
-        ]),
-        _ => true,
+        ]
+        .into_iter()
+        .any(is),
     }
-}
-
-fn date_matches(since: Option<&glib::DateTime>, info: &gio::FileInfo) -> bool {
-    let Some(since) = since else { return true };
-    info.modification_date_time()
-        .is_some_and(|m| m.difference(since).as_seconds() >= 0)
 }
 
 /// Text files of a sane size are worth reading for a content match.
-fn readable(info: &gio::FileInfo) -> bool {
-    !file_utils::is_dir(info)
-        && file_utils::size_of(info) <= CONTENT_LIMIT as u64
-        && file_utils::content_type_of(info)
-            .is_some_and(|ct| gio::content_type_is_a(&ct, "text/plain"))
+fn readable(entry: &FileEntry) -> bool {
+    !entry.is_dir
+        && entry.size <= CONTENT_LIMIT
+        && file_utils::mime_db().is_a(&entry.mime_type, "text/plain")
 }
 
-async fn content_matches(file: &gio::File, needle: &str) -> bool {
-    let Ok((data, _)) = file.load_contents_future().await else {
+fn content_contains(path: &Path, needle_lower: &str) -> bool {
+    let Ok(file) = fs::File::open(path) else {
         return false;
     };
-    // Lowercasing megabytes of text and scanning them is work for a worker thread. The
-    // walk runs on the main loop, which is also drawing the results as they arrive.
-    let needle = needle.to_string();
-    gio::spawn_blocking(move || {
-        String::from_utf8_lossy(&data)
-            .to_lowercase()
-            .contains(&needle)
-    })
-    .await
-    .unwrap_or(false)
-}
-
-/// Walk `root` breadth-first and hand matches to `found` in batches. Returns early once
-/// `alive` is false. Symlinked folders are not entered.
-pub async fn run(
-    root: gio::File,
-    query: Query,
-    alive: impl Fn() -> bool,
-    mut found: impl FnMut(Vec<gio::FileInfo>),
-) {
-    let mut queue = VecDeque::from([root]);
-    while let Some(dir) = queue.pop_front() {
-        if !alive() {
-            return;
-        }
-        let Ok(en) = dir
-            .enumerate_children_future(file_utils::ATTRIBUTES, gio::FileQueryInfoFlags::NONE, PRIO)
-            .await
-        else {
-            continue;
-        };
-        loop {
-            let Ok(batch) = en.next_files_future(64, PRIO).await else {
-                break;
-            };
-            if batch.is_empty() || !alive() {
-                break;
-            }
-            let mut hits = Vec::new();
-            for info in batch {
-                let file = en.child(&info);
-                let hidden = file_utils::is_hidden(&info);
-                if query.recursive
-                    && file_utils::is_dir(&info)
-                    && !info.is_symlink()
-                    && (query.show_hidden || !hidden)
-                {
-                    queue.push_back(file.clone());
-                }
-                if !kind_matches(&query.kind, &info) || !date_matches(query.since.as_ref(), &info) {
-                    continue;
-                }
-                let by_name = query.matching != Match::Content
-                    && info.display_name().to_lowercase().contains(&query.text);
-                let hit = by_name
-                    || (query.matching != Match::Name
-                        && readable(&info)
-                        && content_matches(&file, &query.text).await);
-                if hit {
-                    info.set_attribute_object("standard::file", &file);
-                    hits.push(info);
-                }
-            }
-            if !hits.is_empty() {
-                found(hits);
-            }
-        }
+    let mut buf = Vec::new();
+    if file.take(CONTENT_LIMIT).read_to_end(&mut buf).is_err() {
+        return false;
     }
+    String::from_utf8_lossy(&buf)
+        .to_lowercase()
+        .contains(needle_lower)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A link found by a search is described by what it points to, as it is in its folder,
-    /// and a linked folder is a hit without what is in it being found a second time.
+    #[test]
+    fn searches_recursively_by_name_and_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(dir.path().join("alpha.txt"), "hello world").unwrap();
+        fs::write(sub.join("beta.txt"), "secret needle inside").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let q = SearchQuery {
+            text: "needle".into(),
+            match_mode: SearchMatch::Content,
+            recursive: true,
+            ..SearchQuery::default()
+        };
+        let mut found = Vec::new();
+        run(dir.path(), &q, &cancel, |hits| found.extend(hits));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "beta.txt");
+    }
+
+    /// A link is found as what it points to, and a linked folder is a hit
+    /// without what is in it being found a second time.
     #[test]
     fn a_link_is_found_as_what_it_points_to() {
-        let dir = std::env::temp_dir().join(format!("spiral-search-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("inside")).unwrap();
-        std::fs::write(dir.join("inside/note.txt"), "words").unwrap();
-        std::os::unix::fs::symlink("inside/note.txt", dir.join("note-link.txt")).unwrap();
-        std::os::unix::fs::symlink("inside", dir.join("note-folder")).unwrap();
-        let query = Query {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("inside")).unwrap();
+        fs::write(dir.path().join("inside/note.txt"), "words").unwrap();
+        std::os::unix::fs::symlink("inside/note.txt", dir.path().join("note-link.txt")).unwrap();
+        std::os::unix::fs::symlink("inside", dir.path().join("note-folder")).unwrap();
+        let q = SearchQuery {
             text: "note".into(),
-            kind: "any".into(),
             recursive: true,
-            ..Default::default()
+            ..SearchQuery::default()
         };
-        let mut hits = Vec::new();
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| {
-                context.block_on(run(
-                    gio::File::for_path(&dir),
-                    query,
-                    || true,
-                    |found| hits.extend(found),
-                ));
-            })
-            .unwrap();
-        let mut names: Vec<String> = hits.iter().map(|i| i.display_name().into()).collect();
-        names.sort();
+        let mut found = Vec::new();
+        run(dir.path(), &q, &AtomicBool::new(false), |hits| {
+            found.extend(hits);
+        });
+        let mut names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
         assert_eq!(names, ["note-folder", "note-link.txt", "note.txt"]);
-        let named = |name: &str| hits.iter().find(|i| i.display_name() == name).unwrap();
-        let link = named("note-link.txt");
-        assert!(link.is_symlink());
+        let named = |name: &str| found.iter().find(|e| e.name == name).unwrap();
         assert_eq!(
-            file_utils::content_type_of(link),
-            file_utils::content_type_of(named("note.txt"))
+            named("note-link.txt").mime_type,
+            named("note.txt").mime_type
         );
-        assert!(file_utils::is_dir(named("note-folder")));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(named("note-folder").is_dir);
+    }
+
+    /// Kinds go by what a type is a kind of, and only text is read for
+    /// contents.
+    #[test]
+    fn kinds_and_contents_go_by_the_type() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("table.csv"), "a,b").unwrap();
+        fs::write(dir.path().join("notes.txt"), "a,b").unwrap();
+        fs::write(
+            dir.path().join("blob.bin"),
+            [0u8, 159, 146, 150, b'a', b',', b'b'],
+        )
+        .unwrap();
+        let found = |q: SearchQuery| {
+            let mut names = Vec::new();
+            run(dir.path(), &q, &AtomicBool::new(false), |hits| {
+                names.extend(hits.into_iter().map(|e| e.name));
+            });
+            names.sort();
+            names
+        };
+        let sheets = SearchQuery {
+            kind: SearchKind::Spreadsheets,
+            ..SearchQuery::default()
+        };
+        assert_eq!(found(sheets), ["table.csv"]);
+        let text = SearchQuery {
+            kind: SearchKind::Text,
+            ..SearchQuery::default()
+        };
+        assert_eq!(found(text), ["notes.txt", "table.csv"]);
+        let inside = SearchQuery {
+            text: "a,b".into(),
+            match_mode: SearchMatch::Content,
+            ..SearchQuery::default()
+        };
+        assert_eq!(found(inside), ["notes.txt", "table.csv"]);
     }
 }

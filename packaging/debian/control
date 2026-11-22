@@ -7,16 +7,9 @@ Build-Depends: debhelper-compat (= 13),
                rustc (>= 1.92),
                pkg-config,
                just,
-               blueprint-compiler,
-               gettext,
-               libgtk-4-dev (>= 4.22),
-               libadwaita-1-dev (>= 1.9),
-               libgtksourceview-5-dev,
-               libglib2.0-dev (>= 2.80),
-               libseccomp-dev,
-               libgtk4-layer-shell-dev (>= 1.3),
-               libgstreamer1.0-dev,
-               libgstreamer-plugins-base1.0-dev
+               libfontconfig-dev,
+               libxkbcommon-dev,
+               libseccomp-dev
 Standards-Version: 4.7.2
 Homepage: https://github.com/sachesi/spiral
 Rules-Requires-Root: no
@@ -25,28 +18,19 @@ Package: spiral
 Architecture: any
 Depends: ${shlibs:Depends},
          ${misc:Depends},
-         libgtk-4-1 (>= 4.22),
-         libadwaita-1-0 (>= 1.9),
+         meridian,
          hicolor-icon-theme,
          xdg-desktop-portal,
-         bubblewrap,
-         gstreamer1.0-plugins-base,
-         gstreamer1.0-gtk4
-Recommends: gstreamer1.0-plugins-good,
-            gstreamer1.0-libav,
-            gstreamer1.0-plugins-bad,
-            gvfs,
-            libglycin-2-0,
-            glycin-loaders,
-            squashfs-tools
+         bubblewrap
+Recommends: squashfs-tools
 Suggests: 7zip,
           xdg-terminal-exec
 Description: File manager for Wayland with a file chooser portal backend
- Spiral is a file manager for Wayland, built with GTK 4 and libadwaita: grid,
- list and column views, tabs, a places sidebar with devices and bookmarks, file
- operations with progress, conflict handling and undo, archives through the tools
- installed on the system, sandboxed thumbnails, a quick preview, a details panel,
- and "Open in Terminal".
+ Spiral is a file manager for Wayland: grid, list and column views, tabs, a
+ places sidebar with devices and bookmarks, file operations with progress,
+ conflict handling and undo, archives through the tools installed on the system,
+ sandboxed thumbnails, a quick preview, a details panel, desktop icons and
+ "Open in Terminal".
  .
  It provides the org.freedesktop.FileManager1 service and a FileChooser portal
  backend, so applications that open and save files through xdg-desktop-portal

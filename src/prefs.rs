@@ -1,342 +1,503 @@
-//! User preferences that shape formatting and loading, read straight from GSettings so every
-//! caller sees a change at once.
+//! User preferences stored in typed TOML groups via `meridian_toolkit::settings`.
 
-use gettextrs::gettext;
+use std::collections::BTreeMap;
+use std::path::Path;
 
-use crate::{gio, glib};
-use gio::prelude::*;
+use meridian_toolkit::settings::{Group, Keys, Settings};
+use serde::{Deserialize, Serialize};
+
+use crate::enums::{
+    Alignment, Arrangement, ClickPolicy, DateFormat, Scope, SizeUnits, SortKey, StartLocation,
+    ViewMode,
+};
+use crate::location::Location;
+
+/// General formatting, behaviour and context-menu toggles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Keys)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct General {
+    /// Unit system for file sizes.
+    pub size_units: SizeUnits,
+    /// Clicks needed to open an item.
+    pub click_policy: ClickPolicy,
+    /// Sort folders before files.
+    pub folders_first: bool,
+    /// How dates are shown.
+    pub date_format: DateFormat,
+    /// Show Delete Permanently in context menus.
+    pub show_delete_permanently: bool,
+    /// Show Create Link in context menus.
+    pub show_create_link: bool,
+    /// Show Open in New Tab in context menus.
+    pub show_open_new_tab: bool,
+    /// Show Open in New Window in context menus.
+    pub show_open_new_window: bool,
+    /// Show Copy to in context menus.
+    pub show_copy_to: bool,
+    /// Show Move to in context menus.
+    pub show_move_to: bool,
+    /// Terminal emulator for Open in Terminal; empty picks the preferred installed one.
+    pub terminal: String,
+    /// Which files get thumbnails.
+    pub thumbnails: Scope,
+    /// Where searches look into subfolders.
+    pub recursive_search: Scope,
+    /// Which folders get their items counted.
+    pub item_counts: Scope,
+    /// Largest picture to make a thumbnail of, in megabytes.
+    pub thumbnail_limit: u32,
+    /// Format the Create Archive dialog starts with.
+    pub compression_format: String,
+    /// Ask whether to copy or move dropped files.
+    pub ask_on_drop: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            size_units: SizeUnits::Decimal,
+            click_policy: ClickPolicy::Double,
+            folders_first: true,
+            date_format: DateFormat::Relative,
+            show_delete_permanently: false,
+            show_create_link: false,
+            show_open_new_tab: false,
+            show_open_new_window: false,
+            show_copy_to: false,
+            show_move_to: false,
+            terminal: String::new(),
+            thumbnails: Scope::Local,
+            recursive_search: Scope::Local,
+            item_counts: Scope::Local,
+            thumbnail_limit: 50,
+            compression_format: "zip".to_owned(),
+            ask_on_drop: true,
+        }
+    }
+}
+
+impl Group for General {
+    const NAME: &'static str = "general";
+}
+
+/// View mode, sorting, zoom, columns and sidebar toggles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Keys)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Views {
+    /// Default view mode.
+    pub view_mode: ViewMode,
+    /// Sort key.
+    pub sort_key: SortKey,
+    /// Reverse sort order.
+    pub sort_reversed: bool,
+    /// Show hidden files.
+    pub show_hidden: bool,
+    /// Expandable folders in list view.
+    pub use_tree_view: bool,
+    /// Offer the column view.
+    pub use_column_view: bool,
+    /// Remember the view mode of each folder.
+    pub remember_view: bool,
+    /// Open folders that are mostly images and videos in grid view.
+    pub guess_view: bool,
+    /// Icon size in grid view.
+    #[key(range = 48..=256)]
+    pub grid_zoom: u32,
+    /// Icon size in list view.
+    #[key(range = 16..=64)]
+    pub list_zoom: u32,
+    /// Captions under icons in grid view.
+    pub captions: Vec<String>,
+    /// Columns shown in list view besides the name.
+    pub visible_columns: Vec<String>,
+    /// Show the root of the filesystem in the sidebar.
+    pub show_root: bool,
+    /// Show Favorites in the sidebar.
+    pub show_favorites: bool,
+    /// Show the Computer page.
+    pub show_computer: bool,
+    /// Show the summary on the Computer page.
+    pub show_computer_summary: bool,
+    /// Where windows opened without a location start.
+    pub start_location: StartLocation,
+    /// Offer colour tags.
+    pub use_tags: bool,
+    /// Defined tags as `"name:color"` entries.
+    pub tags: Vec<String>,
+    /// Places and sections left out of the sidebar.
+    pub hidden_places: Vec<String>,
+    /// Disks left out of the Computer page.
+    pub computer_hidden_places: Vec<String>,
+    /// Per-location remembered view mode and sort order (`uri -> "view|sort|asc"`).
+    pub list_views: BTreeMap<String, String>,
+    /// View mode of file chooser dialogs.
+    pub chooser_view_mode: ViewMode,
+    /// Sort key of file chooser dialogs.
+    pub chooser_sort_key: SortKey,
+    /// Reverse sort order of file chooser dialogs.
+    pub chooser_sort_reversed: bool,
+    /// Icon size in grid view of file chooser dialogs.
+    #[key(range = 48..=256)]
+    pub chooser_grid_zoom: u32,
+    /// Icon size in list view of file chooser dialogs.
+    #[key(range = 16..=64)]
+    pub chooser_list_zoom: u32,
+}
+
+impl Default for Views {
+    fn default() -> Self {
+        Self {
+            view_mode: ViewMode::Grid,
+            sort_key: SortKey::Name,
+            sort_reversed: false,
+            show_hidden: false,
+            use_tree_view: false,
+            use_column_view: false,
+            remember_view: true,
+            guess_view: true,
+            grid_zoom: 96,
+            list_zoom: 32,
+            captions: vec!["none".into(), "none".into(), "none".into()],
+            visible_columns: vec![
+                "size".into(),
+                "type".into(),
+                "modified".into(),
+                "star".into(),
+            ],
+            show_root: true,
+            show_favorites: true,
+            show_computer: false,
+            show_computer_summary: true,
+            start_location: StartLocation::Home,
+            use_tags: false,
+            tags: Vec::new(),
+            hidden_places: Vec::new(),
+            computer_hidden_places: Vec::new(),
+            list_views: BTreeMap::new(),
+            chooser_view_mode: ViewMode::List,
+            chooser_sort_key: SortKey::Name,
+            chooser_sort_reversed: false,
+            chooser_grid_zoom: 96,
+            chooser_list_zoom: 32,
+        }
+    }
+}
+
+impl Group for Views {
+    const NAME: &'static str = "views";
+}
+
+/// Desktop icons preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Keys)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct DesktopPrefs {
+    /// How the icons on the desktop are arranged.
+    pub arrangement: Arrangement,
+    /// Sort order of the icons on the desktop.
+    pub sort_key: SortKey,
+    /// Reverse the sort order of the icons on the desktop.
+    pub sort_reversed: bool,
+    /// Size of the icons on the desktop.
+    #[key(range = 32..=128)]
+    pub icon_size: u32,
+    /// Space between the icons on the desktop.
+    #[key(range = 0..=64)]
+    pub icon_spacing: u32,
+    /// Side of the desktop the icons start at.
+    pub alignment: Alignment,
+    /// Show captions under the names of the icons on the desktop.
+    pub show_captions: bool,
+    /// Show the home folder on the desktop.
+    pub show_home: bool,
+    /// Show the trash on the desktop.
+    pub show_trash: bool,
+    /// Show mounted drives on the desktop.
+    pub show_drives: bool,
+    /// Show icons on every display.
+    pub every_display: bool,
+    /// Display new desktop icons go to; empty uses top-left display.
+    pub main_display: String,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            arrangement: Arrangement::Grid,
+            sort_key: SortKey::Name,
+            sort_reversed: false,
+            icon_size: 64,
+            icon_spacing: 8,
+            alignment: Alignment::Right,
+            show_captions: false,
+            show_home: true,
+            show_trash: true,
+            show_drives: true,
+            every_display: true,
+            main_display: String::new(),
+        }
+    }
+}
+
+impl Group for DesktopPrefs {
+    const NAME: &'static str = "desktop";
+}
+
+/// Persisted window geometry and panel visibility state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Keys)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct WindowPrefs {
+    /// Window width in logical pixels.
+    #[key(range = 360..=7680)]
+    pub width: u32,
+    /// Window height in logical pixels.
+    #[key(range = 360..=4320)]
+    pub height: u32,
+    /// Show places sidebar.
+    pub sidebar_visible: bool,
+    /// Show details panel.
+    pub details_visible: bool,
+    /// Show two folder panes side by side.
+    pub split_view: bool,
+}
+
+impl Default for WindowPrefs {
+    fn default() -> Self {
+        Self {
+            width: 1000,
+            height: 680,
+            sidebar_visible: true,
+            details_visible: false,
+            split_view: false,
+        }
+    }
+}
+
+impl Group for WindowPrefs {
+    const NAME: &'static str = "window";
+    const STATE: bool = true;
+}
 
 thread_local! {
-    static SETTINGS: gio::Settings = new_settings();
+    static SETTINGS: Settings = new_settings();
 }
 
 #[cfg(not(test))]
-fn new_settings() -> gio::Settings {
-    gio::Settings::new(crate::config::APP_ID)
+fn new_settings() -> Settings {
+    Settings::of(crate::config::APP_ID)
 }
 
-/// The tests read the schema compiled into the build directory and keep what they set in
-/// memory, whatever is installed and whatever the user has chosen.
 #[cfg(test)]
-fn new_settings() -> gio::Settings {
-    let source = gio::SettingsSchemaSource::from_directory(
-        concat!(env!("OUT_DIR"), "/schemas"),
-        None,
-        false,
-    )
-    .expect("schema compiled by build.rs");
-    let schema = source
-        .lookup(crate::config::APP_ID, false)
-        .expect("Spiral's schema");
-    gio::Settings::new_full(&schema, Some(&gio::memory_settings_backend_new()), None)
+fn new_settings() -> Settings {
+    let dir = std::env::temp_dir().join(format!(
+        "spiral-test-settings-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    Settings::in_folder(&dir)
 }
 
-pub fn settings() -> gio::Settings {
-    SETTINGS.with(|s| s.clone())
+pub fn settings() -> Settings {
+    SETTINGS.with(Clone::clone)
 }
 
-fn choice(key: &str) -> i32 {
-    SETTINGS.with(|s| s.enum_(key))
+pub fn general() -> General {
+    SETTINGS.with(Settings::get)
 }
 
-/// Keys whose change needs open views to reload.
-pub const VIEW_KEYS: [&str; 5] = [
-    "size-units",
-    "folders-first",
-    "date-format",
-    "thumbnails",
-    "item-counts",
-];
+pub fn views() -> Views {
+    SETTINGS.with(Settings::get)
+}
+
+pub fn desktop() -> DesktopPrefs {
+    SETTINGS.with(Settings::get)
+}
+
+pub fn window() -> WindowPrefs {
+    SETTINGS.with(Settings::get)
+}
+
+pub fn change_general(f: impl FnOnce(&mut General)) {
+    SETTINGS.with(|s| s.change(f));
+}
+
+pub fn change_views(f: impl FnOnce(&mut Views)) {
+    SETTINGS.with(|s| s.change(f));
+}
+
+pub fn change_desktop(f: impl FnOnce(&mut DesktopPrefs)) {
+    SETTINGS.with(|s| s.change(f));
+}
+
+pub fn change_window(f: impl FnOnce(&mut WindowPrefs)) {
+    SETTINGS.with(|s| s.change(f));
+}
 
 /// Human size in the unit system the user chose.
 pub fn size(bytes: u64) -> String {
-    if choice("size-units") == 1 {
-        glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS).to_string()
-    } else {
-        glib::format_size(bytes).to_string()
+    crate::file_utils::format_size(bytes, general().size_units)
+}
+
+/// A timestamp formatted in the user's preferred style.
+pub fn date(timestamp: &jiff::Timestamp) -> String {
+    match general().date_format {
+        DateFormat::Full => crate::file_utils::full_date(timestamp),
+        DateFormat::Relative => crate::file_utils::relative_date(timestamp),
     }
 }
 
-/// A date in the user's preferred style.
-pub fn date(dt: &glib::DateTime) -> String {
-    if choice("date-format") == 1 {
-        return dt
-            .format("%x, %H:%M")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| gettext("Unknown"));
-    }
-    crate::file_utils::relative_date(dt)
-}
-
-/// Asked once per comparison while a folder sorts, so the answer is kept and the signal
-/// keeps it honest rather than every comparison going to GSettings.
 pub fn folders_first() -> bool {
-    thread_local! {
-        static VALUE: std::cell::OnceCell<std::rc::Rc<std::cell::Cell<bool>>> =
-            const { std::cell::OnceCell::new() };
-    }
-    VALUE.with(|v| {
-        v.get_or_init(|| {
-            let cell = std::rc::Rc::new(std::cell::Cell::new(
-                SETTINGS.with(|s| s.boolean("folders-first")),
-            ));
-            SETTINGS.with(|s| {
-                s.connect_changed(
-                    Some("folders-first"),
-                    glib::clone!(
-                        #[strong]
-                        cell,
-                        move |s, key| cell.set(s.boolean(key))
-                    ),
-                )
-            });
-            cell
-        })
-        .get()
-    })
+    general().folders_first
 }
 
 pub fn tree_view() -> bool {
-    SETTINGS.with(|s| s.boolean("use-tree-view"))
+    views().use_tree_view
 }
 
-/// The view and sort order of a folder are kept as `metadata::` attributes, which exist
-/// only where gvfs runs its metadata backend. Without it nothing can be stored per folder,
-/// so the global default takes over instead of the choice quietly going nowhere.
-pub fn per_folder_available() -> bool {
-    METADATA.with(|a| *a.get_or_init(metadata_writable))
+pub fn show_root() -> bool {
+    views().show_root
 }
 
-thread_local! {
-    static METADATA: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
+pub fn show_favorites() -> bool {
+    views().show_favorites
 }
 
-/// The question goes to gvfs over the bus, which may have to be started to answer it, so
-/// it is asked off the main loop before anything wants the answer. Every later ask is the
-/// cached one; only an ask that beats this home does the work itself, on the main loop.
-pub fn warm_per_folder_available() {
-    glib::spawn_future_local(async {
-        if let Ok(writable) = gio::spawn_blocking(metadata_writable).await {
-            METADATA.with(|a| {
-                let _ = a.set(writable);
-            });
+pub fn show_computer() -> bool {
+    views().show_computer
+}
+
+/// Whether windows opened without a location start at the Computer page.
+pub fn start_at_computer() -> bool {
+    let v = views();
+    v.show_computer && v.start_location == StartLocation::Computer
+}
+
+pub fn hidden_places() -> Vec<String> {
+    views().hidden_places
+}
+
+pub fn set_place_hidden(key: &str, hidden: bool) {
+    change_views(|v| {
+        v.hidden_places.retain(|k| k != key);
+        if hidden {
+            v.hidden_places.push(key.to_owned());
         }
     });
 }
 
-fn metadata_writable() -> bool {
-    gio::File::for_path(glib::home_dir())
-        .query_writable_namespaces(gio::Cancellable::NONE)
-        .is_ok_and(|list| list.lookup("metadata").is_some())
-}
-
-/// Sidebar places that not everyone wants: the top of the filesystem, and the starred
-/// files for those who never star anything.
-pub fn show_root() -> bool {
-    SETTINGS.with(|s| s.boolean("show-root"))
-}
-
-pub fn show_favorites() -> bool {
-    SETTINGS.with(|s| s.boolean("show-favorites"))
-}
-
-pub fn show_computer() -> bool {
-    SETTINGS.with(|s| s.boolean("show-computer"))
-}
-
-/// Whether windows opened without a location start at the Computer page. Only while the
-/// page is on, so turning it off never leaves them opening at a page that is gone.
-pub fn start_at_computer() -> bool {
-    show_computer() && choice("start-location") == 1
-}
-
-/// What the sidebar leaves out: places by location, disks by UUID, and whole sections.
-pub fn hidden_places() -> Vec<String> {
-    hidden_in("hidden-places")
-}
-
-fn save_hidden_places(keys: &[String]) {
-    save_hidden_in("hidden-places", keys);
-}
-
-pub fn set_place_hidden(key: &str, hidden: bool) {
-    set_hidden_in("hidden-places", key, hidden);
-}
-
-/// What the Computer page leaves out, by the same keys as the sidebar but apart from it: a
-/// disk hidden there to keep the sidebar short is still one to see here.
 pub fn hidden_on_computer() -> Vec<String> {
-    hidden_in("computer-hidden-places")
+    views().computer_hidden_places
 }
 
 pub fn set_hidden_on_computer(key: &str, hidden: bool) {
-    set_hidden_in("computer-hidden-places", key, hidden);
-}
-
-fn hidden_in(list: &str) -> Vec<String> {
-    SETTINGS.with(|s| s.strv(list).iter().map(|k| k.to_string()).collect())
-}
-
-fn save_hidden_in(list: &str, keys: &[String]) {
-    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    if let Err(e) = SETTINGS.with(|s| s.set_strv(list, keys.as_slice())) {
-        glib::g_warning!("spiral", "cannot keep the hidden places: {e}");
-    }
-}
-
-fn set_hidden_in(list: &str, key: &str, hidden: bool) {
-    let mut keys = hidden_in(list);
-    keys.retain(|k| k != key);
-    if hidden {
-        keys.push(key.to_string());
-    }
-    save_hidden_in(list, &keys);
-}
-
-/// A hidden place at `from` is hidden at `to` instead, or forgotten for `None`: a tag
-/// renamed, or removed.
-pub fn move_hidden_place(from: &str, to: Option<&str>) {
-    let mut keys = hidden_places();
-    let Some(at) = keys.iter().position(|k| k == from) else {
-        return;
-    };
-    match to {
-        Some(to) => keys[at] = to.to_string(),
-        None => {
-            keys.remove(at);
+    change_views(|v| {
+        v.computer_hidden_places.retain(|k| k != key);
+        if hidden {
+            v.computer_hidden_places.push(key.to_owned());
         }
-    }
-    save_hidden_places(&keys);
+    });
 }
 
-/// `from` was moved or renamed to `to`, and so was everything below it: the places hidden
-/// there stay hidden where they went.
-pub fn relocate_hidden_places(from: &gio::File, to: &gio::File) {
-    let mut moved = false;
-    let keys: Vec<String> = hidden_places()
-        .into_iter()
-        .map(|key| {
-            // Disks and sections are no locations.
-            if !key.contains("://") {
-                return key;
+pub fn move_hidden_place(from: &str, to: Option<&str>) {
+    change_views(|v| {
+        let Some(at) = v.hidden_places.iter().position(|k| k == from) else {
+            return;
+        };
+        match to {
+            Some(to) => v.hidden_places[at] = to.to_owned(),
+            None => {
+                v.hidden_places.remove(at);
             }
-            let place = gio::File::for_uri(&key);
-            let new = if place.equal(from) {
-                Some(to.clone())
-            } else {
-                from.relative_path(&place)
-                    .map(|rest| to.resolve_relative_path(rest))
+        }
+    });
+}
+
+pub fn relocate_hidden_places(from: &Path, to: &Path) {
+    change_views(|v| {
+        for key in &mut v.hidden_places {
+            let Some(Location::Path(place)) = Location::from_uri(key) else {
+                continue;
             };
-            match new {
-                Some(new) => {
-                    moved = true;
-                    new.uri().to_string()
-                }
-                None => key,
+            if place == from {
+                *key = Location::Path(to.to_path_buf()).to_uri();
+            } else if let Ok(rest) = place.strip_prefix(from) {
+                *key = Location::Path(to.join(rest)).to_uri();
             }
-        })
-        .collect();
-    if moved {
-        save_hidden_places(&keys);
-    }
+        }
+    });
 }
 
-/// Colour tags are off until asked for: they add a row of dots to the context menu, a
-/// list to the sidebar and a mark to every tagged file, for those who label their files.
 pub fn use_tags() -> bool {
-    SETTINGS.with(|s| s.boolean("use-tags"))
+    views().use_tags
 }
 
-/// Locations on other machines: connecting to a server, the network in the sidebar and
-/// shares opened by address. On for those who have any, off for those who have none.
-pub fn use_network() -> bool {
-    SETTINGS.with(|s| s.boolean("use-network"))
-}
-
-/// The column view is off unless it is asked for: it is a third way of reading a folder,
-/// not one everybody wants in the view button.
 pub fn column_view() -> bool {
-    SETTINGS.with(|s| s.boolean("use-column-view"))
+    views().use_column_view
 }
 
 pub fn remember_view() -> bool {
-    SETTINGS.with(|s| s.boolean("remember-view")) && per_folder_available()
-}
-
-/// By location, the attributes favorites and each tag keep their view and order in.
-type ListViews = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
-
-fn list_views() -> ListViews {
-    SETTINGS.with(|s| s.get("list-views"))
-}
-
-fn save_list_views(views: ListViews) {
-    if let Err(e) = SETTINGS.with(|s| s.set("list-views", views)) {
-        glib::g_warning!("spiral", "cannot save the view of a list: {e}");
-    }
-}
-
-/// What the list at `uri` remembers: `metadata::` attributes and their values, as a
-/// folder would have them.
-pub fn list_view(uri: &str) -> std::collections::HashMap<String, String> {
-    list_views().remove(uri).unwrap_or_default()
-}
-
-pub fn set_list_view(uri: &str, attribute: &str, value: &str) {
-    let mut views = list_views();
-    views
-        .entry(uri.to_string())
-        .or_default()
-        .insert(attribute.to_string(), value.to_string());
-    save_list_views(views);
-}
-
-/// What the list at `from` remembers goes to `to`, or is forgotten for `None`: a tag
-/// renamed, or removed.
-pub fn move_list_view(from: &str, to: Option<&str>) {
-    let mut views = list_views();
-    let Some(view) = views.remove(from) else {
-        return;
-    };
-    if let Some(to) = to {
-        views.insert(to.to_string(), view);
-    }
-    save_list_views(views);
+    views().remember_view
 }
 
 pub fn guess_view() -> bool {
-    SETTINGS.with(|s| s.boolean("guess-view"))
+    views().guess_view
 }
 
 pub fn single_click() -> bool {
-    choice("click-policy") == 1
+    general().click_policy == ClickPolicy::Single
 }
 
-/// Local files only / always / never, as the two scope keys encode it.
-fn scope_allows(key: &str, file: &gio::File) -> bool {
-    match choice(key) {
-        0 => file.is_native(),
-        1 => true,
-        _ => false,
+pub fn thumbnail_limit() -> u64 {
+    u64::from(general().thumbnail_limit) * 1_000_000
+}
+
+pub fn scope_allows(scope: Scope, is_local: bool) -> bool {
+    match scope {
+        Scope::Local => is_local,
+        Scope::Always => true,
+        Scope::Never => false,
     }
 }
 
-pub fn thumbnails_for(file: &gio::File) -> bool {
-    scope_allows("thumbnails", file)
+pub fn thumbnails_for(location: &Location) -> bool {
+    scope_allows(general().thumbnails, location.is_local())
 }
 
-pub fn counts_for(file: &gio::File) -> bool {
-    scope_allows("item-counts", file)
+pub fn counts_for(location: &Location) -> bool {
+    scope_allows(general().item_counts, location.is_local())
 }
 
-/// Pictures past this many bytes are left with their icon. Reading a very large one costs
-/// time and memory out of proportion to the thumbnail it makes.
-pub fn thumbnail_limit() -> u64 {
-    SETTINGS.with(|s| s.uint64("thumbnail-limit")) * 1000 * 1000
+pub fn recursive_search_for(location: &Location) -> bool {
+    scope_allows(general().recursive_search, location.is_local())
 }
 
-pub fn recursive_search_for(file: &gio::File) -> bool {
-    scope_allows("recursive-search", file)
+/// Remembered view and sort for a location URI.
+pub fn remembered_view(uri: &str) -> Option<(ViewMode, SortKey, bool)> {
+    let raw = views().list_views.get(uri)?.clone();
+    let mut parts = raw.split('|');
+    let mode = ViewMode::from_nick(parts.next()?)?;
+    let sort = SortKey::from_nick(parts.next()?)?;
+    let reversed = parts.next()? == "desc";
+    Some((mode, sort, reversed))
+}
+
+pub fn set_remembered_view(uri: &str, mode: ViewMode, sort: SortKey, reversed: bool) {
+    let order = if reversed { "desc" } else { "asc" };
+    let val = format!("{}|{}|{order}", mode.nick(), sort.nick());
+    change_views(|v| {
+        v.list_views.insert(uri.to_owned(), val);
+    });
+}
+
+pub fn move_list_view(from: &str, to: Option<&str>) {
+    change_views(|v| {
+        if let Some(val) = v.list_views.remove(from)
+            && let Some(to) = to
+        {
+            v.list_views.insert(to.to_owned(), val);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -345,13 +506,12 @@ mod tests {
 
     #[test]
     fn windows_start_at_the_computer_page_only_while_it_is_shown() {
-        let settings = settings();
         assert!(!start_at_computer());
-        settings.set_enum("start-location", 1).unwrap();
+        change_views(|v| v.start_location = StartLocation::Computer);
         assert!(!start_at_computer());
-        settings.set_boolean("show-computer", true).unwrap();
+        change_views(|v| v.show_computer = true);
         assert!(start_at_computer());
-        settings.set_enum("start-location", 0).unwrap();
+        change_views(|v| v.start_location = StartLocation::Home);
         assert!(!start_at_computer());
     }
 
@@ -361,10 +521,7 @@ mod tests {
         set_place_hidden("file:///home/u/Old/Inner", true);
         set_place_hidden("tag:///Red", true);
         set_place_hidden("uuid:1234", true);
-        relocate_hidden_places(
-            &gio::File::for_uri("file:///home/u/Old"),
-            &gio::File::for_uri("file:///home/u/New"),
-        );
+        relocate_hidden_places(Path::new("/home/u/Old"), Path::new("/home/u/New"));
         move_hidden_place("tag:///Red", Some("tag:///Work"));
         assert_eq!(
             hidden_places(),
@@ -382,24 +539,24 @@ mod tests {
     #[test]
     fn a_disk_hidden_on_the_computer_page_stays_in_the_sidebar() {
         set_hidden_on_computer("uuid:5678", true);
-        assert!(hidden_on_computer().contains(&"uuid:5678".to_string()));
-        assert!(!hidden_places().contains(&"uuid:5678".to_string()));
+        assert!(hidden_on_computer().contains(&"uuid:5678".to_owned()));
+        assert!(!hidden_places().contains(&"uuid:5678".to_owned()));
         set_place_hidden("uuid:9abc", true);
-        assert!(!hidden_on_computer().contains(&"uuid:9abc".to_string()));
+        assert!(!hidden_on_computer().contains(&"uuid:9abc".to_owned()));
         set_hidden_on_computer("uuid:5678", false);
-        assert!(!hidden_on_computer().contains(&"uuid:5678".to_string()));
+        assert!(!hidden_on_computer().contains(&"uuid:5678".to_owned()));
     }
 
     #[test]
     fn a_list_view_follows_its_tag() {
-        set_list_view("tag:///Red", "metadata::spiral-sort", "size-desc");
-        set_list_view("tag:///Red", "metadata::spiral-view", "list");
+        set_remembered_view("tag:///Red", ViewMode::List, SortKey::Size, true);
         move_list_view("tag:///Red", Some("tag:///Work"));
-        assert!(list_view("tag:///Red").is_empty());
-        let view = list_view("tag:///Work");
-        assert_eq!(view["metadata::spiral-sort"], "size-desc");
-        assert_eq!(view["metadata::spiral-view"], "list");
+        assert!(remembered_view("tag:///Red").is_none());
+        assert_eq!(
+            remembered_view("tag:///Work"),
+            Some((ViewMode::List, SortKey::Size, true))
+        );
         move_list_view("tag:///Work", None);
-        assert!(list_view("tag:///Work").is_empty());
+        assert!(remembered_view("tag:///Work").is_none());
     }
 }

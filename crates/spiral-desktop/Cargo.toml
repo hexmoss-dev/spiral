@@ -13,5 +13,3 @@ path = "src/main.rs"
 
 [dependencies]
 spiral-core.workspace = true
-gettext-rs = { version = "0.8", features = ["gettext-system"] }
-gtk4-layer-shell = { version = "0.8", features = ["v1_3"] }

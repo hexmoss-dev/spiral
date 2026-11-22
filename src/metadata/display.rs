@@ -11,51 +11,49 @@ impl Facts {
                 rows.push((title, value));
             }
         };
-        add(gettext("Title"), self.title.clone());
-        add(gettext("Author"), self.author.clone());
-        add(gettext("Pages"), self.pages.map(|n| n.to_string()));
-        add(gettext("Page Size"), self.page_text());
-        add(gettext("Words"), self.words.map(|n| n.to_string()));
-        add(gettext("Slides"), self.slides.map(|n| n.to_string()));
-        add(gettext("Artist"), self.artist.clone());
-        add(gettext("Album"), self.album.clone());
+        add(tr!("title"), self.title.clone());
+        add(tr!("author"), self.author.clone());
+        add(tr!("pages"), self.pages.map(|n| n.to_string()));
+        add(tr!("page-size"), self.page_text());
+        add(tr!("words"), self.words.map(|n| n.to_string()));
+        add(tr!("slides"), self.slides.map(|n| n.to_string()));
+        add(tr!("artist"), self.artist.clone());
+        add(tr!("album"), self.album.clone());
         // Said only where it is not the artist again.
         add(
-            gettext("Album Artist"),
+            tr!("album-artist"),
             self.album_artist
                 .clone()
                 .filter(|a| Some(a) != self.artist.as_ref()),
         );
         add(
-            gettext("Track"),
+            tr!("track"),
             self.track.map(|n| match self.tracks {
-                Some(of) if of >= n => gettext("%s of %s")
-                    .replacen("%s", &n.to_string(), 1)
-                    .replacen("%s", &of.to_string(), 1),
+                Some(of) if of >= n => tr!("number-of-total", number = n, total = of),
                 _ => n.to_string(),
             }),
         );
-        add(gettext("Year"), self.year.map(|y| y.to_string()));
-        add(gettext("Genre"), self.genre.clone());
+        add(tr!("year"), self.year.map(|y| y.to_string()));
+        add(tr!("genre"), self.genre.clone());
         add(
-            gettext("Dimensions"),
+            tr!("dimensions"),
             self.width
                 .zip(self.height)
                 .map(|(w, h)| format!("{w} × {h}")),
         );
-        add(gettext("Duration"), self.duration.map(duration_text));
-        add(gettext("Taken"), self.taken.as_deref().and_then(taken_text));
-        add(gettext("Camera"), self.camera.clone());
-        add(gettext("Lens"), self.lens.clone());
-        add(gettext("Exposure"), self.exposure_text());
-        add(gettext("Video"), self.video_text());
-        add(gettext("Audio"), self.audio_text());
+        add(tr!("duration"), self.duration.map(duration_text));
+        add(tr!("taken"), self.taken.as_deref().and_then(taken_text));
+        add(tr!("camera"), self.camera.clone());
+        add(tr!("lens"), self.lens.clone());
+        add(tr!("exposure"), self.exposure_text());
+        add(tr!("video"), self.video_text());
+        add(tr!("audio"), self.audio_text());
         add(
-            gettext("Audio Tracks"),
+            tr!("audio-tracks"),
             self.audio_tracks.map(|n| n.to_string()),
         );
         add(
-            gettext("Subtitles"),
+            tr!("subtitles"),
             self.subtitles
                 .as_deref()
                 .map(language_names)
@@ -68,7 +66,7 @@ impl Facts {
     pub(super) fn page_text(&self) -> Option<String> {
         let (w, h) = self.page_width.zip(self.page_height)?;
         let mm = |points: f64| (points * 25.4 / 72.0).round().to_string();
-        let size = unit(gettext("%s mm").replace("%s", &format!("{} × {}", mm(w), mm(h))));
+        let size = unit(tr!("value-mm", value = format!("{} × {}", mm(w), mm(h))));
         Some(match &self.paper {
             Some(paper) => {
                 let mut name = paper.chars();
@@ -83,10 +81,10 @@ impl Facts {
         let parts: Vec<String> = [
             self.aperture.map(|f| format!("f/{}", trimmed(f, 1))),
             self.exposure
-                .map(|t| unit(gettext("%s s").replace("%s", &shutter(t)))),
+                .map(|t| unit(tr!("value-s", value = shutter(t)))),
             self.iso.map(|n| unit(format!("ISO {n}"))),
             self.focal
-                .map(|mm| unit(gettext("%s mm").replace("%s", &trimmed(mm, 1)))),
+                .map(|mm| unit(tr!("value-mm", value = trimmed(mm, 1)))),
         ]
         .into_iter()
         .flatten()
@@ -97,40 +95,29 @@ impl Facts {
     fn video_text(&self) -> Option<String> {
         let fps = self
             .fps
-            .map(|f| unit(gettext("%s fps").replace("%s", &trimmed(f, 2))));
+            .map(|f| unit(tr!("value-fps", value = trimmed(f, 2))));
         join([self.video.clone(), fps])
     }
 
     fn audio_text(&self) -> Option<String> {
         let channels = self.channels.map(|n| match n {
-            1 => gettext("Mono"),
-            2 => gettext("Stereo"),
-            n => ngettext("%d channel", "%d channels", n).replace("%d", &n.to_string()),
+            1 => tr!("mono"),
+            2 => tr!("stereo"),
+            n => tr!("count-channel", count = n),
         });
         let rate = self
             .rate
-            .map(|hz| unit(gettext("%s kHz").replace("%s", &trimmed(f64::from(hz) / 1000.0, 3))));
+            .map(|hz| unit(tr!("value-khz", value = trimmed(f64::from(hz) / 1000.0, 3))));
         let bitrate = self
             .bitrate
-            .map(|b| unit(gettext("%s kbit/s").replace("%s", &(b / 1000).to_string())));
-        let depth = self
-            .depth
-            .map(|d| unit(gettext("%s-bit").replace("%s", &d.to_string())));
+            .map(|b| unit(tr!("value-kbit-s", value = (b / 1000).to_string())));
+        let depth = self.depth.map(|d| unit(tr!("value-bit", value = d)));
         join([self.audio.clone(), channels, rate, depth, bitrate])
     }
 }
 
-/// "en, de" as "English, German", in the language of the interface where iso-codes has it.
 pub(super) fn language_names(codes: &str) -> String {
-    codes
-        .split(", ")
-        .map(|code| {
-            gstreamer_tag::language_codes::language_name(code)
-                .map(|name| name.to_string())
-                .unwrap_or_else(|| code.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    codes.to_owned()
 }
 
 /// A number and its unit, kept on one line when the panel wraps the rest.
@@ -174,9 +161,10 @@ pub(super) fn duration_text(ms: u64) -> String {
     }
 }
 
-/// The day and the time on the camera's clock, whatever the date preference: "2 years ago"
-/// says nothing of a photo, and the hour it was taken is the hour where it was taken.
 pub(super) fn taken_text(iso: &str) -> Option<String> {
-    let date = glib::DateTime::from_iso8601(iso, Some(&glib::TimeZone::local())).ok()?;
-    Some(date.format("%x, %H:%M").ok()?.to_string())
+    if let Ok(ts) = iso.parse::<jiff::Timestamp>() {
+        return Some(crate::file_utils::full_date(&ts));
+    }
+    let dt = iso.parse::<jiff::civil::DateTime>().ok()?;
+    Some(dt.strftime("%Y-%m-%d, %H:%M").to_string())
 }

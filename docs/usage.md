@@ -13,13 +13,15 @@ new tab whatever the menu carries. Alt and a digit goes to that tab, wherever th
 is in the window.
 Right-clicking a tab offers moving it left, right or into a window of its own and closing
 the other tabs; dragging a tab out of the tab bar also gives it a window. Ctrl+Shift+T
-brings back the last closed tab. The last tab leaving closes the window. Window size is
+brings back the last closed tab. Ctrl+Shift+O, or "Show All Tabs" in the window menu, shows
+every tab of the window as a tile to go to or close, with a button for a new tab; in a narrow
+window the tab count beside the location opens it too. The last tab leaving closes the window. Window size is
 remembered, tabs are not.
 
 The sidebar lists Home, Desktop, Root, Favorites and Trash, then the XDG user folders and the
-bookmarks from `~/.config/gtk-3.0/bookmarks` (the same file the GTK file chooser uses), then
-every volume and mount the system knows about, then the network (see
-[Network locations](#network-locations)), then the tags if they are turned on (see
+bookmarks from `~/.config/gtk-3.0/bookmarks` (the file other programs' file dialogs read
+too), then every volume and mount the system knows about, shares on other machines among
+them (see [Network locations](#network-locations)), then the tags if they are turned on (see
 [Tags](#tags)). Bookmarks can be renamed, removed and
 reordered by dragging; drop a folder on the empty area below the list to bookmark it, and
 files on Trash to trash them. The Trash entry's own menu empties it. Root is
@@ -32,7 +34,7 @@ where the drive takes its medium back, in the context menu, and asks about its t
 same way.
 
 Any entry can be hidden from its menu, and so can the whole group it is in: the places at
-the top, the bookmarks, the devices, the network or the tags. A disk is hidden by its UUID,
+the top, the bookmarks, the devices or the tags. A disk is hidden by its UUID,
 so a USB stick stays hidden each time it comes back. "Show Hidden Places", in the same menu
 or in the menu of the empty space below the entries, shows what is hidden, dimmed, with
 "Show" in its menu to bring it back; it lasts until the window closes. Hiding a bookmark
@@ -48,8 +50,7 @@ Turned on in Preferences, under Sidebar, Computer is the first entry of the side
 page, `computer:///`, shows the machine's name, its device name when one is set, with the
 distribution's logo, its system, and how much room its disks have left, then one tile per
 disk in three groups: This Computer, with the system's own disk first; Removable; and
-Network, with the shares mounted, through gvfs or by the system as NFS, SMB or an rclone
-drive, the servers connected to before and "Connect to Server…" by its heading. A share
+Network, with the shares the system has mounted. A share
 is tagged with its protocol, such as SMB, NFS or SFTP, and a drive rclone mounted with
 rclone, which reaches too many services to name one. Each tile has a bar of how full the
 disk is, which turns to the warning colour past 90%, and the free space under it; a share
@@ -58,8 +59,7 @@ where the disk is mounted and with which filesystem. A disk the user can unmount
 eject button, and a spinner stands in for it while the disk is mounted or ejected; one the
 system mounted, from fstab without the `user` option, has none. Activating a tile opens it,
 mounting it first where it needs to be, and files dropped on one go to the top of that
-disk. A tile's menu offers what the disk's entry in the sidebar does, and a server not
-connected can be forgotten from it. The view button lays the page out as cards or as a
+disk. A tile's menu offers what the disk's entry in the sidebar does. The view button lays the page out as cards or as a
 list, a row for each disk, and the page keeps the choice apart from the view of the
 folders. Cards are all one width, as many to a line as there is room for and four at
 most; where only one fits, it takes the whole line, and the list puts the free space
@@ -118,42 +118,16 @@ in selects the folder you came through, unless something else was selected there
 stops a folder or a search that is still coming in and keeps what has arrived. A folder
 stopped that way is a list of what had been read, and stops following what happens in the
 folder until F5 reads it again.
-
 ## Network locations
 
-Shares on other machines are reached through gvfs, so what Spiral can open is whatever
-gvfs has a backend for: SMB, SFTP and SSH, FTP and FTPS, NFS, WebDAV and the rest. Without
-gvfs installed there are no network locations at all, and Spiral says so instead of
-offering them. "Network Locations" in Preferences, under General, turns the whole of it off
-for those who have no servers to reach: the menu entry goes, the sidebar loses its Network
-section, and an address goes nowhere by itself.
-
-"Connect to Server…" in the main menu asks for an address: a scheme, `://` and the host,
-as in `smb://server/share`, `sftp://user@host` or `davs://host/dav`. The dialog names the
-schemes this system can actually use, so an address it will not take is one there is no
-backend for. A share over HTTPS is WebDAV, which is `davs://`. Passwords, anonymous logins
-and whether to remember either are asked for by the system's own dialog. The servers
-connected to are offered again the next time the dialog is opened, most recent first, and
-can be taken off that list one by one.
-
-A share that answers opens in the tab in front and joins the sidebar under Network, where
-its button disconnects it again; the context menu of the row calls it "Disconnect" rather
-than "Eject". "Network" itself, above them, is where the machines around are listed, for
-finding a server whose address you do not know; it stays empty unless something on the
-network announces itself and gvfs has the backend that hears it, `wsdd` for SMB machines
-or `dns-sd` for the rest. A machine opened from there keeps the name it announced itself
-under, since what gvfs reaches it by is often a bare address. Shares a server keeps out of
-sight, the ones whose name ends in `$`, are hidden files here and show with them. "Copy
-Network Address", or Ctrl+C, on a server listed there or in `computer:///` puts its
-address on the clipboard. Everything else works as it does on a disk: bookmarks, drag and drop, copying, renaming,
-search. Reading a folder over a share is slower than reading one on a disk, which is why
-thumbnails, item counts and searching subfolders are limited to local files unless you say
-otherwise (see [Settings](settings.md)).
-
-Going to a share that is not connected connects it: a bookmark or an address typed into
-the path bar asks for the password and then opens. Another application asking Spiral to
-show a folder there does not connect it; see [Integration](integration.md). Turning that
-question down leaves the folder unopened; going there again asks again.
+Spiral reaches shares on other machines where the system has mounted them: NFS, SMB, a
+share over SSH through sshfs, WebDAV through davfs2, or a drive rclone mounts. Each shows
+among the devices in the sidebar and under Network in `computer:///`, tagged with its
+protocol, and works there as any folder on a disk does: bookmarks, drag and drop, copying,
+renaming, search, thumbnails and item counts. Spiral does not connect to servers itself, so
+it takes no `smb://` or `sftp://` addresses and lists no machines on the network; a share
+is mounted by fstab, systemd, `mount` or the tool that serves it, and Spiral sees it as soon
+as it is in the mount table.
 
 ## Search
 
@@ -191,15 +165,13 @@ pinch on a touchscreen or a touchpad, a step for each quarter the fingers move f
 apart or closer together. Ctrl+0 puts the view back to the size the preference starts at.
 
 Which view a folder opens in: the one it was last switched to, if "Remember View per Folder"
-is on (stored in the folder's `metadata::spiral-view` attribute, invisible to other
-programs); otherwise the grid if the folder is mostly images and videos and "Grid View for
+is on (kept in the `list-views` setting under the folder's location; see
+[Settings](settings.md)); otherwise the grid if the folder is mostly images and videos and "Grid View for
 Media Folders" is on; otherwise the global default. "Mostly" means at least four files, half
 or more of them media, looking at the first 2000 entries. The sort order follows the same
 preference: with it on, sorting from the menu or a column header applies to that folder and
-is kept in `metadata::spiral-sort`; with it off, it changes the default for every folder.
-"Sort Order" in Preferences sets that default directly. Both attributes are gvfs's doing:
-where its metadata backend is not running there is nowhere to keep them, so the preference is
-greyed out and the switch changes the global default instead.
+is kept in `list-views` with the view; with it off, it changes the default for every folder.
+"Sort Order" in Preferences sets that default directly.
 
 A folder opened takes the keyboard with it, so the keys that act on files work as soon as
 it is on screen, without a click first.
@@ -358,58 +330,35 @@ finger, the colour dots of the tag menu are spread further apart.
 
 Space shows the selected file without opening an application, and closes the preview
 again; Escape closes it too. It takes one file: with several selected, Space does
-nothing. Images, video, sound and text files are drawn by Spiral
-itself, and PDFs a page at a time. Source code is coloured by GtkSourceView, which knows
-the language from the name and the type of the file; the page itself keeps the colours of
-the theme, only the words are the scheme's. Lines are numbered down the side. Lines are not wrapped, since source is read the
-way it was written, and long ones scroll sideways. The Left and Right arrows walk
-through the folder without leaving the preview, Page Up and Page Down turn the pages of a
-PDF, and Return hands the file to its application. The preview has no close button: it is
-a preview, and the keys that opened it close it again. Video and sound play in one
-preview at a time: a preview over another window that starts playing closes the one
-playing before it.
+nothing. Pictures and text files are drawn by Spiral itself, and PDFs a page at a time.
+Text is shown as it is, in a monospace font and without colours, with the lines numbered
+down the side. Lines are not wrapped, since source is read the way it was written, and long
+ones scroll sideways. The Left and Right arrows walk through the folder without leaving the
+preview, Page Up and Page Down turn the pages of a PDF, and Return hands the file to its
+application. The preview has no close button: it is a preview, and the keys that opened it
+close it again. Video and sound are not played; they show their thumbnail, or their icon
+with their type and size, as anything else Spiral cannot draw does.
 
 The preview takes the proportions of what it holds, and takes them before it opens, so it
 does not resize itself in front of you. A picture opens at its own size, read from the
 file header and turned the way its EXIF tag says, within the window it opens over; one
 with fewer pixels than 560 by 420 is enlarged to that many in its own proportions, so the
-preview is not the size of a stamp and has no empty space around it. A PDF page and a video fill as much of the window as their proportions allow:
-a PDF upright when the file keeps its page size to itself, a video in the proportions its
-thumbnail or the header of its container gives, and only a video with neither opens in the
-shape most video has and moves once the stream reports. Text gets a page to read on and
-the sound player is no larger than its controls. Walking to the next file shows its
-thumbnail, where there is one already, until the file itself has loaded. Ctrl with + and -,
-Ctrl and the wheel, which zooms around the pointer, or the buttons in the bar over the
-picture zoom a picture or a page; Ctrl+0 fits it back into the window, zooming out stops
-there rather than counting below it, and a zoomed picture is moved by dragging it. Two
-fingers pinch a picture smaller or spread it larger around the point between them, and a
-double tap takes it from the fit to its full size, or twice the fit for a small one, and
-back. Nothing in the preview shows scrollbars.
+preview is not the size of a stamp and has no empty space around it. A PDF page fills as
+much of the window as its proportions allow, and text gets a page to read on. Walking to
+the next file shows its thumbnail, where there is one already, until the file itself has
+loaded. Ctrl with + and -, Ctrl and the wheel, or the buttons in the bar under the picture
+zoom a picture or a page around its middle; Ctrl+0 fits it back into the window, zooming
+out stops there rather than counting below it, and a zoomed picture is moved by dragging
+it. Two fingers pinch a picture smaller or spread it larger, and a double tap of a finger
+takes it from the fit to its full size, or twice the fit for a small one, and back.
 
-A sound file is shown with the cover it carries, cut square and drawn at the size of the
-icon it stands in for, and with that icon until there is one. Anything else falls back to
-the file's thumbnail, or to its icon, with the name and the type left to the header. Video
-and sound are read and decoded by `spiral-thumbnailer` in the same bubblewrap sandbox as
-the thumbnailers, one run of it per file, which hands the pictures and the sound over as
-they are to be shown and heard; Spiral plays them through one GStreamer pipeline that it
-keeps for the whole session and points at one file after another. The helper gets the
-GPU's render nodes, and NVIDIA's device files where there are any, so video is decoded on
-the GPU through VA-API or NVIDIA's decoder as it was before, and the decoded pictures stay
-in GPU memory: the helper passes them to Spiral as DMA-BUFs in a format GTK can show, and
-takes each back once it has been shown. Where there is no GPU to use, or its decoder fails
-on the file before it plays, the file is decoded in software and the pictures come over as
-plain rows. Sound alone, going by the file's name, is decoded without the GPU.
-`G_MESSAGES_DEBUG=spiral` logs which decoder was picked, and what the helper says. A file
-on another machine, which the sandbox cannot reach, is read for the helper by Spiral. A
-seek lands on the moment asked for, not the nearest key frame. A format with no plugin
-installed for it shows its icon instead. PDFs need `pdftoppm` from poppler-utils, which
-runs in the same sandbox and, like the thumbnailers, is not run at all where bubblewrap is
-missing. Pictures, covers and the pages `pdftoppm` draws are decoded by glycin in its own
-sandbox where it is installed, turned the way their EXIF tag says and in their own depth
-and colour space; without it, `spiral-thumbnailer` decodes them in Spiral's sandbox and
-hands back the pixels. Text files are shown up to 256 kB, images up to 128 MB and 80
-megapixels. A file is only loaded once it has been selected for a moment, so holding an
-arrow down runs through a folder without starting a decoder per file.
+PDF pages are drawn by `pdftoppm` from poppler-utils, or `mutool` where it is missing, in
+the same bubblewrap sandbox as the thumbnailers, and like them not at all where bubblewrap
+is missing; a page is drawn the first time it is turned to. Pictures and drawn pages are
+decoded by the compositor's picture loader, in a process of its own. Text files are shown
+up to 256 kB, and images up to 128 MB and 80 megapixels; a larger image shows its thumbnail.
+A file is only loaded once it has been selected for a moment, so holding an arrow down runs
+through a folder without loading every file on the way.
 
 ## Favorites
 
@@ -469,9 +418,9 @@ it is mounted, the device, a btrfs subvolume and compression, and encryption; an
 drive, with its model, its kind (NVMe, SSD, HDD, USB drive, SD card),
 its size, the partition table (GPT or MBR) and the partition. The volume and the drive
 come from UDisks, and without it the page has what the mount says. On a disk device the page
-offers "Open in Disks" when the Disks utility is installed. A single folder can be given a custom icon; it is stored as
-`metadata::custom-icon`, which other file managers read as well. The picture is decoded
-like any other, by glycin or in the sandbox, and the folder's usual icon shows until it is. For a single local file there
+offers "Open in Disks" when the Disks utility is installed. A single folder can be given a custom icon; the picture's path is kept in the
+folder's `user.spiral.icon` extended attribute, so it goes with the folder when it is moved
+or copied. The picture is decoded like any other, and the folder's usual icon shows until it is. For a single local file there
 is a Permissions page with owner, group and others as dropdowns and an Executable switch;
 it is read-only unless you own the file. A folder you own also gets "Change Permissions
 for Enclosed Files…", which sets owner, group and others apart for the files and the
@@ -497,7 +446,7 @@ length, its video and sound streams, how many sound tracks it has and the langua
 subtitles; a PDF its pages, page size, title and author, from `pdfinfo` in poppler-utils;
 an OpenDocument or Microsoft Office file its title, author, pages and words, or slides; an
 EPUB its title and author. That is read by the bundled `spiral-thumbnailer` in the
-thumbnailers' sandbox, GStreamer for recordings and videos and `pdfinfo` for PDFs, and
+thumbnailers' sandbox, `ffprobe` for recordings and videos and `pdfinfo` for PDFs, and
 never by Spiral itself, so without bubblewrap there is none of it. Where a photo was taken
 is not read at all. Nothing selected: the folder itself, with its number of items and the
 free space on its disk. The Properties button at the bottom opens Properties for the same

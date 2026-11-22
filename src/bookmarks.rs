@@ -1,27 +1,33 @@
-//! The GTK bookmarks file (~/.config/gtk-3.0/bookmarks): "uri [label]" per line, shared with
-//! the GTK file chooser and other file managers.
+//! The GTK bookmarks file (`~/.config/gtk-3.0/bookmarks`): `"uri [label]"` per line,
+//! shared with other file managers and file dialogs.
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 
-use crate::gio::prelude::*;
-use crate::{gio, glib};
+use crate::location::Location;
 
-pub type Entry = (gio::File, Option<String>);
+pub type Entry = (Location, Option<String>);
 
+#[cfg(not(test))]
 pub fn path() -> PathBuf {
-    glib::user_config_dir().join("gtk-3.0").join("bookmarks")
+    meridian_files::user::config_home()
+        .join("gtk-3.0")
+        .join("bookmarks")
+}
+
+#[cfg(test)]
+pub fn path() -> PathBuf {
+    std::env::temp_dir()
+        .join(format!(
+            "spiral-test-bookmarks-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+        .join("bookmarks")
 }
 
 thread_local! {
-    /// The file as it was last read. Every change of the selection asks whether the folder
-    /// is bookmarked, and the answer is not worth a read of the disk each time; the sidebar
-    /// watches the file and forgets this when it changes underneath.
-    static CACHE: std::cell::RefCell<Option<Vec<Entry>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Read the file again the next time it is asked for.
-pub fn forget() {
-    CACHE.with(|c| c.replace(None));
+    static CACHE: RefCell<Option<Vec<Entry>>> = const { RefCell::new(None) };
 }
 
 pub fn load() -> Vec<Entry> {
@@ -37,16 +43,16 @@ fn read() -> Vec<Entry> {
     std::fs::read_to_string(path())
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            if l.is_empty() {
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
                 return None;
             }
-            let (uri, label) = match l.split_once(' ') {
-                Some((u, lab)) => (u, Some(lab.trim().to_string())),
-                None => (l, None),
+            let (uri, label) = match line.split_once(' ') {
+                Some((u, lab)) => (u, Some(lab.trim().to_owned()).filter(|s| !s.is_empty())),
+                None => (line, None),
             };
-            Some((gio::File::for_uri(uri), label))
+            Some((Location::from_uri(uri)?, label))
         })
         .collect()
 }
@@ -54,90 +60,84 @@ fn read() -> Vec<Entry> {
 fn save(entries: &[Entry]) {
     let text: String = entries
         .iter()
-        .map(|(f, label)| match label {
-            Some(l) => format!("{} {l}\n", f.uri()),
-            None => format!("{}\n", f.uri()),
+        .map(|(loc, label)| match label {
+            Some(l) => format!("{} {l}\n", loc.to_uri()),
+            None => format!("{}\n", loc.to_uri()),
         })
         .collect();
     let p = path();
     let _ = p.parent().map(std::fs::create_dir_all);
     if let Err(e) = std::fs::write(&p, text) {
-        glib::g_warning!("spiral", "cannot save bookmarks: {e}");
+        tracing::warn!("cannot save bookmarks: {e}");
     }
     CACHE.with(|c| c.replace(Some(entries.to_vec())));
 }
 
-pub fn contains(file: &gio::File) -> bool {
-    load().iter().any(|(f, _)| f.equal(file))
+pub fn contains(location: &Location) -> bool {
+    load().iter().any(|(loc, _)| loc == location)
 }
 
-pub fn add(file: &gio::File) {
+pub fn add(location: &Location) {
     let mut entries = load();
-    if entries.iter().any(|(f, _)| f.equal(file)) {
+    if entries.iter().any(|(loc, _)| loc == location) {
         return;
     }
-    entries.push((file.clone(), None));
+    entries.push((location.clone(), None));
     save(&entries);
 }
 
-pub fn remove(file: &gio::File) {
+pub fn remove(location: &Location) {
     let mut entries = load();
-    entries.retain(|(f, _)| !f.equal(file));
+    entries.retain(|(loc, _)| loc != location);
     save(&entries);
 }
 
-/// Set or clear (empty) the label shown for `file`.
-pub fn rename(file: &gio::File, label: &str) {
-    let mut entries = load();
-    for (f, l) in &mut entries {
-        if f.equal(file) {
-            *l = Some(label.trim().to_string()).filter(|s| !s.is_empty());
-        }
+/// Put the bookmark of `location` before or after `anchor`, or last without one.
+pub fn move_to(location: &Location, anchor: Option<(&Location, bool)>) {
+    if anchor.is_some_and(|(anchor, _)| anchor == location) {
+        return;
     }
+    let mut entries = load();
+    let Some(from) = entries.iter().position(|(loc, _)| loc == location) else {
+        return;
+    };
+    let entry = entries.remove(from);
+    let to = anchor
+        .and_then(|(anchor, after)| {
+            entries
+                .iter()
+                .position(|(loc, _)| loc == anchor)
+                .map(|at| at + usize::from(after))
+        })
+        .unwrap_or(entries.len());
+    entries.insert(to, entry);
     save(&entries);
 }
 
-/// `from` was moved or renamed to `to`, and so was everything below it: the bookmarks
-/// follow them, keeping their labels.
-pub fn relocate(from: &gio::File, to: &gio::File) {
+/// Show the bookmark as `label`, or by its folder's name for none.
+pub fn set_label(location: &Location, label: Option<String>) {
+    let mut entries = load();
+    if let Some(entry) = entries.iter_mut().find(|(loc, _)| loc == location) {
+        entry.1 = label;
+        save(&entries);
+    }
+}
+
+pub fn relocate(from: &Path, to: &Path) {
     let mut entries = load();
     let mut moved = false;
-    for (f, _) in &mut entries {
-        let new = if f.equal(from) {
-            Some(to.clone())
-        } else {
-            from.relative_path(f)
-                .map(|rest| to.resolve_relative_path(rest))
-        };
-        if let Some(new) = new {
-            *f = new;
-            moved = true;
+    for (loc, _) in &mut entries {
+        if let Location::Path(p) = loc {
+            if *p == from {
+                *p = to.to_path_buf();
+                moved = true;
+            } else if let Ok(rest) = p.strip_prefix(from) {
+                *p = to.join(rest);
+                moved = true;
+            }
         }
     }
     if moved {
         save(&entries);
     }
-}
-
-/// Move `file` next to `anchor` (before it, or after when `after`), or to the end.
-pub fn move_to(file: &gio::File, anchor: Option<(&gio::File, bool)>) {
-    // Dropped on itself: it stays where it is.
-    if anchor.is_some_and(|(a, _)| a.equal(file)) {
-        return;
-    }
-    let mut entries = load();
-    let Some(pos) = entries.iter().position(|(f, _)| f.equal(file)) else {
-        return;
-    };
-    let entry = entries.remove(pos);
-    let at = anchor
-        .and_then(|(a, after)| {
-            entries
-                .iter()
-                .position(|(f, _)| f.equal(a))
-                .map(|i| if after { i + 1 } else { i })
-        })
-        .unwrap_or(entries.len());
-    entries.insert(at, entry);
-    save(&entries);
 }

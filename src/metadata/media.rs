@@ -1,193 +1,107 @@
-//! What a recording or a video says: its length, its streams and its tags.
+//! Audio and video metadata read via `ffprobe` when available inside the sandbox.
 
-use super::*;
+use std::path::Path;
 
 pub(super) fn probe_media(path: &Path) -> Vec<(&'static str, String)> {
-    use crate::gst;
-    use gstreamer_pbutils::prelude::*;
-
-    let mut out = Vec::new();
-    if gst::init().is_err() {
-        return out;
-    }
-    let Ok(uri) = glib::filename_to_uri(path, None) else {
-        return out;
-    };
-    let Ok(discoverer) =
-        gstreamer_pbutils::Discoverer::new(gst::ClockTime::from_seconds(DISCOVER_TIMEOUT))
+    let Ok(ran) = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration,bit_rate:format_tags=title,artist,album,album_artist,genre,track,date:stream=codec_type,codec_name,width,height,r_frame_rate,channels,sample_rate,bits_per_raw_sample",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
     else {
-        return out;
+        return Vec::new();
     };
-    let Ok(info) = discoverer.discover_uri(&uri) else {
-        return out;
-    };
-    if let Some(duration) = info.duration() {
-        out.push(("duration", duration.mseconds().to_string()));
+    if !ran.status.success() {
+        return Vec::new();
     }
-    let codec = |caps: Option<gst::Caps>| {
-        caps.map(|c| gstreamer_pbutils::pb_utils_get_codec_description(&c).to_string())
-    };
-    // The title of a song is a tag of the file, or of its one sound stream where the file has
-    // no tags of its own (Ogg, FLAC). The streams of a video are titled after the track
-    // ("Audio", "English"), which says nothing of the video.
-    // A picture in the file, a cover, is listed with the video; it is not one.
-    let videos: Vec<_> = info
-        .video_streams()
-        .into_iter()
-        .filter(|v| !v.is_image())
-        .collect();
-    let audios = info.audio_streams();
-    let global = info
-        .stream_info()
-        .and_then(|s| {
-            s.downcast::<gstreamer_pbutils::DiscovererContainerInfo>()
-                .ok()
-        })
-        .and_then(|c| c.tags());
-    let own = videos
-        .is_empty()
-        .then(|| audios.first().and_then(|a| a.tags()))
-        .flatten();
-    let tags: Vec<gst::TagList> = [global, own].into_iter().flatten().collect();
-    let text = |get: fn(&gst::TagList) -> Option<String>| {
-        tags.iter().find_map(get).filter(|s| !s.trim().is_empty())
-    };
-    let number = |get: fn(&gst::TagList) -> Option<u32>| tags.iter().find_map(get);
-
-    if let Some(video) = videos.first() {
-        // A phone held upright records the picture on its side and says so in a tag.
-        let orientation = video
-            .tags()
-            .into_iter()
-            .chain(tags.iter().cloned())
-            .find_map(|t| {
-                t.get::<gst::tags::ImageOrientation>()
-                    .map(|o| o.get().to_string())
-            });
-        let upright = orientation.is_some_and(|o| o.ends_with("-90") || o.ends_with("-270"));
-        let (width, height) = if upright {
-            (video.height(), video.width())
-        } else {
-            (video.width(), video.height())
+    let mut out = Vec::new();
+    let mut codec_type = String::new();
+    let mut audio_tracks = 0u32;
+    let mut subtitle_tracks = 0u32;
+    for line in String::from_utf8_lossy(&ran.stdout).lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
         };
-        if width > 0 && height > 0 {
-            out.push(("width", width.to_string()));
-            out.push(("height", height.to_string()));
+        let val = val.trim();
+        if val.is_empty() || val == "N/A" {
+            continue;
         }
-        if let Some(name) = codec(video.caps()) {
-            out.push(("video", name));
-        }
-        let rate = video.framerate();
-        if rate.numer() > 0 && rate.denom() > 0 {
-            out.push((
-                "fps",
-                (f64::from(rate.numer()) / f64::from(rate.denom())).to_string(),
-            ));
-        }
-    }
-    if let Some(audio) = audios.first() {
-        if let Some(name) = codec(audio.caps()) {
-            out.push(("audio", name));
-        }
-        // Only lossless sound keeps its bit depth; for the rest it is what the decoder would
-        // hand out, 32-bit float for Vorbis or AAC.
-        let lossless = audio
-            .caps()
-            .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
-            .is_some_and(|name| LOSSLESS.contains(&name.as_str()));
-        for (key, value) in [
-            ("channels", audio.channels()),
-            ("rate", audio.sample_rate()),
-            ("depth", if lossless { audio.depth() } else { 0 }),
-            ("bitrate", audio.bitrate()),
-        ] {
-            if value > 0 {
-                out.push((key, value.to_string()));
+        match key {
+            "codec_type" => {
+                codec_type = val.to_owned();
+                if val == "audio" {
+                    audio_tracks += 1;
+                } else if val == "subtitle" {
+                    subtitle_tracks += 1;
+                }
             }
+            "codec_name" => {
+                if codec_type == "video" {
+                    out.push(("video", val.to_uppercase()));
+                } else if codec_type == "audio" {
+                    out.push(("audio", val.to_uppercase()));
+                }
+            }
+            "width" if codec_type == "video" => out.push(("width", val.to_owned())),
+            "height" if codec_type == "video" => out.push(("height", val.to_owned())),
+            "r_frame_rate" if codec_type == "video" => {
+                if let Some((num, den)) = val.split_once('/')
+                    && let (Ok(n), Ok(d)) = (num.parse::<f64>(), den.parse::<f64>())
+                    && d > 0.0
+                    && n > 0.0
+                {
+                    out.push(("fps", (n / d).to_string()));
+                }
+            }
+            "channels" if codec_type == "audio" => out.push(("channels", val.to_owned())),
+            "sample_rate" if codec_type == "audio" => out.push(("rate", val.to_owned())),
+            "bits_per_raw_sample" if codec_type == "audio" => out.push(("depth", val.to_owned())),
+            "duration" => {
+                if let Ok(sec) = val.parse::<f64>()
+                    && sec.is_finite()
+                    && sec > 0.0
+                {
+                    out.push(("duration", ((sec * 1000.0).round() as u64).to_string()));
+                }
+            }
+            "bit_rate" => out.push(("bitrate", val.to_owned())),
+            "TAG:title" | "TAG:TITLE" => out.push(("title", val.to_owned())),
+            "TAG:artist" | "TAG:ARTIST" => out.push(("artist", val.to_owned())),
+            "TAG:album" | "TAG:ALBUM" => out.push(("album", val.to_owned())),
+            "TAG:album_artist" | "TAG:ALBUM_ARTIST" => out.push(("album_artist", val.to_owned())),
+            "TAG:genre" | "TAG:GENRE" => out.push(("genre", val.to_owned())),
+            "TAG:track" | "TAG:TRACK" => {
+                if let Some((n, of)) = val.split_once('/') {
+                    out.push(("track", n.trim().to_owned()));
+                    out.push(("tracks", of.trim().to_owned()));
+                } else {
+                    out.push(("track", val.to_owned()));
+                }
+            }
+            "TAG:date" | "TAG:DATE" => {
+                if let Some(year) = val
+                    .get(..4)
+                    .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
+                {
+                    out.push(("year", year.to_owned()));
+                }
+            }
+            _ => {}
         }
     }
-    if audios.len() > 1 {
-        out.push(("audio_tracks", audios.len().to_string()));
+    if audio_tracks > 1 {
+        out.push(("audio_tracks", audio_tracks.to_string()));
     }
-    let subtitles = info.subtitle_streams();
-    if !subtitles.is_empty() {
-        let languages: Vec<String> = subtitles
-            .iter()
-            .filter_map(|s| s.language())
-            .map(|l| l.to_string())
-            .collect();
-        if languages.len() == subtitles.len() {
-            out.push(("subtitles", languages.join(", ")));
-        } else {
-            out.push(("subtitle_tracks", subtitles.len().to_string()));
-        }
-    }
-    for (key, value) in [
-        (
-            "title",
-            text(|t| Some(t.get::<gst::tags::Title>()?.get().to_string())),
-        ),
-        (
-            "artist",
-            text(|t| Some(t.get::<gst::tags::Artist>()?.get().to_string())),
-        ),
-        (
-            "album",
-            text(|t| Some(t.get::<gst::tags::Album>()?.get().to_string())),
-        ),
-        (
-            "album_artist",
-            text(|t| Some(t.get::<gst::tags::AlbumArtist>()?.get().to_string())),
-        ),
-        (
-            "genre",
-            text(|t| Some(t.get::<gst::tags::Genre>()?.get().to_string())),
-        ),
-    ] {
-        if let Some(value) = value {
-            out.push((key, value));
-        }
-    }
-    for (key, value) in [
-        (
-            "track",
-            number(|t| Some(t.get::<gst::tags::TrackNumber>()?.get())),
-        ),
-        (
-            "tracks",
-            number(|t| Some(t.get::<gst::tags::TrackCount>()?.get())),
-        ),
-        // The date of a song is when it came out; a video's is when it was written, which
-        // the muxer fills in, and says little.
-        (
-            "year",
-            number(|t| {
-                t.get::<gst::tags::DateTime>()
-                    .map(|d| d.get().year() as u32)
-                    .or_else(|| {
-                        t.get::<gst::tags::Date>()
-                            .map(|d| u32::from(d.get().year()))
-                    })
-            }),
-        ),
-    ] {
-        if let Some(value) = value.filter(|&v| v > 0)
-            && (key != "year" || videos.is_empty())
-        {
-            out.push((key, value.to_string()));
-        }
+    if subtitle_tracks > 0 {
+        out.push(("subtitle_tracks", subtitle_tracks.to_string()));
     }
     out
 }
-
-/// Caps of sound that is stored as it is played.
-pub(super) const LOSSLESS: [&str; 8] = [
-    "audio/x-flac",
-    "audio/x-alac",
-    "audio/x-raw",
-    "audio/x-wav",
-    "audio/x-aiff",
-    "audio/x-wavpack",
-    "audio/x-ape",
-    "audio/x-tta",
-];

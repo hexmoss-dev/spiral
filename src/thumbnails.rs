@@ -1,422 +1,258 @@
-//! Freedesktop thumbnails: reuse `~/.cache/thumbnails`, otherwise generate via glycin for
-//! the pictures it reads, then the system `.thumbnailer` entries (or the bundled gdk-pixbuf
-//! helper for images without one), with bounded concurrency. Glycin decodes in a sandbox
-//! of its own, and every thumbnailer runs inside bubblewrap, which is required: a decoder
-//! is fed files from anywhere and there is no unconfined path for it to take. A thumbnail
-//! found in the cache is decoded the same way, since a thumbnailer taken over by the file
-//! it read could have left anything there.
+//! Freedesktop thumbnails: reused from `~/.cache/thumbnails` while they carry the time
+//! their file was last written, otherwise made by the bundled helper (pictures it decodes,
+//! AppImages) or the system's `.thumbnailer` entries, a few at a time and the rows shown
+//! last first. Every thumbnailer runs inside bubblewrap, which is required: a decoder
+//! is fed files from anywhere and there is no unconfined path for it to take.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use futures_channel::oneshot;
-use gtk::prelude::*;
+use md5::{Digest, Md5};
+use meridian_desktop::exec::uri_of_path;
+use meridian_desktop::keyfile::KeyFile;
+use meridian_files::user;
 
-use crate::{gdk, gio, glib, gtk};
+use crate::file_utils::FileEntry;
 
-const SIZE: i32 = 256;
+/// How long one thumbnailer may take before it is killed.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
+const SIZE: u32 = 256;
 
 /// The eight bytes every PNG starts with.
-pub(crate) const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// Largest thumbnail taken from a thumbnailer. One at the size asked for is a few hundred
 /// kilobytes; some draw larger than asked, none this large.
 const OUTPUT_LIMIT: u64 = 32 << 20;
-/// Largest thumbnail decoded from the cache; see [`OUTPUT_LIMIT`].
-const THUMBNAIL_PIXELS: i64 = 4096 * 4096;
-/// Largest picture glycin is asked to make a thumbnail of.
-const SOURCE_PIXELS: i64 = 150_000_000;
+
+/// Files waiting for a thumbnail past this many are forgotten, those asked for longest ago
+/// first: scrolling through a folder of thousands must not leave a queue of rows long gone.
+const WAITING_LIMIT: usize = 512;
+
+/// Answers kept, for rows built again (another window on the same folder, the folder read
+/// again): enough for several screens of a large folder, oldest forgotten first.
+const ANSWERS_KEPT: usize = 4096;
 
 /// Thumbnailers to run at once. One core is left to the interface, which is drawing the
-/// rows they are for; a folder of thousands of pictures is otherwise limited by a number
-/// picked for the machines of a decade ago.
+/// rows they are for.
 fn max_parallel() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).clamp(2, 8))
         .unwrap_or(4)
 }
 
-/// How long one thumbnailer may take before it is killed.
-pub(crate) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Decoded thumbnails kept in memory, by count and by bytes. Scrolling a folder of
-/// thousands of pictures otherwise either throws the cache away wholesale or grows it
-/// until it is a second copy of the folder.
-const CACHE_ENTRIES: usize = 2048;
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
-
-/// URI, modification time and size. The size belongs in the key because a file being
+/// Path, modification time and size. The size belongs in the key because a file being
 /// written is seen empty first, and a verdict of "no thumbnail" taken from that snapshot
 /// would otherwise outlive the write whenever both land in the same second.
-type Key = (String, u64, u64);
+type Key = (PathBuf, u64, u64);
+
+struct Job {
+    key: Key,
+    content_type: String,
+    /// The row it is for, counted from the top of the folder.
+    at: usize,
+    /// The round of asking it was last asked in: rows built since the queue was last served
+    /// are what is on screen now.
+    round: u64,
+}
+
+/// Tells the program the thumbnail found or made for a file, by its path and the time it
+/// was last written.
+pub(crate) type Told = Box<dyn Fn(PathBuf, u64, PathBuf)>;
+
+#[derive(Default)]
+struct Queue {
+    told: Option<Told>,
+    /// What is waiting or being made, so that a row built again asks nothing more.
+    asked: HashSet<Key>,
+    /// What was found or made, or that nothing could be, for each file asked about.
+    answers: HashMap<Key, Option<PathBuf>>,
+    answered: VecDeque<Key>,
+    waiting: Vec<Job>,
+    running: usize,
+    round: u64,
+    served_soon: bool,
+}
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
-    /// Loads in progress; later requests for the same key wait for the first one.
-    static PENDING: RefCell<HashMap<Key, Vec<oneshot::Sender<Option<gdk::Texture>>>>> = RefCell::new(HashMap::new());
-    static RUNNING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Requests waiting for a slot, with the row each is for. Never more than a screen or
-    /// two of them, so the one to serve next is found by looking at all of them.
-    static WAITERS: RefCell<Vec<(u32, oneshot::Sender<()>)>> = const { RefCell::new(Vec::new()) };
+    static QUEUE: RefCell<Queue> = RefCell::new(Queue::default());
+    static LIMIT: Cell<usize> = Cell::new(max_parallel());
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static THUMBNAILERS: OnceLock<Vec<Thumbnailer>> = OnceLock::new();
 
-/// What has been loaded, oldest first. Answers stay until the room they take is wanted by
-/// newer ones; a folder walked through end to end must not cost the memory of every
-/// picture in it, and must not lose the last screen either.
-#[derive(Default)]
-struct Cache {
-    seen: HashMap<Key, Option<gdk::Texture>>,
-    order: std::collections::VecDeque<Key>,
-    bytes: usize,
+/// Has thumbnails found or made from here on told through `told`.
+pub(crate) fn serve(told: Told) {
+    QUEUE.with(|q| q.borrow_mut().told = Some(told));
 }
 
-fn texture_bytes(texture: &Option<gdk::Texture>) -> usize {
-    texture.as_ref().map_or(0, |t| {
-        t.width().max(0) as usize * t.height().max(0) as usize * 4
-    })
-}
-
-impl Cache {
-    fn insert(&mut self, key: Key, texture: Option<gdk::Texture>) {
-        if let Some(old) = self.seen.insert(key.clone(), texture.clone()) {
-            self.bytes -= texture_bytes(&old);
-        } else {
-            self.order.push_back(key);
-        }
-        self.bytes += texture_bytes(&texture);
-        while self.order.len() > CACHE_ENTRIES || self.bytes > CACHE_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(gone) = self.seen.remove(&oldest) {
-                self.bytes -= texture_bytes(&gone);
-            }
-        }
-    }
-}
-
-struct Thumbnailer {
-    exec: String,
-    mime_types: Vec<String>,
-}
-
-/// Thumbnail for `info`, or `None` if the type has no thumbnailer or generation failed.
-/// `at` is the row it is for, counted from the top of the folder: where several are
-/// waiting, the one nearest the top of what is on screen is made first, so a screenful
-/// fills in the order it is read rather than in the order the rows happened to be bound.
-pub async fn load(info: &gio::FileInfo, at: u32) -> Option<gdk::Texture> {
-    if info.file_type() == gio::FileType::Directory {
-        return None;
-    }
-    // The thumbnail of an item in the trash is that of the file on the disk, allowed and
-    // made as for any other local file.
-    let file = on_disk(info).await;
-    let uri = file.uri().to_string();
-    // Checked before the cache so a preference change takes effect on the next reload.
-    if !crate::prefs::thumbnails_for(&file) {
-        glib::g_debug!(
-            "spiral",
-            "thumbnail {uri}: off by preference for this location"
-        );
-        return None;
-    }
-    let mtime = info
-        .modification_date_time()
-        .map(|d| d.to_unix() as u64)
-        .unwrap_or(0);
-    let key = (uri.clone(), mtime, crate::file_utils::size_of(info));
-    if let Some(cached) = CACHE.with(|c| c.borrow().seen.get(&key).cloned()) {
-        return cached;
-    }
-
-    // Neither a type nor a local path stops the lookup: a file on a share may still have
-    // a thumbnail in the cache, made when it was somewhere else or by something else.
-    let content_type = crate::file_utils::content_type_of(info)
-        .unwrap_or_default()
-        .to_string();
-    let source = Source {
-        path: file.path(),
-        content_type: content_type.clone(),
-        // Images with no thumbnailer of their own go to the bundled helper, and so do
-        // AppImages, for the icon they carry.
-        own: content_type.starts_with("image/") || crate::appimage::readable(&content_type),
-        // Only pictures are weighed: a video thumbnailer reads a frame, not the file, so
-        // the size of the file says nothing about what it will cost. One already in the
-        // cache is shown whatever the size, which is why this only stops generation.
-        too_large: content_type.starts_with("image/")
-            && crate::file_utils::size_of(info) > crate::prefs::thumbnail_limit(),
-    };
-    // Every caller waits on a detached generation task, so a row being unbound mid-way
-    // (scrolling) drops only its receiver and can never strand a concurrency slot.
-    let (tx, rx) = oneshot::channel();
-    let first = PENDING.with(|p| {
-        let mut p = p.borrow_mut();
-        match p.get_mut(&key) {
-            Some(list) => {
-                list.push(tx);
-                false
-            }
-            None => {
-                p.insert(key.clone(), vec![tx]);
-                true
-            }
-        }
-    });
-    if first {
-        glib::g_debug!("spiral", "thumbnail {uri}: asked for row {at}");
-        glib::spawn_future_local(generate_task(key, source, at));
-    }
-    rx.await.ok().flatten()
-}
-
-/// The file of `info` on the disk: an item in the trash is a local file under another
-/// name, and what is read of it is read from that file.
-pub(crate) async fn on_disk(info: &gio::FileInfo) -> gio::File {
-    let file = crate::file_utils::file_of(info);
-    if !file.has_uri_scheme("trash") {
-        return file;
-    }
-    match info.attribute_string("standard::target-uri") {
-        Some(uri) => Some(gio::File::for_uri(&uri)),
-        None => in_trashed_folder(&file).await,
-    }
-    .filter(|target| target.is_native())
-    .unwrap_or(file)
-}
-
-/// Where a file inside a folder in the trash is on the disk. The trash says so only for
-/// what is at its top, so the way there is that folder's, asked once per folder.
-async fn in_trashed_folder(file: &gio::File) -> Option<gio::File> {
-    thread_local! {
-        static TARGETS: RefCell<HashMap<glib::GString, gio::File>> = RefCell::new(HashMap::new());
-    }
-    let mut top = file.parent().filter(|p| p.parent().is_some())?;
-    while let Some(parent) = top.parent().filter(|p| p.parent().is_some()) {
-        top = parent;
-    }
-    let rest = top.relative_path(file)?;
-    let key = top.uri();
-    let target = match TARGETS.with(|t| t.borrow().get(&key).cloned()) {
-        Some(target) => target,
-        None => {
-            let uri = top
-                .query_info_future(
-                    "standard::target-uri",
-                    gio::FileQueryInfoFlags::NONE,
-                    glib::Priority::DEFAULT,
-                )
-                .await
-                .ok()?
-                .attribute_string("standard::target-uri")?;
-            let target = gio::File::for_uri(&uri);
-            TARGETS.with(|t| t.borrow_mut().insert(key, target.clone()));
-            target
-        }
-    };
-    Some(target.resolve_relative_path(rest))
-}
-
-/// What a thumbnail would be made from, if the cache has none.
-struct Source {
-    /// Only a local file can be handed to a thumbnailer.
-    path: Option<PathBuf>,
-    content_type: String,
-    /// Whether the bundled helper would take it: images, which most thumbnailer entries
-    /// leave alone.
-    own: bool,
-    /// Whether the file is too big to be worth decoding.
-    too_large: bool,
-}
-
-async fn generate_task(key: Key, source: Source, at: u32) {
-    let (uri, mtime, size) = (key.0.clone(), key.1, key.2);
-    // Asking the cache is a handful of stats, so it is asked before queueing for a
-    // generation slot: a thumbnail that is already on disk must not wait behind a video
-    // being decoded. Only what has to be made, and the decoding of what is found, waits.
-    let found = {
-        let uri = uri.clone();
-        gio::spawn_blocking(move || cached_thumbnail(&uri, mtime))
-            .await
-            .unwrap_or(Cached::Missing)
-    };
-    if matches!(found, Cached::Failed) {
-        glib::g_debug!(
-            "spiral",
-            "thumbnail {uri}: noted as failed before, not tried"
-        );
-        finish(key, None);
+/// Asks for the thumbnail of `entry`, shown in row `at`, as its row is built. What is
+/// already in the cache comes as soon as it is found; what has to be made waits for a
+/// thumbnailer, the rows built last first and, among them, the one nearest the top.
+pub(crate) fn want(entry: &FileEntry, at: usize) {
+    if entry.is_dir || entry.is_broken_symlink || entry.thumbnail.is_some() {
         return;
     }
-    acquire(at).await;
-    // Rows scrolled away meanwhile: skip the work, it will be requested again if needed.
-    let wanted = PENDING.with(|p| {
-        p.borrow()
-            .get(&key)
-            .is_some_and(|w| w.iter().any(|tx| !tx.is_canceled()))
-    });
-    if !wanted {
-        glib::g_debug!(
-            "spiral",
-            "thumbnail {uri}: nobody waiting any more, dropped"
-        );
-    }
-    let texture = if wanted {
-        gio::spawn_blocking(move || {
-            let png = match found {
-                Cached::Png(png) => {
-                    glib::g_debug!(
-                        "spiral",
-                        "thumbnail {uri}: in the cache as {}",
-                        png.display()
-                    );
-                    png
-                }
-                Cached::Failed => return None,
-                Cached::Missing => {
-                    let path = source.path?;
-                    if source.too_large {
-                        return None;
-                    }
-                    let thumbnailers = thumbnailers_for(&source.content_type);
-                    if thumbnailers.is_empty() && !source.own {
-                        glib::g_debug!(
-                            "spiral",
-                            "thumbnail {uri}: no thumbnailer claims {}",
-                            source.content_type
-                        );
-                        return None;
-                    }
-                    let out = cache_path(&uri);
-                    let made = generate(
-                        &path,
-                        &uri,
-                        mtime,
-                        &out,
-                        &source.content_type,
-                        &thumbnailers,
-                    );
-                    // A file written this second or the one before may still be being
-                    // written, pausing between writes: what was drawn of it, or the note
-                    // that it could not be, would name the second the finished file most
-                    // likely keeps, and stand for it from then on. Nothing of it is kept
-                    // on disk. What was drawn is shown if the file is as its row was read;
-                    // the row asks again once the file is read again.
-                    let settled = still(&path, mtime, size);
-                    if !settled || recent(mtime) {
-                        let drawn = match made {
-                            Ok(Some(texture)) => Some(texture),
-                            Ok(None) => picture_of(&out),
-                            Err(_) => return None,
-                        };
-                        let _ = std::fs::remove_file(&out);
-                        return drawn.filter(|_| settled);
-                    }
-                    match made {
-                        Ok(Some(texture)) => return Some(texture),
-                        Ok(None) => out,
-                        Err(Failure::OfTheFile) => {
-                            remember_failure(&uri, mtime);
-                            return None;
-                        }
-                        Err(Failure::OfTheMoment) => return None,
-                    }
-                }
-            };
-            let texture = picture_of(&png);
-            if texture.is_none() {
-                glib::g_debug!("spiral", "thumbnail: cannot load {}", png.display());
+    let key = (entry.path.clone(), mtime_of(entry), entry.size);
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if let Some(answer) = q.answers.get(&key) {
+            if let (Some(thumb), Some(told)) = (answer, &q.told) {
+                told(key.0, key.1, thumb.clone());
             }
-            texture
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
-    release();
-    if !wanted {
-        // Nobody is waiting any more, and nothing was worked out: leave the list alone so
-        // the next request for it starts afresh.
-        PENDING.with(|p| p.borrow_mut().remove(&key));
-        return;
-    }
-    finish(key, texture);
-}
-
-/// Hand the answer to everyone who asked for it and take the request off the list.
-fn finish(key: Key, texture: Option<gdk::Texture>) {
-    remember(key.clone(), texture.clone());
-    if let Some(waiters) = PENDING.with(|p| p.borrow_mut().remove(&key)) {
-        for tx in waiters {
-            let _ = tx.send(texture.clone());
-        }
-    }
-}
-
-fn remember(key: Key, texture: Option<gdk::Texture>) {
-    CACHE.with(|c| c.borrow_mut().insert(key, texture));
-}
-
-async fn acquire(at: u32) {
-    thread_local! {
-        static LIMIT: usize = max_parallel();
-    }
-    let limit = LIMIT.with(|l| *l);
-    loop {
-        if RUNNING.with(|r| {
-            if r.get() < limit {
-                r.set(r.get() + 1);
-                true
-            } else {
-                false
-            }
-        }) {
             return;
         }
-        let (tx, rx) = oneshot::channel();
-        WAITERS.with(|w| w.borrow_mut().push((at, tx)));
-        let _ = rx.await;
-    }
-}
-
-fn release() {
-    RUNNING.with(|r| r.set(r.get() - 1));
-    // The row nearest the top of the folder goes next, so a screenful fills the way it is
-    // read. Only rows that were on screen a moment ago are ever in here, so the lowest of
-    // them is the top of what is being looked at now; rows left behind by scrolling are
-    // still woken, and drop out at the `wanted` check without doing any work.
-    let next = WAITERS.with(|w| {
-        let mut waiters = w.borrow_mut();
-        let first = waiters
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (at, _))| *at)
-            .map(|(i, _)| i)?;
-        Some(waiters.swap_remove(first).1)
+        let round = q.round;
+        if !q.asked.insert(key.clone()) {
+            if let Some(job) = q.waiting.iter_mut().find(|job| job.key == key) {
+                job.round = round;
+                job.at = at;
+            }
+            return;
+        }
+        q.waiting.push(Job {
+            key,
+            content_type: entry.mime_type.clone(),
+            at,
+            round,
+        });
+        if !q.served_soon {
+            q.served_soon = true;
+            meridian_loop::Task::start(async { serve_waiting() }).detach();
+        }
     });
-    if let Some(tx) = next {
-        let _ = tx.send(());
+}
+
+fn serve_waiting() {
+    let started: Vec<Job> = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.served_soon = false;
+        q.round += 1;
+        if q.waiting.len() > WAITING_LIMIT {
+            q.waiting.sort_by_key(|job| std::cmp::Reverse(job.round));
+            for gone in q.waiting.split_off(WAITING_LIMIT) {
+                q.asked.remove(&gone.key);
+            }
+        }
+        let mut started = Vec::new();
+        while q.running < LIMIT.get() {
+            let Some(next) = (q.waiting.iter().enumerate())
+                .max_by_key(|(_, job)| (job.round, std::cmp::Reverse(job.at)))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            q.running += 1;
+            started.push(q.waiting.swap_remove(next));
+        }
+        started
+    });
+    for job in started {
+        meridian_loop::Task::start(async move {
+            let key = job.key.clone();
+            let made = blocking::unblock(move || thumbnail_of(&job)).await;
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                q.running -= 1;
+                q.asked.remove(&key);
+                if let (Some(thumb), Some(told)) = (&made, &q.told) {
+                    told(key.0.clone(), key.1, thumb.clone());
+                }
+                q.answered.push_back(key.clone());
+                q.answers.insert(key, made);
+                while q.answered.len() > ANSWERS_KEPT {
+                    if let Some(gone) = q.answered.pop_front() {
+                        q.answers.remove(&gone);
+                    }
+                }
+            });
+            serve_waiting();
+        })
+        .detach();
     }
 }
 
-fn cache_path(uri: &str) -> PathBuf {
+/// When the file of `entry` was last written, in whole seconds as thumbnails name it.
+pub(crate) fn mtime_of(entry: &FileEntry) -> u64 {
+    entry
+        .modified
+        .map_or(0, |m| u64::try_from(m.as_second()).unwrap_or(0))
+}
+
+/// Runs on a worker thread: the thumbnail the cache holds for the file of `job`, or one
+/// made now.
+fn thumbnail_of(job: &Job) -> Option<PathBuf> {
+    let (path, mtime, size) = (&job.key.0, job.key.1, job.key.2);
+    let uri = uri_of_path(path);
+    match cached_thumbnail(&uri, mtime) {
+        Cached::Png(png) => return Some(png),
+        Cached::Failed => return None,
+        Cached::Missing => {}
+    }
+    // Only pictures are weighed: a video thumbnailer reads a frame, not the file, so the
+    // size of the file says nothing about what it will cost.
+    if job.content_type.starts_with("image/") && size > crate::prefs::thumbnail_limit() {
+        return None;
+    }
+    let commands = commands_for(&job.content_type);
+    if commands.is_empty() {
+        return None;
+    }
+    let out = cache_path(&uri);
+    let made = generate(path, &uri, mtime, &out, &commands);
+    // A file written this second or the one before may still be being written, pausing
+    // between writes: what was drawn of it, or the note that it could not be, would name
+    // the second the finished file most likely keeps, and stand for it from then on. What
+    // was drawn is shown, from outside the cache, if the file is as its row was read; the
+    // row asks again once the file is read again.
+    let settled = still(path, mtime, size);
+    if !settled || recent(mtime) {
+        if made.is_err() {
+            return None;
+        }
+        let shown = settled.then(|| drawn_aside(&out)).flatten();
+        let _ = fs::remove_file(&out);
+        return shown;
+    }
+    match made {
+        Ok(()) => Some(out),
+        Err(Failure::OfTheFile) => {
+            remember_failure(&uri, mtime);
+            None
+        }
+        Err(Failure::OfTheMoment) => None,
+    }
+}
+
+/// A copy of the thumbnail `png` in a folder of this process's own, for a file too
+/// newly written for its thumbnail to be kept in the cache.
+fn drawn_aside(png: &Path) -> Option<PathBuf> {
+    static ASIDE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let dir = ASIDE
+        .get_or_init(|| crate::sandbox::private_dir("spiral-thumbnails"))
+        .as_ref()?;
+    let copy = dir.join(format!("{}.png", SEQ.fetch_add(1, Ordering::Relaxed)));
+    fs::copy(png, &copy).ok()?;
+    Some(copy)
+}
+
+/// Path in `$XDG_CACHE_HOME/thumbnails/large` where a thumbnail for `uri` lives.
+pub fn cache_path(uri: &str) -> PathBuf {
     thumbnail_dir("large").join(cache_name(uri))
 }
 
 fn thumbnail_dir(size: &str) -> PathBuf {
-    glib::user_cache_dir().join("thumbnails").join(size)
+    user::cache_home().join("thumbnails").join(size)
 }
 
 fn cache_name(uri: &str) -> String {
-    let md5 = glib::compute_checksum_for_string(glib::ChecksumType::Md5, uri).unwrap_or_default();
-    format!("{md5}.png")
+    format!("{:x}.png", Md5::digest(uri.as_bytes()))
 }
 
 /// What the freedesktop cache holds for a file: a thumbnail made for this version of it,
@@ -427,20 +263,16 @@ enum Cached {
     Missing,
 }
 
-/// Look `uri` up in the freedesktop cache. GIO answers this as well, through the
-/// `thumbnail::` attributes, but only by hashing the name and looking in three directories
-/// for every file a folder holds, listed or not, which is two fifths of the time a large
-/// folder takes to appear. Here the question is asked for the rows actually shown.
 fn cached_thumbnail(uri: &str, mtime: u64) -> Cached {
     let name = cache_name(uri);
     // A file that has already defeated a thumbnailer is not handed to one again on every
     // start. Only Spiral's own notes count: the spec keeps them per program because
     // programs draw with different tools, and a file another program gave up on before a
     // codec was installed is not one this one cannot draw.
-    if stamped_for(&fail_path("spiral", &name), mtime) {
+    if stamped_for(&fail_path(&name), mtime) {
         return Cached::Failed;
     }
-    for size in ["large", "normal"] {
+    for size in ["xx-large", "x-large", "large", "normal"] {
         let png = thumbnail_dir(size).join(&name);
         if stamped_for(&png, mtime) {
             return Cached::Png(png);
@@ -461,49 +293,32 @@ fn recent(mtime: u64) -> bool {
 /// same second, and as long.
 fn still(path: &Path, mtime: u64, size: u64) -> bool {
     use std::os::unix::fs::MetadataExt;
-    // Counted the way the row's time is, a time before 1970 included.
-    std::fs::metadata(path).is_ok_and(|meta| meta.mtime() as u64 == mtime && meta.len() == size)
+    fs::metadata(path).is_ok_and(|meta| meta.mtime().max(0) as u64 == mtime && meta.len() == size)
 }
 
-fn fail_path(by: &str, name: &str) -> PathBuf {
-    thumbnail_dir("fail").join(by).join(name)
+fn fail_path(name: &str) -> PathBuf {
+    thumbnail_dir("fail").join("spiral").join(name)
 }
 
-/// Leave a note that this file cannot be drawn, so the next run does not try again. A
-/// folder of files no thumbnailer claims otherwise costs the same fruitless work at every
-/// start. The note is a one-pixel PNG carrying the name and time of the file, which is what
-/// makes it stale when the file is written again.
+/// Leave a note that this file cannot be drawn, so the next run does not try again. The
+/// note is a one-pixel PNG carrying the name and time of the file, which is what makes it
+/// stale when the file is written again.
 fn remember_failure(uri: &str, mtime: u64) {
-    let png = fail_path("spiral", &cache_name(uri));
+    let png = fail_path(&cache_name(uri));
     let Some(dir) = png.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
+    if private_dir(dir).is_err() {
         return;
     }
-    let Some(blank) = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 1, 1)
-    else {
-        return;
-    };
-    blank.fill(0);
-    let _ = blank.savev(
-        &png,
-        "png",
-        &[
-            ("tEXt::Thumb::URI", uri),
-            ("tEXt::Thumb::MTime", &mtime.to_string()),
-        ],
+    let mut blank = Vec::new();
+    let encoded = image::RgbaImage::new(1, 1).write_to(
+        &mut std::io::Cursor::new(&mut blank),
+        image::ImageFormat::Png,
     );
-}
-
-/// The picture in the thumbnail `png`, decoded like any picture: see [`crate::picture`].
-pub(crate) fn picture_of(png: &Path) -> Option<gdk::Texture> {
-    crate::picture::load_file(png, THUMBNAIL_PIXELS)
-}
-
-/// The thumbnail the cache holds for `uri`, for callers that only want the picture.
-pub(crate) fn cached_png(uri: &str, mtime: u64) -> Option<PathBuf> {
-    match cached_thumbnail(uri, mtime) {
-        Cached::Png(png) => Some(png),
-        _ => None,
+    if encoded.is_ok()
+        && let Some(note) = with_text(&blank, uri, mtime)
+    {
+        let _ = fs::remove_file(&png);
+        let _ = write_new(&png, &note);
     }
 }
 
@@ -516,7 +331,7 @@ fn stamped_for(png: &Path, mtime: u64) -> bool {
 
 fn thumb_mtime(png: &Path) -> Option<u64> {
     let mut head = [0u8; 8192];
-    let mut file = std::fs::File::open(png).ok()?;
+    let mut file = fs::File::open(png).ok()?;
     let read = std::io::Read::read(&mut file, &mut head).ok()?;
     let head = &head[..read];
     if !head.starts_with(PNG_SIGNATURE) {
@@ -551,142 +366,85 @@ enum Failure {
     /// next start does not ask again.
     OfTheFile,
     /// The thumbnailer ran out of time or could not be started. A machine busy with
-    /// seven other decoders, a long film decoded in software, or a helper that is not
-    /// installed yet say nothing about the file, and a note would keep it from ever
-    /// being asked about again once things are quieter or the helper is there.
+    /// other decoders, a long film decoded in software, or a helper that is not installed
+    /// yet say nothing about the file, and a note would keep it from ever being asked
+    /// about again once things are quieter or the helper is there.
     OfTheMoment,
 }
 
-/// Runs on a worker thread. Writes a spec-compliant PNG (Thumb::URI / Thumb::MTime)
-/// atomically; the picture as well where it was drawn here, so it is not decoded again.
+/// The command lines that may draw a file of `content_type`, in the order they are
+/// tried: the bundled helper first for the pictures it decodes and for AppImages, as it
+/// needs nothing installed beside it, then every system entry claiming the type. There is
+/// no other way: decoding in this process would put an untrusted file in front of a
+/// decoder with the whole session behind it.
+fn commands_for(content_type: &str) -> Vec<Vec<String>> {
+    let appimage = crate::appimage::readable(content_type);
+    let own = appimage
+        || image::ImageFormat::from_mime_type(content_type).is_some_and(|f| f.reading_enabled());
+    let helper = own.then(bundled_helper).flatten().map(|helper| {
+        let mut argv = vec![helper.to_string_lossy().into_owned()];
+        if appimage {
+            argv.push("--appimage".into());
+        }
+        argv.extend(["%i", "%o", "%s"].map(String::from));
+        argv
+    });
+    helper
+        .into_iter()
+        .chain(
+            thumbnailers_for(content_type)
+                .into_iter()
+                .map(|t| t.argv.clone()),
+        )
+        .collect()
+}
+
+/// Runs on a worker thread. Writes a spec-compliant PNG (Thumb::URI / Thumb::MTime) to
+/// `out` atomically.
 fn generate(
     path: &Path,
     uri: &str,
     mtime: u64,
     out: &Path,
-    content_type: &str,
-    thumbnailers: &[Thumbnailer],
-) -> Result<Option<gdk::Texture>, Failure> {
+    commands: &[Vec<String>],
+) -> Result<(), Failure> {
     let Some(dir) = out.parent() else {
         return Err(Failure::OfTheMoment);
     };
-    let _ = std::fs::create_dir_all(dir);
+    let _ = private_dir(dir);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("{}-{seq}.tmp.png", std::process::id()));
     let mut worst = Failure::OfTheFile;
-    // Glycin first, for the pictures it reads: its loaders wait in its sandbox from one
-    // file to the next, where a thumbnailer's sandbox is started for each. Where it cannot
-    // draw one, the system's thumbnailers are asked; the bundled helper, which would ask
-    // glycin again through gdk-pixbuf, is not.
-    let glycin = crate::glycin::get().filter(|glycin| glycin.handles(content_type));
-    if let Some(glycin) = glycin {
-        let started = std::time::Instant::now();
-        match glycin_thumbnail(glycin, path, uri, mtime, &tmp) {
-            Ok(texture) if std::fs::rename(&tmp, out).is_ok() => {
-                glib::g_debug!(
-                    "spiral",
-                    "thumbnail {uri}: made in {} ms by glycin",
-                    started.elapsed().as_millis()
-                );
-                return Ok(Some(texture));
-            }
-            Ok(_) => worst = Failure::OfTheMoment,
-            Err(crate::glycin::Refused::Time) => worst = Failure::OfTheMoment,
-            Err(crate::glycin::Refused::File(e)) => {
-                glib::g_debug!("spiral", "thumbnail {uri}: glycin: {e}");
-            }
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
-    // The bundled helper stands in for images and AppImages no system thumbnailer claims.
-    // There is no third way: decoding in this process would put an untrusted file in front
-    // of a loader with the whole session behind it.
-    let execs: Vec<String> = if thumbnailers.is_empty() && glycin.is_none() {
-        match own_thumbnailer() {
-            Some(bin) => {
-                let mode = if crate::appimage::readable(content_type) {
-                    "--appimage "
-                } else {
-                    ""
-                };
-                vec![format!(
-                    "{} {mode}%i %o %s",
-                    glib::shell_quote(bin).to_string_lossy()
-                )]
-            }
-            None => {
-                glib::g_debug!("spiral", "thumbnail {uri}: no thumbnailer for it");
-                return Err(Failure::OfTheMoment);
-            }
-        }
-    } else {
-        thumbnailers.iter().map(|t| t.exec.clone()).collect()
-    };
     // Where several entries claim a type they are tried in turn: one that lacks a codec
     // the next one has, or hangs on a file, does not decide for the others.
-    for exec in execs {
-        let started = std::time::Instant::now();
-        let run = run_thumbnailer(&exec, path, &tmp);
-        // GIO only accepts a cached thumbnail that names the file it was made from, so
-        // one that does not say so is written again with the words. Thumbnailers that
-        // follow the spec already say it, and are left alone rather than decoded and
-        // encoded once more.
+    for argv in commands {
+        let run = run_thumbnailer(argv, path, &tmp);
+        // A cached thumbnail that does not name the file it was made from counts as
+        // invalid, so one that does not say so is written again with the words.
         if run.is_ok()
             && (stamped_for(&tmp, mtime) || stamp(&tmp, uri, mtime))
-            && std::fs::rename(&tmp, out).is_ok()
+            && fs::rename(&tmp, out).is_ok()
         {
-            glib::g_debug!(
-                "spiral",
-                "thumbnail {uri}: made in {} ms by {exec}",
-                started.elapsed().as_millis()
-            );
-            return Ok(None);
+            return Ok(());
         }
-        let _ = std::fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp);
         if matches!(run, Ok(()) | Err(Failure::OfTheMoment)) {
             worst = Failure::OfTheMoment;
         }
     }
-    glib::g_debug!("spiral", "thumbnail {uri}: generation failed");
+    tracing::debug!("thumbnail {uri}: generation failed");
     Err(worst)
 }
 
-/// A thumbnail of the picture at `path`, drawn by glycin at the size asked for and
-/// written to `tmp` with the words the spec asks for.
-fn glycin_thumbnail(
-    glycin: &crate::glycin::Glycin,
-    path: &Path,
-    uri: &str,
-    mtime: u64,
-    tmp: &Path,
-) -> Result<gdk::Texture, crate::glycin::Refused> {
-    use crate::glycin::Refused;
-    let thumbnail =
-        glycin.load_file(&gio::File::for_path(path), SOURCE_PIXELS, Some(SIZE as u32))?;
-    let png = with_text(&thumbnail.save_to_png_bytes(), uri, mtime)
-        .ok_or(Refused::File("cannot stamp".into()))?;
-    std::fs::write(tmp, png).map_err(|e| Refused::File(e.to_string()))?;
-    Ok(thumbnail)
-}
-
-/// Write the Thumb::URI and Thumb::MTime a thumbnailer's PNG was made for; without them a
-/// cached thumbnail counts as invalid and everything is made again on the next start.
-///
-/// The words go straight into the file as PNG text chunks, which is a read and a write of a
-/// few tens of kilobytes. Decoding the picture and encoding it again, which is what asking
-/// gdk-pixbuf to save it with them costs, was a fifth of the work of making a thumbnail.
+/// Write the Thumb::URI and Thumb::MTime a thumbnailer's PNG was made for, straight into
+/// the file as PNG text chunks: a read and a write of a few tens of kilobytes, where
+/// decoding and encoding it again would be most of the work of making it. A file that is
+/// not a PNG they can go into is no thumbnail.
 fn stamp(png: &Path, uri: &str, mtime: u64) -> bool {
-    let Ok(bytes) = std::fs::read(png) else {
-        return false;
-    };
-    match with_text(&bytes, uri, mtime) {
-        Some(stamped) => std::fs::write(png, stamped).is_ok(),
-        // Not a PNG the chunks can be put into: fall back to saving it again as one, from
-        // the picture decoded like any other.
-        None => picture_of(png)
-            .and_then(|texture| with_text(&texture.save_to_png_bytes(), uri, mtime))
-            .is_some_and(|stamped| std::fs::write(png, stamped).is_ok()),
-    }
+    fs::read(png)
+        .ok()
+        .and_then(|bytes| with_text(&bytes, uri, mtime))
+        .is_some_and(|stamped| fs::write(png, stamped).is_ok())
 }
 
 /// `bytes` with the two text chunks put in after the header, or None if it does not begin
@@ -694,9 +452,7 @@ fn stamp(png: &Path, uri: &str, mtime: u64) -> bool {
 fn with_text(bytes: &[u8], uri: &str, mtime: u64) -> Option<Vec<u8>> {
     // Signature, then IHDR: length, type, thirteen bytes of it, and the checksum.
     const AFTER_HEADER: usize = 8 + 4 + 4 + 13 + 4;
-    if bytes.len() < AFTER_HEADER
-        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || &bytes[12..16] != b"IHDR"
+    if bytes.len() < AFTER_HEADER || !bytes.starts_with(PNG_SIGNATURE) || &bytes[12..16] != b"IHDR"
     {
         return None;
     }
@@ -707,7 +463,7 @@ fn with_text(bytes: &[u8], uri: &str, mtime: u64) -> Option<Vec<u8>> {
         data.extend_from_slice(key.as_bytes());
         data.push(0);
         data.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).ok()?.to_be_bytes());
         out.extend_from_slice(b"tEXt");
         out.extend_from_slice(&data);
         let mut crc = b"tEXt".to_vec();
@@ -722,7 +478,7 @@ fn with_text(bytes: &[u8], uri: &str, mtime: u64) -> Option<Vec<u8>> {
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for byte in bytes {
-        crc ^= *byte as u32;
+        crc ^= u32::from(*byte);
         for _ in 0..8 {
             crc = if crc & 1 != 0 {
                 (crc >> 1) ^ 0xedb8_8320
@@ -734,20 +490,24 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// The bundled image thumbnailer: next to the running binary when uninstalled, else in libexec.
-pub(crate) fn own_thumbnailer() -> Option<PathBuf> {
-    let name = "spiral-thumbnailer";
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join(name)))
-        .filter(|p| p.exists())
-        .or_else(|| Some(Path::new(crate::config::LIBEXECDIR).join(name)).filter(|p| p.exists()))
+/// Locate our bundled `spiral-thumbnailer` executable beside the running binary or in `LIBEXECDIR`.
+pub fn bundled_helper() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("spiral-thumbnailer");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let installed = PathBuf::from(crate::config::LIBEXECDIR).join("spiral-thumbnailer");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    crate::file_utils::find_program_in_path("spiral-thumbnailer")
 }
 
-fn run_thumbnailer(exec: &str, input: &Path, output: &Path) -> Result<(), Failure> {
-    let Ok(argv) = glib::shell_parse_argv(exec) else {
-        return Err(Failure::OfTheMoment);
-    };
+fn run_thumbnailer(argv: &[String], input: &Path, output: &Path) -> Result<(), Failure> {
     // Inside the sandbox the input is /tmp/in.<ext> and the output lands in a private
     // directory bound at /tmp/out, so the thumbnailer sees nothing else of the home.
     let work = output.with_extension("d");
@@ -757,30 +517,33 @@ fn run_thumbnailer(exec: &str, input: &Path, output: &Path) -> Result<(), Failur
         .unwrap_or_default();
     let in_path = PathBuf::from(format!("/tmp/in{ext}"));
     let out_path = PathBuf::from("/tmp/out/thumb.png");
-    let in_uri = gio::File::for_path(&in_path).uri().to_string();
+    let in_uri = uri_of_path(&in_path);
     let (in_s, out_s, size_s) = (
         in_path.to_string_lossy(),
         out_path.to_string_lossy(),
         SIZE.to_string(),
     );
     let argv: Vec<String> = argv
-        .into_iter()
+        .iter()
         .map(|a| {
             expand(
-                &a.to_string_lossy(),
+                a,
                 &[('i', &in_s), ('u', &in_uri), ('o', &out_s), ('s', &size_s)],
             )
         })
         .collect();
-    let Some(sandbox) = crate::sandbox::command(&argv[0]) else {
+    let Some(program) = argv.first() else {
         return Err(Failure::OfTheMoment);
     };
-    if std::fs::create_dir_all(&work).is_err() {
+    let Some(sandbox) = crate::sandbox::command(program) else {
+        return Err(Failure::OfTheMoment);
+    };
+    if private_dir(&work).is_err() {
         return Err(Failure::OfTheMoment);
     }
     let mut cmd = std::process::Command::new(&sandbox.argv[0]);
     cmd.args(&sandbox.argv[1..]);
-    let font_cache = glib::user_cache_dir().join("fontconfig");
+    let font_cache = user::cache_home().join("fontconfig");
     cmd.args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"]);
     cmd.args([
         "--ro-bind-try",
@@ -788,11 +551,10 @@ fn run_thumbnailer(exec: &str, input: &Path, output: &Path) -> Result<(), Failur
         "/var/cache/fontconfig",
     ]);
     cmd.arg("--ro-bind-try").arg(&font_cache).arg(&font_cache);
-    // Icons installed for the user alone, as Steam installs those of its games, for the
-    // thumbnailers of launchers that name them; bound where an icon lookup looks with
-    // `HOME=/tmp`.
+    // Icons installed for the user alone, for the thumbnailers of launchers that name
+    // them; bound where an icon lookup looks with `HOME=/tmp`.
     cmd.arg("--ro-bind-try")
-        .arg(glib::user_data_dir().join("icons"))
+        .arg(user::data_home().join("icons"))
         .arg("/tmp/.local/share/icons");
     cmd.arg("--ro-bind").arg(input).arg(&in_path);
     cmd.arg("--bind").arg(&work).arg("/tmp/out");
@@ -807,13 +569,13 @@ fn run_thumbnailer(exec: &str, input: &Path, output: &Path) -> Result<(), Failur
             .filter(|png| png.starts_with(PNG_SIGNATURE))
         && !write_new(output, &png)
     {
-        let _ = std::fs::remove_file(output);
+        let _ = fs::remove_file(output);
     }
-    let _ = std::fs::remove_dir_all(&work);
+    let _ = fs::remove_dir_all(&work);
     match run {
         Ok(ran) if ran.ok && output.exists() => Ok(()),
         Ok(ran) => {
-            glib::g_debug!("spiral", "thumbnailer {argv:?} failed: {}", ran.trouble);
+            tracing::debug!("thumbnailer {argv:?} failed: {}", ran.trouble);
             Err(if ran.timed_out {
                 Failure::OfTheMoment
             } else {
@@ -821,7 +583,7 @@ fn run_thumbnailer(exec: &str, input: &Path, output: &Path) -> Result<(), Failur
             })
         }
         Err(e) => {
-            glib::g_debug!("spiral", "thumbnailer {argv:?} could not start: {e}");
+            tracing::debug!("thumbnailer {argv:?} could not start: {e}");
             Err(Failure::OfTheMoment)
         }
     }
@@ -849,46 +611,80 @@ fn expand(arg: &str, codes: &[(char, &str)]) -> String {
     out
 }
 
-/// Write `bytes` to `path`, which must not exist yet.
+/// Makes `dir` and what is missing above it for this user alone, and takes the others'
+/// way into the thumbnail folders made before: a thumbnail shows what the file it was
+/// made from holds, and the spec has the cache 0700 and its files 0600.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    private_dir_in(&user::cache_home().join("thumbnails"), dir)
+}
+
+fn private_dir_in(root: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let uid = rustix::process::geteuid().as_raw();
+    for folder in dir
+        .ancestors()
+        .take_while(|folder| folder.starts_with(root))
+    {
+        if let Ok(meta) = fs::symlink_metadata(folder)
+            && meta.is_dir()
+            && meta.uid() == uid
+            && meta.mode() & 0o077 != 0
+        {
+            fs::set_permissions(folder, fs::Permissions::from_mode(meta.mode() & 0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `path`, which must not exist yet, for this user alone.
 fn write_new(path: &Path, bytes: &[u8]) -> bool {
     use std::io::Write;
-    std::fs::OpenOptions::new()
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)
         .and_then(|mut file| file.write_all(bytes))
         .is_ok()
 }
 
-/// Every system entry claiming the type, in the order they are tried. System thumbnailers
-/// win over gdk-pixbuf (gdk-pixbuf ships one itself). Runs on a worker thread: the entries
-/// are read from disk the first time.
-fn thumbnailers_for(content_type: &str) -> Vec<Thumbnailer> {
+struct Thumbnailer {
+    argv: Vec<String>,
+    mime_types: Vec<String>,
+}
+
+/// Every system entry claiming the type, in the order they are tried. Runs on a worker
+/// thread: the entries are read from disk the first time.
+fn thumbnailers_for(content_type: &str) -> Vec<&'static Thumbnailer> {
+    let db = crate::file_utils::mime_db();
     THUMBNAILERS
-        .get_or_init(load_thumbnailers)
+        .get_or_init(|| load_thumbnailers(&thumbnailer_dirs()))
         .iter()
-        .filter(|t| {
-            t.mime_types.iter().any(|m| {
-                gio::content_type_equals(content_type, m) || gio::content_type_is_a(content_type, m)
-            })
-        })
-        .map(|t| Thumbnailer {
-            exec: t.exec.clone(),
-            mime_types: Vec::new(),
-        })
+        .filter(|t| t.mime_types.iter().any(|m| db.is_a(content_type, m)))
         .collect()
 }
 
-fn load_thumbnailers() -> Vec<Thumbnailer> {
-    let mut dirs: Vec<PathBuf> = vec![glib::user_data_dir().join("thumbnailers")];
-    dirs.extend(
-        glib::system_data_dirs()
-            .into_iter()
-            .map(|d| d.join("thumbnailers")),
-    );
+/// The user's thumbnailer entries, then those of `XDG_DATA_DIRS`.
+fn thumbnailer_dirs() -> Vec<PathBuf> {
+    let system = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::iter::once(user::data_home())
+        .chain(std::env::split_paths(&system))
+        .map(|dir| dir.join("thumbnailers"))
+        .collect()
+}
+
+fn load_thumbnailers(dirs: &[PathBuf]) -> Vec<Thumbnailer> {
     let mut out = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         // The order of a directory listing is whatever the filesystem makes it, and it
@@ -897,55 +693,144 @@ fn load_thumbnailers() -> Vec<Thumbnailer> {
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for path in paths {
-            let kf = glib::KeyFile::new();
-            if kf.load_from_file(&path, glib::KeyFileFlags::NONE).is_err() {
-                continue;
-            }
-            let Ok(exec) = kf.string("Thumbnailer Entry", "Exec") else {
+            let Ok(file) = KeyFile::load(&path) else {
                 continue;
             };
-            if let Ok(try_exec) = kf.string("Thumbnailer Entry", "TryExec")
-                && glib::find_program_in_path(&try_exec).is_none()
+            const GROUP: &str = "Thumbnailer Entry";
+            let Some(argv) = file
+                .string(GROUP, "Exec")
+                .and_then(|exec| meridian_desktop::exec::split(&exec))
+                .filter(|argv| !argv.is_empty())
+            else {
+                continue;
+            };
+            if let Some(try_exec) = file.string(GROUP, "TryExec")
+                && crate::file_utils::find_program_in_path(&try_exec).is_none()
             {
                 continue;
             }
-            let Ok(types) = kf.string_list("Thumbnailer Entry", "MimeType") else {
+            let Some(mime_types) = file.strings(GROUP, "MimeType") else {
                 continue;
             };
-            out.push(Thumbnailer {
-                exec: exec.to_string(),
-                mime_types: types.iter().map(|s| s.to_string()).collect(),
-            });
+            out.push(Thumbnailer { argv, mime_types });
         }
     }
-    glib::g_debug!("spiral", "loaded {} thumbnailers", out.len());
+    tracing::debug!("loaded {} thumbnailers", out.len());
     out
+}
+
+/// Helper-side image thumbnailing with EXIF orientation applied (no GLib/gdk-pixbuf).
+pub fn render_image_thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
+    let size = size.clamp(16, 1024);
+    let orientation = read_exif_orientation(input);
+    let img = image::open(input).map_err(|e| e.to_string())?;
+    let oriented = apply_orientation(img, orientation);
+    let scaled = oriented.thumbnail(size, size);
+    scaled
+        .save_with_format(output, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())
+}
+
+/// Helper-side full image decode to PNG (for Space preview fallback).
+pub fn decode_image_to_png(input: &Path, output: &Path, orientation: u32) -> Result<(), String> {
+    let img = image::open(input).map_err(|e| e.to_string())?;
+    let oriented = apply_orientation(img, orientation);
+    oriented
+        .save_with_format(output, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn read_exif_orientation(path: &Path) -> u32 {
+    let Ok(file) = fs::File::open(path) else {
+        return 1;
+    };
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file))
+    else {
+        return 1;
+    };
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(1)
+}
+
+fn apply_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("spiral-thumbnails-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// What a thumbnail shows is for its user alone, the cache made before included.
+    #[test]
+    fn the_cache_is_the_user_s_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let home = tempfile::tempdir().unwrap();
+        let above = mode(home.path());
+        let root = home.path().join("thumbnails");
+        let made = root.join("large");
+        private_dir_in(&root, &made).unwrap();
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&made), 0o700);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir_in(&root, &made).unwrap();
+        assert_eq!(mode(&root), 0o700, "one made before taken back");
+        assert_eq!(
+            mode(home.path()),
+            above,
+            "what is above the cache left alone"
+        );
+        let png = made.join("a.png");
+        assert!(write_new(&png, b"png"));
+        assert_eq!(mode(&png), 0o600);
+    }
+
     /// The words written into a PNG have to be the words read back out of it, or every
     /// thumbnail is made again on the next start.
     #[test]
     fn a_stamped_png_says_when_its_file_was_written() {
-        let dir = std::path::PathBuf::from(
-            std::env::var("CARGO_TARGET_TMPDIR")
-                .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()),
-        );
-        let png = dir.join(format!("spiral-stamp-{}.png", std::process::id()));
-        let pixbuf =
-            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 4, 4).unwrap();
-        pixbuf.fill(0x336699ff);
-        pixbuf.savev(&png, "png", &[]).unwrap();
+        let png = scratch("stamp").join("thumb.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0x33, 0x66, 0x99, 0xff]))
+            .save(&png)
+            .unwrap();
 
         assert_eq!(thumb_mtime(&png), None, "no words in it yet");
         assert!(stamp(&png, "file:///x/y.png", 1_700_000_000));
         assert_eq!(thumb_mtime(&png), Some(1_700_000_000));
-        // Still a picture afterwards.
-        assert!(gtk::gdk_pixbuf::Pixbuf::from_file(&png).is_ok());
-        let _ = std::fs::remove_file(&png);
+        assert!(stamped_for(&png, 1_700_000_000));
+        assert!(!stamped_for(&png, 1_700_000_001), "written again since");
+        let still_a_picture = image::open(&png).unwrap();
+        assert_eq!((still_a_picture.width(), still_a_picture.height()), (4, 4));
+    }
+
+    #[test]
+    fn what_is_not_a_png_is_not_stamped() {
+        let file = scratch("not-png").join("thumb.png");
+        fs::write(
+            &file,
+            b"GIF89a not a png at all, but long enough to have a header",
+        )
+        .unwrap();
+        assert!(!stamp(&file, "file:///x", 1));
+        assert_eq!(thumb_mtime(&file), None);
     }
 
     /// A name is what the thumbnailer is told, whatever field codes it spells.
@@ -963,5 +848,74 @@ mod tests {
         );
         assert_eq!(expand("100%", &codes), "100%");
         assert_eq!(expand("%x%", &codes), "%x%");
+    }
+
+    #[test]
+    fn thumbnailer_entries_are_read_by_name_with_those_whose_program_is_missing_left_out() {
+        let dir = scratch("entries");
+        let entry = |name: &str, exec: &str, try_exec: Option<&str>, types: &str| {
+            let try_exec = try_exec
+                .map(|t| format!("TryExec={t}\n"))
+                .unwrap_or_default();
+            fs::write(
+                dir.join(name),
+                format!("[Thumbnailer Entry]\n{try_exec}Exec={exec}\nMimeType={types}\n"),
+            )
+            .unwrap();
+        };
+        // Made in an order neither by name nor against it.
+        entry("b.thumbnailer", "second -s %s %u %o", None, "video/mp4;");
+        entry("c.thumbnailer", "third %i %o", None, "video/mp4;");
+        entry(
+            "a.thumbnailer",
+            "\"first one\" %i %o",
+            Some("sh"),
+            "video/mp4;video/webm;",
+        );
+        entry(
+            "d.thumbnailer",
+            "gone %i %o",
+            Some("no-such-program-anywhere"),
+            "video/mp4;",
+        );
+        fs::write(
+            dir.join("e.thumbnailer"),
+            "[Thumbnailer Entry]\nMimeType=video/mp4;\n",
+        )
+        .unwrap();
+
+        let found = load_thumbnailers(&[dir]);
+        let programs: Vec<&str> = found.iter().map(|t| t.argv[0].as_str()).collect();
+        assert_eq!(programs, ["first one", "second", "third"]);
+        assert_eq!(found[0].argv, ["first one", "%i", "%o"]);
+        assert_eq!(found[0].mime_types, ["video/mp4", "video/webm"]);
+    }
+
+    #[test]
+    fn a_failure_note_stands_for_the_version_of_the_file_it_was_made_for() {
+        let png = scratch("note").join("note.png");
+        let mut blank = Vec::new();
+        image::RgbaImage::new(1, 1)
+            .write_to(
+                &mut std::io::Cursor::new(&mut blank),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        fs::write(&png, with_text(&blank, "file:///x/broken.mp4", 42).unwrap()).unwrap();
+        assert!(stamped_for(&png, 42));
+        assert!(!stamped_for(&png, 43));
+    }
+
+    #[test]
+    fn a_file_is_still_as_read_only_while_its_time_and_length_are() {
+        let file = scratch("still").join("file");
+        fs::write(&file, b"four").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let mtime = std::os::unix::fs::MetadataExt::mtime(&meta) as u64;
+        assert!(still(&file, mtime, 4));
+        assert!(!still(&file, mtime, 5), "longer since");
+        assert!(!still(&file, mtime + 10, 4), "written again since");
+        assert!(recent(mtime));
+        assert!(!recent(mtime.saturating_sub(10)));
     }
 }

@@ -1,17 +1,16 @@
-use gettextrs::gettext;
+//! Enumerated preferences and view options shared across Spiral.
 
-use crate::glib;
+use crate::tr;
+use meridian_toolkit::settings::Choices;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, glib::Enum)]
-#[enum_type(name = "SpiralViewMode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
 pub enum ViewMode {
     #[default]
-    #[enum_value(name = "Grid", nick = "grid")]
-    Grid = 0,
-    #[enum_value(name = "List", nick = "list")]
-    List = 1,
-    #[enum_value(name = "Columns", nick = "columns")]
-    Columns = 2,
+    Grid,
+    List,
+    Columns,
 }
 
 impl ViewMode {
@@ -32,8 +31,7 @@ impl ViewMode {
         }
     }
 
-    /// The view the view button switches to next, leaving out the columns where they are
-    /// turned off.
+    /// The next view when cycling with the toolbar view button.
     pub fn next(self) -> Self {
         match self {
             Self::Grid => Self::List,
@@ -52,28 +50,23 @@ impl ViewMode {
 
     pub fn label(self) -> String {
         match self {
-            Self::Grid => gettext("Grid View"),
-            Self::List => gettext("List View"),
-            Self::Columns => gettext("Column View"),
+            Self::Grid => tr!("grid-view"),
+            Self::List => tr!("list-view"),
+            Self::Columns => tr!("column-view"),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, glib::Enum)]
-#[enum_type(name = "SpiralSortKey")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
 pub enum SortKey {
     #[default]
-    #[enum_value(name = "Name", nick = "name")]
-    Name = 0,
-    #[enum_value(name = "Size", nick = "size")]
-    Size = 1,
-    #[enum_value(name = "Type", nick = "type")]
-    Type = 2,
-    #[enum_value(name = "Modified", nick = "modified")]
-    Modified = 3,
+    Name,
+    Size,
+    Type,
+    Modified,
     /// When an item was put in the trash; only the trash has it to sort by.
-    #[enum_value(name = "Trashed", nick = "trashed")]
-    Trashed = 4,
+    Trashed,
 }
 
 impl SortKey {
@@ -97,4 +90,72 @@ impl SortKey {
             _ => None,
         }
     }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Name => tr!("name"),
+            Self::Size => tr!("size"),
+            Self::Type => tr!("type"),
+            Self::Modified => tr!("modified"),
+            Self::Trashed => tr!("trashed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
+pub enum SizeUnits {
+    #[default]
+    Decimal,
+    Binary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClickPolicy {
+    #[default]
+    Double,
+    Single,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
+pub enum DateFormat {
+    #[default]
+    Relative,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scope {
+    #[default]
+    Local,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
+pub enum Arrangement {
+    #[default]
+    Grid,
+    Auto,
+    Free,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartLocation {
+    #[default]
+    Home,
+    Computer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Choices)]
+#[serde(rename_all = "kebab-case")]
+pub enum Alignment {
+    Left,
+    #[default]
+    Right,
 }

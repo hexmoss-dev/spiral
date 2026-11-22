@@ -1,81 +1,919 @@
-//! The file chooser window shown for portal requests, built from Spiral's own browser widgets.
+//! File chooser windows shown for `org.freedesktop.impl.portal.FileChooser` requests.
 
-use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use crate::tr;
 use ashpd::PortalError;
 use ashpd::desktop::file_chooser::{Choice, FileFilter, SelectedFiles};
 use ashpd::{Uri, WindowIdentifierType};
-use futures_util::FutureExt;
-use gettextrs::{gettext, ngettext};
+use futures_channel::oneshot;
+use meridian_desktop::exec::uri_of_path;
+use meridian_files::user;
+use meridian_style::{DIM, DISABLED};
+use meridian_toolkit::{
+    Align, Answer, AppWindow, AppWindowMessage, Axis, Body, Component, Context, Crumb, Display,
+    Font, Insets, MenuItem, Modifiers, Page, Paint, Running, Selection, Sender, Sorted, Surface,
+    TOOLBAR, TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook,
+    WidgetMaterial, WindowOptions, alert, button, capsule, column, combo_row, empty, empty_state,
+    entry, entry_row, first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint,
+    path_bar, pill, row, scrim, scroll, search_entry, sidebar, sidebar_item, sidebar_title,
+    spinner, switch_row, table,
+};
 
-use crate::adw::prelude::*;
-use crate::browser_view::BrowserView;
-use crate::object_data::Key;
-use crate::places_sidebar::PlacesSidebar;
-use crate::{adw, file_utils, gio, glib, gtk};
+use crate::config::APP_ID;
+use crate::disks::DiskDevice;
+use crate::enums::{SortKey, ViewMode};
+use crate::file_utils::FileEntry;
+use crate::location::Location;
+use crate::naming::Verdict;
 
 use super::{Kind, Request};
 
-static CHOICE_KEYS: Key<Vec<String>> = Key::new("choice-keys");
+const DOUBLE_CLICK_MS: u128 = 450;
+
+/// How wide the list's column of where search results are is: the name
+/// takes what the columns of a set width leave.
+const LOCATION_WIDTH: f32 = 180.0;
+
+/// What a column of the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Name,
+    Location,
+    Size,
+    Modified,
+}
 
 enum Mode {
     Open { multiple: bool, directory: bool },
     Save,
-    SaveFiles(Vec<std::path::PathBuf>),
+    SaveFiles(Vec<PathBuf>),
 }
 
-/// Show a chooser for `req` and reply through its channel.
-pub async fn handle(req: Request) {
-    let Request {
-        kind,
-        title,
-        parent,
-        mut reply,
-    } = req;
-    let result = run(kind, &title, parent, reply.cancellation()).await;
-    let _ = reply.send(result);
+struct ChooserSession {
+    id: u64,
+    title: String,
+    parent: Option<String>,
+    modal: bool,
+    mode: Mode,
+    accept_label: String,
+    filters: Vec<FileFilter>,
+    active_filter: usize,
+    choices: Vec<Choice>,
+    choice_values: HashMap<String, String>,
+    location: Location,
+    history: Vec<Location>,
+    history_pos: usize,
+    entries: Vec<FileEntry>,
+    selection: Selection,
+    view_mode: ViewMode,
+    sort_key: SortKey,
+    sort_reversed: bool,
+    show_hidden: bool,
+    search_open: bool,
+    search_text: String,
+    /// What a search from the folder shown found so far, while one is typed.
+    search_results: Option<Vec<FileEntry>>,
+    searching: bool,
+    search_cancel: Arc<AtomicBool>,
+    search_gen: u64,
+    save_name: String,
+    error: Option<String>,
+    last_click: Option<(usize, Instant)>,
+    reply: Option<oneshot::Sender<ashpd::backend::Result<SelectedFiles>>>,
+    chrome: AppWindow,
+    /// The location typed in place of the path, while it is.
+    location_input: Option<String>,
+    /// What completes `location_input`, as it was when it was typed.
+    location_completion: Option<String>,
+    sort_menu: bool,
+    grid_zoom: u32,
+    /// The name of the folder being made, while it is asked for.
+    new_folder: Option<String>,
+    /// Files saving would replace, while the user is asked whether to.
+    replacing: Option<Vec<PathBuf>>,
+    /// Files the user agreed to replace, for the save that asked.
+    replace_agreed: Vec<PathBuf>,
+    /// The folder just made, chosen once the listing has it.
+    select_after: Option<PathBuf>,
 }
 
-async fn run(
-    kind: Kind,
-    title: &str,
-    parent: Option<WindowIdentifierType>,
-    closed: futures_channel::oneshot::Cancellation<'_, Result<SelectedFiles, PortalError>>,
-) -> Result<SelectedFiles, PortalError> {
-    let settings = gio::Settings::new(crate::config::APP_ID);
+#[derive(Clone)]
+enum Message {
+    Incoming(Arc<Mutex<Option<Request>>>),
+    Navigate(u64, Location),
+    GoBack(u64),
+    GoForward(u64),
+    ToggleView(u64),
+    ToggleHidden(u64),
+    SetSort(u64, SortKey, bool),
+    ToggleSearch(u64),
+    SearchInput(u64, String),
+    /// What the search of its generation found, and whether it has ended.
+    SearchLoaded(u64, u64, Vec<FileEntry>, bool),
+    SaveNameInput(u64, String),
+    SelectFilter(u64, usize),
+    SetChoice(u64, String, String),
+    ItemClick(u64, usize),
+    Accept(u64),
+    Cancel(u64),
+    FolderLoaded(u64, Vec<FileEntry>),
+    Chrome(u64, AppWindowMessage),
+    GoUp(u64),
+    StartEditLocation(u64),
+    EditLocationInput(u64, String),
+    /// What completes the location typed, the text it completes first.
+    LocationCompleted(u64, String, String),
+    SubmitLocation(u64),
+    CancelEditLocation(u64),
+    SortMenu(u64, bool),
+    Zoom(u64, bool),
+    OpenNewFolder(u64),
+    NewFolderInput(u64, String),
+    ConfirmNewFolder(u64),
+    DismissNewFolder(u64),
+    ConfirmReplace(u64),
+    DismissReplace(u64),
+    Devices(Vec<DiskDevice>),
+    ActivateDevice(u64, Box<DiskDevice>),
+    DeviceMounted(u64, Result<PathBuf, String>),
+    /// The thumbnail of the file at the path, as it was when last written at the time.
+    ThumbnailReady(PathBuf, u64, PathBuf),
+}
 
-    let (mode, accept_label, modal, filters, current_filter, choices, start, current_name) =
-        match &kind {
+struct PortalApp {
+    display: Display,
+    sender: Sender<Message>,
+    next_id: u64,
+    sessions: Vec<ChooserSession>,
+    /// The disks the sidebar lists, as last read.
+    devices: Vec<DiskDevice>,
+    _rx_task: meridian_loop::Task,
+}
+
+pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
+    let Ok(mut event_loop) = meridian_loop::Loop::new() else {
+        eprintln!("xdg-desktop-portal-spiral: cannot create event loop");
+        return ExitCode::FAILURE;
+    };
+    let Ok(display) = Display::connect() else {
+        eprintln!("xdg-desktop-portal-spiral: cannot connect to Wayland display");
+        return ExitCode::FAILURE;
+    };
+    let shown_on = display.clone();
+    let _running = Running::new(&display, move |sender| {
+        let thumbnails = sender.clone();
+        crate::thumbnails::serve(Box::new(move |path, modified, thumb| {
+            thumbnails.send(Message::ThumbnailReady(path, modified, thumb));
+        }));
+        let s = sender.clone();
+        let rx_task = meridian_loop::Task::start(async move {
+            while let Ok(req) = rx.recv().await {
+                s.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+            }
+        });
+        PortalApp {
+            display: shown_on,
+            sender,
+            next_id: 1,
+            sessions: Vec::new(),
+            devices: Vec::new(),
+            _rx_task: rx_task,
+        }
+    });
+    let _ = event_loop.run();
+    ExitCode::SUCCESS
+}
+
+impl PortalApp {
+    fn session_mut(&mut self, id: u64) -> Option<&mut ChooserSession> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    fn load_session(&self, id: u64, loc: Location, show_hidden: bool, sort: SortKey, rev: bool) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let listing =
+                blocking::unblock(move || crate::folder::load(&loc, show_hidden, sort, rev)).await;
+            sender.send(Message::FolderLoaded(id, listing.entries));
+        })
+        .detach();
+    }
+
+    /// Searches for what is typed from the folder shown, and in what is in
+    /// it, as the window's search does; a list is searched among what it
+    /// lists.
+    fn search(&mut self, id: u64) {
+        let sender = self.sender.clone();
+        let Some(s) = self.session_mut(id) else {
+            return;
+        };
+        s.search_cancel.store(true, Ordering::Relaxed);
+        s.search_cancel = Arc::new(AtomicBool::new(false));
+        s.search_gen += 1;
+        s.selection.clear();
+        let query = crate::search::SearchQuery {
+            text: s.search_text.clone(),
+            show_hidden: s.show_hidden,
+            recursive: crate::prefs::recursive_search_for(&s.location),
+            ..crate::search::SearchQuery::default()
+        };
+        if query.is_empty() {
+            s.search_results = None;
+            s.searching = false;
+            return;
+        }
+        let Some(root) = s.location.as_path().map(Path::to_path_buf) else {
+            let hits = s.entries.iter().filter(|e| query.matches_name(e));
+            s.search_results = Some(hits.cloned().collect());
+            s.searching = false;
+            return;
+        };
+        s.search_results = Some(Vec::new());
+        s.searching = true;
+        let generation = s.search_gen;
+        let cancel = Arc::clone(&s.search_cancel);
+        crate::search::start(root, query, cancel, move |entries, finished| {
+            sender.send(Message::SearchLoaded(id, generation, entries, finished));
+        });
+    }
+
+    /// Reads the disks off the main thread, for the sidebar.
+    fn read_devices(&self) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let devices = blocking::unblock(crate::disks::list_devices).await;
+            sender.send(Message::Devices(devices));
+        })
+        .detach();
+    }
+
+    fn finish_session(&mut self, id: u64, res: ashpd::backend::Result<SelectedFiles>) {
+        if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
+            let mut sess = self.sessions.remove(pos);
+            if let Some(reply) = sess.reply.take() {
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+impl Component for PortalApp {
+    type Message = Message;
+
+    /// Glass is the shell's alone: Spiral's windows, menus and dialogs are
+    /// opaque, told apart by shade.
+    fn choices(
+        &self,
+        session: meridian_toolkit::style::Choices,
+    ) -> meridian_toolkit::style::Choices {
+        meridian_toolkit::style::Choices {
+            app: true,
+            ..session
+        }
+    }
+
+    fn update(&mut self, message: Message) {
+        match message {
+            Message::Incoming(slot) => {
+                let Some(req) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                    return;
+                };
+                let id = self.next_id;
+                self.next_id += 1;
+                let chrome = AppWindow::new(
+                    Some(&self.display),
+                    crate::ui::SpiralApp::about(),
+                    &self.sender,
+                    move |told| Message::Chrome(id, told),
+                );
+                let sess = build_session(id, req, chrome);
+                let loc = sess.location.clone();
+                let show_hidden = sess.show_hidden;
+                let sort = sess.sort_key;
+                let rev = sess.sort_reversed;
+                self.sessions.push(sess);
+                self.load_session(id, loc, show_hidden, sort, rev);
+                self.read_devices();
+            }
+            Message::Devices(devices) => self.devices = devices,
+            Message::ThumbnailReady(path, modified, thumb) => {
+                let files = self.sessions.iter_mut().flat_map(|s| &mut s.entries);
+                for e in files.filter(|e| {
+                    e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
+                }) {
+                    e.thumbnail = Some(thumb.clone());
+                }
+            }
+            Message::ActivateDevice(id, dev) => {
+                if let Some(mount_point) = dev.mount_point {
+                    self.update(Message::Navigate(id, Location::Path(mount_point)));
+                } else if !dev.is_encrypted
+                    && let Some(object_path) = dev.object_path
+                {
+                    let sender = self.sender.clone();
+                    meridian_loop::Task::start(async move {
+                        let mounted = crate::disks::mount_device(&object_path).await;
+                        sender.send(Message::DeviceMounted(id, mounted));
+                    })
+                    .detach();
+                }
+            }
+            Message::DeviceMounted(id, mounted) => {
+                self.read_devices();
+                match mounted {
+                    Ok(mount_point) => {
+                        self.update(Message::Navigate(id, Location::Path(mount_point)))
+                    }
+                    Err(error) => {
+                        if let Some(s) = self.session_mut(id) {
+                            s.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Message::Navigate(id, loc) => {
+                let params = self.session_mut(id).map(|s| {
+                    s.history.truncate(s.history_pos + 1);
+                    s.history.push(loc.clone());
+                    s.history_pos = s.history.len() - 1;
+                    s.location = loc.clone();
+                    s.selection.clear();
+                    s.end_search();
+                    s.error = None;
+                    (s.show_hidden, s.sort_key, s.sort_reversed)
+                });
+                if let Some((h, k, r)) = params {
+                    if loc == Location::Computer {
+                        self.read_devices();
+                    }
+                    self.load_session(id, loc, h, k, r);
+                }
+            }
+            Message::GoBack(id) => {
+                let params = self.session_mut(id).and_then(|s| {
+                    if s.history_pos == 0 {
+                        return None;
+                    }
+                    s.history_pos -= 1;
+                    s.location = s.history[s.history_pos].clone();
+                    s.selection.clear();
+                    s.end_search();
+                    Some((
+                        s.location.clone(),
+                        s.show_hidden,
+                        s.sort_key,
+                        s.sort_reversed,
+                    ))
+                });
+                if let Some((loc, h, k, r)) = params {
+                    self.load_session(id, loc, h, k, r);
+                }
+            }
+            Message::GoForward(id) => {
+                let params = self.session_mut(id).and_then(|s| {
+                    if s.history_pos + 1 >= s.history.len() {
+                        return None;
+                    }
+                    s.history_pos += 1;
+                    s.location = s.history[s.history_pos].clone();
+                    s.selection.clear();
+                    s.end_search();
+                    Some((
+                        s.location.clone(),
+                        s.show_hidden,
+                        s.sort_key,
+                        s.sort_reversed,
+                    ))
+                });
+                if let Some((loc, h, k, r)) = params {
+                    self.load_session(id, loc, h, k, r);
+                }
+            }
+            Message::ToggleView(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.view_mode = match s.view_mode {
+                        ViewMode::Grid => ViewMode::List,
+                        _ => ViewMode::Grid,
+                    };
+                    let mode = s.view_mode;
+                    crate::prefs::change_views(|v| v.chooser_view_mode = mode);
+                }
+            }
+            Message::ToggleHidden(id) => {
+                let params = self.session_mut(id).map(|s| {
+                    s.show_hidden = !s.show_hidden;
+                    (
+                        s.location.clone(),
+                        s.show_hidden,
+                        s.sort_key,
+                        s.sort_reversed,
+                    )
+                });
+                if let Some((loc, h, k, r)) = params {
+                    self.load_session(id, loc, h, k, r);
+                }
+            }
+            Message::SetSort(id, key, rev) => {
+                crate::prefs::change_views(|v| {
+                    v.chooser_sort_key = key;
+                    v.chooser_sort_reversed = rev;
+                });
+                if let Some(s) = self.session_mut(id) {
+                    s.sort_menu = false;
+                    s.sort_key = key;
+                    s.sort_reversed = rev;
+                    let folders_first = crate::prefs::folders_first();
+                    crate::file_utils::sort_entries(&mut s.entries, key, rev, folders_first);
+                    if let Some(results) = &mut s.search_results {
+                        crate::file_utils::sort_entries(results, key, rev, folders_first);
+                    }
+                }
+            }
+            Message::ToggleSearch(id) => {
+                let opened = self.session_mut(id).is_some_and(|s| {
+                    if s.search_open {
+                        s.end_search();
+                    } else {
+                        s.search_open = true;
+                        s.location_input = None;
+                    }
+                    s.search_open
+                });
+                if opened {
+                    self.sender.focus("search-bar");
+                }
+            }
+            Message::SearchInput(id, text) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.search_text = text;
+                }
+                self.search(id);
+            }
+            Message::SearchLoaded(id, generation, entries, finished) => {
+                if let Some(s) = self.session_mut(id)
+                    && s.search_gen == generation
+                {
+                    let results = s.search_results.get_or_insert_with(Vec::new);
+                    results.extend(entries);
+                    crate::file_utils::sort_entries(
+                        results,
+                        s.sort_key,
+                        s.sort_reversed,
+                        crate::prefs::folders_first(),
+                    );
+                    if finished {
+                        s.searching = false;
+                    }
+                }
+            }
+            Message::SaveNameInput(id, text) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.save_name = text;
+                    s.error = None;
+                }
+            }
+            Message::SelectFilter(id, idx) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.active_filter = idx;
+                }
+            }
+            Message::SetChoice(id, key, value) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.choice_values.insert(key, value);
+                }
+            }
+            Message::ItemClick(id, idx) => {
+                let mut open_dir = None;
+                let mut accept_now = false;
+                if let Some(s) = self.session_mut(id) {
+                    let visible = s.visible_entries();
+                    if let Some(entry) = visible.get(idx).cloned() {
+                        let now = Instant::now();
+                        let is_double = s.last_click.is_some_and(|(li, at)| {
+                            li == idx && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
+                        });
+                        s.last_click = Some((idx, now));
+                        let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+                        if multiple && !is_double {
+                            s.selection.press(
+                                idx,
+                                Modifiers {
+                                    control: true,
+                                    ..Modifiers::default()
+                                },
+                            );
+                        } else {
+                            s.selection.press(idx, Modifiers::default());
+                        }
+                        if matches!(s.mode, Mode::Save) && !entry.is_dir {
+                            s.save_name = entry.display_name.clone();
+                        }
+                        if is_double {
+                            if entry.is_dir {
+                                open_dir = Some(Location::Path(entry.path));
+                            } else {
+                                accept_now = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(loc) = open_dir {
+                    self.update(Message::Navigate(id, loc));
+                } else if accept_now {
+                    self.update(Message::Accept(id));
+                }
+            }
+            Message::FolderLoaded(id, entries) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.entries = entries;
+                    if let Some(made) = s.select_after.take()
+                        && let Some(at) = s.visible_entries().iter().position(|e| e.path == made)
+                    {
+                        s.selection.clear();
+                        s.selection.press(at, Modifiers::default());
+                    }
+                }
+            }
+            Message::Accept(id) => {
+                enum Outcome {
+                    Reply(ashpd::backend::Result<SelectedFiles>),
+                    Enter(Location),
+                    Stay,
+                }
+                let outcome = self.session_mut(id).map_or(Outcome::Stay, |s| {
+                    if s.location == Location::Computer {
+                        return Outcome::Stay;
+                    }
+                    let visible = s.visible_entries();
+                    let chosen: Vec<FileEntry> = s
+                        .selection
+                        .chosen()
+                        .filter_map(|i| visible.get(i).cloned())
+                        .collect();
+                    let paths: Vec<PathBuf> = match &s.mode {
+                        Mode::Open {
+                            multiple,
+                            directory,
+                        } => {
+                            let mut list: Vec<PathBuf> = chosen
+                                .iter()
+                                .filter(|e| *directory == e.is_dir)
+                                .map(|e| e.path.clone())
+                                .collect();
+                            if list.is_empty()
+                                && *directory
+                                && let Some(dir) = s.location.as_path()
+                            {
+                                list.push(dir.to_path_buf());
+                            }
+                            if list.is_empty() {
+                                if let [only] = chosen.as_slice()
+                                    && only.is_dir
+                                {
+                                    return Outcome::Enter(Location::Path(only.path.clone()));
+                                }
+                                return Outcome::Stay;
+                            }
+                            if !*multiple {
+                                list.truncate(1);
+                            }
+                            list
+                        }
+                        Mode::Save => {
+                            let name = s.save_name.trim();
+                            if name.is_empty() || name == "." || name == ".." || name.contains('/')
+                            {
+                                s.error = Some(tr!("enter-a-valid-file-name"));
+                                return Outcome::Stay;
+                            }
+                            let Some(dir) = s.location.as_path() else {
+                                return Outcome::Stay;
+                            };
+                            vec![dir.join(name)]
+                        }
+                        Mode::SaveFiles(names) => {
+                            let Some(dir) = s.location.as_path() else {
+                                return Outcome::Stay;
+                            };
+                            names
+                                .iter()
+                                .filter_map(|n| n.file_name())
+                                .map(|n| dir.join(n))
+                                .collect()
+                        }
+                    };
+
+                    if matches!(s.mode, Mode::Save | Mode::SaveFiles(_)) {
+                        // The application is given the right to write what is chosen: an
+                        // existing file is replaced only once the user says so, a folder
+                        // never.
+                        match taken(&paths) {
+                            Err(()) => {
+                                s.error = Some(tr!("a-folder-with-this-name-already"));
+                                return Outcome::Stay;
+                            }
+                            Ok(existing)
+                                if !existing.is_empty()
+                                    && std::mem::take(&mut s.replace_agreed) != existing =>
+                            {
+                                s.replacing = Some(existing);
+                                return Outcome::Stay;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    let mut sel = SelectedFiles::default();
+                    for p in paths {
+                        if let Ok(uri) = Uri::parse(&uri_of_path(&p)) {
+                            sel = sel.uri(uri);
+                        }
+                    }
+                    for (k, v) in &s.choice_values {
+                        sel = sel.choice(k, v);
+                    }
+                    if let Some(f) = s.filters.get(s.active_filter) {
+                        sel = sel.current_filter(Some(f.clone()));
+                    }
+                    Outcome::Reply(Ok(sel))
+                });
+
+                match outcome {
+                    Outcome::Reply(res) => self.finish_session(id, res),
+                    Outcome::Enter(loc) => self.update(Message::Navigate(id, loc)),
+                    Outcome::Stay => {}
+                }
+            }
+            Message::Chrome(id, told) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.chrome.update(told);
+                }
+            }
+            Message::GoUp(id) => {
+                if let Some(parent) = self.session_mut(id).and_then(|s| s.location.parent()) {
+                    self.update(Message::Navigate(id, parent));
+                }
+            }
+            Message::StartEditLocation(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.end_search();
+                    s.location_input = Some(s.location.editable_text());
+                    s.location_completion = None;
+                }
+                self.sender.focus("location-bar");
+            }
+            Message::EditLocationInput(id, text) => {
+                let sender = self.sender.clone();
+                if let Some(s) = self.session_mut(id) {
+                    // Completed after typing only, so deleting never fights the completion.
+                    let grew = text.len() > s.location_input.as_ref().map_or(0, String::len);
+                    s.location_input = Some(text.clone());
+                    s.location_completion = None;
+                    if grew {
+                        let current = s.location.clone();
+                        meridian_loop::Task::start(async move {
+                            let typed = text.clone();
+                            let suffix = blocking::unblock(move || {
+                                crate::location::folder_completion(&typed, &current)
+                            })
+                            .await;
+                            if let Some(suffix) = suffix {
+                                sender.send(Message::LocationCompleted(id, text, suffix));
+                            }
+                        })
+                        .detach();
+                    }
+                }
+            }
+            Message::LocationCompleted(id, typed, suffix) => {
+                if let Some(s) = self.session_mut(id)
+                    && s.location_input.as_ref() == Some(&typed)
+                {
+                    s.location_completion = Some(suffix);
+                }
+            }
+            Message::SubmitLocation(id) => {
+                let found = self.session_mut(id).and_then(|s| {
+                    let typed = s.location_input.take()?;
+                    let found = Location::from_user_input(&typed, &s.location);
+                    if found.is_none() {
+                        s.error = Some(tr!("location-does-not-exist"));
+                    }
+                    found
+                });
+                if let Some(location) = found {
+                    self.update(Message::Navigate(id, location));
+                }
+            }
+            Message::CancelEditLocation(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.location_input = None;
+                    s.location_completion = None;
+                }
+            }
+            Message::SortMenu(id, open) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.sort_menu = open;
+                }
+            }
+            Message::Zoom(id, inward) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.grid_zoom =
+                        crate::ui::zoomed(&crate::ui::GRID_ZOOM_SIZES, s.grid_zoom, inward);
+                    let size = s.grid_zoom;
+                    crate::prefs::change_views(|v| v.grid_zoom = size);
+                }
+            }
+            Message::OpenNewFolder(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.new_folder = Some(String::new());
+                }
+            }
+            Message::NewFolderInput(id, text) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.new_folder = Some(text);
+                }
+            }
+            Message::ConfirmReplace(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.replace_agreed = s.replacing.take().unwrap_or_default();
+                }
+                self.update(Message::Accept(id));
+            }
+            Message::DismissReplace(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.replacing = None;
+                }
+            }
+            Message::DismissNewFolder(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.new_folder = None;
+                }
+            }
+            Message::ConfirmNewFolder(id) => {
+                let made = self.session_mut(id).and_then(|s| {
+                    let name = s.new_folder.take()?;
+                    let path = s.location.as_path()?.join(name.trim());
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => {
+                            s.select_after = Some(path);
+                            Some((
+                                s.location.clone(),
+                                s.show_hidden,
+                                s.sort_key,
+                                s.sort_reversed,
+                            ))
+                        }
+                        Err(error) => {
+                            s.error = Some(error.to_string());
+                            None
+                        }
+                    }
+                });
+                if let Some((location, hidden, key, reversed)) = made {
+                    self.load_session(id, location, hidden, key, reversed);
+                }
+            }
+            Message::Cancel(id) => {
+                self.finish_session(id, Err(PortalError::Cancelled("cancelled".into())));
+            }
+        }
+    }
+
+    fn view(&self, cx: &Context) -> Vec<Surface<Message>> {
+        let corner_scale = cx.style().corner_scale;
+        self.sessions
+            .iter()
+            .map(|s| {
+                let id = s.id;
+                let opts = WindowOptions {
+                    title: s.title.clone(),
+                    app_id: format!("{APP_ID}.Chooser"),
+                    size: (920, 620),
+                    least: (420, 360),
+                    parent: s.parent.clone(),
+                    modal: s.modal,
+                    ..WindowOptions::default()
+                };
+                s.chrome.window(
+                    ("portal-chooser", id),
+                    opts,
+                    chooser_body(s, &self.devices),
+                    move |told| Message::Chrome(id, told),
+                    Message::Cancel(id),
+                    corner_scale,
+                )
+            })
+            .collect()
+    }
+}
+
+impl ChooserSession {
+    /// Ends the search it shows, going back to the folder's files.
+    fn end_search(&mut self) {
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_gen += 1;
+        self.searching = false;
+        self.search_results = None;
+        self.search_open = false;
+        self.search_text.clear();
+    }
+
+    /// Whether a search is typed and the files it finds are shown.
+    fn searched(&self) -> bool {
+        self.search_open && !self.search_text.trim().is_empty()
+    }
+
+    fn visible_entries(&self) -> Vec<FileEntry> {
+        let dir_only = matches!(
+            self.mode,
+            Mode::Open {
+                directory: true,
+                ..
+            }
+        );
+        let filter = self.filters.get(self.active_filter);
+
+        self.search_results
+            .as_ref()
+            .unwrap_or(&self.entries)
+            .iter()
+            .filter(|e| {
+                if dir_only && !e.is_dir {
+                    return false;
+                }
+                if let Some(f) = filter
+                    && !e.is_dir
+                    && !filter_matches(f, e)
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Whether `entry` is one `filter` lets through: by a pattern of its
+/// name, or its type being one of the filter's or a kind of one.
+fn filter_matches(filter: &FileFilter, entry: &FileEntry) -> bool {
+    let patterns = filter.pattern_filters();
+    let types = filter.mimetype_filters();
+    if patterns.is_empty() && types.is_empty() {
+        return true;
+    }
+    if patterns
+        .iter()
+        .any(|pattern| crate::glob::matches(pattern, &entry.display_name))
+    {
+        return true;
+    }
+    let mime = crate::file_utils::mime_db();
+    types.iter().any(|kind| mime.is_a(&entry.mime_type, kind))
+}
+
+fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
+    let vp = crate::prefs::views();
+    let parent = req.parent.as_ref().and_then(|p| match p {
+        WindowIdentifierType::Wayland(handle) => Some(handle.clone()),
+        _ => None,
+    });
+    let (mode, accept_label, modal, mut filters, current_filter, choices, start, save_name) =
+        match req.kind {
             Kind::Open(o) => (
                 Mode::Open {
                     multiple: o.multiple().unwrap_or(false),
                     directory: o.directory().unwrap_or(false),
                 },
-                o.accept_label().map(str::to_string),
+                o.accept_label().map(str::to_owned),
                 o.modal().unwrap_or(true),
                 o.filters().to_vec(),
                 o.current_filter().cloned(),
                 o.choices().to_vec(),
-                o.current_folder().map(gio::File::for_path),
-                None,
+                o.current_folder().map(|p| p.as_ref().to_path_buf()),
+                String::new(),
             ),
             Kind::Save(o) => {
                 let start = o
                     .current_file()
-                    .and_then(|f| gio::File::for_path(f).parent())
-                    .or_else(|| o.current_folder().map(gio::File::for_path));
-                // Only the last part of a proposed name: a path in it would be saved to
-                // somewhere other than the folder on screen, with nothing but the text of
-                // the entry to say so.
+                    .and_then(|f| f.as_ref().parent().map(Path::to_path_buf))
+                    .or_else(|| o.current_folder().map(|p| p.as_ref().to_path_buf()));
                 let name = o
                     .current_name()
-                    .and_then(|n| std::path::Path::new(n).file_name())
+                    .and_then(|n| Path::new(n).file_name())
                     .or_else(|| o.current_file().and_then(|f| f.as_ref().file_name()))
-                    .map(|n| n.to_string_lossy().into_owned());
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 (
                     Mode::Save,
-                    o.accept_label().map(str::to_string),
+                    o.accept_label().map(str::to_owned),
                     o.modal().unwrap_or(true),
                     o.filters().to_vec(),
                     o.current_filter().cloned(),
@@ -86,1237 +924,745 @@ async fn run(
             }
             Kind::SaveFiles(o) => (
                 Mode::SaveFiles(o.files().iter().map(|f| f.as_ref().to_path_buf()).collect()),
-                o.accept_label().map(str::to_string),
+                o.accept_label().map(str::to_owned),
                 o.modal().unwrap_or(true),
                 Vec::new(),
                 None,
                 o.choices().to_vec(),
-                o.current_folder().map(gio::File::for_path),
-                None,
+                o.current_folder().map(|p| p.as_ref().to_path_buf()),
+                String::new(),
             ),
         };
-    // The filter asked for first need not be one of the list; it is then offered after
-    // them, as GTK's own chooser does, and on its own where there is no list.
-    let mut filters = filters;
+
     if let Some(cur) = &current_filter
         && !filters.contains(cur)
     {
         filters.push(cur.clone());
     }
-    let mut start = start.unwrap_or_else(|| gio::File::for_path(glib::home_dir()));
-    let is_dir = start
-        .query_info_future(
-            "standard::type",
-            gio::FileQueryInfoFlags::NONE,
-            glib::Priority::DEFAULT,
-        )
-        .await
-        .is_ok_and(|i| i.file_type() == gio::FileType::Directory);
-    if !is_dir {
-        start = gio::File::for_path(glib::home_dir());
+    let active_filter = current_filter
+        .as_ref()
+        .and_then(|cur| filters.iter().position(|f| f == cur))
+        .unwrap_or(0);
+
+    let start_dir = start.filter(|p| p.is_dir()).unwrap_or_else(user::home);
+    let start_loc = Location::Path(start_dir);
+
+    let mut choice_values = HashMap::new();
+    for c in &choices {
+        choice_values.insert(c.id().to_owned(), c.initial_selection().to_owned());
     }
 
-    // ---- widgets --------------------------------------------------------------------------
-    let view = BrowserView::new_chooser(&start);
-    // Picking items out by pattern belongs to a dialog that opens them. Where a name is
-    // being saved, Ctrl+S is the key of the application the dialog was opened for, so the
-    // action goes with it -- the view carries the key itself, so turning the action off is
-    // what silences it.
-    if !matches!(mode, Mode::Open { .. })
-        && let Some(pattern) = view
-            .action_group()
-            .lookup_action("select-pattern")
-            .and_downcast::<gio::SimpleAction>()
-    {
-        pattern.set_enabled(false);
-    }
-    let model = view.model();
-    // One file asked for is one selected: a wider selection would be cut down to its first
-    // file on the way out, which need not be the one meant.
-    if let Mode::Open {
-        multiple: false, ..
-    } = mode
-    {
-        for name in ["select-all", "invert-selection", "select-pattern"] {
-            view.withhold_action(name);
-        }
-        model
-            .selection()
-            .connect_selection_changed(|sel, position, n| {
-                let selected = sel.selection();
-                if selected.size() > 1 {
-                    // The newest of it: the end of the range just changed that is selected.
-                    let keep = (position..position + n)
-                        .rev()
-                        .find(|&p| selected.contains(p))
-                        .unwrap_or_else(|| selected.minimum());
-                    sel.select_item(keep, true);
-                }
-            });
-    }
-    // Making a folder is for choosing where things go, not for picking a file to open.
-    if matches!(
-        mode,
-        Mode::Open {
-            directory: false,
-            ..
-        }
-    ) {
-        view.withhold_action("new-folder");
-    }
-    let sidebar: PlacesSidebar = glib::Object::new();
-    sidebar.set_in_dialog(true);
-    if !matches!(mode, Mode::Open { .. }) {
-        sidebar.set_hide_tags(true);
-    }
-    let location_bar = crate::location_entry::LocationBar::new(&view);
-
-    // Actions, for the buttons in the header and the ones that stand in for them at the
-    // bottom when the dialog is narrow.
-    let go_back = gio::SimpleAction::new("back", None);
-    let go_forward = gio::SimpleAction::new("forward", None);
-    view.bind_property("can-go-back", &go_back, "enabled")
-        .sync_create()
-        .build();
-    view.bind_property("can-go-forward", &go_forward, "enabled")
-        .sync_create()
-        .build();
-    go_back.connect_activate(glib::clone!(
-        #[weak]
-        view,
-        move |_, _| view.go_back()
-    ));
-    go_forward.connect_activate(glib::clone!(
-        #[weak]
-        view,
-        move |_, _| view.go_forward()
-    ));
-    let nav_buttons = || {
-        let nav = gtk::Box::builder().spacing(6).build();
-        for (icon, tooltip, action) in [
-            ("go-previous-symbolic", gettext("Back"), "chooser.back"),
-            ("go-next-symbolic", gettext("Forward"), "chooser.forward"),
-        ] {
-            nav.append(
-                &gtk::Button::builder()
-                    .icon_name(icon)
-                    .tooltip_text(tooltip)
-                    .action_name(action)
-                    .valign(gtk::Align::Center)
-                    .build(),
-            );
-        }
-        nav
-    };
-    let nav = nav_buttons();
-
-    let view_button = gtk::Button::builder()
-        .valign(gtk::Align::Center)
-        .tooltip_text(gettext("List View"))
-        .icon_name("view-list-symbolic")
-        .build();
-    {
-        let sync = glib::clone!(
-            #[weak]
-            view_button,
-            move |v: &BrowserView| {
-                let next = v.next_view_mode();
-                view_button.set_icon_name(next.icon());
-                view_button.set_tooltip_text(Some(&next.label()));
-            }
-        );
-        sync(&view);
-        view.connect_view_mode_notify(sync.clone());
-        // The Computer page has a layout of its own, the cards or the list.
-        view.connect_location_notify(sync);
-        view_button.connect_clicked(glib::clone!(
-            #[weak]
-            view,
-            move |_| view.toggle_view_mode()
-        ));
-    }
-    // Sorting, in the dialog's own order: the file manager's windows keep theirs.
-    let sort_action = gio::SimpleAction::new_stateful(
-        "sort",
-        Some(glib::VariantTy::STRING),
-        &sort_state(&settings).to_variant(),
-    );
-    sort_action.connect_activate(glib::clone!(
-        #[weak]
-        view,
-        move |action, value| {
-            let Some((key, dir)) = value.and_then(|v| v.str()).and_then(|v| v.split_once('-'))
-            else {
-                return;
-            };
-            if let Some(key) = crate::enums::SortKey::from_nick(key) {
-                view.set_sort(key, dir == "desc");
-                action.set_state(&format!("{}-{dir}", key.nick()).to_variant());
-            }
-        }
-    ));
-    let sort_menu = gio::Menu::new();
-    for (label, target) in [
-        (gettext("_A-Z"), "name-asc"),
-        (gettext("_Z-A"), "name-desc"),
-        (gettext("Last _Modified"), "modified-desc"),
-        (gettext("_First Modified"), "modified-asc"),
-        (gettext("_Size"), "size-desc"),
-        (gettext("_Type"), "type-asc"),
-    ] {
-        let item = gio::MenuItem::new(Some(&label), None);
-        item.set_action_and_target_value(Some("chooser.sort"), Some(&target.to_variant()));
-        sort_menu.append_item(&item);
-    }
-    let hidden_menu = gio::Menu::new();
-    hidden_menu.append(
-        Some(&gettext("Show _Hidden Files")),
-        Some("chooser.show-hidden"),
-    );
-    // The icon sizes on a line of their own, as in the file manager's view menu.
-    let zoom_menu = gio::Menu::new();
-    for id in ["zoom-out", "zoom-in"] {
-        let item = gio::MenuItem::new(None, None);
-        item.set_attribute_value("custom", Some(&id.to_variant()));
-        zoom_menu.append_item(&item);
-    }
-    let zoom_section = gio::MenuItem::new_section(Some(&gettext("Icon Size")), &zoom_menu);
-    zoom_section.set_attribute_value("display-hint", Some(&"inline-buttons".to_variant()));
-    let view_menu = gio::Menu::new();
-    view_menu.append_item(&zoom_section);
-    view_menu.append_section(None, &sort_menu);
-    view_menu.append_section(None, &hidden_menu);
-    let view_popover = gtk::PopoverMenu::from_model(Some(&view_menu));
-    for (id, tooltip) in [
-        ("zoom-out", gettext("Zoom Out")),
-        ("zoom-in", gettext("Zoom In")),
-    ] {
-        let button = gtk::Button::builder()
-            .icon_name(format!("{id}-symbolic"))
-            .tooltip_text(tooltip)
-            .action_name(format!("view.{id}"))
-            .css_classes(["flat"])
-            .build();
-        view_popover.add_child(&button, id);
-    }
-    let sort_button = gtk::MenuButton::builder()
-        .icon_name("view-sort-descending-symbolic")
-        .tooltip_text(gettext("View Options"))
-        .valign(gtk::Align::Center)
-        .popover(&view_popover)
-        .build();
-
-    let search_entry = gtk::SearchEntry::builder()
-        .placeholder_text(gettext("Search this folder"))
-        .hexpand(true)
-        .build();
-    let search_bar = gtk::SearchBar::builder()
-        .child(&search_entry)
-        .show_close_button(false)
-        .build();
-    let search_button = gtk::ToggleButton::builder()
-        .icon_name("system-search-symbolic")
-        .tooltip_text(gettext("Search"))
-        .valign(gtk::Align::Center)
-        .build();
-    search_button
-        .bind_property("active", &search_bar, "search-mode-enabled")
-        .bidirectional()
-        .sync_create()
-        .build();
-    search_entry.connect_search_changed(glib::clone!(
-        #[weak]
-        model,
-        move |entry| model.set_search_text(entry.text().as_str())
-    ));
-    search_bar.connect_search_mode_enabled_notify(glib::clone!(
-        #[weak]
-        search_entry,
-        #[weak]
-        model,
-        #[weak]
-        view,
-        move |bar| {
-            if bar.is_search_mode() {
-                search_entry.grab_focus();
-            } else {
-                search_entry.set_text("");
-                model.set_search_text("");
-                view.grab_view_focus();
-            }
-        }
-    ));
-    // A search belongs to the folder it was typed in; leaving ends it.
-    view.connect_location_notify(glib::clone!(
-        #[weak]
-        search_button,
-        move |_| search_button.set_active(false)
-    ));
-
-    let new_folder = gtk::Button::builder()
-        .icon_name("folder-new-symbolic")
-        .tooltip_text(gettext("New Folder"))
-        .action_name("view.new-folder")
-        .valign(gtk::Align::Center)
-        .visible(
-            matches!(mode, Mode::Save | Mode::SaveFiles(_))
-                || matches!(
-                    mode,
-                    Mode::Open {
-                        directory: true,
-                        ..
-                    }
-                ),
-        )
-        .build();
-
-    // Narrow enough and the sidebar goes over the folders instead of beside them; this
-    // is how it is asked back.
-    let show_sidebar = gtk::ToggleButton::builder()
-        .icon_name("sidebar-show-symbolic")
-        .tooltip_text(gettext("Show Sidebar"))
-        .valign(gtk::Align::Center)
-        .visible(false)
-        .build();
-    let header = adw::HeaderBar::builder()
-        .title_widget(location_bar.widget())
-        .build();
-    header.pack_start(&show_sidebar);
-    header.pack_start(&nav);
-    header.pack_end(&view_button);
-    header.pack_end(&new_folder);
-    header.pack_end(&sort_button);
-    header.pack_end(&search_button);
-
-    // Bottom bar: filters | file name | choices + accept.
-    let accept = gtk::Button::builder()
-        .label(accept_label.unwrap_or_else(|| match mode {
+    let accept = accept_label
+        .map(|s| s.replace('_', ""))
+        .unwrap_or_else(|| match mode {
             Mode::Open {
                 directory: true, ..
-            } => gettext("_Choose"),
-            Mode::Open { .. } => gettext("_Open"),
-            Mode::Save | Mode::SaveFiles(_) => gettext("_Save"),
-        }))
-        .use_underline(true)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
-        .css_classes(["pill", "suggested-action"])
-        .build();
+            } => tr!("choose"),
+            Mode::Open { .. } => tr!("open"),
+            Mode::Save | Mode::SaveFiles(_) => tr!("save"),
+        });
 
-    let filter_names = gtk::StringList::new(&filters.iter().map(|f| f.label()).collect::<Vec<_>>());
-    let filter_dropdown = gtk::DropDown::builder()
-        .model(&filter_names)
-        .valign(gtk::Align::Center)
-        .tooltip_text(gettext("Visible Files Filter"))
-        .visible(!filters.is_empty())
-        .css_classes(["flat-dropdown"])
-        .build();
-    // The application names its filters, at any length: on the button the name gives way
-    // before the dialog does. The list keeps GTK's own rows, which show it whole.
-    let filter_label = gtk::SignalListItemFactory::new();
-    filter_label.connect_setup(|_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            let label = gtk::Label::builder()
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build();
-            item.set_child(Some(&label));
-        }
-    });
-    filter_label.connect_bind(|_, item| {
-        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        if let (Some(label), Some(name)) = (
-            item.child().and_downcast::<gtk::Label>(),
-            item.item().and_downcast::<gtk::StringObject>(),
-        ) {
-            label.set_label(&name.string());
-        }
-    });
-    filter_dropdown.set_list_factory(filter_dropdown.factory().as_ref());
-    filter_dropdown.set_factory(Some(&filter_label));
-    if let Some(cur) = &current_filter
-        && let Some(i) = filters.iter().position(|f| f == cur)
-    {
-        filter_dropdown.set_selected(i as u32);
-    }
-    let directory = matches!(
-        mode,
-        Mode::Open {
-            directory: true,
-            ..
-        }
-    );
-    let apply_filter = {
-        let filters = filters.clone();
-        glib::clone!(
-            #[weak]
-            model,
-            move |dd: &gtk::DropDown| {
-                let selected = filters.get(dd.selected() as usize).cloned();
-                model.set_extra_filter(Some(make_filter(selected, directory)));
-            }
-        )
-    };
-    apply_filter(&filter_dropdown);
-    filter_dropdown.connect_selected_notify(apply_filter);
-
-    let name_entry = gtk::Entry::builder()
-        .valign(gtk::Align::Center)
-        .max_width_chars(30)
-        .activates_default(true)
-        .tooltip_text(gettext("File Name"))
-        .visible(matches!(mode, Mode::Save))
-        .text(current_name.clone().unwrap_or_default())
-        .build();
-
-    // Choices: combos as dropdowns, booleans as check buttons, inside a menu button.
-    let choice_widgets: Vec<(String, gtk::Widget)> = choices
-        .iter()
-        .map(|c| (c.id().to_string(), choice_widget(c)))
-        .collect();
-    let choices_button = gtk::MenuButton::builder()
-        .icon_name("view-more-symbolic")
-        .tooltip_text(gettext("Show Options"))
-        .valign(gtk::Align::Center)
-        .visible(!choices.is_empty())
-        .build();
-    if !choice_widgets.is_empty() {
-        let bx = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(6)
-            .margin_end(6)
-            .build();
-        for (_, w) in &choice_widgets {
-            bx.append(w);
-        }
-        choices_button.set_popover(Some(&gtk::Popover::builder().child(&bx).build()));
-    }
-
-    // Wide, one bar: filters | file name | choices + accept. Narrow, the name gets a line
-    // of its own above the rest, which the buttons going back and forward join.
-    let toolbar = || gtk::Box::builder().css_classes(["toolbar"]).build();
-    let wide_start = toolbar();
-    wide_start.append(&adw::LayoutSlot::new("filter"));
-    let wide_end = toolbar();
-    wide_end.append(&adw::LayoutSlot::new("choices"));
-    wide_end.append(&adw::LayoutSlot::new("accept"));
-    let wide = gtk::CenterBox::builder()
-        .start_widget(&wide_start)
-        .center_widget(&adw::LayoutSlot::new("name"))
-        .end_widget(&wide_end)
-        .build();
-    let name_row = toolbar();
-    name_row.set_visible(matches!(mode, Mode::Save));
-    let name_slot = adw::LayoutSlot::new("name");
-    name_slot.set_hexpand(true);
-    name_row.append(&name_slot);
-    let narrow_start = toolbar();
-    narrow_start.append(&nav_buttons());
-    narrow_start.append(&adw::LayoutSlot::new("filter"));
-    let narrow_end = toolbar();
-    narrow_end.append(&adw::LayoutSlot::new("choices"));
-    narrow_end.append(&adw::LayoutSlot::new("accept"));
-    let narrow = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .build();
-    narrow.append(&name_row);
-    narrow.append(
-        &gtk::CenterBox::builder()
-            .start_widget(&narrow_start)
-            .end_widget(&narrow_end)
-            .build(),
-    );
-    let bottom = adw::MultiLayoutView::new();
-    for (name, content) in [
-        ("wide", wide.upcast::<gtk::Widget>()),
-        ("narrow", narrow.upcast()),
-    ] {
-        let layout = adw::Layout::new(&content);
-        layout.set_name(Some(name));
-        bottom.add_layout(layout);
-    }
-    bottom.set_child("filter", &filter_dropdown);
-    bottom.set_child("name", &name_entry);
-    bottom.set_child("choices", &choices_button);
-    bottom.set_child("accept", &accept);
-
-    let content_toolbar = adw::ToolbarView::new();
-    content_toolbar.add_top_bar(&header);
-    content_toolbar.add_top_bar(&search_bar);
-    content_toolbar.set_content(Some(&view));
-    content_toolbar.add_bottom_bar(&bottom);
-
-    let sidebar_header = adw::HeaderBar::builder()
-        .title_widget(
-            &gtk::Label::builder()
-                .label(title)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .single_line_mode(true)
-                .css_classes(["title"])
-                .build(),
-        )
-        .build();
-    let sidebar_toolbar = adw::ToolbarView::new();
-    sidebar_toolbar.add_top_bar(&sidebar_header);
-    sidebar_toolbar.set_content(Some(&sidebar));
-
-    let split = adw::OverlaySplitView::builder()
-        .sidebar(&sidebar_toolbar)
-        .content(&content_toolbar)
-        .sidebar_width_fraction(0.2)
-        .min_sidebar_width(180.0)
-        .max_sidebar_width(300.0)
-        .css_classes(["view"])
-        .build();
-    let (w, h) = settings.get::<(i32, i32)>("window-size");
-    let window = adw::Window::builder()
-        .title(title)
-        .default_width(w.min(1000))
-        .default_height(h.min(700))
-        .width_request(360)
-        .height_request(348)
-        .content(&split)
-        .default_widget(&accept)
-        .modal(modal)
-        .css_classes(["spiral-file-chooser"])
-        .build();
-    window.insert_action_group("view", Some(view.action_group()));
-    let chooser_actions = gio::SimpleActionGroup::new();
-    chooser_actions.add_action(&sort_action);
-    chooser_actions.add_action(&go_back);
-    chooser_actions.add_action(&go_forward);
-    // Hidden files are the file manager's own setting, the one the view is already
-    // reading: a dialog that shows them is a dialog of a file manager that does.
-    chooser_actions.add_action(&settings.create_action("show-hidden"));
-    window.insert_action_group("chooser", Some(&chooser_actions));
-    // Typing in the view starts a search, as it does in the file manager; the search bar
-    // leaves the keys alone while they are going into the name entry. The Computer page is
-    // no folder: nothing to search, typing there starts no search, and there is no order to
-    // choose.
-    let sync_files = glib::clone!(
-        #[weak]
-        window,
-        #[weak]
-        search_button,
-        #[weak]
-        search_bar,
-        #[weak]
-        sort_action,
-        move |v: &BrowserView| {
-            let files = !v.shows_computer();
-            search_button.set_sensitive(files);
-            search_bar.set_key_capture_widget(files.then_some(&window));
-            sort_action.set_enabled(files);
-        }
-    );
-    sync_files(&view);
-    view.connect_location_notify(sync_files);
-    split
-        .bind_property("show-sidebar", &show_sidebar, "active")
-        .bidirectional()
-        .sync_create()
-        .build();
-    let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
-        adw::BreakpointConditionLengthType::MaxWidth,
-        682.0,
-        adw::LengthUnit::Sp,
-    ));
-    bp.add_setter(&split, "collapsed", Some(&true.to_value()));
-    bp.add_setter(
-        &split,
-        "sidebar-width-unit",
-        Some(&adw::LengthUnit::Px.to_value()),
-    );
-    bp.add_setter(&show_sidebar, "visible", Some(&true.to_value()));
-    bp.add_setter(&nav, "visible", Some(&false.to_value()));
-    bp.add_setter(&bottom, "layout-name", Some(&"narrow".to_value()));
-    window.add_breakpoint(bp);
-
-    // ---- wiring ---------------------------------------------------------------------------
-    sidebar.connect_open_location(glib::clone!(
-        #[weak]
-        view,
-        #[weak]
-        split,
-        move |_, f, _| {
-            view.go_to(f);
-            // Over the folders, the sidebar is in the way once it has been used.
-            if split.is_collapsed() {
-                split.set_show_sidebar(false);
-            }
-        }
-    ));
-    view.connect_location_notify(glib::clone!(
-        #[weak]
-        sidebar,
-        move |v| sidebar.set_selected_location(v.location().as_ref())
-    ));
-    sidebar.set_selected_location(Some(&start));
-    if let Mode::Save = mode {
-        // Clicking a file proposes its name.
-        model.selection().connect_selection_changed(glib::clone!(
-            #[weak]
-            model,
-            #[weak]
-            name_entry,
-            move |_, _, _| {
-                if let [info] = model.selected_infos().as_slice()
-                    && !file_utils::is_dir(info)
-                {
-                    name_entry.set_text(&info.display_name());
-                }
-            }
-        ));
-    }
-
-    let result: Rc<RefCell<Option<Result<SelectedFiles, PortalError>>>> =
-        Rc::new(RefCell::new(None));
-    let (done_tx, done_rx) = futures_channel::oneshot::channel::<()>();
-    let done_tx = Rc::new(RefCell::new(Some(done_tx)));
-    // Weak, because the window's own close request and buttons hold these closures: a
-    // strong reference from there would keep the window and its view alive for good.
-    let finish = Rc::new(glib::clone!(
-        #[strong]
-        result,
-        #[strong]
-        done_tx,
-        #[weak]
-        window,
-        move |r: Result<SelectedFiles, PortalError>| {
-            if result.borrow().is_none() {
-                result.replace(Some(r));
-                if let Some(tx) = done_tx.borrow_mut().take() {
-                    let _ = tx.send(());
-                }
-                window.close();
-            }
-        }
-    ));
-
-    let collect_choices = {
-        let choice_widgets = choice_widgets.clone();
-        let filter_dropdown = filter_dropdown.clone();
-        let filters = filters.clone();
-        move |mut sel: SelectedFiles| {
-            for (id, w) in &choice_widgets {
-                // Combo choices are a label plus dropdown box; the dropdown is the last child.
-                let dropdown = w.last_child().and_downcast::<gtk::DropDown>();
-                let value = if let Some(dd) = dropdown {
-                    CHOICE_KEYS
-                        .get(&dd)
-                        .and_then(|keys| keys.get(dd.selected() as usize).cloned())
-                        .unwrap_or_default()
-                } else if let Some(cb) = w.downcast_ref::<gtk::CheckButton>() {
-                    if cb.is_active() {
-                        "true".into()
-                    } else {
-                        "false".into()
-                    }
-                } else {
-                    String::new()
-                };
-                sel = sel.choice(id, &value);
-            }
-            if let Some(f) = filters.get(filter_dropdown.selected() as usize) {
-                sel = sel.current_filter(Some(f.clone()));
-            }
-            sel
-        }
-    };
-
-    let mode = Rc::new(mode);
-    // `activated` is the file opened in the view, which is not always one selected there:
-    // an entry of the network folder opens the file it stands for.
-    let on_accept: Rc<dyn Fn(Option<gio::File>)> = Rc::new(glib::clone!(
-        #[strong]
-        finish,
-        #[weak]
-        view,
-        #[weak]
-        name_entry,
-        #[weak]
-        window,
-        #[strong]
-        mode,
-        move |activated| {
-            let Some(location) = view.location() else {
-                return;
-            };
-            let infos = view.model().selected_infos();
-            let (finish, collect, window) =
-                (finish.clone(), collect_choices.clone(), window.clone());
-            match &*mode {
-                Mode::Open {
-                    multiple,
-                    directory,
-                } => {
-                    let mut files: Vec<gio::File> = match activated {
-                        Some(f)
-                            if !*directory
-                                && !infos.iter().any(|i| file_utils::file_of(i).equal(&f)) =>
-                        {
-                            vec![f]
-                        }
-                        _ => infos
-                            .iter()
-                            .filter(|i| *directory == file_utils::is_dir(i))
-                            .map(file_utils::file_of)
-                            .collect(),
-                    };
-                    if files.is_empty() && *directory {
-                        files.push(location);
-                    }
-                    if files.is_empty() {
-                        // Accepting with only a folder selected enters it, as GTK's chooser does.
-                        if let [info] = infos.as_slice()
-                            && file_utils::is_dir(info)
-                        {
-                            view.go_to(&file_utils::file_of(info));
-                        }
-                        return;
-                    }
-                    if !*multiple {
-                        files.truncate(1);
-                    }
-                    let Some(uris) = files.iter().map(local_uri).collect::<Option<Vec<_>>>() else {
-                        glib::spawn_future_local(not_passable(window));
-                        return;
-                    };
-                    let sel = uris
-                        .into_iter()
-                        .fold(SelectedFiles::default(), |s, u| s.uri(u));
-                    finish(Ok(collect(sel)));
-                }
-                Mode::Save => {
-                    let text = name_entry.text().trim().to_string();
-                    if text.is_empty() || text == "." || text == ".." {
-                        name_entry.add_css_class("error");
-                        return;
-                    }
-                    // A path typed in place of a name: from the folder shown, or from the
-                    // home folder or the root as the location bar takes it.
-                    let dest = if !text.contains('/') {
-                        location.child(&text)
-                    } else if text.starts_with('/') || text.starts_with('~') {
-                        crate::location_entry::resolve(&text)
-                    } else {
-                        location.resolve_relative_path(&text)
-                    };
-                    glib::spawn_future_local(async move {
-                        let kind = file_type(&dest).await;
-                        // The name of a folder is a place to save in, not a file to
-                        // replace: go there, as GTK's chooser does.
-                        if kind == Some(gio::FileType::Directory) {
-                            view.go_to(&dest);
-                            name_entry.set_text("");
-                            name_entry.grab_focus();
-                            return;
-                        }
-                        let Some(parent) = dest.parent() else { return };
-                        if file_type(&parent).await != Some(gio::FileType::Directory) {
-                            name_entry.add_css_class("error");
-                            return;
-                        }
-                        let Some(uri) =
-                            passable_folder(&parent).then(|| local_uri(&dest)).flatten()
-                        else {
-                            not_passable(window).await;
-                            return;
-                        };
-                        if kind.is_some()
-                            && !confirm_replace(&window, &[crate::ops::name(&dest)]).await
-                        {
-                            return;
-                        }
-                        finish(Ok(collect(SelectedFiles::default().uri(uri))));
-                    });
-                }
-                Mode::SaveFiles(names) => {
-                    // A folder selected is the one being chosen, as it is when a folder is
-                    // asked for; otherwise the one shown.
-                    let folder = match infos.as_slice() {
-                        [info] if file_utils::is_dir(info) => file_utils::file_of(info),
-                        _ => location,
-                    };
-                    let dests: Vec<gio::File> = names
-                        .iter()
-                        .filter_map(|n| n.file_name())
-                        .map(|base| folder.child(base))
-                        .collect();
-                    glib::spawn_future_local(async move {
-                        let uris = passable_folder(&folder)
-                            .then(|| dests.iter().map(local_uri).collect::<Option<Vec<_>>>())
-                            .flatten();
-                        let Some(uris) = uris else {
-                            not_passable(window).await;
-                            return;
-                        };
-                        let mut existing = Vec::new();
-                        for dest in &dests {
-                            if file_type(dest).await.is_some() {
-                                existing.push(crate::ops::name(dest));
-                            }
-                        }
-                        if !existing.is_empty() && !confirm_replace(&window, &existing).await {
-                            return;
-                        }
-                        let sel = uris
-                            .into_iter()
-                            .fold(SelectedFiles::default(), |s, u| s.uri(u));
-                        finish(Ok(collect(sel)));
-                    });
-                }
-            }
-        }
-    ));
-    accept.connect_clicked(glib::clone!(
-        #[strong]
-        on_accept,
-        move |_| on_accept(None)
-    ));
-    view.connect_file_activated(glib::clone!(
-        #[strong]
-        on_accept,
-        move |_, file| on_accept(Some(file.clone()))
-    ));
-    // A file typed into the location bar is the file being asked for: opened, or saved
-    // under once the name is confirmed, whether or not it exists yet. Where a folder is
-    // asked for, the default picks it out in its folder.
-    match &*mode {
-        Mode::Open {
-            directory: false, ..
-        } => location_bar.connect_file(glib::clone!(
-            #[strong]
-            on_accept,
-            #[weak]
-            view,
-            move |file, exists| {
-                if exists {
-                    on_accept(Some(file.clone()));
-                } else {
-                    view.go_to(file);
-                }
-            }
-        )),
-        Mode::Save => location_bar.connect_file(glib::clone!(
-            #[weak]
-            view,
-            #[weak]
-            name_entry,
-            move |file, _| {
-                if let Some(parent) = file.parent() {
-                    view.go_to(&parent);
-                }
-                name_entry.set_text(&crate::ops::name(file));
-                name_entry.grab_focus();
-            }
-        )),
-        _ => {}
-    }
-    // Nothing to accept yet: no name to save under, nothing picked to open, or the
-    // Computer page, which is no folder to save in or pick, a disk being picked from
-    // inside it.
-    let sync_accept = Rc::new(glib::clone!(
-        #[weak]
-        view,
-        #[weak]
-        name_entry,
-        #[weak]
-        accept,
-        #[strong]
-        mode,
-        move || {
-            let ready = !view.shows_computer()
-                && match &*mode {
-                    Mode::Save => !name_entry.text().trim().is_empty(),
-                    Mode::Open {
-                        directory: false, ..
-                    } => !view.model().selection().selection().is_empty(),
-                    _ => true,
-                };
-            accept.set_sensitive(ready);
-        }
-    ));
-    sync_accept();
-    name_entry.connect_changed(glib::clone!(
-        #[strong]
-        sync_accept,
-        move |_| sync_accept()
-    ));
-    model.selection().connect_selection_changed(glib::clone!(
-        #[strong]
-        sync_accept,
-        move |_, _, _| sync_accept()
-    ));
-    // Leaving a folder takes what was selected in it with the items, and says so only as
-    // a change of items.
-    model.selection().connect_items_changed(glib::clone!(
-        #[strong]
-        sync_accept,
-        move |_, _, _, _| sync_accept()
-    ));
-    view.connect_location_notify(move |_| sync_accept());
-    name_entry.connect_changed(|e| e.remove_css_class("error"));
-    window.connect_close_request(glib::clone!(
-        #[strong]
-        finish,
-        move |_| {
-            finish(Err(PortalError::Cancelled("dismissed".into())));
-            glib::Propagation::Proceed
-        }
-    ));
-    // The keys the file manager's windows answer to, for the ones the dialog has. The
-    // view carries its own -- Ctrl+A, Delete and the rest -- but only while the keyboard
-    // is in it, so the shortcuts a dialog needs from anywhere sit on the window.
-    let keys = gtk::ShortcutController::new();
-    keys.set_scope(gtk::ShortcutScope::Managed);
-    keys.add_shortcut(gtk::Shortcut::new(
-        gtk::ShortcutTrigger::parse_string("Escape"),
-        Some(gtk::NamedAction::new("window.close")),
-    ));
-    let add_key = |trigger: &str, f: Box<dyn Fn()>| {
-        keys.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string(trigger),
-            Some(gtk::CallbackAction::new(move |_, _| {
-                f();
-                glib::Propagation::Stop
-            })),
-        ));
-    };
-    add_key(
-        "<Control>f",
-        Box::new(glib::clone!(
-            #[weak]
-            search_button,
-            move || search_button.set_active(true)
-        )),
-    );
-    for trigger in ["<Control>r", "F5"] {
-        add_key(
-            trigger,
-            Box::new(glib::clone!(
-                #[weak]
-                view,
-                move || view.reload()
-            )),
-        );
-    }
-    add_key(
-        "<Control>s",
-        Box::new(glib::clone!(
-            #[weak]
-            view,
-            move || {
-                gtk::prelude::WidgetExt::activate_action(&view, "view.select-pattern", None).ok();
-            }
-        )),
-    );
-    add_key("<Control>l", Box::new(move || location_bar.edit()));
-    crate::browser_view::add_zoom_keys(&keys);
-    // Named rather than a callback like the ones above: the menu item then shows the key.
-    keys.add_shortcut(gtk::Shortcut::new(
-        gtk::ShortcutTrigger::parse_string("<Control>h"),
-        Some(gtk::NamedAction::new("chooser.show-hidden")),
-    ));
-    window.add_controller(keys);
-
-    window.present();
-    if let Some(WindowIdentifierType::Wayland(handle)) = parent
-        && let Some(toplevel) = window
-            .surface()
-            .and_downcast::<gdk4_wayland::WaylandToplevel>()
-        && !toplevel.set_transient_for_exported(&handle)
-    {
-        glib::g_debug!(
-            "spiral",
-            "compositor did not accept exported parent handle {handle}, showing unparented"
-        );
-    }
-    if matches!(&*name_entry.text(), "") {
-        view.grab_view_focus();
-    } else {
-        name_entry.grab_focus();
-        name_entry.select_region(0, crate::naming::stem_end(&name_entry.text(), false));
-    }
-
-    // Wait for the user, or for the portal to close the request.
-    let window_for_close = window.clone();
-    futures_util::select! {
-        _ = done_rx.fuse() => {}
-        _ = closed.fuse() => {
-            finish(Err(PortalError::Cancelled("closed by portal".into())));
-            window_for_close.close();
-        }
-    }
-    result
-        .borrow_mut()
-        .take()
-        .unwrap_or(Err(PortalError::Cancelled(
-            "chooser closed without a selection".into(),
-        )))
-}
-
-/// The order the dialog was left in, as the "key-direction" the sort action takes.
-fn sort_state(settings: &gio::Settings) -> String {
-    let key = settings.string("chooser-sort-key");
-    let dir = if settings.boolean("chooser-sort-reversed") {
-        "desc"
-    } else {
-        "asc"
-    };
-    format!("{key}-{dir}")
-}
-
-/// Folders always pass; files must match a glob or MIME type of the filter.
-fn make_filter(filter: Option<FileFilter>, directory: bool) -> gtk::Filter {
-    let patterns: Vec<String> = filter
-        .as_ref()
-        .map(|f| {
-            f.pattern_filters()
-                .iter()
-                .map(|p| p.to_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mimes: Vec<String> = filter
-        .as_ref()
-        .map(|f| f.mimetype_filters().iter().map(|m| m.to_string()).collect())
-        .unwrap_or_default();
-    gtk::CustomFilter::new(move |obj| {
-        let info = obj.downcast_ref::<gio::FileInfo>().unwrap();
-        if file_utils::is_dir(info) {
-            return true;
-        }
-        if directory {
-            return false;
-        }
-        if patterns.is_empty() && mimes.is_empty() {
-            return true;
-        }
-        let name: Vec<char> = info.display_name().to_lowercase().chars().collect();
-        if patterns
-            .iter()
-            .any(|p| glob_match(&p.chars().collect::<Vec<_>>(), &name))
-        {
-            return true;
-        }
-        crate::file_utils::content_type_of(info)
-            .is_some_and(|ct| mimes.iter().any(|m| gio::content_type_is_a(&ct, m)))
-    })
-    .upcast()
-}
-
-/// Shell-style glob with `*`, `?` and `[...]` (what file filters use: GTK sends a suffix
-/// as "*.[pP][nN][gG]").
-///
-/// Everything but `*` takes one character, so on a mismatch only the latest `*` needs to
-/// take one more: the pattern comes from the application asking, and trying every split
-/// of the name among its stars would let a pattern of a few dozen of them hold the dialog
-/// for minutes.
-fn glob_match(pat: &[char], text: &[char]) -> bool {
-    let (mut p, mut t) = (0, 0);
-    // Where the pattern goes on after the latest `*`, and where in the text it took over.
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        let c = text[t];
-        let next = match pat.get(p) {
-            Some('*') => {
-                p += 1;
-                star = Some((p, t));
-                continue;
-            }
-            Some('?') => Some(p + 1),
-            Some('[') => match glob_class(&pat[p + 1..], c) {
-                Some((matched, rest)) => matched.then_some(pat.len() - rest.len()),
-                None => (c == '[').then_some(p + 1),
-            },
-            Some(&x) => (x == c).then_some(p + 1),
-            None => None,
-        };
-        match (next, star) {
-            (Some(next), _) => {
-                p = next;
-                t += 1;
-            }
-            (None, Some((after, from))) => {
-                p = after;
-                t = from + 1;
-                star = Some((after, t));
-            }
-            (None, None) => return false,
-        }
-    }
-    pat[p..].iter().all(|&x| x == '*')
-}
-
-/// Whether `c` is in the class a `[` opened, `pat` being what follows the `[`, and the
-/// pattern after the class; `None` for a `[` that is never closed and stands for itself.
-fn glob_class(pat: &[char], c: char) -> Option<(bool, &[char])> {
-    let (negated, body) = match pat.first() {
-        Some('!' | '^') => (true, &pat[1..]),
-        _ => (false, pat),
-    };
-    // A `]` first is one of the characters, not the end.
-    let end = body.iter().skip(1).position(|&x| x == ']')? + 1;
-    let set = &body[..end];
-    let mut found = false;
-    let mut i = 0;
-    while i < set.len() {
-        if i + 2 < set.len() && set[i + 1] == '-' {
-            found |= (set[i]..=set[i + 2]).contains(&c);
-            i += 3;
+    ChooserSession {
+        id,
+        title: if req.title.is_empty() {
+            accept.clone()
         } else {
-            found |= set[i] == c;
-            i += 1;
-        }
+            req.title
+        },
+        parent,
+        modal,
+        mode,
+        accept_label: accept,
+        filters,
+        active_filter,
+        choices,
+        choice_values,
+        history: vec![start_loc.clone()],
+        history_pos: 0,
+        location: start_loc,
+        entries: Vec::new(),
+        selection: Selection::default(),
+        view_mode: vp.chooser_view_mode,
+        sort_key: vp.chooser_sort_key,
+        sort_reversed: vp.chooser_sort_reversed,
+        show_hidden: vp.show_hidden,
+        search_open: false,
+        search_text: String::new(),
+        search_results: None,
+        searching: false,
+        search_cancel: Arc::new(AtomicBool::new(false)),
+        search_gen: 0,
+        save_name,
+        error: None,
+        chrome,
+        location_input: None,
+        location_completion: None,
+        sort_menu: false,
+        grid_zoom: vp.grid_zoom,
+        new_folder: None,
+        replacing: None,
+        replace_agreed: Vec::new(),
+        select_after: None,
+        last_click: None,
+        reply: Some(req.reply),
     }
-    Some((found != negated, &body[end + 1..]))
 }
 
-fn choice_widget(c: &Choice) -> gtk::Widget {
-    let pairs = c.pairs();
-    if pairs.is_empty() {
-        let cb = gtk::CheckButton::with_label(c.label());
-        cb.set_active(c.initial_selection() == "true");
-        return cb.upcast();
-    }
-    let labels: Vec<&str> = pairs.iter().map(|(_, l)| *l).collect();
-    let keys: Vec<String> = pairs.iter().map(|(k, _)| k.to_string()).collect();
-    let dd = gtk::DropDown::from_strings(&labels);
-    if let Some(i) = keys.iter().position(|k| k == c.initial_selection()) {
-        dd.set_selected(i as u32);
-    }
-    CHOICE_KEYS.set(&dd, keys);
-    let bx = gtk::Box::builder().spacing(12).build();
-    bx.append(
-        &gtk::Label::builder()
-            .label(c.label())
-            .xalign(0.0)
-            .hexpand(true)
-            .build(),
-    );
-    bx.append(&dd);
-    bx.upcast()
-}
+fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
+    let id = s.id;
+    let crumbs: Vec<Crumb<Message>> = s
+        .location
+        .crumbs()
+        .into_iter()
+        .map(|(ic, name, target)| Crumb {
+            icon: ic,
+            name,
+            open: Message::Navigate(id, target),
+        })
+        .collect();
 
-async fn confirm_replace(parent: &impl IsA<gtk::Widget>, names: &[String]) -> bool {
-    const SHOWN: usize = 5;
-    let heading = match names {
-        [name] => gettext("Replace “%s”?").replace("%s", name),
-        _ => ngettext("Replace %d File?", "Replace %d Files?", names.len() as u32)
-            .replace("%d", &names.len().to_string()),
-    };
-    let body = match names {
-        [_] => gettext(
-            "A file with that name already exists. Replacing it will overwrite its content.",
-        ),
-        // A few names say which; a long list of them would only make the dialog tall.
-        _ if names.len() <= SHOWN => gettext("Files with these names already exist: %s. Replacing them will overwrite their content.")
-            .replace("%s", &names.join(", ")),
-        _ => {
-            let more = names.len() - SHOWN;
-            ngettext(
-                "Files with these names already exist: %s, and %d more. Replacing them will overwrite their content.",
-                "Files with these names already exist: %s, and %d more. Replacing them will overwrite their content.",
-                more as u32,
+    let middle: View<Message> = if s.search_open {
+        search_entry(&s.search_text, tr!("search-folder"), move |t| {
+            Message::SearchInput(id, t)
+        })
+        .max_width(360.0)
+        .min_size(200.0, 34.0)
+        .shortcut("Escape", Message::ToggleSearch(id))
+        .key("search-bar")
+    } else if let Some(typed) = &s.location_input {
+        // The location typed on a pill in place of the path's, the edit
+        // button lit on its own pill beside it.
+        let field = |least: f32| {
+            let field = entry(typed)
+                .placeholder(tr!("enter-location"))
+                .completion(s.location_completion.as_deref().unwrap_or_default())
+                .on_input(move |t| Message::EditLocationInput(id, t))
+                .on_submit(Message::SubmitLocation(id))
+                .align(Align::Fill, Align::Center)
+                .autofocus()
+                .shortcut("Escape", Message::CancelEditLocation(id));
+            pill(
+                field,
+                Insets {
+                    left: 12.0,
+                    ..Insets::all(3.0)
+                },
             )
-            .replace("%s", &names[..SHOWN].join(", "))
-            .replace("%d", &more.to_string())
-        }
+            .min_size(least, 0.0)
+            .expand_width()
+            .focus_within()
+        };
+        let done = icon_button("document-edit-symbolic", tr!("edit-location"))
+            .small()
+            .on_press(Message::CancelEditLocation(id));
+        row![
+            first_fitting([field(crate::ui::toolbar::LOCATION_WIDE), field(0.0)])
+                .key("location-bar"),
+            capsule([done]),
+        ]
+        .spacing(8.0)
+        .max_width(460.0)
+        .into()
+    } else {
+        let edit = icon_button("document-edit-symbolic", tr!("edit-location"))
+            .flat()
+            .small()
+            .on_press(Message::StartEditLocation(id));
+        row![path_bar(crumbs), capsule([edit])]
+            .spacing(8.0)
+            .max_width(460.0)
+            .align(Align::Center, Align::Center)
+            .into()
     };
-    let dialog = adw::AlertDialog::builder()
-        .heading(heading)
+
+    let can_back = s.history_pos > 0;
+    let can_forward = s.history_pos + 1 < s.history.len();
+    let has_parent = s.location.parent().is_some();
+    let back = icon_button("go-previous-symbolic", tr!("back"))
+        .enabled(can_back)
+        .on_press_maybe(can_back.then_some(Message::GoBack(id)));
+    let forward = icon_button("go-next-symbolic", tr!("forward"))
+        .enabled(can_forward)
+        .on_press_maybe(can_forward.then_some(Message::GoForward(id)));
+    let up = icon_button("go-up-symbolic", tr!("parent-folder"))
+        .enabled(has_parent)
+        .on_press_maybe(has_parent.then_some(Message::GoUp(id)));
+    // The Computer page is no folder: nothing to search, no order to
+    // choose, nothing to pick or save in.
+    let computer = s.location == Location::Computer;
+    let search = icon_button("system-search-symbolic", tr!("search"))
+        .enabled(!computer)
+        .on_press_maybe((!computer).then_some(Message::ToggleSearch(id)));
+    let other_view = match s.view_mode {
+        ViewMode::Grid => ViewMode::List,
+        _ => ViewMode::Grid,
+    };
+    let switch_view =
+        icon_button(other_view.icon(), other_view.label()).on_press(Message::ToggleView(id));
+    let makes_folders = matches!(
+        s.mode,
+        Mode::Save
+            | Mode::SaveFiles(_)
+            | Mode::Open {
+                directory: true,
+                ..
+            }
+    );
+
+    let mut menu = Vec::new();
+    if !computer {
+        menu.push(MenuItem::new(tr!("sort"), Message::SortMenu(id, true)).opens_submenu());
+    }
+    menu.push(
+        MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(id)).checked(s.show_hidden),
+    );
+    if s.view_mode == ViewMode::Grid && !computer {
+        menu.extend([
+            MenuItem::new(tr!("larger-icons"), Message::Zoom(id, true)),
+            MenuItem::new(tr!("smaller-icons"), Message::Zoom(id, false)),
+        ]);
+    }
+    let sorts = [
+        (tr!("a-z"), SortKey::Name, false),
+        (tr!("z-a"), SortKey::Name, true),
+        (tr!("last-modified"), SortKey::Modified, true),
+        (tr!("first-modified"), SortKey::Modified, false),
+        (tr!("size"), SortKey::Size, true),
+        (tr!("type"), SortKey::Type, false),
+    ]
+    .into_iter()
+    .map(|(label, key, reversed)| {
+        let on = s.sort_key == key
+            && (s.sort_reversed == reversed || !matches!(key, SortKey::Name | SortKey::Modified));
+        MenuItem::new(label, Message::SetSort(id, key, reversed)).checked(on)
+    })
+    .collect();
+
+    let place_row = |icon: &str, name: String, location: Location| {
+        sidebar_item(
+            icon,
+            name,
+            s.location == location,
+            Message::Navigate(id, location),
+        )
+    };
+    // The window's places but the trash, which holds nothing to choose.
+    let places: Vec<View<Message>> = crate::ui::sidebar::places()
+        .into_iter()
+        .filter(|(_, _, location)| *location != Location::Trash)
+        .map(|(icon, name, location)| place_row(icon, name, location))
+        .collect();
+    let marked: Vec<View<Message>> = crate::ui::sidebar::bookmarked()
+        .into_iter()
+        .map(|(icon, name, location, _)| place_row(icon, name, location))
+        .collect();
+    let hidden = crate::prefs::hidden_places();
+    let is_hidden = |key: &str| hidden.iter().any(|h| h == key);
+    let disks: Vec<View<Message>> = if is_hidden("section:devices") {
+        Vec::new()
+    } else {
+        devices
+            .iter()
+            .filter(|dev| !dev.is_system && !is_hidden(&dev.id))
+            .map(|dev| {
+                let symbol = if dev.is_encrypted && !dev.is_mounted {
+                    "changes-prevent-symbolic"
+                } else if dev.can_eject {
+                    "drive-removable-media-symbolic"
+                } else {
+                    "drive-harddisk-symbolic"
+                };
+                let chosen = dev
+                    .mount_point
+                    .as_ref()
+                    .is_some_and(|mp| s.location == Location::Path(mp.clone()));
+                let row = sidebar_item(
+                    symbol,
+                    dev.name.clone(),
+                    chosen,
+                    Message::ActivateDevice(id, Box::new(dev.clone())),
+                )
+                .tooltip(dev.tooltip());
+                if dev.is_mounted {
+                    row
+                } else {
+                    row.opacity(DISABLED)
+                }
+            })
+            .collect()
+    };
+    // A tag lists files from anywhere: something to open, nowhere to save.
+    let opening = matches!(s.mode, Mode::Open { .. });
+    let tagged: Vec<View<Message>> =
+        if opening && crate::prefs::views().use_tags && !is_hidden("section:tags") {
+            crate::tags::all()
+                .into_iter()
+                .filter(|tag| !is_hidden(&Location::Tag(tag.name.clone()).to_uri()))
+                .map(|tag| {
+                    let location = Location::Tag(tag.name.clone());
+                    let chosen = s.location == location;
+                    let content = crate::ui::sidebar::tag_content(&tag);
+                    let item = overlay![if chosen {
+                        content.foreground(paint::ACCENT_TEXT)
+                    } else {
+                        content
+                    }]
+                    .min_size(0.0, 40.0)
+                    .radius(8.0)
+                    .hover_background(paint::LIST_ROW_HOVER)
+                    .pressed_background(paint::LIST_ROW_PRESSED)
+                    .on_press(Message::Navigate(id, location))
+                    .accessible_name(tag.name.clone());
+                    if chosen {
+                        item.background(Paint::Foreground(0.1))
+                    } else {
+                        item
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let mut sections = vec![(sidebar_title(tr!("places")), places)];
+    for (title, rows) in [
+        (tr!("bookmarks"), marked),
+        (tr!("devices"), disks),
+        (tr!("tags"), tagged),
+    ] {
+        if !rows.is_empty() {
+            sections.push((sidebar_title(title), rows));
+        }
+    }
+    let side = sidebar(sections);
+
+    let visible: Rc<[FileEntry]> = s.visible_entries().into();
+    let thumbnails = crate::prefs::thumbnails_for(&s.location);
+    let list_area: View<Message> = if computer {
+        let actions = crate::ui::views::ComputerActions {
+            activate: Rc::new(move |dev: &DiskDevice| {
+                Message::ActivateDevice(id, Box::new(dev.clone()))
+            }),
+            eject: None,
+            menu: None,
+            show_hidden: None,
+        };
+        crate::ui::views::computer_page(devices, s.view_mode == ViewMode::List, actions)
+    } else if visible.is_empty() && s.searched() && s.searching {
+        overlay![spinner().align(Align::Center, Align::Center)].expand()
+    } else if visible.is_empty() && s.searched() {
+        empty_state("system-search-symbolic", tr!("no-results-found"))
+            .description(tr!("try-a-different-search-term-or"))
+            .into()
+    } else if visible.is_empty() {
+        empty_state("folder-open-symbolic", tr!("folder-is-empty")).into()
+    } else if s.view_mode == ViewMode::Grid {
+        let sel = s.selection.clone();
+        #[expect(clippy::cast_precision_loss, reason = "an icon size")]
+        let zoom = s.grid_zoom as f32;
+        let cell = crate::ui::views::grid_cell(zoom, 0.0);
+        let grid = lazy_grid(4, visible.len(), cell, move |idx| {
+            let e = &visible[idx];
+            let chosen = sel.is_chosen(idx);
+            if thumbnails {
+                crate::thumbnails::want(e, idx);
+            }
+            let ic: View<Message> = crate::ui::views::file_icon(e, zoom, 8.0);
+            overlay![
+                column![
+                    ic.align(Align::Center, Align::Start),
+                    label(e.display_name.clone())
+                        .ellipsize_in_middle()
+                        .max_lines(2)
+                        .centered()
+                        .max_text_width(cell.0 - 16.0)
+                        .align(Align::Center, Align::Start),
+                ]
+                .spacing(6.0)
+                .margin(Insets::all(8.0))
+            ]
+            .radius(10.0)
+            .selected(chosen)
+            .washed_item(chosen)
+            .on_press(Message::ItemClick(id, idx))
+            .key(e.path.clone())
+        })
+        .spacing(6.0)
+        .fit_columns(2, 8);
+        scroll(Axis::Down, grid.margin(Insets::all(10.0)))
+            .expand()
+            .into()
+    } else {
+        // Search results come from folders in this one too: where each is
+        // shows beside its name.
+        let searched = s.search_results.is_some();
+        let column = |title, width, align| TableColumn {
+            title,
+            width,
+            align,
+            resizable: false,
+        };
+        let mut cols = vec![column(tr!("name"), None, Align::Start)];
+        let mut kinds = vec![Shown::Name];
+        if searched {
+            cols.push(column(tr!("location"), Some(LOCATION_WIDTH), Align::Start));
+            kinds.push(Shown::Location);
+        }
+        cols.push(column(tr!("size"), Some(96.0), Align::End));
+        cols.push(column(tr!("modified"), Some(128.0), Align::Start));
+        kinds.extend([Shown::Size, Shown::Modified]);
+        let sel = s.selection.clone();
+        let vis_cell = Rc::clone(&visible);
+        let sorted_by = |kind| kinds.iter().position(|&k| k == kind).unwrap_or(0);
+        let sorted = Some(Sorted {
+            column: match s.sort_key {
+                SortKey::Size => sorted_by(Shown::Size),
+                SortKey::Modified => sorted_by(Shown::Modified),
+                _ => 0,
+            },
+            ascending: !s.sort_reversed,
+        });
+        let kinds: Rc<[Shown]> = kinds.into();
+        let sorting = Rc::clone(&kinds);
+        View::from(
+            table(
+                &cols,
+                visible.len(),
+                sorted,
+                move |st| {
+                    let key = match sorting.get(st.column) {
+                        Some(Shown::Size) => SortKey::Size,
+                        Some(Shown::Modified) => SortKey::Modified,
+                        _ => SortKey::Name,
+                    };
+                    Message::SetSort(id, key, !st.ascending)
+                },
+                move |idx, _| Message::ItemClick(id, idx),
+                move |idx| sel.is_chosen(idx),
+                move |row_idx, col_idx| {
+                    let e = &vis_cell[row_idx];
+                    match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
+                        Shown::Name => row![
+                            {
+                                if thumbnails {
+                                    crate::thumbnails::want(e, row_idx);
+                                }
+                                crate::ui::views::file_icon(e, 20.0, 4.0)
+                                    .align(Align::Center, Align::Center)
+                            },
+                            label(e.display_name.clone())
+                                .ellipsize_in_middle()
+                                .expand_width(),
+                        ]
+                        .spacing(8.0)
+                        .into(),
+                        Shown::Location => label(
+                            e.path
+                                .parent()
+                                .map(crate::file_utils::folder_shown)
+                                .unwrap_or_default(),
+                        )
+                        .font(Font::SMALL)
+                        .opacity(DIM)
+                        .ellipsize()
+                        .into(),
+                        Shown::Size => label(if e.is_dir {
+                            "—".into()
+                        } else {
+                            crate::prefs::size(e.size)
+                        })
+                        .font(Font::SMALL)
+                        .opacity(DIM)
+                        .into(),
+                        Shown::Modified => label(
+                            e.modified
+                                .as_ref()
+                                .map(crate::prefs::date)
+                                .unwrap_or_default(),
+                        )
+                        .font(Font::SMALL)
+                        .opacity(DIM)
+                        .into(),
+                    }
+                },
+            )
+            .row_spacing(8.0)
+            .washed(),
+        )
+        .margin(Insets {
+            top: 0.0,
+            right: 12.0,
+            bottom: 8.0,
+            left: 12.0,
+        })
+    };
+
+    let save_input = matches!(s.mode, Mode::Save).then(|| {
+        overlay![
+            entry(&s.save_name)
+                .placeholder(tr!("file-name"))
+                .on_input(move |t| Message::SaveNameInput(id, t))
+                .on_submit(Message::Accept(id))
+                .margin(Insets::x(12.0))
+                .align(Align::Fill, Align::Center)
+        ]
+        .min_size(200.0, 34.0)
+        .radius(17.0)
+        .background(Paint::Foreground(0.08))
+        .expand_width()
+    });
+
+    let filter_picker = (!s.filters.is_empty()).then(|| {
+        let names: Vec<String> = s.filters.iter().map(|f| f.label().to_owned()).collect();
+        combo_row(tr!("filter"), &names, s.active_filter, move |idx| {
+            Message::SelectFilter(id, idx)
+        })
+        .max_width(240.0)
+    });
+
+    let choice_controls: Vec<View<Message>> = s
+        .choices
+        .iter()
+        .map(|c| {
+            let cid = c.id().to_owned();
+            let cur = s.choice_values.get(&cid).cloned().unwrap_or_default();
+            if c.pairs().is_empty() {
+                let on = cur == "true";
+                let next = if on { "false" } else { "true" }.to_owned();
+                switch_row(c.label().to_owned(), on, Message::SetChoice(id, cid, next)).into()
+            } else {
+                let labels: Vec<String> =
+                    c.pairs().iter().map(|(_, lbl)| (*lbl).to_owned()).collect();
+                let keys: Vec<String> = c.pairs().iter().map(|(k, _)| (*k).to_owned()).collect();
+                let idx = keys.iter().position(|k| k == &cur).unwrap_or(0);
+                combo_row(c.label().to_owned(), &labels, idx, move |i| {
+                    let v = keys.get(i).cloned().unwrap_or_default();
+                    Message::SetChoice(id, cid.clone(), v)
+                })
+                .into()
+            }
+        })
+        .collect();
+
+    let footer = column![
+        ..s.error
+            .as_ref()
+            .map(|e| label(e.clone()).font(Font::SMALL).color(paint::ERROR_TEXT)),
+        ..(!choice_controls.is_empty()).then(|| column(choice_controls).spacing(4.0)),
+        row![
+            ..filter_picker,
+            ..save_input,
+            empty().expand_width(),
+            button(tr!("cancel")).on_press(Message::Cancel(id)),
+            button(s.accept_label.clone())
+                .suggested()
+                .enabled(!computer)
+                .on_press_maybe((!computer).then_some(Message::Accept(id))),
+        ]
+        .spacing(8.0)
+        .align(Align::Fill, Align::Center),
+    ]
+    .spacing(8.0)
+    .margin(Insets {
+        top: 12.0,
+        right: 16.0,
+        bottom: 12.0,
+        left: 16.0,
+    });
+
+    let content = column![
+        list_area.expand(),
+        empty()
+            .min_size(0.0, 1.0)
+            .background(Paint::Foreground(meridian_style::LINE))
+            .expand_width(),
+        footer,
+    ]
+    .margin(Insets {
+        top: TOOLBAR,
+        ..Insets::default()
+    });
+
+    let mut page = Page::new(content)
+        .leading(back)
+        .leading(forward)
+        .up(up)
+        .middle(middle)
+        .action(search);
+    if makes_folders {
+        page = page.action(
+            icon_button("folder-new-symbolic", tr!("new-folder"))
+                .on_press(Message::OpenNewFolder(id)),
+        );
+    }
+    page = page.action(switch_view).menu(menu);
+    if s.sort_menu {
+        page = page.submenu(tr!("sort"), Message::SortMenu(id, false), vec![sorts]);
+    }
+
+    let mut body = Body::sidebar(side, page);
+    if let Some(name) = &s.new_folder {
+        body = body.over([scrim(None), new_folder_dialog(s, name)]);
+    }
+    if let Some(replacing) = &s.replacing {
+        body = body.over([scrim(None), replace_dialog(s, replacing)]);
+    }
+    [
+        ("Escape", Message::Cancel(id)),
+        ("<Control>h", Message::ToggleHidden(id)),
+        ("<Control>f", Message::ToggleSearch(id)),
+        ("<Control>l", Message::StartEditLocation(id)),
+        ("<Alt>Left", Message::GoBack(id)),
+        ("<Alt>Right", Message::GoForward(id)),
+        ("<Alt>Up", Message::GoUp(id)),
+        ("<Control>plus", Message::Zoom(id, true)),
+        ("<Control>equal", Message::Zoom(id, true)),
+        ("<Control>minus", Message::Zoom(id, false)),
+    ]
+    .into_iter()
+    .fold(body, |body, (accelerator, told)| {
+        body.shortcut(accelerator, told)
+    })
+}
+
+/// The files of `paths` that are there already, which saving replaces; an error when one
+/// of them is a folder, which cannot be saved over.
+fn taken(paths: &[PathBuf]) -> Result<Vec<PathBuf>, ()> {
+    let mut existing = Vec::new();
+    for path in paths {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() || path.is_dir() => return Err(()),
+            Ok(_) => existing.push(path.clone()),
+            Err(_) => {}
+        }
+    }
+    Ok(existing)
+}
+
+/// Asks whether saving is to replace `replacing`, files that are there already.
+fn replace_dialog(s: &ChooserSession, replacing: &[PathBuf]) -> View<Message> {
+    let id = s.id;
+    let name = |path: &PathBuf| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let folder = replacing
+        .first()
+        .and_then(|path| path.parent())
+        .map(|folder| folder.display().to_string())
+        .unwrap_or_default();
+    let (heading, body) = match replacing {
+        [only] => (
+            tr!("replace-file-name", name = name(only)),
+            tr!("a-file-named-name-exists-in-folder", folder = folder),
+        ),
+        _ => (
+            tr!("replace-count-files", count = replacing.len()),
+            tr!("files-with-these-names-exist-in-folder", folder = folder),
+        ),
+    };
+    alert(heading)
         .body(body)
-        .close_response("cancel")
-        .default_response("cancel")
-        .build();
-    dialog.add_responses(&[
-        ("cancel", &gettext("_Cancel")),
-        ("replace", &gettext("_Replace")),
-    ]);
-    dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
-    dialog.choose_future(Some(parent)).await == "replace"
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissReplace(id))
+        .answer(
+            tr!("replace"),
+            Answer::Destructive,
+            Message::ConfirmReplace(id),
+        )
+        .into()
 }
 
-/// What `file` is, following links; `None` where there is nothing.
-async fn file_type(file: &gio::File) -> Option<gio::FileType> {
-    file.query_info_future(
-        "standard::type",
-        gio::FileQueryInfoFlags::NONE,
-        glib::Priority::DEFAULT,
+/// Asks the name of a folder to make where `s` is, `name` typed so far.
+fn new_folder_dialog(s: &ChooserSession, name: &str) -> View<Message> {
+    let id = s.id;
+    let dir = s.location.as_path();
+    let (valid, note) = match crate::naming::validate(
+        name.trim(),
+        None,
+        true,
+        dir.and_then(crate::naming::name_max),
+    ) {
+        Verdict::Ok => (true, None),
+        Verdict::Warning(warning) => (true, Some(warning)),
+        Verdict::Error(error) => (false, (!error.is_empty()).then_some(error)),
+    };
+    let (valid, note) = if valid && dir.is_some_and(|dir| dir.join(name.trim()).exists()) {
+        (false, Some(tr!("a-folder-with-this-name-already")))
+    } else {
+        (valid, note)
+    };
+    let confirm = valid.then_some(Message::ConfirmNewFolder(id));
+    let mut field = entry(name)
+        .placeholder(tr!("folder-name"))
+        .on_input(move |t| Message::NewFolderInput(id, t))
+        .autofocus();
+    if let Some(confirmed) = confirm.clone() {
+        field = field.on_submit(confirmed);
+    }
+    let content = column![
+        entry_row(tr!("name"), field),
+        ..note.map(|note| label(note).font(Font::SMALL).color(paint::ERROR_TEXT)),
+    ]
+    .spacing(8.0)
+    .margin(Insets {
+        top: 0.0,
+        right: 20.0,
+        bottom: 16.0,
+        left: 20.0,
+    });
+    form_dialog(
+        tr!("new-folder"),
+        400.0,
+        (tr!("cancel"), Message::DismissNewFolder(id)),
+        (tr!("create"), confirm),
+        content,
     )
-    .await
-    .ok()
-    .map(|i| i.file_type())
-}
-
-/// `file` as the application can be given it. xdg-desktop-portal passes on `file://` URIs
-/// only and drops the rest, so a file on a share goes as the path GVfs makes for it; one
-/// with no path at all, in the trash's listing or the network's, cannot go. The URI is made
-/// from the path itself: GIO turns a file made from that path back into the share's.
-fn local_uri(file: &gio::File) -> Option<Uri> {
-    let uri = glib::filename_to_uri(file.path()?, None).ok()?;
-    Uri::parse(&uri).ok()
-}
-
-/// Whether what is saved in `folder` reaches the application as a file there. The trash
-/// has a path under GVfs, but a file written through it is not put in the trash.
-fn passable_folder(folder: &gio::File) -> bool {
-    !folder.has_uri_scheme("trash") && local_uri(folder).is_some()
-}
-
-/// Say that what was picked cannot be handed over, rather than hand over nothing.
-async fn not_passable(window: adw::Window) {
-    let dialog = adw::AlertDialog::builder()
-        .heading(gettext("Not Available to the Application"))
-        .body(gettext(
-            "Only files in a folder on this computer or on a connected server can be passed on. Choose another folder.",
-        ))
-        .close_response("ok")
-        .build();
-    dialog.add_response("ok", &gettext("_OK"));
-    dialog.choose_future(Some(&window)).await;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::glob_match;
+    use ashpd::desktop::file_chooser::FileFilter;
 
-    fn matches(pattern: &str, name: &str) -> bool {
-        let chars = |s: &str| s.chars().collect::<Vec<_>>();
-        glob_match(&chars(pattern), &chars(name))
+    use super::{filter_matches, taken};
+
+    #[test]
+    fn saving_replaces_files_there_already_and_never_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, folder, new) = (
+            dir.path().join("there.txt"),
+            dir.path().join("folder"),
+            dir.path().join("new.txt"),
+        );
+        std::fs::write(&file, b"kept").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(taken(std::slice::from_ref(&new)), Ok(Vec::new()));
+        assert_eq!(taken(&[new.clone(), file.clone()]), Ok(vec![file]));
+        assert_eq!(taken(&[new, folder.clone()]), Err(()));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        assert_eq!(taken(&[link]), Err(()), "a link to a folder");
     }
 
     #[test]
-    fn globs() {
-        assert!(matches("*.txt", "notes.txt"));
-        assert!(!matches("*.txt", "notes.md"));
-        assert!(matches("*.[pp][nn][gg]", "photo.png"));
-        assert!(!matches("*.[pp][nn][gg]", "photo.jpg"));
-        assert!(matches("scan[0-9].pdf", "scan3.pdf"));
-        assert!(!matches("scan[!0-9].pdf", "scan3.pdf"));
-        assert!(matches("[]x]", "]"));
-        assert!(matches("a[b", "a[b"));
-        assert!(matches("résumé.*", "résumé.odt"));
-        assert!(matches("*", ""));
-        assert!(!matches("?", ""));
-        assert!(matches("*.tar.*", "backup.tar.tar.zst"));
-        assert!(matches("a*b*c", "aXbYbZc"));
-        assert!(!matches("a*b*c", "aXbYbZ"));
-    }
-
-    #[test]
-    fn a_pattern_full_of_stars_does_not_try_every_split_of_the_name() {
-        let pattern = "*?".repeat(40) + "x";
-        let name = "a-perfectly-ordinary-holiday-photo-from-the-summer-of-2025.jpeg";
-        assert!(!matches(&pattern, name));
-        assert!(matches(&pattern, &format!("{name}x")));
+    fn a_filter_lets_through_files_by_a_pattern_of_their_name_or_a_kind_of_their_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            crate::file_utils::inspect_path(&path, false).unwrap()
+        };
+        let photo = entry("photo.PNG", b"\x89PNG\r\n\x1a\n");
+        let notes = entry("notes.txt", b"hello");
+        let song = entry("song.ogg", b"OggS");
+        let pictures = FileFilter::new("Pictures").mimetype("image/*");
+        assert!(filter_matches(&pictures, &photo));
+        assert!(!filter_matches(&pictures, &notes));
+        let suffix = FileFilter::new("Text").glob("*.[tT][xX][tT]");
+        assert!(filter_matches(&suffix, &notes));
+        assert!(!filter_matches(&suffix, &song));
+        assert!(
+            filter_matches(&FileFilter::new("All"), &song),
+            "a filter of nothing"
+        );
     }
 }

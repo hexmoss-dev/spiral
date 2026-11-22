@@ -1,6 +1,12 @@
 [Desktop Entry]
+Name[ru]=Spiral
+Name[uk]=Spiral
 Name=Spiral
+GenericName[ru]=Файловый менеджер
+GenericName[uk]=Менеджер файлів
 GenericName=File Manager
+Comment[ru]=Просмотр и управление файлами
+Comment[uk]=Перегляд і керування файлами
 Comment=Browse and manage your files
 Exec=spiral %U
 Icon=io.github.sachesi.spiral
@@ -9,4 +15,6 @@ Type=Application
 Categories=GTK;System;FileTools;FileManager;
 MimeType=inode/directory;
 StartupNotify=true
+Keywords[ru]=папка;файлы;менеджер;проводник;диск;файловая система;folder;manager;explore;disk;filesystem;
+Keywords[uk]=тека;файли;менеджер;провідник;диск;файлова система;folder;manager;explore;disk;filesystem;
 Keywords=folder;manager;explore;disk;filesystem;

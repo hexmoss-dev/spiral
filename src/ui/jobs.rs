@@ -1,0 +1,582 @@
+//! File operations as the window shows them: started for a window, the questions they
+//! ask, the indexes and folders that follow what they did, and what is said once they end.
+
+use std::path::{Path, PathBuf};
+
+use crate::tr;
+use meridian_style::DIM;
+use meridian_toolkit::{
+    Align, Answer, Font, Insets, Secret, Side, View, Widget, WidgetAccess, WidgetInput,
+    WidgetLayout, WidgetLook, alert, button, column, entry, icon, icon_button, label, overlay,
+    paint, password_entry, popover_card, progress, row, spinner, switch_row, themed_icon,
+};
+
+use crate::file_utils::{self, FileEntry};
+use crate::ops::job::{JobKind, JobStatus, Resolution, name};
+use crate::ops::manager::{Ended, KEPT_DONE, changed_folders};
+use crate::ops::{ErrorChoice, JobEvent, JobId, JobManager, Question, Verb};
+use crate::ui::SpiralApp;
+use crate::ui::state::{Message, Reply, ToastAction, WindowDialog, WindowId};
+
+/// How long a job runs before its end is worth a toast in the folder it was for.
+const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A question on screen, with what has been typed or ticked for it so far.
+pub struct Asking {
+    pub id: JobId,
+    pub question: Question,
+    /// The new name typed for a destination taken; None while that is not asked for.
+    pub rename: Option<String>,
+    pub apply_all: bool,
+    pub password: Secret,
+    /// What is at the destination taken and what goes there, as the question shows them.
+    pub files: Option<(FileEntry, FileEntry)>,
+}
+
+impl Asking {
+    fn new(id: JobId, question: Question) -> Self {
+        let files = match &question {
+            Question::Conflict {
+                source,
+                destination,
+                ..
+            } => file_utils::inspect_path(destination, false)
+                .zip(file_utils::inspect_path(source, false)),
+            _ => None,
+        };
+        Self {
+            id,
+            question,
+            rename: None,
+            apply_all: false,
+            password: Secret::default(),
+            files,
+        }
+    }
+}
+
+impl SpiralApp {
+    /// Starts `kind` for the window `wid`, which its questions and its end are told in.
+    pub(super) fn start_job(&mut self, wid: WindowId, kind: JobKind) -> JobId {
+        let id = self.jobs.start(kind);
+        self.job_windows.insert(id, wid);
+        id
+    }
+
+    pub(super) fn undo(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.toast = None;
+        }
+        if let Some(id) = self.jobs.undo() {
+            self.job_windows.insert(id, wid);
+        }
+    }
+
+    pub(super) fn redo(&mut self, wid: WindowId) {
+        if let Some(id) = self.jobs.redo() {
+            self.job_windows.insert(id, wid);
+        }
+    }
+
+    /// The window a job's questions and end go to: the one it was started from while it
+    /// is open, or else the first. Never a new one, just to say it is done.
+    fn job_window(&self, id: JobId) -> Option<WindowId> {
+        self.job_windows
+            .get(&id)
+            .copied()
+            .filter(|wid| self.win(*wid).is_some())
+            .or_else(|| self.windows.first().map(|w| w.id))
+    }
+
+    /// The window the question on screen is over.
+    pub(super) fn asking_window(&self) -> Option<WindowId> {
+        self.asking
+            .front()
+            .and_then(|asking| self.job_window(asking.id))
+    }
+
+    pub(super) fn job_event(&mut self, event: JobEvent) {
+        match event {
+            JobEvent::Progress(snapshot) => self.jobs.on_progress(snapshot),
+            JobEvent::Asked(asked) => self.asking.push_back(Asking::new(asked.id, asked.question)),
+            JobEvent::Finished {
+                snapshot,
+                failure,
+                outcome,
+            } => {
+                let id = snapshot.id;
+                // A question it left unanswered goes with it.
+                self.asking.retain(|asking| asking.id != id);
+                if let Some(ended) = self.jobs.on_finished(snapshot, failure, outcome) {
+                    self.job_ended(&ended);
+                }
+                self.job_timer = Some(self.sender.after(KEPT_DONE, Message::ForgetFinishedJobs));
+            }
+        }
+    }
+
+    fn job_ended(&mut self, ended: &Ended) {
+        follow_indexes(ended);
+        self.reload_panes_in(&changed_folders(&ended.kind, &ended.outcome));
+        // The folder is among what changed, and Properties may be showing it.
+        if let JobKind::SetPermissions { folder, .. } = &ended.kind
+            && let Ok(meta) = std::fs::metadata(folder)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for w in &mut self.windows {
+                if let Some(WindowDialog::Properties { entry, mode, .. }) = &mut w.dialog
+                    && entry.path == *folder
+                {
+                    *mode = meta.permissions().mode();
+                }
+            }
+        }
+        let wid = self.job_window(ended.id);
+        self.job_windows.remove(&ended.id);
+        let Some(wid) = wid else {
+            return;
+        };
+        if ended.status == JobStatus::Failed
+            && let Some(failure) = &ended.failure
+        {
+            self.toast(wid, failure.clone(), None);
+            return;
+        }
+        if ended.status != JobStatus::Done {
+            return;
+        }
+        // What an undo brought back, a paste put in a folder or a rename named, selected
+        // in the folder on screen, with nothing else.
+        let landed = ended.outcome.landed();
+        let shown = self
+            .win(wid)
+            .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf));
+        if let Some(shown) = &shown
+            && !matches!(ended.kind, JobKind::Trash { .. } | JobKind::Delete { .. })
+        {
+            let here: Vec<PathBuf> = landed
+                .iter()
+                .filter(|p| p.parent() == Some(shown.as_path()))
+                .cloned()
+                .collect();
+            if !here.is_empty()
+                && let Some(w) = self.win_mut(wid)
+            {
+                w.pane_mut().show_once_read(here);
+            }
+        }
+        if ended.was_undo {
+            return;
+        }
+        // Trashing gets a toast, so Undo is one click away, and so does what lands in a
+        // folder other than the one on screen, with the way there; or in that one, when it
+        // took long enough to have been forgotten.
+        if matches!(ended.kind, JobKind::Trash { .. }) {
+            let out = &ended.outcome;
+            let message = if !out.trashed.is_empty() {
+                JobKind::Trash {
+                    files: out.trashed.iter().map(|(file, _)| file.clone()).collect(),
+                }
+                .done_message()
+            } else if !out.deleted.is_empty() {
+                JobKind::Delete {
+                    files: out.deleted.clone(),
+                }
+                .done_message()
+            } else {
+                tr!("nothing-was-trashed-or-deleted")
+            };
+            let action = ended.undoable.then_some(ToastAction::Undo);
+            self.toast(wid, message, action);
+        } else if let Some(folder) = ended.kind.destination() {
+            let elsewhere = shown.as_deref() != Some(folder);
+            if elsewhere || ended.took >= SLOW {
+                let action = elsewhere.then(|| ToastAction::Show(folder.to_owned(), landed));
+                self.toast(wid, ended.kind.done_message(), action);
+            }
+        }
+    }
+
+    /// The answer to the question on screen, which then goes.
+    pub(super) fn answer(&mut self, reply: Reply) {
+        if !self
+            .asking
+            .front()
+            .is_some_and(|asking| fits(&asking.question, &reply))
+        {
+            return;
+        }
+        let Some(asking) = self.asking.pop_front() else {
+            return;
+        };
+        let all = asking.apply_all;
+        // A job stopped meanwhile has dropped its end of the reply.
+        match (asking.question, reply) {
+            (Question::Conflict { reply, .. }, Reply::Conflict(resolution)) => {
+                let all = all && matches!(resolution, Resolution::Skip | Resolution::Replace);
+                let _ = reply.send((resolution, all));
+            }
+            (Question::Error { reply, .. }, Reply::Error(choice)) => {
+                let _ = reply.send(choice);
+            }
+            (Question::PermanentDelete { reply, .. }, Reply::Delete(delete)) => {
+                let _ = reply.send(delete);
+            }
+            (Question::IntoItself { reply, .. }, Reply::Understood) => {
+                let _ = reply.send(());
+            }
+            (Question::Password { reply, .. }, Reply::Password(given)) => {
+                let _ = reply.send(given.then_some(asking.password));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn edit_question(&mut self, edit: impl FnOnce(&mut Asking)) {
+        if let Some(asking) = self.asking.front_mut() {
+            edit(asking);
+        }
+    }
+}
+
+/// Whether `reply` answers `question`.
+fn fits(question: &Question, reply: &Reply) -> bool {
+    matches!(
+        (question, reply),
+        (Question::Conflict { .. }, Reply::Conflict(_))
+            | (Question::Error { .. }, Reply::Error(_))
+            | (Question::PermanentDelete { .. }, Reply::Delete(_))
+            | (Question::IntoItself { .. }, Reply::Understood)
+            | (Question::Password { .. }, Reply::Password(_))
+    )
+}
+
+/// The indexes of tags, favorites, folder icons, bookmarks and hidden places follow what a job did to
+/// the files they name.
+fn follow_indexes(ended: &Ended) {
+    let out = &ended.outcome;
+    for (original, _) in &out.trashed {
+        crate::tags::trashed(original);
+        crate::starred::trashed(original);
+        crate::custom_icon::trashed(original);
+    }
+    for gone in &out.deleted {
+        crate::tags::forget_all(gone);
+        crate::starred::forget_all(gone);
+        crate::custom_icon::forget_all(gone);
+    }
+    if let JobKind::Restore { pairs } = &ended.kind {
+        for (item, landed) in &out.moved {
+            if let Some((_, original)) = pairs.iter().find(|(trashed, _)| trashed == item) {
+                crate::tags::restored(original, landed);
+                crate::starred::restored(original, landed);
+                crate::custom_icon::restored(original, landed);
+            }
+        }
+        return;
+    }
+    for (from, to) in out.relocated() {
+        crate::tags::relocate(&from, &to);
+        crate::starred::relocate(&from, &to);
+        crate::custom_icon::relocate(&from, &to);
+        crate::bookmarks::relocate(&from, &to);
+        crate::prefs::relocate_hidden_places(&from, &to);
+    }
+}
+
+/// The question on screen, as an alert over the window.
+pub fn question_view(asking: &Asking) -> View<Message> {
+    let reply = |reply: Reply| Message::Answer(reply);
+    match &asking.question {
+        Question::Conflict {
+            destination, merge, ..
+        } => conflict_view(asking, destination, *merge),
+        Question::Error {
+            verb,
+            file,
+            message,
+            ..
+        } => alert(match verb {
+            Verb::Trashing => tr!("error-while-trashing-name", name = name(file)),
+            Verb::Moving => tr!("error-while-moving-name", name = name(file)),
+            Verb::Copying => tr!("error-while-copying-name", name = name(file)),
+            Verb::Deleting => tr!("error-while-deleting-name", name = name(file)),
+            Verb::Renaming => tr!("error-while-renaming-name", name = name(file)),
+        })
+        .body(message.clone())
+        .answer(
+            tr!("cancel"),
+            Answer::Plain,
+            reply(Reply::Error(ErrorChoice::Cancel)),
+        )
+        .answer(
+            tr!("retry"),
+            Answer::Plain,
+            reply(Reply::Error(ErrorChoice::Retry)),
+        )
+        .answer(
+            tr!("skip"),
+            Answer::Suggested,
+            reply(Reply::Error(ErrorChoice::Skip)),
+        )
+        .into(),
+        Question::PermanentDelete { file, more, .. } => {
+            let body = if *more {
+                tr!("this-location-does-not-support-trashing")
+            } else {
+                tr!("this-location-does-not-support-trashing-delete")
+            };
+            alert(tr!("cannot-move-name-to-trash", name = name(file)))
+                .body(body)
+                .answer(tr!("cancel"), Answer::Plain, reply(Reply::Delete(false)))
+                .answer(
+                    tr!("delete-permanently"),
+                    Answer::Destructive,
+                    reply(Reply::Delete(true)),
+                )
+                .into()
+        }
+        Question::IntoItself { is_move, .. } => alert(if *is_move {
+            tr!("you-cannot-move-a-folder-into")
+        } else {
+            tr!("you-cannot-copy-a-folder-into")
+        })
+        .body(tr!("the-destination-folder-is-inside-the"))
+        .answer(tr!("ok"), Answer::Suggested, reply(Reply::Understood))
+        .into(),
+        Question::Password {
+            archive,
+            exposed_to,
+            ..
+        } => {
+            let field = password_entry(&asking.password)
+                .on_password_input(Message::QuestionPassword)
+                .on_submit(reply(Reply::Password(true)))
+                .autofocus();
+            let protected = tr!("name-is-password-protected", name = name(archive));
+            let body = match exposed_to {
+                Some(program) => format!(
+                    "{protected}\n\n{}",
+                    tr!("program-takes-the-password-on-its", program = *program)
+                ),
+                None => protected,
+            };
+            alert(tr!("enter-password"))
+                .body(body)
+                .content(field)
+                .answer(tr!("cancel"), Answer::Plain, reply(Reply::Password(false)))
+                .answer(
+                    tr!("extract"),
+                    Answer::Suggested,
+                    reply(Reply::Password(true)),
+                )
+                .into()
+        }
+    }
+}
+
+fn conflict_view(asking: &Asking, destination: &Path, merge: bool) -> View<Message> {
+    let dest_name = name(destination);
+    let dest_dir = destination.parent().map(name).unwrap_or_default();
+    let (heading, body) = if merge {
+        (
+            tr!("merge-folder-name", name = &dest_name),
+            tr!("merging-will-ask-for-confirmation-before"),
+        )
+    } else {
+        (
+            tr!("replace-file-name", name = &dest_name),
+            tr!("another-file-with-the-same-name", folder = &dest_dir),
+        )
+    };
+    let mut parts: Vec<View<Message>> = Vec::new();
+    if let Some((original, incoming)) = &asking.files {
+        let (first, second) = if merge {
+            (tr!("original-folder"), tr!("merge-with"))
+        } else {
+            (tr!("original-file"), tr!("replace-with"))
+        };
+        parts.push(file_row(original, first));
+        parts.push(file_row(incoming, second));
+    }
+    let renaming = asking
+        .rename
+        .as_ref()
+        .map(|typed| typed.trim())
+        .filter(|typed| !typed.is_empty() && *typed != dest_name);
+    match &asking.rename {
+        None => parts.push(
+            button(tr!("select-a-new-name-for-the"))
+                .flat()
+                .on_press(Message::QuestionName(Some(dest_name.clone())))
+                .align(Align::Start, Align::Center)
+                .into(),
+        ),
+        Some(typed) => {
+            let mut field = entry(typed)
+                .on_input(|text| Message::QuestionName(Some(text)))
+                .autofocus()
+                .expand_width();
+            if let Some(new_name) = renaming {
+                field = field.on_submit(Message::Answer(Reply::Conflict(Resolution::Rename(
+                    new_name.to_owned(),
+                ))));
+            }
+            parts.push(
+                row![
+                    field,
+                    button(tr!("reset")).on_press(Message::QuestionName(Some(dest_name.clone())))
+                ]
+                .spacing(6.0)
+                .into(),
+            );
+        }
+    }
+    parts.push(
+        switch_row(
+            tr!("apply-this-action-to-all-files"),
+            asking.apply_all && renaming.is_none(),
+            Message::QuestionApplyAll,
+        )
+        .enabled(renaming.is_none())
+        .into(),
+    );
+    let last = match renaming {
+        Some(new_name) => (
+            tr!("rename"),
+            Reply::Conflict(Resolution::Rename(new_name.to_owned())),
+        ),
+        None if merge => (tr!("merge"), Reply::Conflict(Resolution::Replace)),
+        None => (tr!("replace"), Reply::Conflict(Resolution::Replace)),
+    };
+    alert(heading)
+        .body(body)
+        .content(column(parts).spacing(12.0))
+        .answer(
+            tr!("cancel"),
+            Answer::Plain,
+            Message::Answer(Reply::Conflict(Resolution::Cancel)),
+        )
+        .answer(
+            tr!("skip"),
+            Answer::Plain,
+            Message::Answer(Reply::Conflict(Resolution::Skip)),
+        )
+        .answer(last.0, Answer::Suggested, Message::Answer(last.1))
+        .into()
+}
+
+/// A file as the collision question shows it: its icon, `heading`, its size and when it
+/// was last changed.
+fn file_row(file: &FileEntry, heading: String) -> View<Message> {
+    let mut lines: Vec<View<Message>> = vec![
+        label(heading)
+            .font(Font::BODY.bold())
+            .align(Align::Start, Align::Center)
+            .into(),
+    ];
+    if !file.is_dir {
+        lines.push(
+            label(tr!("size-size", size = crate::prefs::size(file.size)))
+                .opacity(DIM)
+                .align(Align::Start, Align::Center)
+                .into(),
+        );
+    }
+    if let Some(modified) = &file.modified {
+        lines.push(
+            label(tr!(
+                "last-modified-date",
+                date = crate::prefs::date(modified)
+            ))
+            .opacity(DIM)
+            .align(Align::Start, Align::Center)
+            .into(),
+        );
+    }
+    row![
+        themed_icon(file.icon_names(), 48.0).align(Align::Center, Align::Center),
+        column(lines)
+            .spacing(2.0)
+            .align(Align::Start, Align::Center),
+    ]
+    .spacing(12.0)
+    .margin(Insets::default())
+    .into()
+}
+
+/// The list of file operations running or just ended, each with how far it is and a
+/// way to stop it while it runs.
+pub fn jobs_list(jobs: &JobManager) -> View<Message> {
+    let rows: Vec<View<Message>> = jobs
+        .jobs()
+        .into_iter()
+        .map(|job| {
+            let id = job.id;
+            column![
+                row![
+                    label(job.description.clone())
+                        .font(Font::HEADING)
+                        .ellipsize()
+                        .align(Align::Start, Align::Center)
+                        .expand_width(),
+                    ..(!job.is_finished()).then(|| {
+                        icon_button("process-stop-symbolic", tr!("cancel"))
+                            .flat()
+                            .small()
+                            .on_press(Message::CancelJob(id))
+                    }),
+                ]
+                .spacing(8.0),
+                progress(paint::ACCENT, job.fraction as f32),
+                label(job.detail)
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .ellipsize()
+                    .align(Align::Start, Align::Center),
+            ]
+            .spacing(6.0)
+            .margin(Insets::all(6.0))
+            .key(("job", id.0))
+            .into()
+        })
+        .collect();
+    popover_card(column(rows).spacing(8.0).min_size(320.0, 0.0))
+}
+
+/// What shows at the foot of the sidebar while file operations run or have just ended:
+/// a line for each, opening [`jobs_list`].
+pub fn jobs_button(jobs: &JobManager) -> Option<View<Message>> {
+    let shown = jobs.jobs();
+    if shown.is_empty() {
+        return None;
+    }
+    let lines: Vec<View<Message>> = shown
+        .iter()
+        .map(|job| {
+            let state: View<Message> = if job.is_finished() {
+                icon("object-select-symbolic", 16.0).into()
+            } else {
+                spinner()
+            };
+            row![
+                state.align(Align::Start, Align::Center),
+                label(job.description.clone())
+                    .ellipsize()
+                    .align(Align::Start, Align::Center)
+                    .expand_width(),
+            ]
+            .spacing(9.0)
+            .key(("job-line", job.id.0))
+            .into()
+        })
+        .collect();
+    Some(
+        overlay![column(lines).spacing(4.0).margin(Insets::all(10.0))]
+            .radius(10.0)
+            .hover_background(paint::LIST_ROW_HOVER)
+            .accessible_name(tr!("show-file-operations"))
+            .popover_on_press(Side::Top, jobs_list(jobs), None)
+            .margin(Insets::all(8.0)),
+    )
+}

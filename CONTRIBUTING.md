@@ -10,126 +10,108 @@ Before a change goes in:
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):
   `fix:`, `feat:`, `perf:`, `docs:` and so on, with a subject that says what changed for
   someone using Spiral.
-- Every string the user sees goes through `gettext`. `just po` updates the catalogues in
-  `po/`, and a change that adds strings brings their translations along where it can.
+- Every string the user sees is a message of `locale/en-US/spiral.ftl`, and a change that
+  adds strings brings their translations along in `locale/<lang>/spiral.ftl` where it can.
 - Behaviour described in `docs/` changes with the code that implements it.
 
 ## Where things are
 
-The repository is a Cargo workspace. The root package, `spiral-core`, is the library that
-holds everything below; `crates/spiral` builds the three executables of the file manager
-from it, and `crates/spiral-desktop` the desktop icons. The public API of `spiral-core` is
-only what a desktop needs, in `src/desktop/mod.rs`, and `init_early`; the programs' entry
-points are public but hidden, and everything else is crate-private.
+The repository is a Cargo workspace. The root package, `spiral-core`, holds everything
+below; `crates/spiral` builds the three executables of the file manager from it, and
+`crates/spiral-desktop` the desktop icons. Its modules are public for those executables,
+not as an API for anything else.
 
-    build.rs               runs blueprint-compiler, bundles the GResource, compiles the
-                           settings schema for the tests
-    data/ui/*.blp          the window, browser view, path bar, sidebar, shortcuts dialog
-    data/style.css         structural CSS, colours come from libadwaita
+Windows are drawn with meridian-toolkit: each part of the interface is a function from the
+state to a tree of views, and what the user does comes back as a `Message` that
+`update` applies to the state. The compositor draws what the toolkit hands it and decodes
+the pictures.
+
     crates/spiral/src/bin/ the three executables, thin mains around src/programs.rs
-    crates/spiral-desktop/ the desktop icons: a layer-shell window around the browser
-                           view
-    src/application.rs     GtkApplication subclass, app actions, FileManager1 registration
-    src/window.rs          the window; in window/ its win.* actions, tabs, panes, header bar
-    src/browser_view.rs    one tab: grid and list, view mode, sort; in browser_view/ its
-                           navigation, opening, selection, cells, columns, drag and drop,
-                           and the icons of the desktop (canvas.rs)
+    crates/spiral-desktop/ the desktop icons, run inside the same application
+    src/ui/mod.rs          the application: its state, every Message, each window's view
+    src/ui/state.rs        windows, tabs, panes and the Message enum
+    src/ui/views.rs        grid, list and columns, the Computer page
+    src/ui/toolbar.rs      path bar, location entry, search bar, tabs
+    src/ui/sidebar.rs      the sidebar: places, bookmarks, disks, tags
+    src/ui/details.rs      the details panel beside the panes
+    src/ui/dialogs.rs      preferences, properties, open with, compress, the questions
+    src/ui/preview.rs      the Space preview: sizing, zoom, loading
+    src/ui/desktop.rs      the desktop's icons and their placement on each display
+    src/ui/jobs.rs         the jobs shown at the bottom of the sidebar
     src/desktop/           what the desktop icons stand on: placement on the grid, the
                            positions kept, Home, trash and drives
     src/drop_ins.rs        entries other programs add to the desktop's menu and the
                            menu of files
-    src/browser_actions.rs view.* actions; in browser_actions/ transfers, making and
-                           renaming, tags, opening, context menus
-    src/miller.rs          column view: the folder chain as a strip of lists
-    src/folder_model.rs    list model of a folder: sorting, filtering, the selection kept
-                           through changes; in folder_model/ the listing and its monitor,
-                           searching, and Favorites and tags as lists
-    src/places_sidebar.rs  the sidebar; in places_sidebar/ its rows, drag and drop, devices
-                           and mounts, and the menu of a row
-    src/path_bar.rs        breadcrumbs
-    src/location_entry.rs  inline completion, and the path bar the choosers type in
+    src/folder.rs          reading a folder, the trash, Recent, Favorites or a tag
+    src/search.rs          searching names and contents
     src/ops/               jobs: job.rs, manager.rs (queue and undo), walk.rs (copy, move,
-                           trash, delete), conflict.rs (dialogs), archive.rs
-    src/thumbnails.rs      thumbnail lookup and generation
+                           trash, delete), question.rs (conflicts), archive.rs
+    src/disks.rs           disks and mounts: the mount table, UDisks2, fstab
+    src/thumbnails.rs      thumbnail lookup, generation and the queue that serves it
     src/sandbox.rs         bubblewrap and the seccomp filter, for everything that reads
                            untrusted files; runs bounded in time
-    src/picture.rs         pictures, decoded by glycin or else by the helper in the
-                           sandbox, and checked on the way back
-    src/glycin.rs          glycin, found at run time and kept to its own sandbox
-    src/media.rs           video and sound for the preview: the decoder in the sandbox,
-                           and what it sends, checked on the way back
-    src/player.rs          the preview's player, fed by that decoder
     src/metadata.rs        what files say about themselves, read by the helper in the sandbox;
                            in metadata/ pictures, media, documents, and the wording
-    src/details_panel.rs   the details panel beside the panes
     src/terminal.rs        terminal discovery
     src/portal/            the chooser backend: backend.rs (ashpd), chooser_window.rs
     src/dbus/              FileManager1
-    src/dialogs/           preferences, properties (a file per page in properties/), open
-                           with, compress, folder chooser, and the Space preview, with its
-                           sizing, viewers and loading in preview/
-    src/prefs.rs           settings that affect formatting and loading
-    src/naming.rs          name validation, rename popover, new folder dialog
+    src/prefs.rs           settings, kept in TOML files through the toolkit
+    src/naming.rs          name validation
     src/tags.rs            colour tags: the xattr on the file, the index, the setting
     src/file_utils.rs      names, dates, sizes, icons
-    src/object_data.rs     values kept on widgets, under keys that carry their type
     src/lines.rs           the tag index and the favorites in memory, and who watches them
 
-Widgets are GObject subclasses with composite templates from the Blueprint files. Actions
-use the usual prefixes: `app.`, `win.`, `view.` on the browser view (the chooser reuses
-it), `sidebar.`.
-
-I/O is async GIO on the main context. What GIO has no async form for — decoding a picture,
-walking a tree with `std::fs`, waiting on a sandboxed tool, asking gvfs a question over the
-bus — goes to a worker through `gio::spawn_blocking`, with only values that can cross
-threads coming back; GObjects stay where they were made. Beside those workers the only
-threads are the sandboxed children and the D-Bus thread of the portal backend.
+`update` runs on the main loop and never waits on the disk. Reading a folder, walking a
+tree, waiting on a sandboxed tool or asking UDisks something goes to a worker through
+`blocking::unblock` inside a `meridian_loop::Task`, and the answer comes back as a
+message. Beside those workers the only threads are the sandboxed children, the thumbnail
+queue's workers, and the D-Bus threads.
 
 Nothing that touches the disk belongs on a path the interface takes often. The answers
-that would (which terminals are installed, what the bookmarks file says, whether gvfs
-keeps per-folder metadata) are read once and kept, and forgotten again when something
-says they have changed.
+that would (which terminals are installed, what the bookmarks file says) are read once and
+kept, and forgotten again when something says they have changed.
 
 ## Running
 
-    just run [PATH]      # debug build with the schema compiled into target/schemas
+    just build-debug     # debug builds of every executable
     just run-portal      # the backend, needs a session bus and xdg-desktop-portal
-    just check           # fmt, clippy -D warnings, blueprint, validators, catalogues
+    just check           # fmt, clippy -D warnings, desktop file and metainfo validation
     just test            # the unit tests
     cargo deny check     # advisories, licences and sources of the dependencies
 
-`G_MESSAGES_DEBUG=spiral` enables the debug log domain.
-`SPIRAL_GLYCIN=0` decodes pictures the way Spiral does where glycin is missing, by
-`spiral-thumbnailer` in its own sandbox; try both before changing how pictures are read.
+`target/debug/spiral [PATH]` runs the file manager in the running session.
+`RUST_LOG=spiral_core=debug` turns on the debug log.
 
-The tests of the file operations run real jobs on temporary folders. The settings they
-read come from the schema `build.rs` compiles into the build directory, kept in memory, so
-neither what is installed nor what you have chosen changes them.
+The tests of the file operations run real jobs on temporary folders, with their settings
+in a temporary folder of their own, starting from the defaults, so what you have chosen
+does not change them.
 
 To poke at the backend without xdg-desktop-portal, start it on a private bus and call it
-with `gdbus`:
+with `busctl`:
 
     export DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address)
     target/debug/xdg-desktop-portal-spiral &
-    gdbus call --session --dest org.freedesktop.impl.portal.desktop.spiral \
-        --object-path /org/freedesktop/portal/desktop \
-        --method org.freedesktop.impl.portal.FileChooser.OpenFile \
-        /org/freedesktop/portal/desktop/request/t/1 '' '' 'Test' \
-        "{'choices': <[('enc', 'Encoding', [('utf8','UTF-8'),('latin1','Latin-1')], 'utf8')]>}"
+    busctl --user call org.freedesktop.impl.portal.desktop.spiral \
+        /org/freedesktop/portal/desktop org.freedesktop.impl.portal.FileChooser \
+        OpenFile 'osssa{sv}' /org/freedesktop/portal/desktop/request/t/1 '' '' 'Test' 0
 
 ## A few things to know before changing them
 
-User-visible strings go through `gettext` with `%s`-style placeholders and
-`str::replace`; there is no printf from Rust. Counts use `ngettext` even where English
-would not need it, because the plural rules of other languages do. The catalogues live in
-`po/`; `just pot` regenerates the template from the Rust sources, the Blueprint files, the
-desktop entries, the metainfo and the schema, and `just po` merges it into every
-`po/<lang>.po`. A new language is a new line in `po/LINGUAS` plus the `.po` file. `install`
-compiles the catalogues and merges the desktop and metainfo translations with `msgfmt`.
+User-visible strings are Fluent messages, asked for by id: `tr!("empty-trash")`, or
+`tr!("deleted-name", name = file_name)` with named variables. The English in
+`locale/en-US/spiral.ftl` is built into the binaries; each translation is
+`locale/<lang>/spiral.ftl`, installed under `share/locale/<lang>/` and read for the languages
+the session asks for, with the English for any message it lacks. A message that counts
+something picks its plural form by the number even where English would not need it, because
+the plural rules of other languages do. `tests/catalogue.rs` checks that every id the sources
+ask for is in the English with the variables they give, that the English has nothing unasked,
+and that a translation has only the English's messages. A new language is a new folder under
+`locale/`. The desktop entries and the metainfo carry their translations in the files
+themselves.
 
 Anything that is a tool rather than a library (archives, terminals, thumbnailers) is
 discovered in `PATH` at use time and degrades to "not offered" when missing. Child
 processes that touch untrusted data go through `sandbox::command`.
 
-The portal backend must own its bus name before GTK is initialised, see
+The portal backend must own its bus name before it connects to the compositor, see
 [docs/integration.md](docs/integration.md).

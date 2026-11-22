@@ -4,43 +4,73 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Spiral</name>
+  <name xml:lang="uk">Spiral</name>
+  <name xml:lang="ru">Spiral</name>
   <summary>Browse and manage your files</summary>
+  <summary xml:lang="uk">Перегляд і керування файлами</summary>
+  <summary xml:lang="ru">Просмотр и управление файлами</summary>
   <description>
     <p>Spiral is a file manager for Wayland, built with GTK 4 and libadwaita. It is also a file chooser portal backend, so applications that open and save files through the portal get the same picker.</p>
+    <p xml:lang="uk">Spiral — менеджер файлів для Wayland на GTK 4 і libadwaita. Він також слугує бекендом порталу вибору файлів, тож застосунки, які відкривають і зберігають файли через портал, отримують те саме вікно.</p>
+    <p xml:lang="ru">Spiral — файловый менеджер для Wayland на GTK 4 и libadwaita. Он также служит бэкендом портала выбора файлов, поэтому приложения, открывающие и сохраняющие файлы через портал, получают тот же диалог.</p>
     <ul>
       <li>Grid, list and column views, tabs, and a places sidebar with devices, bookmarks and favorites</li>
+      <li xml:lang="uk">Вигляд сітки, списку та стовпчиків, вкладки і бічна панель із пристроями, закладками та улюбленим</li>
+      <li xml:lang="ru">Виды сетки, списка и столбцов, вкладки и боковая панель с устройствами, закладками и избранным</li>
       <li>Copy, move, trash, rename and duplicate with progress, conflict handling and undo</li>
+      <li xml:lang="uk">Копіювання, переміщення, вилучення у смітник, перейменування та дублювання з показом поступу, розв’язанням конфліктів і скасуванням</li>
+      <li xml:lang="ru">Копирование, перемещение, удаление в корзину, переименование и дублирование с индикацией хода, разрешением конфликтов и отменой</li>
       <li>Archive extraction and creation with the tools installed on the system</li>
+      <li xml:lang="uk">Розпакування та створення архівів засобами, встановленими в системі</li>
+      <li xml:lang="ru">Распаковка и создание архивов с помощью установленных в системе инструментов</li>
       <li>Sandboxed thumbnails, drag and drop, and "Open in Terminal"</li>
+      <li xml:lang="uk">Ізольоване створення мініатюр, перетягування та «Відкрити в терміналі»</li>
+      <li xml:lang="ru">Изолированное создание миниатюр, перетаскивание и «Открыть в терминале»</li>
       <li>The org.freedesktop.FileManager1 service, so browsers and chat apps can show a file in its folder</li>
+      <li xml:lang="uk">Служба org.freedesktop.FileManager1, щоб браузери та месенджери могли показати файл у його теці</li>
+      <li xml:lang="ru">Служба org.freedesktop.FileManager1, чтобы браузеры и мессенджеры могли показать файл в его папке</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.sachesi.spiral.desktop</launchable>
   <url type="homepage">https://github.com/sachesi/spiral</url>
   <url type="bugtracker">https://github.com/sachesi/spiral/issues</url>
   <url type="vcs-browser">https://github.com/sachesi/spiral</url>
-  <developer id="io.github.sachesi"><name>sachesi</name></developer>
+  <developer id="io.github.sachesi">
+    <name>sachesi</name>
+    <name xml:lang="uk">sachesi</name>
+    <name xml:lang="ru">sachesi</name>
+  </developer>
   <content_rating type="oars-1.1"/>
   <screenshots>
     <screenshot type="default">
       <image>https://raw.githubusercontent.com/sachesi/spiral/v0.17.0/data/screenshots/01-grid-view.png</image>
       <caption>Browse a folder as a grid of thumbnails</caption>
+      <caption xml:lang="uk">Перегляд теки сіткою мініатюр</caption>
+      <caption xml:lang="ru">Просмотр папки сеткой миниатюр</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/sachesi/spiral/v0.17.0/data/screenshots/02-details-panel.png</image>
       <caption>Read what a file holds beside the folder it is in</caption>
+      <caption xml:lang="uk">Подробиці про файл поруч із текою, у якій він лежить</caption>
+      <caption xml:lang="ru">Подробности о файле рядом с папкой, в которой он лежит</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/sachesi/spiral/v0.17.0/data/screenshots/03-preview.png</image>
       <caption>Look at a file with the Space key, without opening it</caption>
+      <caption xml:lang="uk">Перегляд файла пробілом, не відкриваючи його</caption>
+      <caption xml:lang="ru">Просмотр файла по пробелу, не открывая его</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/sachesi/spiral/v0.17.0/data/screenshots/04-split-view.png</image>
       <caption>Keep two folders side by side and drag between them</caption>
+      <caption xml:lang="uk">Дві теки поруч, з перетягуванням між ними</caption>
+      <caption xml:lang="ru">Две папки рядом, с перетаскиванием между ними</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/sachesi/spiral/v0.17.0/data/screenshots/05-search.png</image>
       <caption>Search through subfolders and see where each result lives</caption>
+      <caption xml:lang="uk">Пошук у вкладених теках із зазначенням, де лежить кожен результат</caption>
+      <caption xml:lang="ru">Поиск во вложенных папках с указанием, где лежит каждый результат</caption>
     </screenshot>
   </screenshots>
   <releases>
@@ -199,35 +229,51 @@
     <release version="0.6.0" date="2026-09-07">
       <description>
         <p>A column view, the third way to look at a folder: the path drawn as a strip of lists, one folder per column, with the folder you are in at the right and whatever the selection points at beside it. One click in any other column goes there. Ctrl+1, Ctrl+2 and Ctrl+3 now name a view instead of two keys toggling. Shift and the wheel move the strip sideways, and a drag held near either end pushes it along, so a column off the screen can still be dropped on. A file written after it is created, an image pasted from the clipboard say, gets its thumbnail without a restart.</p>
+        <p xml:lang="uk">Вигляд стовпчиків — третій спосіб дивитися на теку: шлях намальовано смугою списків, по теці на стовпчик, поточна тека праворуч, а поряд із нею те, на що вказує позначене. Один клац у будь-якому іншому стовпчику переходить туди. Ctrl+1, Ctrl+2 і Ctrl+3 тепер називають вигляд, а не перемикають два. Shift з коліщатком рухає смугу вбік, а перетягування біля її краю штовхає її далі, тож на стовпчик за екраном усе одно можна кинути файли. Файл, який записують після створення, наприклад вставлений з буфера знімок екрана, отримує мініатюру без перезапуску.</p>
+        <p xml:lang="ru">Вид столбцов — третий способ смотреть на папку: путь нарисован полосой списков, по папке на столбец, текущая папка справа, а рядом с ней то, на что указывает выделение. Один щелчок в любом другом столбце переходит туда. Ctrl+1, Ctrl+2 и Ctrl+3 теперь называют вид, а не переключают два. Shift с колесом двигает полосу вбок, а перетаскивание у её края толкает её дальше, так что на столбец за экраном всё равно можно бросить файлы. Файл, который записывают после создания, например вставленный из буфера снимок экрана, получает миниатюру без перезапуска.</p>
       </description>
     </release>
     <release version="0.5.1" date="2026-09-07">
       <description>
         <p>A click on empty space in a folder takes the keyboard and clears the selection, so Ctrl+A and the other file keys no longer wait for a file to be clicked; the keyboard also comes back after a menu closes and after the navigation buttons. A right click on empty space keeps the selection, and the menu it opens acts on the folder. The search filters button has an icon again.</p>
+        <p xml:lang="uk">Клацання на порожньому місці в теці передає їй клавіатуру та знімає позначення, тому Ctrl+A та інші клавіші для файлів більше не чекають, поки буде вибрано файл; клавіатура повертається й після закриття меню, і після кнопок навігації. Клацання правою кнопкою на порожньому місці зберігає позначення, а відкрите ним меню діє на теку. Кнопка фільтрів пошуку знову має піктограму.</p>
+        <p xml:lang="ru">Щелчок по пустому месту в папке передаёт ей клавиатуру и снимает выделение, поэтому Ctrl+A и остальные клавиши для файлов больше не ждут, пока будет выбран файл; клавиатура возвращается и после закрытия меню, и после кнопок навигации. Щелчок правой кнопкой по пустому месту сохраняет выделение, а открытое им меню действует на папку. У кнопки фильтров поиска снова есть значок.</p>
       </description>
     </release>
     <release version="0.5.0" date="2026-09-07">
       <description>
         <p>Two folder panes side by side, off by default and turned on with F3: F6 moves between them, the pane in charge is outlined, and everything outside the view acts on that one. Dropping files asks whether to copy, move or link, which Preferences can turn off. An up button beside back and forward. "Show in folder" from a browser no longer waits twenty-five seconds on a portal deadlock, and opens a window of its own with the file selected.</p>
+        <p xml:lang="uk">Дві панелі тек поруч, типово вимкнені й вмикаються за F3: F6 перемикає між ними, активна панель обведена, і все поза областю перегляду діє саме на неї. Під час перетягування файлів Spiral питає, копіювати, перемістити чи створити посилання; у параметрах це можна вимкнути. Кнопка «вгору» поруч із кнопками назад і вперед. «Показати в теці» з браузера більше не чекає двадцять п’ять секунд через взаємне блокування портала й відкриває власне вікно з позначеним файлом.</p>
+        <p xml:lang="ru">Две панели папок рядом, по умолчанию выключены и включаются по F3: F6 переключает между ними, активная панель обведена, и всё за пределами области просмотра действует именно на неё. При перетаскивании файлов Spiral спрашивает, копировать, переместить или создать ссылку; в параметрах это можно отключить. Кнопка «вверх» рядом с кнопками назад и вперёд. «Показать в папке» из браузера больше не ждёт двадцать пять секунд из-за взаимной блокировки портала и открывает отдельное окно с выделенным файлом.</p>
       </description>
     </release>
     <release version="0.4.0" date="2026-09-06">
       <description>
         <p>A new application icon. Files cut to the clipboard are faded until they are pasted, and an image on the clipboard, a screenshot say, pastes into the folder as a PNG. The clipboard keys work with the focus anywhere in the window. Drags start anywhere on a row or grid tile and folders accept a drop across their whole row. Compact, resizable list columns with the type shown as the file extension, and a star toggle that follows the favourites.</p>
+        <p xml:lang="uk">Новий значок програми. Файли, вирізані до буфера обміну, показуються приглушеними до вставлення, а зображення з буфера обміну, наприклад знімок екрана, вставляється до теки у вигляді PNG. Клавіші буфера обміну працюють за фокуса в будь-якому місці вікна. Перетягування починається в будь-якій частині рядка чи плитки, і теки приймають перетягування по всьому рядку. Компактні стовпці списку зі змінною шириною, тип показано як розширення файла, перемикач зірочки стежить за вибраним.</p>
+        <p xml:lang="ru">Новый значок приложения. Файлы, вырезанные в буфер обмена, показываются приглушёнными до вставки, а изображение из буфера обмена, например снимок экрана, вставляется в папку в виде PNG. Клавиши буфера обмена работают при фокусе в любом месте окна. Перетаскивание начинается в любой части строки или плитки, и папки принимают перетаскивание по всей строке. Компактные столбцы списка с изменяемой шириной, тип показан как расширение файла, переключатель звёздочки следует за избранным.</p>
       </description>
     </release>
     <release version="0.3.0" date="2026-09-06">
       <description>
         <p>Search walks subfolders, filters by type and date and can match file contents. Visible columns and captions dialogs, expandable folders in the list view. Restore from trash, links, Copy to and Move to, Run as a Program, path bar and tab context menus, tabs moved between windows and restored after closing. Password-protected archives. Lock emblems and greyed actions for read-only files, folders that follow outside changes, and the clipboard pastes paths into terminals.</p>
+        <p xml:lang="uk">Пошук обходить підтеки, фільтрує за типом і датою та вміє шукати за вмістом файлів. Діалоги видимих стовпців і підписів, розгортання тек у списку. Відновлення зі смітника, посилання, «Копіювати до» і «Перемістити до», запуск як програми, контекстні меню смужки шляху та вкладок, перенесення вкладок між вікнами й відновлення закритих. Архіви з паролем. Емблеми замка та недоступні дії для файлів лише для читання, теки стежать за змінами ззовні, а буфер обміну вставляє шляхи в термінали.</p>
+        <p xml:lang="ru">Поиск обходит подпапки, фильтрует по типу и дате и умеет искать по содержимому файлов. Диалоги видимых столбцов и подписей, разворачиваемые папки в списке. Восстановление из корзины, ссылки, «Копировать в» и «Переместить в», запуск как программы, контекстные меню строки пути и вкладок, перенос вкладок между окнами и восстановление закрытых. Архивы с паролем. Эмблемы замка и недоступные действия для файлов только для чтения, папки следят за изменениями извне, а буфер обмена вставляет пути в терминалы.</p>
       </description>
     </release>
     <release version="0.2.0" date="2026-09-06">
       <description>
         <p>Russian and Ukrainian translations. Sort order remembered per folder. A command line that opens new windows in the running instance on every call: -w, -s, -q. Filesystem calls no longer block the interface on slow mounts.</p>
+        <p xml:lang="uk">Російський та український переклади. Порядок упорядкування запам’ятовується для кожної теки. Командний рядок, який на кожен виклик відкриває нові вікна в запущеному екземплярі: -w, -s, -q. Звернення до файлової системи більше не блокують інтерфейс на повільних точках монтування.</p>
+        <p xml:lang="ru">Русский и украинский переводы. Порядок сортировки запоминается для каждой папки. Командная строка, которая при каждом вызове открывает новые окна в запущенном экземпляре: -w, -s, -q. Обращения к файловой системе больше не блокируют интерфейс на медленных точках монтирования.</p>
       </description>
     </release>
     <release version="0.1.0" date="2026-09-06">
-      <description><p>First release.</p></description>
+      <description>
+        <p>First release.</p>
+        <p xml:lang="uk">Перший випуск.</p>
+        <p xml:lang="ru">Первый выпуск.</p>
+      </description>
     </release>
   </releases>
 </component>

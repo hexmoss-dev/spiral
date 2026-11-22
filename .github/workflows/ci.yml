@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
   # Weekly, for advisories published since the last push, and against Rawhide, for what
-  # the next Fedora's GTK, libadwaita and toolchain will break.
+  # the next Fedora's libraries and toolchain will break.
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
@@ -32,10 +32,9 @@ jobs:
       - name: Install the build dependencies
         run: >
           dnf install -y --setopt=install_weak_deps=False
-          git-core rust cargo rustfmt clippy just blueprint-compiler
-          gtk4-devel libadwaita-devel gtksourceview5-devel libseccomp-devel gtk4-layer-shell-devel
-          gstreamer1-devel gstreamer1-plugins-base-devel glib2-devel
-          desktop-file-utils appstream gettext
+          git-core rust cargo rustfmt clippy just
+          fontconfig-devel libxkbcommon-devel libseccomp-devel
+          desktop-file-utils appstream
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Lint
         run: just check

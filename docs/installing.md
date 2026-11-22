@@ -2,55 +2,39 @@
 
 ## What you need
 
-To build: Rust 1.92 or newer, `blueprint-compiler`, `just`, and the development packages
-of GTK 4.22, libadwaita 1.9, GtkSourceView 5, libseccomp, GStreamer and gtk4-layer-shell 1.3.
-On Fedora that is `gtk4-devel libadwaita-devel gtksourceview5-devel libseccomp-devel
-gstreamer1-devel gstreamer1-plugins-base-devel gtk4-layer-shell-devel blueprint-compiler
-just`; on Debian `libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libseccomp-dev
-libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk4-layer-shell-dev
-blueprint-compiler just`. `just check` also wants
+To build: Rust 1.92 or newer, `just`, the toolkit's `meridian-*` crates, and the
+development packages of fontconfig, xkbcommon and libseccomp. On Fedora that is
+`fontconfig-devel libxkbcommon-devel libseccomp-devel just`; on Debian
+`libfontconfig-dev libxkbcommon-dev libseccomp-dev just`. `just check` also wants
 `desktop-file-validate` and `appstreamcli`.
 
-To run: GTK 4.22, libadwaita 1.9, GtkSourceView 5, `bwrap` from bubblewrap, a session bus,
-and xdg-desktop-portal if you want the file chooser. Bubblewrap is not optional: every
-thumbnailer, the PDF previewer, the preview's decoders of video and sound, and every
-archive tool runs inside it, and without it those are turned off rather than run
-unconfined. Pictures are decoded by glycin where `libglycin-2` and its loaders are
-installed (on Fedora `glycin-libs` and `glycin-loaders`, which gdk-pixbuf already pulls
-in), in glycin's own bubblewrap sandbox; without glycin, `spiral-thumbnailer` decodes them
-in Spiral's. GtkSourceView colours the text files the preview shows. The
-preview plays video and sound through GStreamer, which needs its base plugins and the GTK 4
-sink from gst-plugins-rs: on Fedora `gstreamer1-plugins-base
-gstreamer1-plugin-gtk4`, on Debian `libgstreamer-plugins-base1.0-0 gstreamer1.0-gtk4`, on
-Arch `gst-plugins-base gst-plugin-gtk4`. The plugins for the formats themselves come from
-`gstreamer1-plugins-good` and its siblings; a file whose format has no plugin shows its
-icon instead. Network locations need gvfs and a backend for the protocol wanted: on Fedora
-`gvfs` plus `gvfs-smb` or `gvfs-nfs`, on Debian `gvfs-backends`. Without gvfs Spiral opens
-local files only, and says as much where it would otherwise offer a server. Everything else
-is optional and picked up from `PATH` when present: archive tools, a terminal emulator,
-`unsquashfs` from squashfs-tools for the icons of AppImages.
-`spiral-desktop` links gtk4-layer-shell 1.3 and needs a compositor with `wlr-layer-shell`;
-see [desktop.md](desktop.md).
+The `meridian-*` crates come from crates.io. To build against a `meridian` checkout
+instead, beside this one as `../meridian`, list them under `[patch.crates-io]` in an
+untracked `.cargo/config.toml`, each as `meridian-toolkit = { path =
+"../meridian/crates/meridian-toolkit" }`.
 
-Installing the sink after Spiral has run once may leave a stale GStreamer plugin registry
-behind, and the preview then reports the sink missing until the registry is rebuilt:
-`rm -f ~/.cache/gstreamer-1.0/registry.*.bin`.
+To run: a session of the `meridian` compositor, which draws Spiral's windows and desktop
+and decodes its pictures with its picture loader, `bwrap` from bubblewrap, a session
+bus, and xdg-desktop-portal if you want the file chooser. Bubblewrap is not optional:
+every thumbnailer, the PDF previewer and every archive tool runs inside it, and without
+it those are turned off rather than run unconfined. Everything else is optional and
+picked up from `PATH` when present: archive tools, a terminal emulator, `pdftoppm` or
+`mutool` for PDF pages, `unsquashfs` from squashfs-tools for the icons of AppImages.
 
 ## Build
 
     just build          # release
     just build-debug
-    just check          # rustfmt, clippy, blueprint, desktop and metainfo validation
+    just check          # rustfmt, clippy, desktop and metainfo validation
     just run ~/Music    # debug build, uninstalled
 
 The build produces `spiral`, the portal backend `xdg-desktop-portal-spiral`, and
-`spiral-thumbnailer`, a small gdk-pixbuf helper used for images that have no system
-thumbnailer and for reading what photos, recordings, videos and documents say about
-themselves.
+`spiral-thumbnailer`, a small helper, run in the sandbox, that decodes images that
+have no system thumbnailer and reads what photos, recordings, videos and documents say
+about themselves.
 
-Two paths are compiled in: where the thumbnailer helper lives (`SPIRAL_LIBEXECDIR`,
-default `/usr/local/libexec`) and the locale directory (`SPIRAL_LOCALEDIR`, default
-`/usr/local/share/locale`). Set them in the environment of `cargo build` if you install
+One path is compiled in: where the thumbnailer helper lives (`SPIRAL_LIBEXECDIR`,
+default `/usr/local/libexec`). Set it in the environment of `cargo build` if you install
 somewhere else. If the helper is not found at the compiled path, Spiral looks next to its
 own binary, which is why an uninstalled build works.
 
@@ -62,13 +46,14 @@ own binary, which is why an uninstalled build works.
 
 `install` copies what `just build` produced; it never builds. The default prefix is
 `/usr/local`. It puts the binaries in `bin` and `libexec`, the desktop entries, metainfo,
-icon, GSettings schema, portal file, thumbnailer entry and the two D-Bus service files
-under `share`, then compiles the schema and refreshes the desktop and icon caches. The
+icon, portal file, thumbnailer entry, the two D-Bus service files and the translations
+(`share/locale/<language>/spiral.ftl`) under `share`, then refreshes the desktop and
+icon caches. The
 D-Bus service files get the real paths substituted, so a custom prefix works as long as
 its `share` directory is in `XDG_DATA_DIRS` (`/usr/local/share` and `~/.local/share` are
 on most systems). `libexec=/usr/lib/spiral` puts the two helpers elsewhere, for distributions
-without `libexec`; build with the same `SPIRAL_LIBEXECDIR`. With `DESTDIR` set, the schema,
-desktop and icon caches are left to the package manager.
+without `libexec`; build with the same `SPIRAL_LIBEXECDIR`. With `DESTDIR` set, the desktop and icon
+caches are left to the package manager.
 
 Packages for Fedora, openSUSE, Debian, Ubuntu and Arch Linux, and how to install them, are in
 the [README](../README.md#packages).
@@ -122,6 +107,6 @@ it.
     sudo just uninstall
     just unset-portal
 
-User data stays: settings in dconf, bookmarks in `~/.config/gtk-3.0/bookmarks`, favorites
+User data stays: settings in `~/.config/io.github.sachesi.spiral`, bookmarks in `~/.config/gtk-3.0/bookmarks`, favorites
 in `~/.local/share/spiral/starred`, the tag index in `~/.local/share/spiral/tags`, the tags
 on the files themselves, thumbnails in `~/.cache/thumbnails`.

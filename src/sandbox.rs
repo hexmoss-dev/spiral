@@ -3,7 +3,7 @@
 
 use std::os::fd::AsRawFd;
 
-use crate::{gio, glib};
+use crate::file_utils::find_program_in_path;
 
 /// A `bwrap` command line up to (not including) the caller's own binds and `--`, for running
 /// helpers over untrusted input. None when bwrap is not installed or the seccomp filter
@@ -15,32 +15,28 @@ pub(crate) struct Sandbox {
     pub seccomp: std::fs::File,
 }
 
-/// Try the sandbox once at startup and say what is wrong with it if anything is. Nothing
-/// that reads a file someone else wrote runs outside it, so thumbnails, the preview of PDFs
-/// and every archive operation depend on it working; a system with user namespaces turned
-/// off would otherwise simply show nothing and say nothing.
+/// Try the sandbox once at startup and say what is wrong with it if anything is.
 pub fn check() {
-    glib::spawn_future_local(async {
-        if let Some(trouble) = gio::spawn_blocking(trouble).await.ok().flatten() {
-            glib::g_warning!(
-                "spiral",
+    meridian_loop::Task::start(async {
+        if let Some(trouble) = blocking::unblock(trouble).await {
+            tracing::warn!(
                 "the bubblewrap sandbox does not work here, so thumbnails, previews of \
-                 PDFs, pictures and media, and archive operations are turned off: {trouble}"
+                 PDFs and archive operations are turned off: {trouble}"
             );
         }
-    });
+    })
+    .detach();
 }
 
 fn trouble() -> Option<String> {
     let Some(sandbox) = command("/") else {
-        return Some(if glib::find_program_in_path("bwrap").is_none() {
+        return Some(if find_program_in_path("bwrap").is_none() {
             "bwrap (bubblewrap) is not installed".into()
         } else {
             "the seccomp filter could not be built".into()
         });
     };
-    // Something harmless to run inside it, only to see whether the sandbox itself starts.
-    let inside = glib::find_program_in_path("true")?;
+    let inside = find_program_in_path("true")?;
     let mut cmd = std::process::Command::new(&sandbox.argv[0]);
     cmd.args(&sandbox.argv[1..]).arg("--").arg(&inside);
     let outcome = run_bounded(&mut cmd, crate::thumbnails::TIMEOUT);
@@ -53,7 +49,7 @@ fn trouble() -> Option<String> {
 }
 
 pub(crate) fn command(program: &str) -> Option<Sandbox> {
-    let bwrap = glib::find_program_in_path("bwrap")?;
+    let bwrap = find_program_in_path("bwrap")?;
     // A helper that would run without its filter does not run.
     let seccomp = seccomp_filter()?;
     let mut argv = vec![
@@ -271,7 +267,9 @@ pub(crate) fn run_bounded(
 /// will otherwise take a machine over, and the window they are drawing into stops answering
 /// while they do. Both are set after the child has started, since a pre-exec hook would cost
 /// the fork-free spawn; the child inherits them for whatever it starts in turn.
-fn stand_aside(pid: u32) {
+pub(crate) fn stand_aside(pid: u32) {
+    // SAFETY: both calls take plain integers and change only the scheduling of `pid`, a
+    // child of this process; a failure leaves it as it was.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, pid, 10);
         // Idle in the disk queue, which is class 3 in the top three bits of the value.
@@ -281,9 +279,7 @@ fn stand_aside(pid: u32) {
 
 /// How far a sandboxed tool is by what it has read: the `rchar` the kernel keeps for it,
 /// which counts every byte it has taken from its input, be that the archive it unpacks or
-/// the files it packs. It is what a tool that says nothing about itself can still be
-/// measured by. None where the kernel does not tell: `/proc/<pid>/io` is not readable when
-/// bwrap is installed setuid, and there the tool simply has no progress of its own.
+/// the files it packs.
 pub(crate) struct ReadMeter {
     /// The bwrap process that was started here; the tool runs a level or two below it.
     root: u32,
@@ -292,11 +288,11 @@ pub(crate) struct ReadMeter {
 
 impl ReadMeter {
     pub(crate) fn new(root: u32) -> Self {
-        ReadMeter { root, tool: None }
+        Self { root, tool: None }
     }
 
     /// Bytes the tool has read so far, looking it up among bwrap's descendants the first
-    /// time and then reading one small file per call.
+    /// time and then reading one small file a call.
     pub(crate) fn bytes(&mut self) -> Option<u64> {
         if self.tool.is_none() {
             self.tool = descendant(self.root, 0);
@@ -327,7 +323,6 @@ fn descendant(pid: u32, depth: u32) -> Option<u32> {
     None
 }
 
-/// The `rchar` line of what `/proc/<pid>/io` holds: bytes the process has read.
 fn rchar(io: &str) -> Option<u64> {
     io.lines()
         .find_map(|line| line.strip_prefix("rchar:"))?
@@ -375,69 +370,9 @@ pub(crate) fn private_dir(prefix: &str) -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// Run `program` over `input` the way a thumbnailer runs: inside bubblewrap, with the file
-/// bound read-only and one private directory to write into, for at most `limit`. `args` is
-/// handed the paths as the child sees them, `result` what it printed and the directory it
-/// wrote to, which is removed as soon as `result` returns. Without bubblewrap the tool is
-/// not run: it is fed a file from wherever the reader got it.
-pub(crate) fn run_tool<T>(
-    program: &str,
-    input: &std::path::Path,
-    limit: std::time::Duration,
-    args: impl FnOnce(&std::path::Path, &std::path::Path) -> Vec<std::ffi::OsString>,
-    result: impl FnOnce(&[u8], &std::path::Path) -> Option<T>,
-) -> Option<T> {
-    use std::path::Path;
-    let program = glib::find_program_in_path(program)?;
-    let work = private_dir("spiral-tool")?;
-    let sandbox = match command(&program.to_string_lossy()) {
-        Some(sandbox) => sandbox,
-        None => {
-            let _ = std::fs::remove_dir(&work);
-            return None;
-        }
-    };
-    let (input_seen, work_seen) = (Path::new("/tmp/in"), Path::new("/tmp/out"));
-    let argv = args(input_seen, work_seen);
-    let mut cmd = std::process::Command::new(&sandbox.argv[0]);
-    cmd.args(&sandbox.argv[1..]);
-    // Drawing a page needs the fonts the document does not carry itself.
-    let font_cache = glib::user_cache_dir().join("fontconfig");
-    cmd.args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"]);
-    cmd.args([
-        "--ro-bind-try",
-        "/var/cache/fontconfig",
-        "/var/cache/fontconfig",
-    ]);
-    cmd.arg("--ro-bind-try").arg(&font_cache).arg(&font_cache);
-    cmd.arg("--ro-bind").arg(input).arg(input_seen);
-    cmd.arg("--bind").arg(&work).arg(work_seen);
-    cmd.arg("--").arg(&program);
-    cmd.args(&argv);
-    // Bounded like a thumbnailer: a file that stops the tool would otherwise leave the
-    // worker thread on the tool, for good.
-    let run = run_bounded(&mut cmd, limit);
-    // The seccomp memfd must stay open until the child has started.
-    drop(sandbox.seccomp);
-    let out = match run {
-        Ok(ran) if ran.ok => result(&ran.stdout, &work),
-        Ok(ran) => {
-            glib::g_debug!("spiral", "tool {program:?} failed: {}", ran.trouble);
-            None
-        }
-        Err(e) => {
-            glib::g_debug!("spiral", "tool {program:?} could not start: {e}");
-            None
-        }
-    };
-    let _ = std::fs::remove_dir_all(&work);
-    out
-}
-
 /// What a bounded run left behind.
 pub(crate) struct Ran {
     pub ok: bool,
-    /// Killed at the limit rather than finished.
     pub timed_out: bool,
     pub stdout: Vec<u8>,
     /// What it said for itself when it did not succeed.

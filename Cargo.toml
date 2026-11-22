@@ -12,10 +12,40 @@ repository = "https://github.com/sachesi/spiral"
 
 [workspace.dependencies]
 spiral-core = { path = ".", version = "0.20.0" }
-ashpd = { version = "0.13", default-features = false, features = ["backend", "file_chooser", "tokio"] }
+ashpd = { version = "0.13", default-features = false, features = ["backend", "file_chooser", "async-io"] }
 async-channel = "2"
+async-trait = "0.1"
+blocking = "1.6"
+futures-channel = "0.3"
 futures-util = "0.3"
-tokio = { version = "1", features = ["rt"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+jiff = "1"
+kamadak-exif = "0.6"
+libc = "0.2"
+libseccomp = "0.4"
+md-5 = "0.10"
+meridian-canvas = "0.1"
+meridian-config = "0.1"
+meridian-desktop = "0.1"
+meridian-files = "0.1"
+meridian-i18n = "0.1"
+meridian-icons = "0.1"
+meridian-loop = "0.1"
+meridian-motion = "0.1"
+meridian-picture = "0.1"
+meridian-style = "0.1"
+meridian-text = "0.1"
+meridian-toolkit = "0.1"
+miniz_oxide = "0.9"
+percent-encoding = "2.3"
+resvg = { version = "0.48", default-features = false }
+roxmltree = "0.21"
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [package]
 name = "spiral-core"
@@ -27,43 +57,58 @@ repository.workspace = true
 description = "The file views, file operations, previews and file chooser of the Spiral file manager"
 readme = "README.md"
 include = [
-    "/build.rs",
     "/src/**/*.rs",
-    "/data/ui/*.blp",
+    "/locale/en-US/spiral.ftl",
     "/data/icons/**/*.svg",
-    "/data/style.css",
-    "/data/spiral.gresource.xml",
-    "/data/io.github.sachesi.spiral.gschema.xml",
     "/LICENSE",
     "/README.md",
 ]
 
 [dependencies]
-gtk4 = { version = "0.11", features = ["v4_22"] }
-libadwaita = { version = "0.9", features = ["v1_9"] }
-gio = { version = "0.22", features = ["v2_80"] }
-gio-unix = { version = "0.22", features = ["v2_66"] }
-gdk4-wayland = "0.11"
-gstreamer = "0.25"
-gstreamer-pbutils = { version = "0.25", features = ["v1_20"] }
-gstreamer-tag = "0.25"
-gstreamer-video = { version = "0.25", features = ["v1_24"] }
-gstreamer-allocators = { version = "0.25", features = ["v1_24"] }
-kamadak-exif = "0.6"
-miniz_oxide = "0.9"
 ashpd.workspace = true
-tokio.workspace = true
 async-channel.workspace = true
-async-trait = "0.1"
-futures-channel = "0.3"
+async-trait.workspace = true
+blocking.workspace = true
+futures-channel.workspace = true
 futures-util.workspace = true
-gettext-rs = { version = "0.8", features = ["gettext-system"] }
-libseccomp = "0.4"
-libc = "0.2"
-sourceview5 = "0.11"
+image.workspace = true
+jiff.workspace = true
+kamadak-exif.workspace = true
+libc.workspace = true
+libseccomp.workspace = true
+md-5.workspace = true
+meridian-canvas.workspace = true
+meridian-config.workspace = true
+meridian-desktop.workspace = true
+meridian-files.workspace = true
+meridian-i18n.workspace = true
+meridian-icons.workspace = true
+meridian-loop.workspace = true
+meridian-motion.workspace = true
+meridian-picture.workspace = true
+meridian-style.workspace = true
+meridian-text.workspace = true
+meridian-toolkit.workspace = true
+miniz_oxide.workspace = true
+percent-encoding.workspace = true
+resvg.workspace = true
+roxmltree.workspace = true
+rustix.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
 
-[build-dependencies]
-glib-build-tools = "0.22"
+[dev-dependencies]
+fluent-syntax = "0.12"
+tempfile = "3.27"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

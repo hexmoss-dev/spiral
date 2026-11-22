@@ -9,18 +9,10 @@ pkgdesc='File manager for Wayland with a file chooser portal backend'
 arch=('x86_64' 'aarch64')
 url='https://github.com/sachesi/spiral'
 license=('GPL-3.0-or-later')
-depends=('gtk4>=1:4.22' 'libadwaita>=1:1.9' 'gtksourceview5' 'glib2' 'libseccomp'
-         'gstreamer' 'gst-plugins-base-libs' 'gst-plugins-base' 'gst-plugin-gtk4'
-         'gtk4-layer-shell>=1.3' 'bubblewrap' 'xdg-desktop-portal' 'hicolor-icon-theme' 'libgcc' 'glibc')
-makedepends=('cargo' 'blueprint-compiler' 'just' 'gettext')
-optdepends=('glycin: decode pictures in glycin'\''s sandbox'
-            'gst-plugins-good: play common video and sound formats'
-            'gst-plugins-bad: play more video and sound formats'
-            'gst-libav: play most other video and sound formats'
-            'gvfs: network locations, the Trash folder and remembered folder views'
-            'gvfs-smb: Windows shares'
-            'gvfs-nfs: NFS shares'
-            'poppler: PDF previews'
+depends=('meridian' 'fontconfig' 'libxkbcommon' 'libseccomp' 'bubblewrap' 'xdg-desktop-portal'
+         'hicolor-icon-theme' 'libgcc' 'glibc')
+makedepends=('cargo' 'just')
+optdepends=('poppler: PDF previews'
             'squashfs-tools: AppImage icons'
             '7zip: 7z archives'
             'unrar: RAR archives'
@@ -41,7 +33,6 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   export SPIRAL_LIBEXECDIR=/usr/lib/$_name
-  export SPIRAL_LOCALEDIR=/usr/share/locale
   cargo build --frozen --release
 }
 

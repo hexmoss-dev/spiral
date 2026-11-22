@@ -114,7 +114,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Testing: stable's GTK and libadwaita are older than Spiral needs.
+          # Testing: stable's Rust is older than Spiral needs.
           - name: Debian
             image: debian:forky
             artifact: debian
@@ -134,15 +134,13 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates git cargo rustc just \
-            dpkg-dev pkg-config blueprint-compiler gettext \
-            libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libseccomp-dev libgtk4-layer-shell-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libglib2.0-dev
+            dpkg-dev pkg-config libfontconfig-dev libxkbcommon-dev libseccomp-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
       - name: Build
         run: |
-          export SPIRAL_LIBEXECDIR=/usr/libexec SPIRAL_LOCALEDIR=/usr/share/locale
+          export SPIRAL_LIBEXECDIR=/usr/libexec
           cargo build --locked --release
           DESTDIR="$PWD/stage" just prefix=/usr install
           # Releases up to 0.17.0 build the caches even in a staged install; dpkg's triggers own them.
@@ -166,17 +164,17 @@ jobs:
           Architecture: $(dpkg --print-architecture)
           Maintainer: sachesi <xsachesi@pm.me>
           Installed-Size: $(du -sk stage | cut -f1)
-          Depends: $shlibs, libgtk-4-1 (>= 4.22), libadwaita-1-0 (>= 1.9), hicolor-icon-theme, xdg-desktop-portal, bubblewrap, gstreamer1.0-plugins-base, gstreamer1.0-gtk4
-          Recommends: gstreamer1.0-plugins-good, gstreamer1.0-libav, gstreamer1.0-plugins-bad, gvfs, libglycin-2-0, glycin-loaders
+          Depends: $shlibs, meridian, hicolor-icon-theme, xdg-desktop-portal, bubblewrap
+          Recommends: squashfs-tools
           Suggests: 7zip, xdg-terminal-exec
           Section: utils
           Priority: optional
           Homepage: https://github.com/sachesi/spiral
           Description: File manager for Wayland with a file chooser portal backend
-           Spiral is a file manager for Wayland, built with GTK 4 and libadwaita. It
-           provides the org.freedesktop.FileManager1 service and a FileChooser portal
-           backend, so applications that open and save files through xdg-desktop-portal
-           get the same dialog.
+           Spiral is a file manager for Wayland. It provides the
+           org.freedesktop.FileManager1 service and a FileChooser portal backend, so
+           applications that open and save files through xdg-desktop-portal get the
+           same dialog.
           EOF
           mkdir dist
           deb="dist/spiral_${TAG#v}-${REVISION}_$(dpkg --print-architecture).deb"

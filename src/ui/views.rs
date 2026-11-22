@@ -1,0 +1,1681 @@
+//! Folder views (Grid, List, Column/Miller), Computer page, banners, and split panes.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use crate::tr;
+use meridian_style::{DIM, DISABLED};
+use meridian_toolkit::{
+    Align, Axis, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font, Insets,
+    IntoView, Keystroke, Keysym, Modifiers, Paint, Selection, Sorted, Spring, TableColumn, View,
+    Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, WidgetMotion,
+    banner, button, check, column, empty, empty_state, fitted_picture, icon, icon_button, label,
+    lazy_grid, level_bar, overlay, paint, row, scroll, spinner, table, themed_icon, toggle_group,
+};
+
+use crate::disks::{DeviceGroup, DiskDevice};
+use crate::enums::{SortKey, ViewMode};
+use crate::file_utils::FileEntry;
+use crate::location::Location;
+use crate::search::{SearchDate, SearchKind, SearchMatch};
+use crate::tags;
+use crate::ui::state::{Dropped, Message, PaneState, StripColumn, WindowId, WindowState};
+
+/// How much of a file cut to the clipboard shows: fainter than a hidden one.
+const CUT: f32 = 0.35;
+/// How a hidden file's item shows.
+const HIDDEN: f32 = 0.55;
+/// A small button wide: an unfolded folder's expander, and how far in each
+/// folder it is unfolded in sets a row.
+const EXPANDER: f32 = 28.0;
+/// The list's star column: one small button wide, with room around it.
+const STAR: f32 = 40.0;
+/// A column of the Columns view, and a row in it.
+const STRIP_COLUMN: f32 = 240.0;
+const STRIP_ROW: f32 = 34.0;
+/// How large the lock and the link mark beside an icon are.
+pub(crate) const EMBLEM: f32 = 18.0;
+/// Icons of chosen files gathered under the one dragged off the grid, at
+/// most: those nearest it. The count on the pile tells how many go.
+const PILED: usize = 12;
+/// Where the icons under the one dragged come to rest, in turn, and how
+/// far each is turned clockwise, in degrees: a little apart and askew, as a
+/// pile of cards lies.
+const PILE_STEPS: [(f32, f32, f32); 6] = [
+    (-8.0, 5.0, -6.0),
+    (8.0, -4.0, 5.0),
+    (-5.0, -7.0, -3.0),
+    (9.0, 6.0, 7.0),
+    (-9.0, -2.0, -5.0),
+    (5.0, 3.0, 3.0),
+];
+/// How far in from the lead tile's top and end the count sits, as the
+/// tile's content does.
+const PILE_COUNT_INSET: f32 = 8.0;
+/// Room around the pile for the icons under it and the count.
+const PILE_ROOM: f32 = 12.0;
+/// How tall a line of a file's name is under its icon in the grid, which
+/// keeps room for two.
+const NAME_LINE: f32 = 20.0;
+/// A name's colour over the wallpaper, as the desktop draws it.
+pub(crate) const WALLPAPER_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 0.96];
+
+/// Build the main content area of a window (optional tab strip + single or split panes),
+/// the tab strip shown when `taking_tab`, for a tab dragged to be let go of there.
+pub fn build_content(
+    win: &WindowState,
+    devices: &[DiskDevice],
+    narrow: bool,
+    cut: &HashSet<String>,
+    taking_tab: bool,
+) -> View<Message> {
+    let tab = win.tab();
+    let tabs_strip = crate::ui::toolbar::tabs_strip(win, taking_tab);
+
+    let body: View<Message> = if tab.panes.len() > 1 && !narrow {
+        let mut children: Vec<View<Message>> = Vec::new();
+        for (idx, pane) in tab.panes.iter().enumerate() {
+            if idx > 0 {
+                children.push(
+                    empty()
+                        .min_size(1.0, 0.0)
+                        .background(Paint::Foreground(meridian_style::LINE))
+                        .expand_height(),
+                );
+            }
+            let active = idx == tab.active_pane;
+            let mut pane_view = build_pane(win.id, idx, pane, devices, cut);
+            if active {
+                pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
+            }
+            children.push(
+                pane_view
+                    .expand()
+                    .on_press_maybe((!active).then_some(Message::FocusPane(win.id, idx)))
+                    .key(("pane", idx)),
+            );
+        }
+        row(children).expand().into()
+    } else {
+        build_pane(win.id, tab.active_pane, tab.pane(), devices, cut)
+    };
+
+    column![..tabs_strip, body.expand()]
+        .margin(Insets {
+            top: meridian_toolkit::TOOLBAR,
+            ..Insets::default()
+        })
+        .expand()
+        .into()
+}
+
+fn build_pane(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    devices: &[DiskDevice],
+    cut: &HashSet<String>,
+) -> View<Message> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "notches of a wheel, a few at a time"
+    )]
+    let zoomed = move |notches: f32| Message::ZoomPane(win_id, pane_idx, notches as i32);
+    pane_files(win_id, pane_idx, pane, devices, cut).on_zoom(zoomed)
+}
+
+fn pane_files(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    devices: &[DiskDevice],
+    cut: &HashSet<String>,
+) -> View<Message> {
+    if pane.location == Location::Computer {
+        let actions = ComputerActions {
+            activate: Rc::new(move |dev: &DiskDevice| {
+                Message::ActivateDevice(win_id, Box::new(dev.clone()))
+            }),
+            eject: Some(Rc::new(move |dev: &DiskDevice| {
+                Message::EjectDevice(win_id, Box::new(dev.clone()))
+            })),
+            menu: Some(Rc::new(move |dev: &DiskDevice, hidden, at| {
+                Message::OpenComputerTileMenu(win_id, Box::new(dev.clone()), hidden, at)
+            })),
+            show_hidden: Some((
+                pane.computer_show_hidden,
+                Message::ToggleComputerShowHidden(win_id),
+            )),
+        };
+        return computer_page(devices, pane.computer_list_mode, actions);
+    }
+
+    let trash_banner = (pane.location == Location::Trash && !pane.entries.is_empty()).then(|| {
+        let has_sel = !pane.selection.is_empty();
+        let restore = has_sel.then(|| {
+            button(tr!("restore"))
+                .on_press(Message::RestoreSelected(win_id))
+                .key("restore")
+        });
+        let empty_btn = button(tr!("empty-trash"))
+            .destructive()
+            .on_press(Message::AskEmptyTrash(win_id))
+            .key("empty-trash");
+        overlay![
+            row![
+                label(tr!("items-in-trash-can-be-restored"))
+                    .wrap()
+                    .align(Align::Start, Align::Center)
+                    .expand_width(),
+                ..restore,
+                empty_btn,
+            ]
+            .spacing(8.0)
+            .margin(Insets {
+                top: 8.0,
+                right: 16.0,
+                bottom: 8.0,
+                left: 16.0,
+            })
+        ]
+        .min_size(0.0, 48.0)
+        .radius(14.0)
+        .background(paint::ACCENT.opacity(0.14))
+        .margin(Insets {
+            top: 0.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0,
+        })
+        .key("trash-banner")
+    });
+
+    let search_filters = pane.search_open.then(|| build_search_filters(win_id, pane));
+
+    let main_area: View<Message> = if let Some(err) = &pane.error {
+        empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
+            .description(err.clone())
+            .into()
+    } else if pane.loading && pane.entries.is_empty() {
+        overlay![spinner().align(Align::Center, Align::Center)].expand()
+    } else if pane.visible_entries().is_empty() {
+        let (ic, title, desc) = if pane.search_open && !pane.search.text.is_empty() {
+            (
+                "system-search-symbolic",
+                tr!("no-results-found"),
+                tr!("try-a-different-search-term-or"),
+            )
+        } else {
+            match pane.location {
+                Location::Trash => ("user-trash-symbolic", tr!("trash-is-empty"), String::new()),
+                Location::Favorites => (
+                    "starred-symbolic",
+                    tr!("no-favorites"),
+                    tr!("star-files-and-folders-to-find"),
+                ),
+                Location::Recent => (
+                    "document-open-recent-symbolic",
+                    tr!("no-recent-files"),
+                    String::new(),
+                ),
+                Location::Tag(_) => ("tag-symbolic", tr!("no-tagged-files"), String::new()),
+                _ => (
+                    "folder-open-symbolic",
+                    tr!("folder-is-empty"),
+                    String::new(),
+                ),
+            }
+        };
+        let state = empty_state(ic, title).description(desc);
+        overlay![state]
+            .expand()
+            .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+    } else {
+        match pane.view_mode {
+            ViewMode::Grid => build_grid(win_id, pane_idx, pane, cut),
+            ViewMode::List => build_list(win_id, pane_idx, pane, cut),
+            ViewMode::Columns => build_strip(win_id, pane_idx, pane, cut),
+        }
+    };
+
+    let mut content: View<Message> = column![..trash_banner, ..search_filters, main_area.expand()]
+        .expand()
+        .into();
+
+    if let Some(dir) = pane.location.as_path().map(std::path::Path::to_path_buf) {
+        content = takes_files(content, win_id, Location::Path(dir), None);
+    }
+    content
+}
+
+fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
+    let kinds = [
+        (SearchKind::Any, tr!("anything")),
+        (SearchKind::Folders, tr!("folders")),
+        (SearchKind::Documents, tr!("documents")),
+        (SearchKind::Images, tr!("images")),
+        (SearchKind::Audio, tr!("audio")),
+        (SearchKind::Videos, tr!("videos")),
+        (SearchKind::Pdf, tr!("pdf")),
+        (SearchKind::Text, tr!("text")),
+        (SearchKind::Spreadsheets, tr!("spreadsheets")),
+    ];
+    let kind_chosen = kinds.iter().position(|(k, _)| *k == pane.search.kind);
+    let kind_group = toggle_group(
+        kinds.into_iter().map(|(k, lbl)| {
+            (
+                label(lbl).font(Font::SMALL).into(),
+                String::new(),
+                Message::SearchKindChanged(win_id, k),
+            )
+        }),
+        kind_chosen,
+    );
+
+    let dates = [
+        (SearchDate::Any, tr!("any-time")),
+        (SearchDate::Today, tr!("today")),
+        (SearchDate::Yesterday, tr!("yesterday")),
+        (SearchDate::LastWeek, tr!("past-week")),
+        (SearchDate::LastMonth, tr!("past-month")),
+        (SearchDate::LastYear, tr!("past-year")),
+    ];
+    let date_chosen = dates.iter().position(|(d, _)| *d == pane.search.date);
+    let date_group = toggle_group(
+        dates.into_iter().map(|(d, lbl)| {
+            (
+                label(lbl).font(Font::SMALL).into(),
+                String::new(),
+                Message::SearchDateChanged(win_id, d),
+            )
+        }),
+        date_chosen,
+    );
+
+    let matches = [
+        (SearchMatch::Name, tr!("name")),
+        (SearchMatch::Both, tr!("both")),
+        (SearchMatch::Content, tr!("content")),
+    ];
+    let match_chosen = matches
+        .iter()
+        .position(|(m, _)| *m == pane.search.match_mode);
+    let match_group = toggle_group(
+        matches.into_iter().map(|(m, lbl)| {
+            (
+                label(lbl).font(Font::SMALL).into(),
+                String::new(),
+                Message::SearchMatchChanged(win_id, m),
+            )
+        }),
+        match_chosen,
+    );
+
+    scroll(
+        Axis::Across,
+        row![kind_group, date_group, match_group]
+            .spacing(10.0)
+            .margin(Insets {
+                top: 0.0,
+                right: 16.0,
+                bottom: 8.0,
+                left: 16.0,
+            }),
+    )
+    .into()
+}
+
+/// A key struck with the keyboard's focus on the files: Space previews
+/// the chosen file, before the file the focus is on takes it as a press,
+/// and text goes on to search.
+pub(crate) fn files_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
+    let keys = keystroke.modifiers;
+    if keystroke.keysym == Keysym::space && keystroke.pressed && keys == Modifiers::default() {
+        return (!keystroke.repeat).then_some(Message::OpenPreview(win_id));
+    }
+    let typed = keystroke.pressed
+        && !keys.control
+        && !keys.alt
+        && !keys.logo
+        && !keystroke.text.trim().is_empty()
+        && !keystroke.text.chars().any(char::is_control);
+    typed.then(|| Message::TypeToSearch(win_id, keystroke.text.clone()))
+}
+
+/// A file's icon `size` large: its thumbnail or the picture set as its
+/// icon, its corners rounded by `radius`, or else its type's icon.
+pub(crate) fn file_icon<M: 'static>(entry: &FileEntry, size: f32, radius: f32) -> View<M> {
+    match &entry.thumbnail {
+        Some(picture) => fitted_picture(crate::custom_icon::at_size(picture, size))
+            .min_size(size, size)
+            .max_width(size)
+            .max_height(size)
+            .radius(radius),
+        None => themed_icon(entry.icon_names(), size).into(),
+    }
+}
+
+/// What dragging several chosen files off the grid shows under the pointer:
+/// the tile of the one `lead` taken hold of, with the icons of the other
+/// chosen tiles drawn going from where they stand to a pile under it, and
+/// the count of all `gathered`. Tiles are as large as the one taken hold
+/// of, or `cell`, icons `zoom`.
+fn pile(
+    entries: &[FileEntry],
+    lead: usize,
+    preview: &DragPreview,
+    zoom: f32,
+    cell: (f32, f32),
+    gathered: usize,
+) -> View<Message> {
+    // The grid widens its cells to fill its rows.
+    let cell = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
+        preview.size
+    } else {
+        cell
+    };
+    let mut fellows = preview.fellows.clone();
+    fellows.sort_by(|a, b| a.x.hypot(a.y).total_cmp(&b.x.hypot(b.y)));
+    fellows.truncate(PILED);
+    let (mut left, mut top, mut right, mut bottom) = (0.0_f32, 0.0_f32, cell.0, cell.1);
+    for fellow in &fellows {
+        left = left.min(fellow.x);
+        top = top.min(fellow.y);
+        right = right.max(fellow.x + cell.0);
+        bottom = bottom.max(fellow.y + cell.1);
+    }
+    let origin = (PILE_ROOM - left, PILE_ROOM - top);
+    let placed = |view: View<Message>, (x, y): (f32, f32)| {
+        view.margin(Insets {
+            left: x,
+            top: y,
+            ..Insets::default()
+        })
+        .align(Align::Start, Align::Start)
+    };
+    // The icon at the top of a tile, in the middle across.
+    let icon_at = |entry: &FileEntry| -> View<Message> {
+        overlay![
+            file_icon(entry, zoom, 8.0)
+                .align(Align::Center, Align::Start)
+                .margin(Insets::all(8.0))
+        ]
+        .min_size(cell.0, 0.0)
+        .max_width(cell.0)
+    };
+    let mut layers: Vec<View<Message>> = Vec::new();
+    // The farthest under the rest, the nearest just under the lead.
+    for (i, fellow) in fellows.iter().enumerate().rev() {
+        let Some(entry) = entries.get(fellow.cell) else {
+            continue;
+        };
+        let (x, y, turn) = PILE_STEPS[i % PILE_STEPS.len()];
+        let rests = (origin.0 + x, origin.1 + y);
+        layers.push(
+            placed(icon_at(entry).turn(turn), rests)
+                .animate(Spring::SWIFT)
+                .enter_from(fellow.x - x, fellow.y - y, fellow.cell),
+        );
+    }
+    if let Some(entry) = entries.get(lead) {
+        let tile = overlay![
+            column![
+                file_icon(entry, zoom, 8.0).align(Align::Center, Align::Start),
+                label(entry.display_name.clone())
+                    .ellipsize_in_middle()
+                    .max_lines(2)
+                    .centered()
+                    .max_text_width(cell.0 - 16.0)
+                    .align(Align::Center, Align::Start),
+            ]
+            .spacing(4.0)
+            .margin(Insets::all(8.0))
+        ]
+        .min_size(cell.0, 0.0)
+        .max_width(cell.0)
+        .radius(12.0)
+        .washed_item(true);
+        layers.push(placed(tile, origin));
+        let count = overlay![
+            label(gathered.to_string())
+                .font(Font::SMALL.bold())
+                .align(Align::Center, Align::Center)
+                .margin(Insets::x(7.0))
+        ]
+        .min_size(20.0, 18.0)
+        .radius(9.0)
+        .background(paint::ACCENT)
+        .foreground(paint::ON_ACCENT)
+        .align(Align::End, Align::Start)
+        .margin(Insets::all(PILE_COUNT_INSET));
+        let corner = overlay![count].min_size(cell.0, 0.0).max_width(cell.0);
+        layers.push(placed(corner, origin));
+    }
+    let size = (
+        right - left + 2.0 * PILE_ROOM,
+        bottom - top + 2.0 * PILE_ROOM,
+    );
+    overlay(layers)
+        .min_size(size.0, size.1)
+        .max_width(size.0)
+        .max_height(size.1)
+        .drag_hotspot(origin.0 + preview.from.0, origin.1 + preview.from.1)
+}
+
+/// How narrow the list's Name column gets before the columns after it
+/// leave from the end.
+const NAME_LEAST: f32 = 220.0;
+
+/// How large a grid's cell is for icons `zoom` large over a name of two
+/// lines and `captions` lines under it.
+pub(crate) fn grid_cell(zoom: f32, captions: f32) -> (f32, f32) {
+    (
+        (zoom + 44.0).max(108.0),
+        zoom + 52.0 + NAME_LINE + captions * 16.0,
+    )
+}
+
+/// How the grid draws the tiles of a pane's files: which are chosen, at
+/// what size, under which captions.
+pub(crate) struct GridTiles {
+    pub(crate) win_id: WindowId,
+    pub(crate) pane_idx: usize,
+    pub(crate) entries: Rc<[FileEntry]>,
+    pub(crate) selection: Selection,
+    pub(crate) sel_mode: bool,
+    pub(crate) show_tags: bool,
+    pub(crate) zoom: f32,
+    pub(crate) captions: Rc<[String]>,
+    pub(crate) cell: (f32, f32),
+    pub(crate) cut: HashSet<String>,
+    /// Names light, over the wallpaper, as the desktop shows them.
+    pub(crate) on_wallpaper: bool,
+    /// The tile chosen alone, which shows its whole name, drawn over the
+    /// tiles under it.
+    pub(crate) alone: Option<usize>,
+    /// Whether the tiles' files are shown by their thumbnails where they
+    /// have them.
+    pub(crate) thumbnails: bool,
+}
+
+impl GridTiles {
+    /// The tile of the file at `idx`.
+    pub(crate) fn tile(&self, idx: usize) -> View<Message> {
+        let Some(entry) = self.entries.get(idx) else {
+            return empty();
+        };
+        let (win_id, pane_idx, zoom) = (self.win_id, self.pane_idx, self.zoom);
+        let (cell_w, cell_h) = self.cell;
+        let chosen = self.selection.is_chosen(idx);
+        if self.thumbnails {
+            crate::thumbnails::want(entry, idx);
+        }
+        let icon_area = file_icon(entry, zoom, 8.0).align(Align::Center, Align::Center);
+
+        let mut badges: Vec<View<Message>> = Vec::new();
+        if entry.is_starred {
+            badges.push(
+                icon("starred-symbolic", 14.0)
+                    .foreground(paint::ACCENT_TEXT)
+                    .align(Align::End, Align::Start)
+                    .into(),
+            );
+        }
+        if self.sel_mode {
+            badges.push(
+                check(chosen)
+                    .align(Align::Start, Align::Start)
+                    .margin(Insets::all(4.0)),
+            );
+        }
+
+        let icon_box = overlay![icon_area, ..badges]
+            .min_size(zoom, zoom)
+            .max_width(zoom)
+            .max_height(zoom);
+        // Between two margins as wide as an emblem, the lock and the link
+        // mark at the top of the one at the end.
+        let icon_box = row![
+            empty().min_size(EMBLEM, 0.0),
+            icon_box,
+            column(emblems(entry)).min_size(EMBLEM, 0.0),
+        ]
+        .align(Align::Center, Align::Start);
+
+        let tag_dots: Option<View<Message>> =
+            (self.show_tags && !entry.tags.is_empty()).then(|| {
+                let dots: Vec<View<Message>> = entry
+                    .tags
+                    .iter()
+                    .take(4)
+                    .filter_map(|name| tags::color_of_tag(name))
+                    .map(|rgba| {
+                        empty()
+                            .min_size(7.0, 7.0)
+                            .max_width(7.0)
+                            .max_height(7.0)
+                            .radius(3.5)
+                            .background(rgba)
+                    })
+                    .collect();
+                row(dots)
+                    .spacing(3.0)
+                    .align(Align::Center, Align::Center)
+                    .into()
+            });
+
+        let alone = self.alone == Some(idx);
+        let name_lbl = label(entry.display_name.clone());
+        let name_lbl = if alone {
+            name_lbl.wrap()
+        } else {
+            name_lbl.ellipsize_in_middle().max_lines(2)
+        }
+        .centered()
+        .max_text_width(cell_w - 16.0)
+        .align(Align::Center, Align::Start);
+        let name_lbl = if self.on_wallpaper {
+            name_lbl.color(WALLPAPER_TEXT)
+        } else {
+            name_lbl
+        };
+
+        let cap_views: Vec<View<Message>> = self
+            .captions
+            .iter()
+            .filter_map(|cap| entry.caption(cap))
+            .map(|text| {
+                let caption = label(text)
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .ellipsize()
+                    .max_text_width(cell_w - 16.0);
+                let caption = if self.on_wallpaper {
+                    caption.color(WALLPAPER_TEXT)
+                } else {
+                    caption
+                };
+                caption.align(Align::Center, Align::Start).into()
+            })
+            .collect();
+
+        let inner = column![icon_box, ..tag_dots, name_lbl, ..cap_views]
+            .spacing(4.0)
+            .margin(Insets::all(8.0));
+
+        let uri = entry.uri();
+        let drag_paths: Vec<String> = if chosen {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.selection.is_chosen(*i))
+                .map(|(_, e)| e.uri())
+                .collect()
+        } else {
+            vec![uri]
+        };
+
+        let gathered = drag_paths.len();
+        let drag_icon_names = entry.icon_names();
+        let (entries, cell) = (Rc::clone(&self.entries), self.cell);
+        let drag_icon = move |preview: &DragPreview| -> View<Message> {
+            if gathered > 1 {
+                pile(&entries, idx, preview, zoom, cell, gathered)
+            } else {
+                themed_icon(drag_icon_names.clone(), 40.0).into()
+            }
+        };
+        let mut tile = overlay![inner]
+            .min_size(cell_w, cell_h)
+            .radius(12.0)
+            .hover_background(paint::LIST_ROW_HOVER)
+            .pressed_background(paint::LIST_ROW_PRESSED)
+            .selected(chosen)
+            .washed_item(chosen)
+            .on_press_with(move |mods| Message::ItemClick(win_id, pane_idx, idx, mods))
+            .on_touch_press(Message::ItemTouchOpen(win_id, pane_idx, idx))
+            .on_secondary_press(move |x, y| {
+                Message::OpenItemMenu(win_id, pane_idx, idx, (x, y), false)
+            })
+            .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, idx, (x, y), true))
+            .on_drag(move |drag| menu_left(win_id, &drag))
+            .draggable_files(drag_paths, drag_icon)
+            .accessible_name(entry.display_name.clone());
+
+        if entry.is_dir {
+            let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
+            tile = tile.on_middle_press(Message::NewTab(
+                win_id,
+                Some(Location::Path(entry.path.clone())),
+            ));
+            tile = takes_files(
+                tile,
+                win_id,
+                Location::Path(entry.path.clone()),
+                Some(opens),
+            );
+        }
+        if self.cut.contains(&entry.uri()) {
+            tile = tile.opacity(CUT);
+        } else if entry.is_hidden {
+            tile = tile.opacity(HIDDEN);
+        }
+        let tile = if alone || (chosen && self.on_wallpaper) {
+            chosen_tile(tile, alone.then_some(cell_h), self.on_wallpaper)
+        } else {
+            tile
+        };
+        tile.key(entry.path.clone())
+    }
+}
+
+/// A chosen tile on an opaque base, so that what is under it does not
+/// show through: the window's colour under its wash, or the accent over
+/// the wallpaper, where the wash is too faint to tell it by. Grown past its
+/// cell, `cell_height` tall, by its whole name, it is drawn over the tiles
+/// below it and takes presses there.
+pub(crate) fn chosen_tile(
+    tile: View<Message>,
+    cell_height: Option<f32>,
+    on_wallpaper: bool,
+) -> View<Message> {
+    let base = if on_wallpaper {
+        paint::ACCENT
+    } else {
+        paint::WINDOW
+    };
+    let tile = overlay![
+        empty().background(base).radius(12.0),
+        tile.align(Align::Fill, Align::Start)
+    ];
+    match cell_height {
+        Some(height) => tile.visible_height(height).input_overflow(),
+        None => tile,
+    }
+}
+
+fn build_grid(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    cut: &HashSet<String>,
+) -> View<Message> {
+    let entries: Rc<[FileEntry]> = pane.visible_entries().into();
+    let count = entries.len();
+    let zoom = pane.grid_zoom.clamp(48, 256) as f32;
+    let captions: Rc<[String]> = crate::prefs::views()
+        .captions
+        .into_iter()
+        .filter(|c| c != "none" && !c.is_empty())
+        .take(3)
+        .collect();
+    let (cell_w, cell_h) = grid_cell(zoom, captions.len() as f32);
+    let cursor = pane
+        .cursor
+        .as_ref()
+        .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
+
+    let tiles = GridTiles {
+        win_id,
+        pane_idx,
+        entries,
+        selection: pane.selection.clone(),
+        sel_mode: pane.selection_mode,
+        show_tags: crate::prefs::use_tags(),
+        zoom,
+        captions,
+        cell: (cell_w, cell_h),
+        cut: cut.clone(),
+        on_wallpaper: false,
+        alone: (pane.selection.chosen().next()).filter(|_| pane.selection.len() == 1),
+        thumbnails: crate::prefs::thumbnails_for(&pane.location),
+    };
+    let alone = tiles.alone;
+    let grid_view = lazy_grid(4, count, (cell_w, cell_h), move |idx| tiles.tile(idx))
+        .raise(alone)
+        .spacing(8.0)
+        .fit_columns(1, 16)
+        .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
+        .on_step(cursor, move |to, keys| {
+            Message::Step(win_id, pane_idx, to, keys)
+        })
+        .on_key(move |keystroke| files_key(win_id, keystroke))
+        .autofocus();
+    let grid_view = match cursor {
+        Some(at) => grid_view.scroll_into_view(at, at, pane.stepped),
+        None => grid_view,
+    };
+
+    scroll(Axis::Down, grid_view.margin(Insets::all(12.0)))
+        .expand()
+        .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+        .into()
+}
+
+fn build_list(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    cut: &HashSet<String>,
+) -> View<Message> {
+    let entries: Rc<[FileEntry]> = pane.visible_entries().into();
+    let depths: Rc<[usize]> = (0..entries.len()).map(|at| pane.depth(at)).collect();
+    let unfolds = pane.unfolds() && !pane.search_open;
+
+    let visible_cols = crate::prefs::views().visible_columns;
+    let shown = |key: &str| visible_cols.iter().any(|c| c == key);
+    let is_trash = pane.location == Location::Trash;
+    // Beside the name: each column's key, title, width (none shares what
+    // the others leave with the name), the order it sorts by and whether
+    // it shows.
+    let beside = [
+        (
+            "location",
+            tr!("location"),
+            None,
+            None,
+            pane.search_results.is_some(),
+        ),
+        (
+            "trashed-from",
+            tr!("original-location"),
+            Some(200.0),
+            None,
+            is_trash,
+        ),
+        (
+            "trashed-on",
+            tr!("trashed-on"),
+            Some(148.0),
+            Some(SortKey::Trashed),
+            is_trash,
+        ),
+    ];
+    let optional = crate::file_utils::optional_columns()
+        .into_iter()
+        .map(|(key, title)| {
+            let (width, sort) = match key {
+                "size" => (88.0, Some(SortKey::Size)),
+                "type" => (92.0, Some(SortKey::Type)),
+                "modified" => (148.0, Some(SortKey::Modified)),
+                "owner" | "group" => (104.0, None),
+                "permissions" => (112.0, None),
+                _ => (148.0, None),
+            };
+            (key, title, Some(width), sort, shown(key))
+        });
+    let star = ("star", String::new(), Some(STAR), None, shown("star"));
+    let beside = beside.into_iter().chain(optional).chain([star]);
+    let mut columns = vec![TableColumn {
+        title: tr!("name"),
+        width: None,
+        align: Align::Start,
+        resizable: false,
+    }];
+    let mut col_keys: Vec<Option<SortKey>> = vec![Some(SortKey::Name)];
+    let mut col_ids: Vec<&'static str> = vec!["name"];
+    for (id, title, width, key, shows) in beside {
+        if shows {
+            let width = width.map(|width| pane.column_widths.get(id).copied().unwrap_or(width));
+            let align = if id == "size" {
+                Align::End
+            } else {
+                Align::Start
+            };
+            columns.push(TableColumn {
+                title,
+                width,
+                align,
+                resizable: id != "star",
+            });
+            col_keys.push(key);
+            col_ids.push(id);
+        }
+    }
+
+    let sorted = col_keys
+        .iter()
+        .position(|k| *k == Some(pane.sort_key))
+        .map(|column| Sorted {
+            column,
+            ascending: !pane.sort_reversed,
+        });
+
+    let col_keys_sort = col_keys.clone();
+    let col_ids_rc: Rc<[&'static str]> = col_ids.into();
+    let resized_ids = Rc::clone(&col_ids_rc);
+    let widths: Rc<[f32]> = columns
+        .iter()
+        .map(|column| column.width.unwrap_or_default())
+        .collect();
+    let selection = pane.selection.clone();
+    let sel_mode = pane.selection_mode;
+    let icon_size = list_icon_size(pane);
+    let expanded = pane.expanded_dirs.clone();
+    let show_tags = crate::prefs::use_tags();
+    let thumbnails = crate::prefs::thumbnails_for(&pane.location);
+    let cursor = pane
+        .cursor
+        .as_ref()
+        .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
+
+    let (row_entries, row_selection) = (Rc::clone(&entries), selection.clone());
+    let chosen = selection.clone();
+    let cut = cut.clone();
+    let tbl = table(
+        &columns,
+        entries.len(),
+        sorted,
+        move |s| {
+            if let Some(Some(key)) = col_keys_sort.get(s.column) {
+                Message::SetSort(win_id, *key, !s.ascending)
+            } else {
+                Message::Noop
+            }
+        },
+        move |at, keys| Message::ItemClick(win_id, pane_idx, at, keys),
+        move |at| chosen.is_chosen(at),
+        move |at, col_idx| {
+            let entry = &entries[at];
+            let col_id = col_ids_rc.get(col_idx).copied().unwrap_or("name");
+            match col_id {
+                "name" => {
+                    let depth = depths[at];
+                    let indent =
+                        (depth > 0).then(|| empty().min_size(depth as f32 * EXPANDER, 1.0));
+                    let expander = unfolds.then(|| -> View<Message> {
+                        if !entry.is_dir {
+                            return empty().min_size(EXPANDER, 1.0);
+                        }
+                        let open = expanded.contains(&entry.path);
+                        let (name, tip) = if open {
+                            ("pan-down-symbolic", tr!("collapse"))
+                        } else {
+                            ("pan-end-symbolic", tr!("expand"))
+                        };
+                        icon_button(name, tip)
+                            .flat()
+                            .small()
+                            .on_press(Message::ToggleTreeDir(win_id, pane_idx, entry.path.clone()))
+                            .into()
+                    });
+                    let check_box = sel_mode.then(|| check(selection.is_chosen(at)));
+                    if thumbnails {
+                        crate::thumbnails::want(entry, at);
+                    }
+                    let thumb_or_icon =
+                        file_icon(entry, icon_size, 4.0).align(Align::Center, Align::Center);
+                    let tag_dots: Option<View<Message>> = (show_tags && !entry.tags.is_empty())
+                        .then(|| {
+                            let dots: Vec<View<Message>> = entry
+                                .tags
+                                .iter()
+                                .take(3)
+                                .filter_map(|n| tags::color_of_tag(n))
+                                .map(|rgba| {
+                                    empty()
+                                        .min_size(7.0, 7.0)
+                                        .max_width(7.0)
+                                        .max_height(7.0)
+                                        .radius(3.5)
+                                        .background(rgba)
+                                })
+                                .collect();
+                            row(dots)
+                                .spacing(3.0)
+                                .align(Align::Center, Align::Center)
+                                .into()
+                        });
+                    row![
+                        ..indent,
+                        ..expander,
+                        ..check_box,
+                        thumb_or_icon,
+                        label(entry.display_name.clone())
+                            .ellipsize_in_middle()
+                            .align(Align::Start, Align::Center),
+                        ..emblems(entry)
+                            .into_iter()
+                            .map(|emblem| emblem.align(Align::Center, Align::Center)),
+                        empty().expand_width(),
+                        ..tag_dots,
+                    ]
+                    .spacing(8.0)
+                    .align(Align::Fill, Align::Center)
+                    .into()
+                }
+                "location" => dim(entry
+                    .path
+                    .parent()
+                    .map(crate::file_utils::folder_shown)
+                    .unwrap_or_default())
+                .ellipsize_in_middle()
+                .into(),
+                "trashed-from" => dim(entry
+                    .trash_original
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .map(crate::file_utils::folder_shown)
+                    .unwrap_or_default())
+                .ellipsize_in_middle()
+                .into(),
+                "trashed-on" => dim(date(entry.trash_deleted.as_ref())).into(),
+                "size" if entry.is_dir => empty(),
+                "size" => dim(crate::prefs::size(entry.size)).into(),
+                "type" => dim(entry.short_type())
+                    .tooltip(entry.type_description())
+                    .into(),
+                "modified" => dim(date(entry.modified.as_ref())).into(),
+                "accessed" => dim(date(entry.accessed.as_ref())).into(),
+                "created" => dim(date(entry.created.as_ref())).into(),
+                "owner" => dim(entry.owner_name()).into(),
+                "group" => dim(entry.group_name()).into(),
+                "permissions" => dim(entry.permissions_string()).into(),
+                "star" => {
+                    let path = entry.path.clone();
+                    icon_button(
+                        if entry.is_starred {
+                            "starred-symbolic"
+                        } else {
+                            "non-starred-symbolic"
+                        },
+                        tr!("favorite"),
+                    )
+                    .flat()
+                    .small()
+                    .opacity(if entry.is_starred { 1.0 } else { 0.35 })
+                    .on_press(Message::ToggleStar(win_id, path))
+                    .into()
+                }
+                _ => empty(),
+            }
+        },
+    )
+    .each_row(move |at, row| {
+        let Some(entry) = row_entries.get(at) else {
+            return row;
+        };
+        let drag_paths: Vec<String> = if row_selection.is_chosen(at) {
+            row_selection
+                .chosen()
+                .filter_map(|i| row_entries.get(i))
+                .map(FileEntry::uri)
+                .collect()
+        } else {
+            vec![entry.uri()]
+        };
+        let drag_icons = entry.icon_names();
+        let mut row = row
+            .on_secondary_press(move |x, y| {
+                Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false)
+            })
+            .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
+            .on_drag(move |drag| menu_left(win_id, &drag))
+            .on_touch_press(Message::ItemTouchOpen(win_id, pane_idx, at))
+            .draggable_files(drag_paths, move |_| {
+                themed_icon(drag_icons.clone(), 32.0).into()
+            })
+            .accessible_name(entry.display_name.clone());
+        if entry.is_dir {
+            let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
+            row = row.on_middle_press(Message::NewTab(
+                win_id,
+                Some(Location::Path(entry.path.clone())),
+            ));
+            row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
+        }
+        if cut.contains(&entry.uri()) {
+            row = row.opacity(CUT);
+        } else if entry.is_hidden {
+            row = row.opacity(HIDDEN);
+        }
+        row.key(entry.path.clone())
+    })
+    .row_height(icon_size + 12.0)
+    .row_spacing(8.0)
+    .washed()
+    .fill_min_width(NAME_LEAST)
+    .on_resize(move |resize| {
+        let at = resize.column;
+        Message::ColumnResize(win_id, pane_idx, resized_ids[at], widths[at], resize)
+    })
+    .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
+    .on_step(cursor, move |to, keys| {
+        Message::Step(win_id, pane_idx, to, keys)
+    })
+    .autofocus();
+    let tbl = match cursor {
+        Some(at) => tbl.scroll_into_view(at, at, pane.stepped),
+        None => tbl,
+    };
+
+    let unfolds = pane.unfolds();
+    overlay![
+        View::from(tbl)
+            .on_key(move |keystroke| {
+                let keys = keystroke.modifiers;
+                let bare = keystroke.pressed && !keys.control && !keys.alt && !keys.logo;
+                match keystroke.keysym {
+                    Keysym::Right | Keysym::plus | Keysym::KP_Add if bare && unfolds => {
+                        Some(Message::UnfoldAtCursor(win_id, pane_idx, true))
+                    }
+                    Keysym::Left | Keysym::minus | Keysym::KP_Subtract if bare && unfolds => {
+                        Some(Message::UnfoldAtCursor(win_id, pane_idx, false))
+                    }
+                    _ => files_key(win_id, keystroke),
+                }
+            })
+            .margin(Insets {
+                top: 0.0,
+                right: 12.0,
+                bottom: 8.0,
+                left: 12.0,
+            })
+    ]
+    .expand()
+    .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+}
+
+/// Text in a list's column beside the name, dimmed.
+fn dim(text: String) -> meridian_toolkit::Label<Message> {
+    label(text).opacity(DIM).ellipsize()
+}
+
+fn date(at: Option<&jiff::Timestamp>) -> String {
+    at.map(crate::prefs::date).unwrap_or_default()
+}
+
+/// The key of the empty view at the end of a pane's Columns view, brought
+/// into sight to keep the strip at its end.
+pub(crate) fn strip_end(win_id: WindowId, pane_idx: usize) -> (&'static str, WindowId, usize) {
+    ("strip-end", win_id, pane_idx)
+}
+
+/// The folders on the path to the one being viewed, each a column with
+/// the next folder on the path marked, that folder's own column, and what
+/// the one folder chosen there holds.
+fn build_strip(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    cut: &HashSet<String>,
+) -> View<Message> {
+    let icon_size = list_icon_size(pane);
+    let here = pane.location.as_path().map(PathBuf::from);
+    let marks = pane
+        .strip
+        .iter()
+        .skip(1)
+        .map(|column| Some(column.dir.clone()))
+        .chain([here]);
+    let mut columns: Vec<View<Message>> = pane
+        .strip
+        .iter()
+        .zip(marks)
+        .map(|(column, mark)| strip_column(win_id, pane_idx, column, mark.as_deref(), icon_size))
+        .collect();
+    columns.push(here_column(win_id, pane_idx, pane, cut));
+    columns.extend(
+        pane.strip_next
+            .iter()
+            .map(|column| strip_column(win_id, pane_idx, column, None, icon_size)),
+    );
+    let mut strip: Vec<View<Message>> = Vec::new();
+    for column in columns {
+        if !strip.is_empty() {
+            strip.push(
+                empty()
+                    .min_size(1.0, 0.0)
+                    .background(Paint::Foreground(meridian_style::LINE))
+                    .expand_height(),
+            );
+        }
+        strip.push(column);
+    }
+    strip.push(empty().key(strip_end(win_id, pane_idx)));
+    // A press beside the columns is on empty room, as beside a grid's or a
+    // list's files: it lets go of what was chosen, and dragged it moves no
+    // window.
+    scroll(Axis::Across, row(strip).expand_height())
+        .expand()
+        .on_press_with(move |keys| {
+            Message::BandSelect(
+                win_id,
+                pane_idx,
+                meridian_toolkit::Band {
+                    cells: Vec::new(),
+                    keys,
+                    ended: true,
+                },
+            )
+        })
+        .into()
+}
+
+/// How large the icons of the list and the Columns view are.
+fn list_icon_size(pane: &PaneState) -> f32 {
+    pane.list_zoom.clamp(16, 64) as f32
+}
+
+/// How tall a row of the Columns view holding an icon `icon_size` large is.
+fn strip_row_height(icon_size: f32) -> f32 {
+    (icon_size + 12.0).max(STRIP_ROW)
+}
+
+/// The lock and the link mark of `entry`, those it has.
+fn emblems(entry: &FileEntry) -> Vec<View<Message>> {
+    [
+        entry.is_locked.then_some("changes-prevent-symbolic"),
+        entry.is_symlink.then_some("go-jump-symbolic"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|name| icon(name, 16.0).opacity(DIM).into())
+    .collect()
+}
+
+/// A row of the Columns view: the icon at `icon_size`, or the thumbnail
+/// asked for as row `at` where `thumbnails`, the name, the lock and the
+/// link mark.
+fn strip_row(entry: &FileEntry, icon_size: f32, at: usize, thumbnails: bool) -> View<Message> {
+    if thumbnails {
+        crate::thumbnails::want(entry, at);
+    }
+    let shown: View<Message> = file_icon(entry, icon_size, 4.0);
+    overlay![
+        row![
+            shown.align(Align::Center, Align::Center),
+            label(entry.display_name.clone())
+                .ellipsize_in_middle()
+                .align(Align::Start, Align::Center)
+                .expand_width(),
+            ..emblems(entry)
+                .into_iter()
+                .map(|emblem| emblem.align(Align::Center, Align::Center)),
+        ]
+        .spacing(6.0)
+        .margin(Insets::x(10.0))
+    ]
+    .radius(8.0)
+    .hover_background(paint::LIST_ROW_HOVER)
+    .pressed_background(paint::LIST_ROW_PRESSED)
+}
+
+/// A column of the Columns view as wide as each, scrolling its rows.
+fn strip_scroll(rows: impl IntoView<Message>) -> View<Message> {
+    scroll(Axis::Down, rows.into().margin(Insets::all(6.0)))
+        .min_size(STRIP_COLUMN, 0.0)
+        .max_width(STRIP_COLUMN)
+        .expand_height()
+        .into()
+}
+
+/// A folder beside the one being viewed: a press on a folder in it goes
+/// there, and on a file goes to the folder it is in and chooses it.
+fn strip_column(
+    win_id: WindowId,
+    pane_idx: usize,
+    column: &StripColumn,
+    mark: Option<&Path>,
+    icon_size: f32,
+) -> View<Message> {
+    let entries: Rc<[FileEntry]> = column.entries.as_deref().unwrap_or_default().into();
+    let marked = mark.and_then(|mark| entries.iter().position(|entry| entry.path == mark));
+    let dir = column.dir.clone();
+    let thumbnails = crate::prefs::thumbnails_for(&Location::Path(dir.clone()));
+    let rows = lazy_grid(
+        1,
+        entries.len(),
+        (0.0, strip_row_height(icon_size)),
+        move |at| {
+            let Some(entry) = entries.get(at) else {
+                return empty();
+            };
+            let chosen = marked == Some(at);
+            let pressed = if entry.is_dir {
+                Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()))
+            } else {
+                Message::NavigateChoosing(
+                    win_id,
+                    pane_idx,
+                    Location::Path(dir.clone()),
+                    entry.path.clone(),
+                )
+            };
+            let drag_icons = entry.icon_names();
+            let mut row = strip_row(entry, icon_size, at, thumbnails)
+                .selected(chosen)
+                .washed_item(chosen)
+                .on_press(pressed)
+                .on_drag(move |drag| menu_left(win_id, &drag))
+                .draggable_files(vec![entry.uri()], move |_| {
+                    themed_icon(drag_icons.clone(), 32.0).into()
+                })
+                .accessible_name(entry.display_name.clone());
+            if entry.is_dir {
+                let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
+                row = row.on_middle_press(Message::NewTab(
+                    win_id,
+                    Some(Location::Path(entry.path.clone())),
+                ));
+                row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
+            }
+            row.key(entry.path.clone())
+        },
+    )
+    .spacing(2.0)
+    .fit_columns(1, 1);
+    let rows = match marked {
+        Some(at) => rows.scroll_into_view(at, at, mark.map(Path::to_path_buf)),
+        None => rows,
+    };
+    takes_files(
+        strip_scroll(rows),
+        win_id,
+        Location::Path(column.dir.clone()),
+        None,
+    )
+    .key(("strip", column.dir.clone()))
+}
+
+/// The folder being viewed, in the Columns view: chosen from, opened and
+/// dragged from as the grid and the list are. Left goes to the folder it
+/// is in and Right into the one folder chosen.
+fn here_column(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    cut: &HashSet<String>,
+) -> View<Message> {
+    let entries: Rc<[FileEntry]> = pane.visible_entries().into();
+    let selection = pane.selection.clone();
+    let cursor = pane
+        .cursor
+        .as_ref()
+        .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
+    let cut = cut.clone();
+    let out = pane.location.as_path().and_then(|here| {
+        let parent = here.parent()?;
+        Some((Location::Path(parent.to_path_buf()), here.to_path_buf()))
+    });
+    let into = pane.strip_next.as_ref().map(|column| column.dir.clone());
+    let thumbnails = crate::prefs::thumbnails_for(&pane.location);
+    let row_entries = Rc::clone(&entries);
+    let icon_size = list_icon_size(pane);
+    let rows = lazy_grid(
+        1,
+        entries.len(),
+        (0.0, strip_row_height(icon_size)),
+        move |at| {
+            let Some(entry) = row_entries.get(at) else {
+                return empty();
+            };
+            let chosen = selection.is_chosen(at);
+            let drag_paths: Vec<String> = if chosen {
+                selection
+                    .chosen()
+                    .filter_map(|i| row_entries.get(i))
+                    .map(FileEntry::uri)
+                    .collect()
+            } else {
+                vec![entry.uri()]
+            };
+            let drag_icons = entry.icon_names();
+            let mut row: View<Message> = strip_row(entry, icon_size, at, thumbnails)
+                .selected(chosen)
+                .washed_item(chosen)
+                .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys))
+                .on_secondary_press(move |x, y| {
+                    Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false)
+                })
+                .on_finger_menu(move |x, y| {
+                    Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true)
+                })
+                .on_drag(move |drag| menu_left(win_id, &drag))
+                .on_touch_press(Message::ItemTouchOpen(win_id, pane_idx, at))
+                .draggable_files(drag_paths, move |_| {
+                    themed_icon(drag_icons.clone(), 32.0).into()
+                })
+                .accessible_name(entry.display_name.clone());
+            if entry.is_dir {
+                let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
+                row = row.on_middle_press(Message::NewTab(
+                    win_id,
+                    Some(Location::Path(entry.path.clone())),
+                ));
+                row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
+            }
+            if cut.contains(&entry.uri()) {
+                row = row.opacity(CUT);
+            } else if entry.is_hidden {
+                row = row.opacity(HIDDEN);
+            }
+            row.key(entry.path.clone())
+        },
+    )
+    .spacing(2.0)
+    .fit_columns(1, 1)
+    .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
+    .on_step(cursor, move |to, keys| {
+        Message::Step(win_id, pane_idx, to, keys)
+    })
+    .on_key(move |keystroke| {
+        let plain = keystroke.pressed && keystroke.modifiers == Modifiers::default();
+        match keystroke.keysym {
+            Keysym::Left if plain => out
+                .clone()
+                .map(|(parent, here)| Message::NavigateChoosing(win_id, pane_idx, parent, here)),
+            Keysym::Right if plain => into
+                .clone()
+                .map(|dir| Message::Navigate(win_id, pane_idx, Location::Path(dir))),
+            _ => files_key(win_id, keystroke),
+        }
+    })
+    .autofocus();
+    let rows = match cursor {
+        Some(at) => rows.scroll_into_view(at, at, pane.stepped),
+        None => rows,
+    };
+    strip_scroll(rows)
+        .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+        .key("strip-here")
+}
+
+/// What a press on a drive tells.
+pub(crate) type DevicePress<M> = Rc<dyn Fn(&DiskDevice) -> M>;
+/// What asking for a drive's menu tells, given whether the drive is hidden
+/// and where it was asked for.
+pub(crate) type DeviceMenu<M> = Rc<dyn Fn(&DiskDevice, bool, (f32, f32)) -> M>;
+
+/// What the controls of a Computer page tell.
+pub(crate) struct ComputerActions<M> {
+    pub activate: DevicePress<M>,
+    pub eject: Option<DevicePress<M>>,
+    pub menu: Option<DeviceMenu<M>>,
+    /// Whether drives hidden from the page show, and what turns that over;
+    /// without it they never do.
+    pub show_hidden: Option<(bool, M)>,
+}
+
+impl<M> Clone for ComputerActions<M>
+where
+    M: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            activate: Rc::clone(&self.activate),
+            eject: self.eject.clone(),
+            menu: self.menu.clone(),
+            show_hidden: self.show_hidden.clone(),
+        }
+    }
+}
+
+/// The drives of the computer by kind, as cards or a list.
+pub(crate) fn computer_page<M: Clone + 'static>(
+    devices: &[DiskDevice],
+    list_mode: bool,
+    actions: ComputerActions<M>,
+) -> View<M> {
+    let hidden = crate::prefs::hidden_on_computer();
+    let show_hidden = actions
+        .show_hidden
+        .as_ref()
+        .is_some_and(|(shown, _)| *shown);
+    let is_hidden = |id: &str| hidden.iter().any(|h| h == id);
+
+    let mut sections_views: Vec<View<M>> = Vec::new();
+
+    if crate::prefs::views().show_computer_summary {
+        let info = crate::disks::os_summary();
+        let header = row![
+            themed_icon([info.logo], 40.0).align(Align::Center, Align::Center),
+            column![
+                label(info.hostname)
+                    .font(Font::TITLE)
+                    .align(Align::Start, Align::Center),
+                label(info.pretty_os)
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .align(Align::Start, Align::Center),
+            ]
+            .spacing(2.0)
+            .expand_width(),
+        ]
+        .spacing(14.0)
+        .margin(Insets::all(16.0));
+        sections_views.push(
+            overlay![header]
+                .radius(14.0)
+                .background(paint::CARD)
+                .border(1.0, Paint::Foreground(meridian_style::LINE)),
+        );
+    }
+
+    let groups = [
+        (DeviceGroup::Local, tr!("this-computer")),
+        (DeviceGroup::Removable, tr!("removable-drives")),
+        (DeviceGroup::Network, tr!("network")),
+    ];
+
+    for (group, heading) in groups {
+        let group_devs: Vec<&DiskDevice> = devices
+            .iter()
+            .filter(|d| d.group == group && (!is_hidden(&d.id) || show_hidden))
+            .collect();
+        if group_devs.is_empty() {
+            continue;
+        }
+        let heading_view = label(heading)
+            .font(Font::HEADING)
+            .align(Align::Start, Align::Center);
+
+        let tiles: Vec<(DiskDevice, bool)> = group_devs
+            .into_iter()
+            .map(|dev| (dev.clone(), is_hidden(&dev.id)))
+            .collect();
+
+        let body: View<M> = if list_mode {
+            column(
+                tiles
+                    .iter()
+                    .map(|(dev, hidden)| device_tile(&actions, dev, *hidden, true)),
+            )
+            .spacing(6.0)
+            .into()
+        } else {
+            let count = tiles.len();
+            let actions = actions.clone();
+            lazy_grid(1, count, DEVICE_TILE, move |at| {
+                let (dev, hidden) = &tiles[at];
+                device_tile(&actions, dev, *hidden, false)
+            })
+            .spacing(12.0)
+            .fit_columns(1, 4)
+            .keep_cell_width()
+            .into()
+        };
+        sections_views.push(column![heading_view, body].spacing(10.0).into());
+    }
+
+    if let Some((_, toggle)) = actions.show_hidden.clone()
+        && !hidden.is_empty()
+    {
+        let toggle_lbl = if show_hidden {
+            tr!("hide-hidden-drives")
+        } else {
+            let n = hidden.len() as u32;
+            tr!("show-count-hidden-drive", count = n)
+        };
+        sections_views.push(
+            button(toggle_lbl)
+                .flat()
+                .on_press(toggle)
+                .align(Align::Start, Align::Center)
+                .into(),
+        );
+    }
+
+    if sections_views.is_empty() {
+        return empty_state("drive-harddisk-symbolic", tr!("no-drives-found")).into();
+    }
+
+    scroll(
+        Axis::Down,
+        column(sections_views)
+            .spacing(20.0)
+            .margin(Insets::all(20.0)),
+    )
+    .expand()
+    .into()
+}
+
+/// How large a drive's tile is on the Computer page's grid, whatever its
+/// name: up to four in a row, and a lone one in a row as wide as the page.
+const DEVICE_TILE: (f32, f32) = (304.0, 76.0);
+
+fn device_tile<M: Clone + 'static>(
+    actions: &ComputerActions<M>,
+    dev: &DiskDevice,
+    is_hidden: bool,
+    list_mode: bool,
+) -> View<M> {
+    let icon_name = if dev.is_encrypted && !dev.is_mounted {
+        "changes-prevent-symbolic"
+    } else {
+        &dev.icon_name
+    };
+    let usage = if let (true, Some(frac), Some(free), Some(total)) = (
+        dev.is_mounted,
+        dev.used_fraction(),
+        dev.free_bytes,
+        dev.total_bytes,
+    ) {
+        let top = if frac > 0.9 { 0.9 } else { 1.0 };
+        let subtitle = tr!(
+            "free-free-of-total",
+            free = crate::prefs::size(free),
+            total = crate::prefs::size(total)
+        );
+        Some((Some((frac, top)), subtitle))
+    } else if dev.is_encrypted && !dev.is_mounted {
+        Some((None, tr!("locked-click-to-unlock")))
+    } else if !dev.is_mounted {
+        Some((None, tr!("not-mounted-click-to-mount")))
+    } else {
+        None
+    };
+
+    let eject = (actions.eject.as_ref())
+        .filter(|_| dev.is_mounted && dev.can_eject)
+        .map(|eject| {
+            icon_button("media-eject-symbolic", tr!("eject"))
+                .flat()
+                .small()
+                .on_press(eject(dev))
+        });
+
+    let bar = usage
+        .as_ref()
+        .and_then(|(bar_vals, _)| bar_vals.map(|(frac, top)| level_bar(frac, top)));
+    let sub = usage
+        .as_ref()
+        .map(|(_, s)| label(s.clone()).font(Font::SMALL).opacity(DIM).ellipsize());
+
+    let content = row![
+        themed_icon(
+            [icon_name.to_owned(), "drive-harddisk".to_owned()],
+            if list_mode { 28.0 } else { 36.0 }
+        )
+        .align(Align::Center, Align::Center),
+        column![
+            label(dev.name.clone())
+                .font(Font::HEADING)
+                .ellipsize()
+                .align(Align::Start, Align::Center),
+            ..bar,
+            ..sub.map(|sub| sub.align(Align::Start, Align::Center)),
+        ]
+        .spacing(4.0)
+        .expand_width(),
+        ..eject,
+    ]
+    .spacing(12.0)
+    .margin(Insets::all(if list_mode { 10.0 } else { 14.0 }));
+
+    let mut card = overlay![content]
+        .radius(12.0)
+        .background(paint::CARD)
+        .border(1.0, Paint::Foreground(meridian_style::LINE))
+        .hover_background(paint::LIST_ROW_HOVER)
+        .pressed_background(paint::LIST_ROW_PRESSED)
+        .tooltip(dev.tooltip())
+        .on_press((actions.activate)(dev));
+    if let Some(menu) = actions.menu.clone() {
+        let dev = dev.clone();
+        card = card.on_secondary_press(move |x, y| menu(&dev, is_hidden, (x, y)));
+    }
+
+    if list_mode {
+        card = card.expand_width();
+    }
+    if is_hidden || !dev.is_mounted {
+        card = card.opacity(DISABLED);
+    }
+    card.key(("disk", dev.id.clone()))
+}
+
+/// Helper kept for banners in secondary surfaces if needed.
+pub fn info_banner(text: String, action_label: String, action: Message) -> View<Message> {
+    banner(text).action(action_label, action).into()
+}
+
+/// Has `view` take files dropped on it into `dest`, asking what becomes of
+/// them where the preferences say to, and tell `opens` once a drag of files
+/// rests on it.
+/// A drag beginning from a file a finger held long: the menu that opened
+/// then goes as the files are carried away.
+fn menu_left(win_id: WindowId, drag: &meridian_toolkit::Drag) -> Message {
+    if drag.phase == meridian_toolkit::DragPhase::Began {
+        Message::DragBegan(win_id, (drag.x - drag.dx, drag.y - drag.dy))
+    } else {
+        Message::Noop
+    }
+}
+
+pub(crate) fn takes_files<V: WidgetInput<Message = Message>>(
+    view: V,
+    win_id: WindowId,
+    dest: Location,
+    opens: Option<Message>,
+) -> V {
+    let view = if crate::prefs::general().ask_on_drop {
+        view.drop_action(DropAction::Ask)
+    } else {
+        view
+    };
+    let view = match opens {
+        Some(opens) => {
+            view.spring_loaded(move |carried| (*carried == DragData::Files).then(|| opens.clone()))
+        }
+        None => view,
+    };
+    view.on_drop(move |ev| dropped_files(win_id, &dest, ev))
+}
+
+/// What files carried over a view taking them into `dest` make of it.
+pub(crate) fn dropped_files(win_id: WindowId, dest: &Location, ev: DropEvent) -> Option<Message> {
+    // A view takes a drag only while it answers its moves over it.
+    match ev.phase {
+        DropPhase::Over if ev.carried == DragData::Files => Some(Message::Noop),
+        DropPhase::Dropped(DropData::Files(uris)) => Some(Message::DropFiles(Box::new(Dropped {
+            win: win_id,
+            dest: dest.clone(),
+            uris,
+            action: ev.action,
+            at: (ev.x, ev.y),
+        }))),
+        _ => None,
+    }
+}

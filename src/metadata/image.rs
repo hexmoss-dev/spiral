@@ -114,8 +114,15 @@ pub(crate) fn picture_size(path: &Path) -> Option<(i32, i32, bool)> {
     )
     .ok()?;
     header_size(&head).or_else(|| {
-        let (format, width, height) = crate::gtk::gdk_pixbuf::Pixbuf::file_info(path)?;
-        Some((width, height, format.name().as_deref() == Some("jpeg")))
+        let (w, h) = ::image::ImageReader::open(path)
+            .ok()?
+            .into_dimensions()
+            .ok()?;
+        let jpeg = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+        Some((i32::try_from(w).ok()?, i32::try_from(h).ok()?, jpeg))
     })
 }
 

@@ -8,92 +8,77 @@ under another name, and its thumbnail is that file's.
 
 ## How one gets made
 
-A thumbnail is only ever asked for once the cell holding it is on screen and the folder has
-finished listing. A folder too big for one batch of the listing is shown only when the
-listing is complete, sorted once; one that takes longer than a second is shown as it
-arrives, in the order it arrives, and put in order at the end. Waiting for the listing
-matters for that second case: a thumbnail asked for before the order lands is for a file
-about to move somewhere else. A search is not waited for, since its results arrive for as
-long as it runs.
-
-Waiting for the cell matters because the list widgets bind many more cells than they show:
-a list keeps two hundred rows and a grid thirty rows of cells, whatever the window shows.
-Only the view on screen holds the model, so the other two bind nothing, and the grid is
-told how many columns fit so its rows are no wider than the window. The request is dropped
-when the row is scrolled away or rebound, and it is carried at low priority, since the
-folder appearing matters more than the pictures in it.
+A thumbnail is only ever asked for once the cell holding it comes into the window: the grid
+and the list build a cell as it scrolls into view, and that is when its file's thumbnail is
+asked for. A cell built again, as the folder is read again or opened in another window,
+asks nothing more: the answer is kept, for the last 4096 files, and a folder read again
+keeps the thumbnails of the files that did not change.
 
 Pictures larger than `thumbnail-limit` (50 MB by default) are left with their icon: reading
 one costs time and memory out of proportion to a thumbnail. Video and sound are not weighed
 that way, because their thumbnailers read a frame rather than the whole file, and a
 thumbnail that already exists is shown whatever the size of the file.
 
-A file's thumbnail is looked up in this order: a small in-memory cache, the on-disk cache,
-then generation. The on-disk lookup hashes the file's URI, looks for that name under
-`large`, `normal` and its own `fail/spiral` directory, and accepts what it finds if the
-PNG's `Thumb::MTime` text chunk names the time the file last changed. GIO answers the same
-question through its `thumbnail::` attributes, but only by asking it of every file in a
-folder as the folder is listed, which is two fifths of the time a folder of fifty thousand
-files takes to appear; asking it here means asking it for the rows that are actually
-shown. A file that defeats a thumbnailer here has a note left under `fail/spiral`, so the
-next run does not try it again. The notes other programs leave in their own directories
-under `fail/` are not read: they draw with other tools, and a file one of them gave up on
-before a codec was installed is not one this one cannot draw; writing the file again makes
-the note stale, as it carries the time the file was last changed. No note is left for a
-thumbnailer that ran out of time or could not be started: a machine busy with other
-decoders or a helper not installed yet say nothing about the file, and it is asked about
-again on the next visit. Nor is anything kept on disk, thumbnail or note, for a file written
-this second or the one before, or changed while it was drawn: one still being written is
-drawn from part of it, and the time it carries is usually the second the finished file
-keeps, so either would stand for the finished file. What was drawn is shown as long as the
-file is as its row says, and it is drawn again once it has been read again. For generation, a picture glycin reads is drawn by glycin first,
-in its own sandbox, cut down to size in Spiral and written with the text chunks below; its
-loaders stay running between files, where a thumbnailer needs a sandbox started for each.
-Large pictures are cut down a few at a time, so that a folder of them is not all held
-whole in memory at once. Where glycin cannot draw it, the system's thumbnailers are asked.
-Otherwise the system `.thumbnailer` entries under `~/.local/share/thumbnailers` and
-`XDG_DATA_DIRS` are consulted first; an entry matches if its MIME type equals or is a
-supertype of the file's, and its `TryExec` has to be in `PATH`. Where several entries
-claim a type, the user's come before the system's and within a directory they are taken by
-file name, so the choice is the same on every machine; they are tried in that order, and
-one that fails or hangs on a file hands it to the next. Images with no system thumbnailer
-go to the bundled `spiral-thumbnailer`, a gdk-pixbuf loader that handles whatever loaders
-are installed (PNG, JPEG, GIF, BMP, TIFF, and WebP, AVIF, JPEG XL or SVG with their loader
-packages), scales to fit, and applies the EXIF orientation. Anything else gets no
-thumbnail. The helper is a separate program because it is a decoder: it is sandboxed like
-any other thumbnailer. A thumbnail found in the cache is decoded the same way as it is
-made, by glycin or by the helper, never in the process drawing the window: the cache holds
-what thumbnailers wrote, Spiral's and other programs', and one taken over by the file it
-read could have written anything. The details panel asks the same helper, in the same
-sandbox, what a photo, a recording, a video or a document says about itself.
+A file's thumbnail is looked up in the on-disk cache first, then generated. The lookup
+hashes the file's URI, looks for that name under `xx-large`, `x-large`, `large`,
+`normal` and its own `fail/spiral` directory, and accepts what it finds if the PNG's
+`Thumb::MTime` text chunk names the time the file last changed; one made before the file
+was written again is made anew. The lookup reads the head of a few files, and it is done
+for the rows actually shown, never for every file of a folder as it is listed. A file that
+defeats a thumbnailer has a note left under `fail/spiral`, so the next run does not try it
+again. The notes other programs leave in their own directories under `fail/` are not
+read: they draw with other tools, and a file one of them gave up on before a codec was
+installed is not one this one cannot draw; writing the file again makes the note stale, as
+it carries the time the file was last changed. No note is left for a thumbnailer that ran
+out of time or could not be started: a machine busy with other decoders or a helper not
+installed yet say nothing about the file, and it is asked about again on the next visit.
+Nor is anything kept in the cache, thumbnail or note, for a file written this second or the
+one before, or changed while it was drawn: one still being written is drawn from part of
+it, and the time it carries is usually the second the finished file keeps, so either would
+stand for the finished file. What was drawn of a file as its row says is shown from a
+private folder of Spiral's own, and it is drawn again once the file has been read again.
 
-The in-memory cache is keyed by URI, modification time and size. The size is part of it
-because a file another program is still writing is seen empty first, and the verdict taken
-from that snapshot would otherwise stand until the next start whenever the empty file and
-the finished one share a modification second.
+For generation, the pictures the bundled `spiral-thumbnailer` decodes (PNG, JPEG, GIF,
+WebP, BMP, ICO and TIFF) and AppImages go to it first: it needs nothing installed beside it.
+It scales the picture to fit and applies the EXIF orientation. Then the system
+`.thumbnailer` entries under `~/.local/share/thumbnailers` and `XDG_DATA_DIRS` are asked;
+an entry matches if its MIME type equals or is a supertype of the file's, and its
+`TryExec` has to be in `PATH`. Where several entries claim a type, the user's come before
+the system's and within a directory they are taken by file name, so the choice is the same
+on every machine; they are tried in that order, and one that fails or hangs on a file hands
+it to the next. A file no entry claims, and that is neither a picture the helper decodes
+nor an AppImage, gets no thumbnail. The helper is a separate program because it is a
+decoder: it is sandboxed like any other thumbnailer. A thumbnail found in the cache is
+decoded by the compositor's picture loader, a process of its own that gives up files, the
+network and every system call decoding does not need before it reads a byte, never in
+Spiral: the cache holds what thumbnailers wrote, Spiral's and other programs', and one
+taken over by the file it read could have written anything. The details panel asks the
+same helper, in the same sandbox, what a photo, a recording, a video or a document says
+about itself.
+
+The answers kept in memory are keyed by path, modification time and size. The size is part
+of it because a file another program is still writing is seen empty first, and the verdict
+taken from that snapshot would otherwise stand whenever the empty file and the finished one
+share a modification second.
 
 A thumbnailer runs behind the window in both queues: nice 10 for the processor and the idle
 class for the disk. Eight decoders at once would otherwise take the machine over, and the
 window they are drawing into is the thing that stops answering.
 
-Thumbnailers run a few at a time, one fewer than the machine has cores and at most eight.
-Where several are waiting, the row nearest the top of the folder goes first, so a screenful
-fills the way it is read instead of in whatever order the rows happened to be bound; only
-rows that were on screen a moment ago are ever waiting, so that is the top of what is being
-looked at, and rows left behind by scrolling drop out without doing any work. One that
-takes longer than twenty seconds is killed, so a file that hangs a decoder costs one
-thumbnail rather than every thumbnail after it. The PDF previewer is bounded the same
-way.
-
-Answers are kept in memory until 2048 of them or 64 MB of decoded picture have gathered,
-and then the oldest go. Walking through a folder of thousands of pictures therefore costs
-a bounded amount of memory, and scrolling back over the last screens still finds them.
+Thumbnailers run a few at a time, one fewer than the machine has cores, at least two and at
+most eight. Where several are waiting, those whose cells were built last go first, as they
+are what is on screen now, and among them the row nearest the top of the folder, so a
+screenful fills the way it is read. Past 512 waiting, those asked for longest ago are
+forgotten, so scrolling through a folder of thousands leaves no queue of rows long gone; a
+forgotten row asks again if it is shown again. One that takes longer than twenty seconds
+is killed, so a file that hangs a decoder costs one thumbnail rather than every thumbnail
+after it. The PDF previewer is bounded the same way.
 
 Thumbnailers write plain PNGs, but a cached thumbnail only counts as valid if the PNG
 carries `Thumb::URI` and `Thumb::MTime` text chunks. A thumbnailer that wrote them itself is
 left as it is; one that did not has them written into the file as text chunks, which is a
-read and a write rather than a decode and an encode. Otherwise every start would regenerate
-everything. Output goes to a
+read and a write rather than a decode and an encode; a file that is not a PNG they can go
+into is not taken. Otherwise every start would regenerate everything. Output goes to a
 temporary name and is renamed into place.
 
 `spiral-odf.thumbnailer`, installed with the rest, is an ordinary thumbnailer entry that
@@ -120,9 +105,8 @@ refused, and `clone3` returns ENOSYS so libc falls back to `clone`. The exact li
 
 `~/.local/share/icons` is visible read-only as well, at `/tmp/.local/share/icons` where
 the home the thumbnailer is given points, so a launcher whose icon is installed for the
-user alone, as Steam installs those of its games, gets its icon as a thumbnail. A
-thumbnailer taken over by its file could list which icons are there, with no way to send
-the list anywhere.
+user alone gets its icon as a thumbnail. A thumbnailer taken over by its file could list
+which icons are there, with no way to send the list anywhere.
 
 A thumbnailer that crashes or misbehaves is confined to that sandbox. What it leaves in
 the output directory is not trusted either: the PNG is read back only if it is a regular
@@ -137,16 +121,8 @@ says what is wrong with it if anything is, so a system with `bwrap` missing or w
 namespaces turned off gives a reason rather than empty icons. There is
 no unsandboxed path, because the input is a file the reader did not write.
 
-Glycin is only used with its bubblewrap sandbox: Spiral asks for it, and tries it once by
-decoding a picture of one pixel. Where it does not start, glycin would decode with no
-sandbox at all, so Spiral decodes pictures in its own instead. `SPIRAL_GLYCIN=0` makes it
-do so anyway, to try that path where glycin works.
-
 ## Debugging
 
-    G_MESSAGES_DEBUG=spiral spiral ~/Pictures
+    RUST_LOG=spiral_core=debug spiral ~/Pictures
 
-logs every thumbnail made, with the time it took and the thumbnailer that made it, every
-failed run with its stderr, and every file skipped because a note says it failed before.
-`gio info -a 'thumbnail::*' FILE` tells you whether GIO considers a cached thumbnail valid;
-its `thumbnail::failed` looks at another program's notes, which Spiral does not read.
+logs the thumbnailers found, and every failed run with its stderr.

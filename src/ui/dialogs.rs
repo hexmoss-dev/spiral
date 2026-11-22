@@ -1,0 +1,2479 @@
+//! Dialogs (Preferences, Properties, Space Preview, Rename, Batch Rename, Compress,
+//! Folder Chooser, Open With, Unlock, Conflict, Jobs) and context menus.
+
+use std::path::{Path, PathBuf};
+
+use crate::tr;
+use meridian_desktop::DesktopEntry;
+use meridian_style::DIM;
+use meridian_toolkit::{
+    Align, Answer, Axis, Font, Insets, MenuItem, Paint, Role, Steps, View, Widget, WidgetAccess,
+    WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, alert, button, card_list, color_chooser,
+    column, combo_row, desktop_icon, dialog, empty, entry, entry_row, form_dialog, grid, icon,
+    icon_button, label, level_bar, list_row, menu, menu_at, overlay, paint, parse_hex,
+    password_entry, row, scrim, scroll, search_entry, section, sections, settings_dialog, spin_row,
+    stack, submenu, switch_row, themed_icon, view_switcher,
+};
+
+use crate::disks::DiskDevice;
+use crate::enums::{
+    Alignment, Arrangement, ClickPolicy, DateFormat, Scope, SizeUnits, SortKey, StartLocation,
+};
+use crate::file_utils::FileEntry;
+use crate::location::Location;
+use crate::naming::{self, Verdict};
+use crate::tags;
+use crate::ui::jobs::{self, Asking};
+use crate::ui::state::{
+    BgSubmenu, Choosing, ContextMenu, DiskPage, DropChoice, ItemSubmenu, Message, NamedPlace,
+    ToastAction, ToastNotice, WindowDialog, WindowId, WindowKind, WindowState,
+};
+
+fn dlg_insets() -> Insets {
+    Insets {
+        top: 0.0,
+        right: 20.0,
+        bottom: 16.0,
+        left: 20.0,
+    }
+}
+
+/// How tall the list of apps to open files with is.
+const APP_LIST_HEIGHT: f32 = 300.0;
+
+fn verdict_info(v: Verdict) -> (bool, Option<String>) {
+    match v {
+        Verdict::Ok => (true, None),
+        Verdict::Warning(w) => (true, Some(w)),
+        Verdict::Error(e) => (false, (!e.is_empty()).then_some(e)),
+    }
+}
+
+/// Build the overlay layers (context menu, modal dialog, a job's question, toast) for `win`.
+pub fn overlays(
+    win: &WindowState,
+    asking: Option<&Asking>,
+    devices: &[DiskDevice],
+) -> Vec<View<Message>> {
+    let mut out = Vec::new();
+    let win_id = win.id;
+
+    if let Some(menu_state) = &win.context_menu {
+        out.push(build_context_menu(win, menu_state, devices));
+    }
+
+    // A preview waits a moment for its file before it shows.
+    let waiting = matches!(&win.dialog, Some(WindowDialog::Preview(p)) if !p.revealed);
+    if let Some(dlg) = win.dialog.as_ref().filter(|_| !waiting) {
+        out.push(scrim(Some(Message::DismissDialog(win_id))).key("dlg-scrim"));
+        out.push(build_dialog(win, dlg, win.chrome.size()).key("dlg-sheet"));
+        if let WindowDialog::Properties {
+            entry,
+            enclosed: Some(picked),
+            ..
+        } = dlg
+        {
+            out.push(scrim(Some(Message::DismissEnclosedAccess(win_id))).key("enclosed-scrim"));
+            out.push(enclosed_access(win_id, entry, *picked).key("enclosed-sheet"));
+        }
+    }
+
+    if let Some(asking) = asking {
+        out.push(scrim(None).key("question-scrim"));
+        out.push(jobs::question_view(asking).key(("question", asking.id.0)));
+    }
+
+    if let Some(notice) = &win.toast {
+        out.push(toast_view(win_id, notice));
+    }
+
+    out
+}
+
+/// The desktop's views over its icons, and its dialogs and questions, each
+/// a card shown in a window of its own: on the desktop's layer every other
+/// window would cover them.
+pub fn desktop_parts(
+    win: &WindowState,
+    asking: Option<&Asking>,
+    devices: &[DiskDevice],
+) -> (Vec<View<Message>>, Vec<View<Message>>) {
+    let win_id = win.id;
+    let mut over = Vec::new();
+    if let Some(menu_state) = &win.context_menu {
+        over.push(build_context_menu(win, menu_state, devices));
+    }
+    if let Some(notice) = &win.toast {
+        over.push(toast_view(win_id, notice));
+    }
+    let mut cards = Vec::new();
+    let waiting = matches!(&win.dialog, Some(WindowDialog::Preview(p)) if !p.revealed);
+    if let Some(dlg) = win.dialog.as_ref().filter(|_| !waiting) {
+        // A card in a window of its own has the room the screen gives it.
+        cards.push(build_dialog(win, dlg, None).key("dlg-sheet"));
+        if let WindowDialog::Properties {
+            entry,
+            enclosed: Some(picked),
+            ..
+        } = dlg
+        {
+            cards.push(enclosed_access(win_id, entry, *picked).key("enclosed-sheet"));
+        }
+    }
+    if let Some(asking) = asking {
+        cards.push(jobs::question_view(asking).key(("question", asking.id.0)));
+    }
+    (over, cards)
+}
+
+/// How big a tile of the tab overview is, how narrow it may get, and how
+/// many go in a row at most.
+const TAB_TILE: (f32, f32) = (176.0, 128.0);
+const TAB_TILE_MIN_WIDTH: f32 = 140.0;
+const TAB_TILES_ACROSS: usize = 4;
+
+/// The window's tabs as tiles, the one in front marked: pressing one goes to
+/// it, its button closes it, and New Tab opens another on the folder in front.
+fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> {
+    let win_id = win.id;
+    let room = window.map_or(f32::MAX, |(width, _)| width - 48.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few tiles"
+    )]
+    let fit = ((room + 12.0) / (TAB_TILE_MIN_WIDTH + 12.0))
+        .floor()
+        .max(1.0) as usize;
+    let across = fit.min(TAB_TILES_ACROSS).min(win.tabs.len().max(1));
+    let tiles = win.tabs.iter().enumerate().map(|(idx, tab)| {
+        let location = &tab.pane().location;
+        let title = location.display_name();
+        let chosen = idx == win.active_tab;
+        let shown = column![
+            icon(location.icon_name(), 48.0).align(Align::Center, Align::Center),
+            label(title.clone())
+                .ellipsize()
+                .align(Align::Center, Align::Center),
+        ]
+        .spacing(12.0)
+        .align(Align::Center, Align::Center)
+        .margin(Insets::x(12.0));
+        let shown = if chosen {
+            shown.foreground(paint::ACCENT_TEXT)
+        } else {
+            shown
+        };
+        let close = icon_button("window-close-symbolic", tr!("close-tab"))
+            .flat()
+            .small()
+            .on_press(Message::CloseTab(win_id, idx))
+            .align(Align::End, Align::Start)
+            .margin(Insets::all(6.0));
+        let tile = overlay![shown, close]
+            .min_size(TAB_TILE_MIN_WIDTH, TAB_TILE.1)
+            .max_width(TAB_TILE.0)
+            .expand_width()
+            .radius(12.0)
+            .background(Paint::Foreground(if chosen { 0.12 } else { 0.05 }))
+            .hover_background(paint::LIST_ROW_HOVER)
+            .pressed_background(paint::LIST_ROW_PRESSED)
+            .on_press(Message::SelectTab(win_id, idx))
+            .accessible_name(title);
+        tile.cell(idx % across, idx / across, 1, 1)
+    });
+    let new_tab = button(tr!("new-tab"))
+        .on_press(Message::NewTab(win_id, None))
+        .align(Align::Center, Align::Center);
+    let rows = win.tabs.len().div_ceil(across) as f32;
+    let tiles_height = (rows * (TAB_TILE.1 + 12.0) - 12.0).min(440.0);
+    let content = column![
+        scroll(Axis::Down, grid(tiles).homogeneous().spacing(12.0))
+            .min_height(tiles_height)
+            .max_height(tiles_height),
+        new_tab,
+    ]
+    .spacing(16.0)
+    .margin(dlg_insets());
+    dialog(
+        tr!("show-all-tabs"),
+        across as f32 * (TAB_TILE.0 + 12.0) + 28.0,
+        Message::DismissDialog(win_id),
+        content,
+    )
+}
+
+fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
+    let mut t = meridian_toolkit::toast(notice.message.clone(), Message::DismissToast(win_id))
+        .timeout(std::time::Duration::from_secs(5));
+    match &notice.action {
+        Some(ToastAction::Undo) => t = t.action(tr!("undo"), Message::Undo(win_id)),
+        Some(ToastAction::Show(folder, files)) => {
+            t = t.action(
+                tr!("show"),
+                Message::ShowFiles(win_id, folder.clone(), files.clone()),
+            );
+        }
+        None => {}
+    }
+    t.key("toast").into()
+}
+
+/// The card of `dlg`, over a window `window` large where it is shown over one.
+fn build_dialog(
+    win: &WindowState,
+    dlg: &WindowDialog,
+    window: Option<(f32, f32)>,
+) -> View<Message> {
+    let win_id = win.id;
+    match dlg {
+        WindowDialog::TabOverview => tab_overview(win, window),
+        WindowDialog::Preferences { page } => build_preferences(win_id, *page),
+        WindowDialog::Properties {
+            entry,
+            page,
+            facts,
+            mode,
+            dir_summary,
+            enclosed: _,
+            disk,
+        } => build_properties(
+            win_id,
+            entry,
+            *page,
+            facts.as_deref(),
+            *mode,
+            *dir_summary,
+            disk.as_ref(),
+        ),
+        WindowDialog::Preview(preview) => crate::ui::preview::build(win_id, preview, window),
+        WindowDialog::NewFolder { dir, name, .. } => new_folder_dialog(win_id, dir, name),
+        WindowDialog::NewFile { dir, name, .. } => new_file_dialog(win_id, dir, name),
+        WindowDialog::Rename { entry: file, name } => rename_dialog(win_id, file, name),
+        WindowDialog::BatchRename {
+            entries,
+            mode,
+            find,
+            replace,
+            add_text,
+            at_end,
+            prefix,
+            start,
+            pad,
+        } => batch_rename_dialog(
+            win_id, entries, *mode, find, replace, add_text, *at_end, prefix, *start, *pad,
+        ),
+        WindowDialog::Compress {
+            name, format_idx, ..
+        } => compress_dialog(win_id, name, *format_idx),
+        WindowDialog::FolderChooser {
+            purpose,
+            current,
+            entries,
+            selected,
+            ..
+        } => folder_chooser_dialog(win_id, purpose, current, entries, *selected),
+        WindowDialog::ConfirmDelete { paths } => {
+            let n = paths.len() as u32;
+            let body = if n == 1 {
+                let name = paths[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                tr!("name-will-be-permanently-deleted-and", name = &name)
+            } else {
+                tr!("count-item-will-be-permanently-deleted", count = n)
+            };
+            alert(tr!("delete-permanently-2"))
+                .body(body)
+                .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+                .answer(
+                    tr!("delete"),
+                    Answer::Destructive,
+                    Message::ConfirmDelete(win_id),
+                )
+                .into()
+        }
+        WindowDialog::ConfirmEmptyTrash => alert(tr!("empty-trash-2"))
+            .body(tr!("all-items-in-the-trash-will"))
+            .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+            .answer(
+                tr!("empty-trash"),
+                Answer::Destructive,
+                Message::ConfirmEmptyTrash(win_id),
+            )
+            .into(),
+        WindowDialog::TrustExecutable { path, name, runs } => alert(tr!("run-program"))
+            .body(match runs {
+                Some(command) => format!(
+                    "{}\n\n{}",
+                    tr!("name-is-not-marked-as-executable", name = name),
+                    tr!("it-runs-command", command = command)
+                ),
+                None => tr!("name-is-not-marked-as-executable", name = name),
+            })
+            .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+            .answer(
+                tr!("run"),
+                Answer::Suggested,
+                Message::ConfirmTrustExecutable(win_id, path.clone()),
+            )
+            .into(),
+        WindowDialog::OpenWith {
+            search,
+            mime,
+            apps,
+            fitting,
+            default,
+            picked,
+            show_all,
+            set_default,
+            ..
+        } => open_with_dialog(
+            win_id,
+            search,
+            mime,
+            apps,
+            fitting,
+            default.as_deref(),
+            picked.as_deref(),
+            *show_all,
+            *set_default,
+        ),
+        WindowDialog::UnlockDevice {
+            name, passphrase, ..
+        } => unlock_dialog(win_id, name, passphrase),
+        WindowDialog::VisibleColumns => visible_columns_dialog(win_id),
+        WindowDialog::Captions => captions_dialog(win_id),
+        WindowDialog::SelectPattern { pattern } => select_pattern_dialog(win_id, pattern),
+        WindowDialog::NewTag {
+            custom: Some(text),
+            color,
+            ..
+        } => tag_colour_chooser(win_id, color, text),
+        WindowDialog::TagColour { tag, text } => {
+            tag_colour_chooser(win_id, &tags::color_of(tag).unwrap_or_default(), text)
+        }
+        WindowDialog::NewTag {
+            name,
+            color,
+            custom: None,
+        } => new_tag_dialog(win_id, name, color),
+        WindowDialog::RenamePlace { place, name } => rename_place_dialog(win_id, place, name),
+        WindowDialog::RemoveTag { name, carriers } => {
+            alert(tr!("remove-tag-name", name = name.as_str()))
+                .body(if *carriers == 0 {
+                    tr!("no-file-carries-it")
+                } else {
+                    tr!("it-will-be-taken-off-the", count = *carriers)
+                })
+                .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+                .answer(
+                    tr!("remove"),
+                    Answer::Destructive,
+                    Message::ConfirmRemoveTag(win_id),
+                )
+                .into()
+        }
+    }
+}
+
+/// Asks for the name of a folder to make in `dir`.
+fn new_folder_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
+    let (valid, note) = verdict_info(naming::validate(name, None, true, naming::name_max(dir)));
+    let exists = valid && dir.join(name.trim()).exists();
+    let (valid, note) = if exists {
+        (false, Some(tr!("a-folder-with-this-name-already")))
+    } else {
+        (valid, note)
+    };
+    let confirm = valid.then_some(Message::ConfirmNewFolder(win_id));
+    let mut field = entry(name)
+        .placeholder(tr!("folder-name"))
+        .on_input(move |t| Message::NewFolderInput(win_id, t))
+        .autofocus();
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![
+        entry_row(tr!("name"), field),
+        ..note.map(|e| label(e).font(Font::SMALL).color(paint::ERROR_TEXT)),
+    ]
+    .spacing(8.0)
+    .margin(dlg_insets());
+    form_dialog(
+        tr!("new-folder"),
+        400.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("create"), confirm),
+        content,
+    )
+}
+
+/// Asks for the name of a file to make in `dir`.
+fn new_file_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
+    let (valid, note) = verdict_info(naming::validate(name, None, false, naming::name_max(dir)));
+    let exists = valid && dir.join(name.trim()).exists();
+    let (valid, note) = if exists {
+        (false, Some(tr!("a-file-with-this-name-already")))
+    } else {
+        (valid, note)
+    };
+    let confirm = valid.then_some(Message::ConfirmNewFile(win_id));
+    let mut field = entry(name)
+        .placeholder(tr!("file-name"))
+        .select_on_focus(0..naming::split_stem_ext(name, false).0.len())
+        .on_input(move |t| Message::NewFileInput(win_id, t))
+        .autofocus();
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![
+        entry_row(tr!("name"), field),
+        ..note.map(|e| label(e).font(Font::SMALL).color(paint::ERROR_TEXT)),
+    ]
+    .spacing(8.0)
+    .margin(dlg_insets());
+    form_dialog(
+        tr!("new-file"),
+        400.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("create"), confirm),
+        content,
+    )
+}
+
+/// Asks for the name `file` is to take, `name` typed so far.
+fn rename_dialog(win_id: WindowId, file: &FileEntry, name: &str) -> View<Message> {
+    let parent = file
+        .path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/"));
+    let (valid, note) = verdict_info(naming::validate(
+        name,
+        Some(&file.name),
+        file.is_dir,
+        naming::name_max(parent),
+    ));
+    let changed = name.trim() != file.name;
+    let exists = valid && changed && parent.join(name.trim()).exists();
+    let (valid, note) = if exists {
+        (false, Some(tr!("an-item-with-this-name-already")))
+    } else {
+        (valid, note)
+    };
+    let confirm = (valid && changed).then_some(Message::ConfirmRename(win_id));
+    let mut field = entry(name)
+        .select_on_focus(0..naming::split_stem_ext(name, file.is_dir).0.len())
+        .on_input(move |t| Message::RenameInput(win_id, t))
+        .autofocus();
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![
+        entry_row(tr!("name"), field),
+        ..note.map(|e| label(e).font(Font::SMALL).color(paint::ERROR_TEXT)),
+    ]
+    .spacing(8.0)
+    .margin(dlg_insets());
+    form_dialog(
+        tr!("rename"),
+        420.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("rename"), confirm),
+        content,
+    )
+}
+
+/// Renames `entries` together, one of three ways, showing what comes of it.
+#[expect(clippy::too_many_arguments, reason = "the dialog's fields")]
+fn batch_rename_dialog(
+    win_id: WindowId,
+    entries: &[FileEntry],
+    mode: usize,
+    find: &str,
+    replace: &str,
+    add_text: &str,
+    at_end: bool,
+    prefix: &str,
+    start: u32,
+    pad: usize,
+) -> View<Message> {
+    let modes = vec![tr!("find-replace"), tr!("add-text"), tr!("numbering")];
+    let switcher = view_switcher(modes, mode, move |m| Message::BatchRenameMode(win_id, m))
+        .align(Align::Center, Align::Start);
+
+    let controls: View<Message> = match mode {
+        0 => column![
+            entry_row(
+                tr!("find"),
+                entry(find).on_input(move |t| Message::BatchRenameFind(win_id, t)),
+            ),
+            entry_row(
+                tr!("replace"),
+                entry(replace).on_input(move |t| Message::BatchRenameReplace(win_id, t)),
+            ),
+        ]
+        .spacing(6.0)
+        .into(),
+        1 => column![
+            entry_row(
+                tr!("text"),
+                entry(add_text).on_input(move |t| Message::BatchRenameAdd(win_id, t)),
+            ),
+            switch_row(
+                tr!("append-before-extension"),
+                at_end,
+                Message::BatchRenameAtEnd(win_id, !at_end),
+            ),
+        ]
+        .spacing(6.0)
+        .into(),
+        _ => column![
+            entry_row(
+                tr!("prefix"),
+                entry(prefix).on_input(move |t| Message::BatchRenamePrefix(win_id, t)),
+            ),
+            spin_row(
+                tr!("start-at"),
+                f64::from(start),
+                Steps::new(0.0, 9999.0, 1.0),
+                move |v| Message::BatchRenameStart(win_id, v),
+            ),
+            spin_row(
+                tr!("digits"),
+                pad as f64,
+                Steps::new(1.0, 6.0, 1.0),
+                move |v| Message::BatchRenamePad(win_id, v),
+            ),
+        ]
+        .spacing(6.0)
+        .into(),
+    };
+
+    let preview_pairs = compute_batch_renames(
+        entries, mode, find, replace, add_text, at_end, prefix, start, pad,
+    );
+    let any_change = preview_pairs.iter().any(|(old, new)| old != new);
+    let preview_rows: Vec<View<Message>> = preview_pairs
+        .iter()
+        .take(8)
+        .map(|(old, new)| {
+            row![
+                label(old.clone())
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .ellipsize()
+                    .expand_width(),
+                label("→").font(Font::SMALL).opacity(DIM),
+                label(new.clone())
+                    .font(Font::SMALL)
+                    .ellipsize()
+                    .expand_width(),
+            ]
+            .spacing(8.0)
+            .into()
+        })
+        .collect();
+
+    let content = column![
+        switcher,
+        controls,
+        label(tr!("preview")).font(Font::SMALL).opacity(DIM),
+        scroll(Axis::Down, column(preview_rows).spacing(4.0)).max_content_size(160.0),
+    ]
+    .spacing(12.0)
+    .margin(dlg_insets());
+    form_dialog(
+        tr!("batch-rename"),
+        500.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (
+            tr!("rename"),
+            any_change.then_some(Message::ConfirmBatchRename(win_id)),
+        ),
+        content,
+    )
+}
+
+/// Asks for the name and format of an archive to make.
+fn compress_dialog(win_id: WindowId, name: &str, format_idx: usize) -> View<Message> {
+    let formats = crate::ops::archive::creatable_formats();
+    let names: Vec<String> = formats
+        .iter()
+        .map(|f| format!("{} — {}", f.extension, f.description))
+        .collect();
+    let chosen = (format_idx).min(formats.len().saturating_sub(1));
+    let confirm = (!name.trim().is_empty() && !formats.is_empty())
+        .then_some(Message::ConfirmCompress(win_id));
+    let mut field = entry(name)
+        .on_input(move |t| Message::CompressName(win_id, t))
+        .autofocus();
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![
+        entry_row(tr!("archive-name"), field),
+        combo_row(tr!("format"), &names, chosen, move |i| {
+            Message::CompressFormat(win_id, i)
+        }),
+    ]
+    .spacing(8.0)
+    .margin(dlg_insets());
+    form_dialog(
+        tr!("compress"),
+        460.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("create"), confirm),
+        content,
+    )
+}
+
+/// Picks the folder to copy, move or extract into, browsing from `current`.
+fn folder_chooser_dialog(
+    win_id: WindowId,
+    purpose: &Choosing,
+    current: &Path,
+    entries: &[FileEntry],
+    selected: Option<usize>,
+) -> View<Message> {
+    let (title, action) = match purpose {
+        Choosing::CopyTo => (tr!("copy-to-folder"), tr!("copy-here")),
+        Choosing::MoveTo => (tr!("move-to-folder"), tr!("move-here")),
+        Choosing::ExtractTo => (tr!("extract-to-folder"), tr!("extract-here")),
+    };
+    let up_btn = current.parent().map(|p| {
+        let p = p.to_path_buf();
+        icon_button("go-up-symbolic", tr!("up"))
+            .flat()
+            .small()
+            .on_press(Message::FolderChooserOpen(win_id, p))
+    });
+    let dir_rows: Vec<View<Message>> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.is_dir)
+        .map(|(i, e)| {
+            let is_sel = selected == Some(i);
+            let p = e.path.clone();
+            overlay![
+                row![
+                    themed_icon(e.icon_names(), 20.0),
+                    label(e.display_name.clone()).ellipsize().expand_width(),
+                    icon_button("go-next-symbolic", tr!("open"))
+                        .flat()
+                        .small()
+                        .on_press(Message::FolderChooserOpen(win_id, p)),
+                ]
+                .spacing(8.0)
+                .margin(Insets::x(10.0))
+            ]
+            .min_size(0.0, 36.0)
+            .radius(8.0)
+            .hover_background(paint::LIST_ROW_HOVER)
+            .selected(is_sel)
+            .on_press(Message::FolderChooserSelect(win_id, i))
+            .key(e.path.clone())
+        })
+        .collect();
+    let content = column![
+        row![
+            ..up_btn,
+            label(current.display().to_string())
+                .font(Font::SMALL)
+                .opacity(DIM)
+                .ellipsize_in_middle()
+                .expand_width(),
+        ]
+        .spacing(6.0),
+        scroll(Axis::Down, column(dir_rows).spacing(2.0)).max_content_size(300.0),
+    ]
+    .spacing(10.0)
+    .margin(dlg_insets());
+    form_dialog(
+        title,
+        460.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (action, Some(Message::ConfirmFolderChooser(win_id))),
+        content,
+    )
+}
+
+/// Picks the app to open files of `mime` with.
+#[expect(clippy::too_many_arguments, reason = "the dialog's fields")]
+fn open_with_dialog(
+    win_id: WindowId,
+    search: &str,
+    mime: &str,
+    apps: &[DesktopEntry],
+    fitting: &[String],
+    default: Option<&str>,
+    picked: Option<&str>,
+    show_all: bool,
+    set_default: bool,
+) -> View<Message> {
+    let needle = search.trim().to_lowercase();
+    let shown: Vec<&DesktopEntry> = apps
+        .iter()
+        .filter(|a| show_all || fitting.iter().any(|id| id == a.id()))
+        .filter(|a| needle.is_empty() || a.name().to_lowercase().contains(&needle))
+        .collect();
+    // What is picked, or the first app while that is filtered out, so
+    // that Open always opens the app marked.
+    let chosen = picked
+        .and_then(|id| shown.iter().find(|a| a.id() == id))
+        .or(shown.first())
+        .copied();
+    let open = chosen.map(|app| Message::OpenWithPick(win_id, Box::new(app.clone())));
+    let rows: Vec<View<Message>> = shown
+        .iter()
+        .map(|app| {
+            let ic: View<Message> =
+                app.icon()
+                    .map(|ic| desktop_icon(&ic, 32.0))
+                    .unwrap_or_else(|| {
+                        themed_icon(["application-x-executable".to_owned()], 32.0).into()
+                    });
+            let mut line = list_row(app.name()).prefix(ic);
+            if default == Some(app.id()) {
+                line = line.suffix(label(tr!("default")).font(Font::SMALL).opacity(DIM));
+            }
+            line.list_item(chosen.is_some_and(|c| c.id() == app.id()))
+                .on_press(Message::OpenWithChoose(win_id, app.id().to_owned()))
+                .key(app.id().to_owned())
+                .into()
+        })
+        .collect();
+    // As tall whatever the filter leaves, so the dialog keeps its size.
+    let list: View<Message> = if rows.is_empty() {
+        label(tr!("no-applications-found"))
+            .opacity(DIM)
+            .align(Align::Center, Align::Center)
+            .into()
+    } else {
+        card_list(rows)
+            .scrolled(APP_LIST_HEIGHT)
+            .align(Align::Fill, Align::Start)
+            .into()
+    };
+    let list = overlay![list].min_size(0.0, APP_LIST_HEIGHT);
+    let content = column![
+        search_entry(search, tr!("filter-applications"), move |t| {
+            Message::OpenWithSearch(win_id, t)
+        }),
+        list,
+        section(String::new()).rows([
+            View::from(
+                switch_row(
+                    tr!("show-all-applications"),
+                    show_all,
+                    Message::OpenWithToggleAll(win_id),
+                )
+                .enabled(!fitting.is_empty()),
+            ),
+            View::from(
+                switch_row(
+                    tr!("always-use-for-this-file-type"),
+                    set_default,
+                    Message::OpenWithToggleDefault(win_id),
+                )
+                .enabled(!mime.is_empty()),
+            ),
+        ]),
+    ]
+    .spacing(12.0)
+    .margin(dlg_insets());
+    let content = match open.clone() {
+        Some(open) => content.shortcut("Return", open),
+        None => content,
+    };
+    form_dialog(
+        tr!("open-with"),
+        440.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("open"), open),
+        content,
+    )
+}
+
+/// Asks for the passphrase of the drive `name`.
+fn unlock_dialog(
+    win_id: WindowId,
+    name: &str,
+    passphrase: &meridian_toolkit::Secret,
+) -> View<Message> {
+    let confirm = (!passphrase.is_empty()).then_some(Message::ConfirmUnlock(win_id));
+    let mut field = password_entry(passphrase)
+        .on_password_input(move |s| Message::UnlockPassphrase(win_id, s))
+        .autofocus();
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![
+        label(tr!("enter-the-passphrase-to-unlock-name", name = name))
+            .wrap()
+            .opacity(DIM),
+        entry_row(tr!("passphrase"), field),
+    ]
+    .spacing(10.0)
+    .margin(dlg_insets());
+    form_dialog(
+        tr!("unlock-drive"),
+        420.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("unlock"), confirm),
+        content,
+    )
+}
+
+/// Switches the list's optional columns on and off.
+fn visible_columns_dialog(win_id: WindowId) -> View<Message> {
+    let shown = crate::prefs::views().visible_columns;
+    let columns = crate::file_utils::optional_columns()
+        .into_iter()
+        .chain([("star", tr!("star"))])
+        .map(|(key, title)| {
+            let on = shown.iter().any(|shown| shown == key);
+            View::from(switch_row(title, on, Message::ToggleColumn(key)))
+        });
+    dialog(
+        tr!("visible-columns"),
+        360.0,
+        Message::DismissDialog(win_id),
+        sections([section(String::new()).rows(columns)]).margin(dlg_insets()),
+    )
+}
+
+/// Picks what the lines under file names tell.
+fn captions_dialog(win_id: WindowId) -> View<Message> {
+    let captions = crate::prefs::views().captions;
+    let kinds = crate::file_utils::caption_kinds();
+    let titles: Vec<String> = kinds.iter().map(|(_, title)| title.clone()).collect();
+    let keys: Vec<&'static str> = kinds.iter().map(|(key, _)| *key).collect();
+    let lines = [tr!("first"), tr!("second"), tr!("third")]
+        .into_iter()
+        .enumerate()
+        .map(|(line, title)| {
+            let current = captions.get(line).map_or("none", String::as_str);
+            let chosen = keys.iter().position(|key| *key == current).unwrap_or(0);
+            let keys = keys.clone();
+            View::from(combo_row(title, &titles, chosen, move |at| {
+                Message::SetCaption(line, keys[at])
+            }))
+        });
+    let content = column![
+        label(tr!("captions-are-shown-under-file-names"))
+            .wrap()
+            .opacity(DIM),
+        sections([section(String::new()).rows(lines)]),
+    ]
+    .spacing(10.0)
+    .margin(dlg_insets());
+    dialog(
+        tr!("captions"),
+        360.0,
+        Message::DismissDialog(win_id),
+        content,
+    )
+}
+
+/// Asks for a pattern to choose the files matching it.
+fn select_pattern_dialog(win_id: WindowId, pattern: &str) -> View<Message> {
+    let confirm = (!pattern.trim().is_empty()).then_some(Message::ConfirmSelectPattern(win_id));
+    let mut field = entry(pattern)
+        .placeholder("*.png")
+        .on_input(move |t| Message::SelectPatternInput(win_id, t))
+        .autofocus();
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![entry_row(tr!("pattern"), field)]
+        .spacing(8.0)
+        .margin(dlg_insets());
+    form_dialog(
+        tr!("select-items-matching"),
+        400.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("select"), confirm),
+        content,
+    )
+}
+
+/// Asks for the name and colour of a tag to add.
+fn new_tag_dialog(win_id: WindowId, name: &str, color: &str) -> View<Message> {
+    let valid = tags::valid_name(name) && !tags::exists(name.trim()) && !color.is_empty();
+    let confirm = valid.then_some(Message::ConfirmNewTag(win_id));
+    let mut field = entry(name)
+        .on_input(move |t| Message::NewTagInput(win_id, t))
+        .autofocus();
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![
+        entry_row(tr!("name"), field),
+        tag_colours(
+            color,
+            move |color| Message::NewTagColour(win_id, color),
+            Message::OpenTagColour(win_id, None),
+        ),
+    ]
+    .spacing(16.0)
+    .margin(dlg_insets());
+    form_dialog(
+        tr!("new-tag"),
+        400.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("add"), confirm),
+        content,
+    )
+}
+
+/// Asks for the name a tag or bookmark is to take.
+fn rename_place_dialog(win_id: WindowId, place: &NamedPlace, name: &str) -> View<Message> {
+    let (valid, folder) = match place {
+        NamedPlace::Tag(old) => (
+            tags::valid_name(name) && (name.trim() == old || !tags::exists(name.trim())),
+            None,
+        ),
+        NamedPlace::Bookmark(location) => (true, Some(location.display_name())),
+    };
+    let confirm = valid.then_some(Message::ConfirmRenamePlace(win_id));
+    let mut field = entry(name)
+        .on_input(move |t| Message::RenamePlaceInput(win_id, t))
+        .autofocus();
+    if let Some(folder) = folder {
+        field = field.placeholder(folder);
+    }
+    if let Some(m) = confirm.clone() {
+        field = field.on_submit(m);
+    }
+    let content = column![entry_row(tr!("name"), field)]
+        .spacing(8.0)
+        .margin(dlg_insets());
+    form_dialog(
+        tr!("rename"),
+        420.0,
+        (tr!("cancel"), Message::DismissDialog(win_id)),
+        (tr!("rename"), confirm),
+        content,
+    )
+}
+
+/// How wide a dot picking a tag's colour is.
+const TAG_DOT: f32 = 26.0;
+
+/// The colours a tag can have as a row of dots, `chosen` ticked, then a dot for a colour of
+/// the user's own, which tells `custom`.
+fn tag_colours(chosen: &str, pick: impl Fn(String) -> Message, custom: Message) -> View<Message> {
+    let mut dots: Vec<View<Message>> = tags::COLORS
+        .iter()
+        .map(|&color| {
+            let fill = empty().background(tags::rgba(color));
+            colour_dot(
+                fill,
+                color,
+                chosen == color,
+                tags::color_name(color),
+                pick(color.to_owned()),
+            )
+            .key(color)
+        })
+        .collect();
+    let fill: View<Message> = if tags::is_custom(chosen) {
+        empty().background(tags::rgba(chosen))
+    } else {
+        let quarter = |color: u32| {
+            empty()
+                .background(meridian_toolkit::color_of(color))
+                .expand()
+        };
+        column![
+            row![quarter(0x00e0_1b24), quarter(0x00f6_d32d)].expand(),
+            row![quarter(0x0035_84e4), quarter(0x0033_d17a)].expand(),
+        ]
+        .into()
+    };
+    dots.push(
+        colour_dot(
+            fill,
+            chosen,
+            tags::is_custom(chosen),
+            tr!("custom-2"),
+            custom,
+        )
+        .key("custom"),
+    );
+    row(dots)
+        .spacing(6.0)
+        .align(Align::Center, Align::Center)
+        .into()
+}
+
+/// A dot of `fill`, `color` the colour it shows, ticked while `picked`.
+fn colour_dot(
+    fill: View<Message>,
+    color: &str,
+    picked: bool,
+    name: String,
+    pressed: Message,
+) -> View<Message> {
+    let light = tags::rgba(color)[..3].iter().sum::<f32>() > 2.0;
+    let tick = picked.then(|| {
+        icon("object-select-symbolic", 14.0)
+            .foreground(if light {
+                [0.0, 0.0, 0.0, 0.8]
+            } else {
+                [1.0, 1.0, 1.0, 1.0]
+            })
+            .align(Align::Center, Align::Center)
+    });
+    overlay![fill.expand(), ..tick]
+        .min_size(TAG_DOT, TAG_DOT)
+        .radius(TAG_DOT / 2.0)
+        .clip()
+        .border(1.0, Paint::Foreground(0.15))
+        .tooltip(name.clone())
+        .accessible_name(name)
+        .role(Role::RadioButton)
+        .toggled(picked)
+        .on_press(pressed)
+}
+
+/// The colour dialog for a tag whose colour is `current`, `text` typed in it.
+fn tag_colour_chooser(win_id: WindowId, current: &str, text: &str) -> View<Message> {
+    color_chooser(
+        tr!("tag-colour"),
+        tags::is_custom(current)
+            .then(|| parse_hex(current))
+            .flatten(),
+        text,
+        move |t| Message::TagColourInput(win_id, t),
+        move |c| Message::TagColourPicked(win_id, c),
+        Message::TagColourClosed(win_id),
+    )
+}
+
+/// The Desktop page among the preferences' pages.
+const DESKTOP_PREFERENCES: usize = 2;
+
+fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
+    let general = crate::prefs::general();
+    let views = crate::prefs::views();
+    let desk = crate::prefs::desktop();
+
+    let scope_labels = vec![tr!("local-files-only"), tr!("always"), tr!("never")];
+    let scope_idx = |s: Scope| match s {
+        Scope::Local => 0,
+        Scope::Always => 1,
+        Scope::Never => 2,
+    };
+    let idx_scope = |i: usize| match i {
+        1 => Scope::Always,
+        2 => Scope::Never,
+        _ => Scope::Local,
+    };
+
+    let views_page = sections([
+        section(tr!("display")).rows([
+            View::from(switch_row(
+                tr!("sort-folders-before-files"),
+                general.folders_first,
+                Message::PrefFoldersFirst,
+            )),
+            View::from(switch_row(
+                tr!("expandable-folders-in-list-view"),
+                views.use_tree_view,
+                Message::PrefTreeView,
+            )),
+            View::from(switch_row(
+                tr!("column-view"),
+                views.use_column_view,
+                Message::PrefColumnView,
+            )),
+            View::from(switch_row(
+                tr!("remember-view-per-folder"),
+                views.remember_view,
+                Message::PrefRememberView,
+            )),
+            View::from(switch_row(
+                tr!("open-media-folders-in-grid-view"),
+                views.guess_view,
+                Message::PrefGuessView,
+            )),
+        ]),
+        section(tr!("formatting")).rows([
+            View::from(combo_row(
+                tr!("file-sizes"),
+                &[tr!("decimal-1000"), tr!("binary-1024")],
+                usize::from(general.size_units == SizeUnits::Binary),
+                |i| {
+                    Message::PrefSizeUnits(if i == 1 {
+                        SizeUnits::Binary
+                    } else {
+                        SizeUnits::Decimal
+                    })
+                },
+            )),
+            View::from(combo_row(
+                tr!("dates"),
+                &[tr!("relative"), tr!("full")],
+                usize::from(general.date_format == DateFormat::Full),
+                |i| {
+                    Message::PrefDateFormat(if i == 1 {
+                        DateFormat::Full
+                    } else {
+                        DateFormat::Relative
+                    })
+                },
+            )),
+        ]),
+        section(tr!("sidebar")).rows([
+            View::from(switch_row(
+                tr!("show-file-system"),
+                views.show_root,
+                Message::PrefShowRoot,
+            )),
+            View::from(switch_row(
+                tr!("show-favorites"),
+                views.show_favorites,
+                Message::PrefShowFavorites,
+            )),
+            View::from(switch_row(
+                tr!("show-computer-page"),
+                views.show_computer,
+                Message::PrefShowComputer,
+            )),
+            View::from(switch_row(
+                tr!("computer-system-summary"),
+                views.show_computer_summary,
+                Message::PrefShowComputerSummary,
+            )),
+            View::from(combo_row(
+                tr!("start-new-windows-at"),
+                &[tr!("home"), tr!("computer")],
+                usize::from(views.start_location == StartLocation::Computer),
+                |i| {
+                    Message::PrefStartLocation(if i == 1 {
+                        StartLocation::Computer
+                    } else {
+                        StartLocation::Home
+                    })
+                },
+            )),
+            View::from(switch_row(
+                tr!("colour-tags"),
+                views.use_tags,
+                Message::PrefUseTags,
+            )),
+        ]),
+    ])
+    .scrolled();
+
+    let behaviour_page = sections([
+        section(tr!("interaction")).rows([
+            View::from(combo_row(
+                tr!("open-items-with"),
+                &[tr!("double-click"), tr!("single-click")],
+                usize::from(general.click_policy == ClickPolicy::Single),
+                |i| {
+                    Message::PrefClickPolicy(if i == 1 {
+                        ClickPolicy::Single
+                    } else {
+                        ClickPolicy::Double
+                    })
+                },
+            )),
+            View::from(switch_row(
+                tr!("ask-on-drag-and-drop"),
+                general.ask_on_drop,
+                Message::PrefAskOnDrop,
+            )),
+        ]),
+        section(tr!("performance")).rows([
+            View::from(combo_row(
+                tr!("thumbnails"),
+                &scope_labels,
+                scope_idx(general.thumbnails),
+                move |i| Message::PrefThumbnails(idx_scope(i)),
+            )),
+            View::from(spin_row(
+                tr!("maximum-thumbnail-size-mb"),
+                f64::from(general.thumbnail_limit),
+                Steps::new(1.0, 500.0, 5.0),
+                Message::PrefThumbnailLimit,
+            )),
+            View::from(combo_row(
+                tr!("count-items-in-folders"),
+                &scope_labels,
+                scope_idx(general.item_counts),
+                move |i| Message::PrefItemCounts(idx_scope(i)),
+            )),
+            View::from(combo_row(
+                tr!("search-in-subfolders"),
+                &scope_labels,
+                scope_idx(general.recursive_search),
+                move |i| Message::PrefRecursiveSearch(idx_scope(i)),
+            )),
+        ]),
+        section(tr!("context-menu")).rows([
+            View::from(switch_row(
+                tr!("delete-permanently"),
+                general.show_delete_permanently,
+                Message::PrefShowDeletePerm,
+            )),
+            View::from(switch_row(
+                tr!("create-link"),
+                general.show_create_link,
+                Message::PrefShowCreateLink,
+            )),
+            View::from(switch_row(
+                tr!("open-in-new-tab"),
+                general.show_open_new_tab,
+                Message::PrefShowOpenNewTab,
+            )),
+            View::from(switch_row(
+                tr!("open-in-new-window"),
+                general.show_open_new_window,
+                Message::PrefShowOpenNewWindow,
+            )),
+            View::from(switch_row(
+                tr!("copy-to"),
+                general.show_copy_to,
+                Message::PrefShowCopyTo,
+            )),
+            View::from(switch_row(
+                tr!("move-to"),
+                general.show_move_to,
+                Message::PrefShowMoveTo,
+            )),
+        ]),
+    ])
+    .scrolled();
+
+    let desktop_page = sections([
+        section(tr!("layout")).rows([
+            View::from(combo_row(
+                tr!("arrangement"),
+                &[tr!("align-to-grid"), tr!("free"), tr!("sorted")],
+                match desk.arrangement {
+                    Arrangement::Grid => 0,
+                    Arrangement::Free => 1,
+                    Arrangement::Auto => 2,
+                },
+                |i| {
+                    Message::PrefDesktopArrangement(match i {
+                        1 => Arrangement::Free,
+                        2 => Arrangement::Auto,
+                        _ => Arrangement::Grid,
+                    })
+                },
+            )),
+            View::from(combo_row(
+                tr!("alignment"),
+                &[tr!("right"), tr!("left")],
+                usize::from(desk.alignment == Alignment::Left),
+                |i| {
+                    Message::PrefDesktopAlignment(if i == 1 {
+                        Alignment::Left
+                    } else {
+                        Alignment::Right
+                    })
+                },
+            )),
+            View::from(spin_row(
+                tr!("icon-size"),
+                f64::from(desk.icon_size),
+                Steps::new(32.0, 128.0, 8.0),
+                Message::PrefDesktopIconSize,
+            )),
+            View::from(spin_row(
+                tr!("icon-spacing"),
+                f64::from(desk.icon_spacing),
+                Steps::new(0.0, 64.0, 4.0),
+                Message::PrefDesktopIconSpacing,
+            )),
+            View::from(switch_row(
+                tr!("show-captions"),
+                desk.show_captions,
+                Message::PrefDesktopShowCaptions,
+            )),
+        ]),
+        section(tr!("items")).rows([
+            View::from(switch_row(
+                tr!("home-folder"),
+                desk.show_home,
+                Message::PrefDesktopShowHome,
+            )),
+            View::from(switch_row(
+                tr!("trash"),
+                desk.show_trash,
+                Message::PrefDesktopShowTrash,
+            )),
+            View::from(switch_row(
+                tr!("mounted-drives"),
+                desk.show_drives,
+                Message::PrefDesktopShowDrives,
+            )),
+            View::from(switch_row(
+                tr!("show-on-every-display"),
+                desk.every_display,
+                Message::PrefDesktopEveryDisplay,
+            )),
+        ]),
+    ])
+    .scrolled();
+
+    settings_dialog(
+        tr!("preferences"),
+        vec![
+            (tr!("views"), views_page),
+            (tr!("behaviour"), behaviour_page),
+            (tr!("desktop"), desktop_page),
+        ],
+        page,
+        move |p| Message::SetPreferencesPage(win_id, p),
+        Message::DismissDialog(win_id),
+    )
+}
+
+fn build_properties(
+    win_id: WindowId,
+    entry: &crate::file_utils::FileEntry,
+    page: usize,
+    facts: Option<&crate::metadata::Facts>,
+    mode: u32,
+    dir_summary: Option<(u64, usize)>,
+    disk: Option<&DiskPage>,
+) -> View<Message> {
+    let mut tabs = vec![tr!("general")];
+    if disk.is_some() {
+        tabs.push(tr!("disk"));
+    }
+    tabs.push(tr!("permissions"));
+    let switcher = view_switcher(tabs, page, move |p| Message::SetPropertiesPage(win_id, p))
+        .align(Align::Center, Align::Start);
+
+    let general = || -> View<Message> {
+        let size_text = if entry.is_dir {
+            match dir_summary {
+                Some((bytes, count)) => format!(
+                    "{} ({})",
+                    crate::prefs::size(bytes),
+                    crate::file_utils::format_item_count(count)
+                ),
+                None => tr!("calculating"),
+            }
+        } else {
+            crate::prefs::size(entry.size)
+        };
+        let mut facts_shown = vec![(tr!("type"), entry.type_description())];
+        if !entry.is_dir {
+            facts_shown.push((tr!("mime-type"), entry.mime_type.clone()));
+        }
+        facts_shown.extend([
+            (tr!("size"), size_text),
+            (
+                tr!("location"),
+                entry
+                    .path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            ),
+        ]);
+        if let Some(m) = &entry.modified {
+            facts_shown.push((tr!("modified"), crate::prefs::date(m)));
+        }
+        if let Some(c) = &entry.created {
+            facts_shown.push((tr!("created"), crate::prefs::date(c)));
+        }
+        if let Some(f) = facts {
+            facts_shown.extend(f.rows());
+        }
+        let icon: View<Message> = crate::ui::views::file_icon(entry, 96.0, 8.0);
+        // A folder's icon is pressed to change it, as a picture.
+        let icon: View<Message> = if entry.is_dir {
+            overlay![icon.margin(Insets::all(6.0))]
+                .radius(12.0)
+                .hover_background(paint::LIST_ROW_HOVER)
+                .pressed_background(paint::LIST_ROW_PRESSED)
+                .on_press(Message::PickIcon(win_id, entry.path.clone()))
+                .tooltip(tr!("change-icon"))
+                .accessible_name(tr!("change-icon"))
+        } else {
+            icon
+        };
+        let reset = (entry.is_dir && entry.thumbnail.is_some()).then(|| -> View<Message> {
+            button(tr!("reset-icon"))
+                .flat()
+                .on_press(Message::SetIcon(win_id, entry.path.clone(), None))
+                .align(Align::Center, Align::Start)
+                .into()
+        });
+        column![
+            column![
+                icon.align(Align::Center, Align::Start),
+                ..reset,
+                label(entry.display_name.clone())
+                    .font(Font::TITLE)
+                    .wrap()
+                    .centered()
+                    .align(Align::Center, Align::Start),
+            ]
+            .spacing(12.0),
+            prop_grid(facts_shown),
+        ]
+        .spacing(20.0)
+        .into()
+    };
+
+    let permissions = || -> View<Message> {
+        let me = rustix::process::getuid().as_raw();
+        let editable = entry.uid == me || me == 0;
+        let levels: Vec<String> = if entry.is_dir {
+            vec![
+                tr!("none"),
+                tr!("list-files-only"),
+                tr!("access-files"),
+                tr!("create-and-delete-files"),
+            ]
+        } else {
+            vec![tr!("none"), tr!("read-only"), tr!("read-and-write")]
+        };
+        let is_dir = entry.is_dir;
+        let classes = [
+            (tr!("owner"), entry.owner_name(), 6),
+            (tr!("group"), entry.group_name(), 3),
+            (tr!("others"), String::new(), 0),
+        ];
+        let mut rows: Vec<View<Message>> = classes
+            .into_iter()
+            .map(|(title, subtitle, shift)| {
+                combo_row(
+                    title,
+                    &levels,
+                    crate::file_utils::access_level(mode, shift, is_dir),
+                    move |level| Message::SetAccessLevel(win_id, shift, level),
+                )
+                .subtitle(subtitle)
+                .enabled(editable)
+                .into()
+            })
+            .collect();
+        if !is_dir {
+            rows.push(
+                switch_row(
+                    tr!("executable"),
+                    mode & 0o111 != 0,
+                    Message::ToggleExecutableBit(win_id, entry.path.clone()),
+                )
+                .subtitle(tr!("allow-running-as-a-program"))
+                .enabled(editable)
+                .into(),
+            );
+        }
+        let access = section(String::new())
+            .description(if editable {
+                String::new()
+            } else {
+                tr!("you-are-not-the-owner-so")
+            })
+            .rows(rows);
+        let enclosed = (is_dir && editable).then(|| {
+            section(String::new()).rows([list_row(tr!("change-permissions-for-enclosed-files"))
+                .on_press(Message::OpenEnclosedAccess(win_id))])
+        });
+        sections([Some(access), enclosed].into_iter().flatten()).into()
+    };
+
+    // Every tab in a stack keeps the window as large as the largest.
+    let pages = stack(
+        page,
+        std::iter::once(general())
+            .chain(disk.map(disk_page))
+            .chain(std::iter::once(permissions()))
+            .enumerate()
+            .map(|(at, view)| {
+                scroll(Axis::Down, view.margin(Insets::all(20.0)))
+                    .max_content_size(440.0)
+                    .key(at)
+            }),
+    );
+
+    dialog(
+        tr!("properties"),
+        500.0,
+        Message::DismissDialog(win_id),
+        column![switcher, pages].spacing(8.0),
+    )
+}
+
+/// The disk a folder is on: how full it is, then what the volume and the
+/// drive holding it are, with a way into the disk tool where it is installed.
+fn disk_page(disk: &DiskPage) -> View<Message> {
+    let facts = match disk {
+        DiskPage::Reading => {
+            return label(tr!("calculating"))
+                .opacity(DIM)
+                .align(Align::Center, Align::Start)
+                .into();
+        }
+        DiskPage::Unknown => return empty(),
+        DiskPage::Read(facts) => facts,
+    };
+    let size = |bytes: u64| label(crate::prefs::size(bytes)).opacity(DIM);
+    #[expect(clippy::cast_precision_loss, reason = "a share of the disk")]
+    let full = facts.used as f32 / facts.size.max(1) as f32;
+    let usage = section(tr!("usage")).rows([
+        list_row(tr!("used")).suffix(size(facts.used)),
+        list_row(tr!("free")).suffix(size(facts.free)),
+        list_row(tr!("capacity")).suffixes([
+            level_bar(full, if full > 0.9 { 0.9 } else { 1.0 })
+                .min_width(120.0)
+                .align(Align::End, Align::Center),
+            size(facts.size).into(),
+        ]),
+    ]);
+    let volume = (!facts.volume.is_empty())
+        .then(|| section(tr!("volume")).content(fields_card(&facts.volume)));
+    let drive = (!facts.drive.is_empty()).then(|| {
+        let drive = section(tr!("drive")).content(fields_card(&facts.drive));
+        match &facts.device {
+            Some(device)
+                if crate::file_utils::find_program_in_path(crate::disks::DISK_TOOL).is_some() =>
+            {
+                drive.suffix(
+                    button(tr!("open-in-disks"))
+                        .flat()
+                        .on_press(Message::OpenInDisks(device.clone())),
+                )
+            }
+            _ => drive,
+        }
+    });
+    sections([Some(usage), volume, drive].into_iter().flatten()).into()
+}
+
+/// Short facts two to a line, each a small dim title over its value.
+fn fields_card(fields: &[(String, String)]) -> View<Message> {
+    let cells = fields.iter().enumerate().map(|(at, (title, value))| {
+        column![
+            label(title.clone())
+                .font(Font::SMALL)
+                .opacity(DIM)
+                .align(Align::Start, Align::Start),
+            label(value.clone())
+                .ellipsize_in_middle()
+                .tooltip(value.clone())
+                .align(Align::Start, Align::Start),
+        ]
+        .spacing(2.0)
+        .align(Align::Start, Align::Start)
+        .cell(at % 2, at / 2, 1, 1)
+    });
+    grid(cells)
+        .grid_spacing(12.0, 12.0)
+        .grid_homogeneous(true, false)
+        .into()
+}
+
+/// What a file has, each title dim at the end of the window's left half and
+/// its value at the start of the right, so the facts line up on the middle.
+fn prop_grid(facts: Vec<(String, String)>) -> View<Message> {
+    grid(
+        facts
+            .into_iter()
+            .enumerate()
+            .flat_map(|(at, (title, value))| {
+                [
+                    View::from(
+                        label(title)
+                            .opacity(DIM)
+                            .align(Align::End, Align::Start)
+                            .cell(0, at, 1, 1),
+                    ),
+                    View::from(
+                        label(value)
+                            .wrap()
+                            .align(Align::Start, Align::Start)
+                            .cell(1, at, 1, 1),
+                    ),
+                ]
+            }),
+    )
+    .grid_spacing(12.0, 10.0)
+    .grid_homogeneous(true, false)
+    .into()
+}
+
+/// The levels to give everything in the folder of `entry`, files and
+/// folders apart, a class left unchanged unless one is picked for it.
+fn enclosed_access(
+    win_id: WindowId,
+    entry: &crate::file_utils::FileEntry,
+    picked: [[usize; 3]; 2],
+) -> View<Message> {
+    let unchanged = tr!("unchanged");
+    let file_levels = [
+        unchanged.clone(),
+        tr!("none"),
+        tr!("read-only"),
+        tr!("read-and-write"),
+    ];
+    let dir_levels = [
+        unchanged,
+        tr!("none"),
+        tr!("list-files-only"),
+        tr!("access-files"),
+        tr!("create-and-delete-files"),
+    ];
+    let classes = [tr!("owner"), tr!("group"), tr!("others")];
+    let part = |title: String, levels: &[String], folders: bool| {
+        section(title).rows(classes.iter().enumerate().map(|(class, name)| {
+            combo_row(
+                name.clone(),
+                levels,
+                picked[usize::from(folders)][class],
+                move |choice| Message::SetEnclosedAccess(win_id, folders, class, choice),
+            )
+        }))
+    };
+    let picked_any = picked.iter().flatten().any(|choice| *choice > 0);
+    form_dialog(
+        tr!("change-permissions-for-enclosed-files-2"),
+        420.0,
+        (tr!("cancel"), Message::DismissEnclosedAccess(win_id)),
+        (
+            tr!("change"),
+            picked_any.then_some(Message::ConfirmEnclosedAccess(win_id)),
+        ),
+        column![
+            label(tr!(
+                "for-name-and-everything-in-it",
+                name = &entry.display_name
+            ))
+            .wrap()
+            .opacity(DIM),
+            sections([
+                part(tr!("files"), &file_levels, false),
+                part(tr!("folders"), &dir_levels, true),
+            ]),
+        ]
+        .spacing(16.0),
+    )
+}
+
+/// Whether files can be made in or taken out of `dir`.
+fn writable(dir: &Path) -> bool {
+    rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok()
+}
+
+/// The menu of the items at `paths`, the selection: each entry where it can do something
+/// with all of them.
+pub(super) fn item_menu(
+    win: &WindowState,
+    paths: &[PathBuf],
+    devices: &[DiskDevice],
+    by_finger: bool,
+) -> Vec<Vec<MenuItem<Message>>> {
+    let win_id = win.id;
+    let tab = win.tab();
+    let pane = win.pane();
+    let general = crate::prefs::general();
+    let n = paths.len();
+    let entries: Vec<&FileEntry> = paths
+        .iter()
+        .filter_map(|p| pane.visible_entries().iter().find(|e| &e.path == p))
+        .collect();
+    let first = paths.first();
+    let all_folders = n > 0 && entries.len() == n && entries.iter().all(|e| e.is_dir);
+    let any_folder = entries.iter().any(|e| e.is_dir);
+    let single_folder = n == 1 && all_folders;
+    let in_trash = pane.location == Location::Trash;
+    let here = pane.location.as_path();
+    let searching = pane.search_results.is_some();
+    let can_write = here.is_some_and(writable);
+    let can_delete = paths.iter().all(|p| p.parent().is_some_and(writable));
+    let in_list = searching
+        || matches!(
+            pane.location,
+            Location::Favorites | Location::Recent | Location::Tag(_)
+        );
+
+    let mut open = vec![MenuItem::new(tr!("open"), Message::OpenSelected(win_id))];
+    if n == 1 {
+        open.push(MenuItem::new(tr!("preview"), Message::OpenPreview(win_id)));
+    }
+    if all_folders && general.show_open_new_tab {
+        open.push(MenuItem::new(
+            tr!("open-in-new-tab"),
+            Message::OpenInNewTabs(win_id),
+        ));
+    }
+    if all_folders && general.show_open_new_window {
+        open.push(MenuItem::new(
+            tr!("open-in-new-window"),
+            Message::OpenInNewWindows(win_id),
+        ));
+    }
+    if single_folder {
+        open.push(MenuItem::new(
+            tr!("open-in-terminal"),
+            Message::OpenTerminal(win_id, first.cloned()),
+        ));
+    }
+    if n == 1 && in_list && first.is_some_and(|p| p.parent().is_some()) {
+        open.push(MenuItem::new(
+            tr!("open-item-location"),
+            Message::OpenItemLocation(win_id, false),
+        ));
+        open.push(MenuItem::new(
+            tr!("open-item-location-in-new-tab"),
+            Message::OpenItemLocation(win_id, true),
+        ));
+    }
+    if n > 0 && !any_folder && !in_trash {
+        let mime = entries
+            .first()
+            .map(|e| e.mime_type.clone())
+            .unwrap_or_default();
+        open.push(MenuItem::new(
+            tr!("open-with-2"),
+            Message::OpenWithDialog(win_id, paths.to_vec(), mime),
+        ));
+    }
+    if let [entry] = entries.as_slice()
+        && (entry.is_launchable_program() || (entry.is_script() && entry.is_executable))
+    {
+        open.push(MenuItem::new(
+            tr!("run-as-a-program"),
+            Message::RunSelected(win_id),
+        ));
+    }
+
+    let other_pane = (tab.panes.len() > 1)
+        .then(|| tab.panes.get(1 - tab.active_pane.min(1)))
+        .flatten()
+        .and_then(|p| p.location.as_path())
+        .filter(|dir| writable(dir));
+    let mut transfer = vec![
+        MenuItem::new(tr!("cut"), Message::CutSelected(win_id))
+            .sensitive(n > 0 && !in_trash && can_delete),
+        MenuItem::new(tr!("copy-2"), Message::CopySelected(win_id)).sensitive(n > 0),
+    ];
+    if n > 0 && !in_trash && general.show_copy_to {
+        transfer.push(MenuItem::new(
+            tr!("copy-to"),
+            Message::OpenFolderChooser(win_id, Choosing::CopyTo),
+        ));
+    }
+    if n > 0 && !in_trash && can_delete && general.show_move_to {
+        transfer.push(MenuItem::new(
+            tr!("move-to"),
+            Message::OpenFolderChooser(win_id, Choosing::MoveTo),
+        ));
+    }
+    if n > 0
+        && !in_trash
+        && let Some(other) = other_pane
+    {
+        transfer.push(MenuItem::new(
+            tr!("copy-to-other-pane"),
+            Message::TransferToOtherPane(win_id, false),
+        ));
+        if can_delete && here != Some(other) {
+            transfer.push(MenuItem::new(
+                tr!("move-to-other-pane"),
+                Message::TransferToOtherPane(win_id, true),
+            ));
+        }
+    }
+    if single_folder
+        && !in_trash
+        && let Some(folder) = first.filter(|p| writable(p))
+    {
+        transfer.push(MenuItem::new(
+            tr!("paste-into-folder"),
+            Message::PasteInto(win_id, folder.clone()),
+        ));
+    }
+    if n > 0 && can_write && general.show_create_link {
+        transfer.push(MenuItem::new(
+            tr!("create-link"),
+            Message::CreateLink(win_id),
+        ));
+    }
+
+    let archives = n > 0
+        && entries.len() == n
+        && entries
+            .iter()
+            .all(|e| crate::ops::archive::is_archive(&e.mime_type));
+    let mut make = Vec::new();
+    if archives && can_write {
+        make.push(MenuItem::new(
+            tr!("extract-here"),
+            Message::ExtractSelected(win_id),
+        ));
+    }
+    if archives {
+        make.push(MenuItem::new(
+            tr!("extract-to"),
+            Message::OpenFolderChooser(win_id, Choosing::ExtractTo),
+        ));
+    }
+    if n > 1 && can_write && can_delete && !searching {
+        make.push(MenuItem::new(
+            tr!("new-folder-with-selection"),
+            Message::OpenNewFolderWithSelection(win_id),
+        ));
+    }
+    if n > 0 && can_write {
+        make.push(MenuItem::new(
+            tr!("compress-2"),
+            Message::OpenCompress(win_id),
+        ));
+    }
+
+    let mut drop_ins = Vec::new();
+    if !in_trash {
+        let mimes: Vec<String> = entries.iter().map(|e| e.mime_type.clone()).collect();
+        for act in crate::drop_ins::for_selection(&mimes) {
+            drop_ins.push(MenuItem::new(
+                act.name(),
+                Message::RunDropIn(win_id, Box::new(act), paths.to_vec()),
+            ));
+        }
+    }
+
+    let starred = paths
+        .iter()
+        .filter(|p| crate::starred::is_starred(p))
+        .count();
+    let mut favorites = Vec::new();
+    if !in_trash && starred < n {
+        favorites.push(MenuItem::new(
+            tr!("add-to-favorites"),
+            Message::SetStarred(win_id, paths.to_vec(), true),
+        ));
+    }
+    if starred > 0 {
+        favorites.push(MenuItem::new(
+            tr!("remove-from-favorites"),
+            Message::SetStarred(win_id, paths.to_vec(), false),
+        ));
+    }
+    if n > 0 && !in_trash && tags::enabled() {
+        favorites.push(
+            MenuItem::new(
+                tr!("tags"),
+                Message::SetItemSubmenu(win_id, Some(ItemSubmenu::Tags)),
+            )
+            .opens_submenu(),
+        );
+    }
+
+    let mut remove = Vec::new();
+    if in_trash && n > 0 && entries.iter().all(|e| e.trash_original.is_some()) {
+        remove.push(MenuItem::new(
+            tr!("restore-from-trash"),
+            Message::RestoreSelected(win_id),
+        ));
+    }
+    remove.push(
+        MenuItem::new(tr!("rename-2"), Message::OpenRename(win_id))
+            .sensitive(n > 0 && !in_trash && can_delete),
+    );
+    remove.push(
+        MenuItem::new(tr!("move-to-trash"), Message::TrashSelected(win_id))
+            .sensitive(n > 0 && !in_trash && can_delete),
+    );
+    if n > 0 && can_delete && !in_trash && general.show_delete_permanently {
+        remove.push(MenuItem::new(
+            tr!("delete-permanently-3"),
+            Message::AskDeleteSelected(win_id),
+        ));
+    }
+    if n > 0 && can_delete && in_trash {
+        remove.push(MenuItem::new(
+            tr!("delete-from-trash"),
+            Message::AskDeleteSelected(win_id),
+        ));
+    }
+
+    // A drive listed in the folder can be sent away from here as from the sidebar; one
+    // that takes its medium back is ejected, the rest unmounted.
+    let mut device = Vec::new();
+    if let [path] = paths
+        && let Some(dev) = devices
+            .iter()
+            .find(|d| d.is_mounted && !d.is_system && d.mount_point.as_ref() == Some(path))
+    {
+        let label = if dev.can_eject {
+            tr!("eject")
+        } else {
+            tr!("unmount")
+        };
+        device.push(MenuItem::new(
+            label,
+            Message::EjectDevice(win_id, Box::new(dev.clone())),
+        ));
+    }
+
+    let properties = vec![MenuItem::new(
+        tr!("properties"),
+        Message::OpenProperties(win_id, entries.first().map(|e| Box::new((*e).clone()))),
+    )];
+    let select = if by_finger && n > 0 && !pane.selection_mode {
+        vec![MenuItem::new(
+            tr!("select"),
+            Message::EnterSelectionMode(win_id),
+        )]
+    } else {
+        Vec::new()
+    };
+    vec![
+        open, select, transfer, make, drop_ins, favorites, remove, device, properties,
+    ]
+}
+
+/// The menu of the empty desktop: what is made and pasted there, how its
+/// icons are arranged and sorted, a terminal there and its settings.
+fn desktop_background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Message>>> {
+    let win_id = win.id;
+    let mut groups = background_menu(win, dir);
+    groups.truncate(3);
+    let arranging = crate::prefs::desktop().arrangement;
+    let mut arrange = vec![
+        MenuItem::new(
+            tr!("arrange-icons"),
+            Message::SetBgSubmenu(win_id, Some(BgSubmenu::Arrange)),
+        )
+        .opens_submenu(),
+        MenuItem::new(
+            tr!("sort-by"),
+            Message::SetBgSubmenu(win_id, Some(BgSubmenu::SortBy)),
+        )
+        .opens_submenu(),
+    ];
+    if arranging != Arrangement::Auto {
+        arrange.push(MenuItem::new(
+            tr!("sort-now"),
+            Message::SortDesktopNow(win_id),
+        ));
+    }
+    let terminal = groups.pop().unwrap_or_default();
+    groups.push(arrange);
+    groups.push(terminal);
+    groups.push(vec![MenuItem::new(
+        tr!("desktop-settings"),
+        Message::OpenPreferencesAt(win_id, DESKTOP_PREFERENCES),
+    )]);
+    groups
+}
+
+/// The menu of the folder `dir` on screen, opened where no item is.
+fn background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Message>>> {
+    let win_id = win.id;
+    let pane = win.pane();
+    let in_trash = pane.location == Location::Trash;
+    let can_write = dir.is_some_and(writable);
+
+    let mut new = Vec::new();
+    if can_write {
+        new.push(MenuItem::new(
+            tr!("new-folder-2"),
+            Message::OpenNewFolder(win_id),
+        ));
+        // A single entry while the templates folder is empty, the menu of what is in it
+        // where it is not.
+        new.push(if crate::templates::list().is_empty() {
+            MenuItem::new(tr!("new-document"), Message::OpenNewFile(win_id))
+        } else {
+            MenuItem::new(
+                tr!("new-document-2"),
+                Message::SetBgSubmenu(win_id, Some(BgSubmenu::NewDocument)),
+            )
+            .opens_submenu()
+        });
+    }
+    let mut edit = vec![MenuItem::new(tr!("paste"), Message::Paste(win_id)).sensitive(can_write)];
+    if can_write {
+        edit.push(MenuItem::new(
+            tr!("paste-as-link"),
+            Message::PasteLinks(win_id),
+        ));
+    }
+    edit.push(MenuItem::new(tr!("select-all"), Message::SelectAll(win_id)));
+    let mut folder = Vec::new();
+    if let Some(dir) = dir {
+        folder.push(MenuItem::new(
+            tr!("open-in-terminal"),
+            Message::OpenTerminal(win_id, Some(dir.to_path_buf())),
+        ));
+    }
+    let mut bookmark = Vec::new();
+    if dir.is_some() && !crate::bookmarks::contains(&pane.location) {
+        bookmark.push(MenuItem::new(
+            tr!("add-to-bookmarks"),
+            Message::AddBookmark(win_id, pane.location.clone()),
+        ));
+    }
+    let mut last = Vec::new();
+    if in_trash && !pane.entries.is_empty() {
+        last.push(MenuItem::new(
+            tr!("empty-trash"),
+            Message::AskEmptyTrash(win_id),
+        ));
+    }
+    if pane.location != Location::Computer {
+        last.push(MenuItem::new(
+            tr!("properties"),
+            Message::OpenProperties(win_id, None),
+        ));
+    }
+    vec![new, edit, folder, bookmark, last]
+}
+
+fn build_context_menu(
+    win: &WindowState,
+    ctx: &ContextMenu,
+    devices: &[DiskDevice],
+) -> View<Message> {
+    let win_id = win.id;
+
+    match ctx {
+        ContextMenu::Item {
+            at,
+            paths,
+            submenu: sub,
+            by_finger,
+        } => {
+            let dismiss = Message::DismissMenu(win_id);
+            let card: View<Message> = match sub {
+                Some(ItemSubmenu::Tags) => {
+                    let chosen = win.pane().selected_entries();
+                    let items: Vec<MenuItem<Message>> = tags::all()
+                        .into_iter()
+                        .map(|t| {
+                            let all = !chosen.is_empty()
+                                && chosen.iter().all(|e| e.tags.contains(&t.name));
+                            MenuItem::new(
+                                t.name.clone(),
+                                Message::TagFiles(win_id, paths.clone(), t.name, !all),
+                            )
+                            .checked(all)
+                        })
+                        .collect();
+                    submenu(
+                        tr!("tags"),
+                        Message::SetItemSubmenu(win_id, None),
+                        vec![items],
+                    )
+                }
+                None => menu(item_menu(win, paths, devices, *by_finger)),
+            };
+            menu_at(*at, true, card, dismiss)
+        }
+        ContextMenu::Background {
+            at,
+            dir,
+            submenu: sub,
+        } => {
+            let dismiss = Message::DismissMenu(win_id);
+            let card: View<Message> = match sub {
+                Some(BgSubmenu::NewDocument) => {
+                    let templates: Vec<MenuItem<Message>> = crate::templates::list()
+                        .into_iter()
+                        .map(|tpl| {
+                            MenuItem::new(tpl.label, Message::CreateFromTemplate(win_id, tpl.path))
+                        })
+                        .collect();
+                    let empty = vec![MenuItem::new(
+                        tr!("empty-document"),
+                        Message::OpenNewFile(win_id),
+                    )];
+                    submenu(
+                        tr!("new-document-2"),
+                        Message::SetBgSubmenu(win_id, None),
+                        vec![templates, empty],
+                    )
+                }
+                Some(BgSubmenu::Arrange) => {
+                    let now = crate::prefs::desktop().arrangement;
+                    let items = [
+                        (tr!("in-a-grid"), Arrangement::Grid),
+                        (tr!("by-sort-order"), Arrangement::Auto),
+                        (tr!("anywhere"), Arrangement::Free),
+                    ]
+                    .into_iter()
+                    .map(|(label, arrangement)| {
+                        MenuItem::new(label, Message::SetDesktopArrangement(win_id, arrangement))
+                            .checked(now == arrangement)
+                    })
+                    .collect();
+                    submenu(
+                        tr!("arrange-icons"),
+                        Message::SetBgSubmenu(win_id, None),
+                        vec![items],
+                    )
+                }
+                Some(BgSubmenu::SortBy) => {
+                    let prefs = crate::prefs::desktop();
+                    let keys = [
+                        (tr!("name"), SortKey::Name),
+                        (tr!("size"), SortKey::Size),
+                        (tr!("type"), SortKey::Type),
+                        (tr!("modified"), SortKey::Modified),
+                    ]
+                    .into_iter()
+                    .map(|(label, key)| {
+                        MenuItem::new(label, Message::SetDesktopSort(win_id, key))
+                            .checked(prefs.sort_key == key)
+                    })
+                    .collect();
+                    let order = vec![
+                        MenuItem::new(
+                            tr!("reversed-order"),
+                            Message::ToggleDesktopSortReversed(win_id),
+                        )
+                        .checked(prefs.sort_reversed),
+                    ];
+                    submenu(
+                        tr!("sort-by"),
+                        Message::SetBgSubmenu(win_id, None),
+                        vec![keys, order],
+                    )
+                }
+                None if win.kind == WindowKind::Desktop => {
+                    menu(desktop_background_menu(win, dir.as_deref()))
+                }
+                None => menu(background_menu(win, dir.as_deref())),
+            };
+            menu_at(*at, true, card, dismiss)
+        }
+        ContextMenu::SidebarPlace {
+            at,
+            colours: true,
+            location: Some(Location::Tag(tag)),
+            ..
+        } => {
+            let current = tags::color_of(tag).unwrap_or_default();
+            let named = tags::COLORS
+                .iter()
+                .map(|&color| {
+                    MenuItem::new(
+                        tags::color_name(color),
+                        Message::SetTagColour(win_id, tag.clone(), color.to_owned()),
+                    )
+                    .checked(current == color)
+                })
+                .collect();
+            let custom = vec![
+                MenuItem::new(
+                    tr!("custom-2"),
+                    Message::OpenTagColour(win_id, Some(tag.clone())),
+                )
+                .checked(tags::is_custom(&current)),
+            ];
+            let card = submenu(
+                tr!("tag-colour"),
+                Message::TagColours(win_id, false),
+                vec![named, custom],
+            );
+            menu_at(*at, true, card, Message::DismissMenu(win_id))
+        }
+        ContextMenu::SidebarPlace {
+            at,
+            key,
+            location,
+            is_bookmark,
+            is_hidden,
+            ..
+        } => {
+            let mut items = Vec::new();
+            let mut naming = Vec::new();
+            let mut making = Vec::new();
+            if let Some(loc) = location {
+                items.push(MenuItem::new(
+                    tr!("open-in-new-tab"),
+                    Message::NewTab(win_id, Some(loc.clone())),
+                ));
+                items.push(MenuItem::new(
+                    tr!("open-in-new-window"),
+                    Message::NewWindow(Some(loc.clone())),
+                ));
+                if *is_bookmark {
+                    naming.push(MenuItem::new(
+                        tr!("rename-2"),
+                        Message::OpenRenamePlace(win_id, NamedPlace::Bookmark(loc.clone())),
+                    ));
+                    naming.push(MenuItem::new(
+                        tr!("remove-bookmark"),
+                        Message::RemoveBookmark(win_id, loc.clone()),
+                    ));
+                }
+                if let Location::Tag(tag) = loc {
+                    naming.push(
+                        MenuItem::new(tr!("tag-colour"), Message::TagColours(win_id, true))
+                            .opens_submenu(),
+                    );
+                    naming.push(MenuItem::new(
+                        tr!("rename-2"),
+                        Message::OpenRenamePlace(win_id, NamedPlace::Tag(tag.clone())),
+                    ));
+                    naming.push(MenuItem::new(
+                        tr!("remove-2"),
+                        Message::AskRemoveTag(win_id, tag.clone()),
+                    ));
+                    if tags::all().len() < tags::MAX {
+                        making.push(MenuItem::new(tr!("new-tag-2"), Message::OpenNewTag(win_id)));
+                    }
+                }
+            }
+            let sec2 = vec![
+                MenuItem::new(
+                    if *is_hidden {
+                        tr!("show-in-sidebar")
+                    } else {
+                        tr!("hide-from-sidebar")
+                    },
+                    Message::HideSidebarPlace(win_id, key.clone(), !is_hidden),
+                ),
+                MenuItem::new(
+                    tr!("show-hidden-places"),
+                    Message::ToggleSidebarShowHidden(win_id),
+                )
+                .checked(win.sidebar_show_hidden),
+            ];
+            menu_at(
+                *at,
+                true,
+                menu(vec![items, naming, making, sec2]),
+                Message::DismissMenu(win_id),
+            )
+        }
+        ContextMenu::Crumb { at, location } => {
+            let opening = vec![
+                MenuItem::new(
+                    tr!("open-in-new-tab"),
+                    Message::NewTab(win_id, Some(location.clone())),
+                ),
+                MenuItem::new(
+                    tr!("open-in-new-window"),
+                    Message::NewWindow(Some(location.clone())),
+                ),
+            ];
+            let mut keeping = Vec::new();
+            if location.as_path().is_some() && !crate::bookmarks::contains(location) {
+                keeping.push(MenuItem::new(
+                    tr!("add-to-bookmarks"),
+                    Message::AddBookmark(win_id, location.clone()),
+                ));
+            }
+            keeping.push(MenuItem::new(
+                tr!("copy-location"),
+                Message::CopyLocation(win_id, location.clone()),
+            ));
+            let entry = location
+                .as_path()
+                .and_then(|path| crate::file_utils::inspect_path(path, false));
+            let properties = entry
+                .map(|entry| {
+                    vec![MenuItem::new(
+                        tr!("properties"),
+                        Message::OpenProperties(win_id, Some(Box::new(entry))),
+                    )]
+                })
+                .unwrap_or_default();
+            menu_at(
+                *at,
+                true,
+                menu(vec![opening, keeping, properties]),
+                Message::DismissMenu(win_id),
+            )
+        }
+        ContextMenu::Tab { at, index } => {
+            let (index, count) = (*index, win.tabs.len());
+            let moving = vec![
+                MenuItem::new(tr!("move-tab-left"), Message::MoveTab(win_id, index, false))
+                    .sensitive(index > 0),
+                MenuItem::new(tr!("move-tab-right"), Message::MoveTab(win_id, index, true))
+                    .sensitive(index + 1 < count),
+                MenuItem::new(
+                    tr!("move-tab-to-new-window"),
+                    Message::MoveTabToNewWindow(win_id, index),
+                )
+                .sensitive(count > 1),
+            ];
+            let closing = vec![
+                MenuItem::new(
+                    tr!("close-other-tabs"),
+                    Message::CloseOtherTabs(win_id, index),
+                )
+                .sensitive(count > 1),
+                MenuItem::new(tr!("close-tab"), Message::CloseTab(win_id, index)),
+            ];
+            menu_at(
+                *at,
+                true,
+                menu(vec![moving, closing]),
+                Message::DismissMenu(win_id),
+            )
+        }
+        ContextMenu::Drop { at, dest, sources } => {
+            let choose = |choice| Message::DropAs(win_id, dest.clone(), sources.clone(), choice);
+            // As a move empties the folders they are in, it is left out where
+            // one of those cannot be written to.
+            let movable = sources.iter().all(|source| {
+                source.parent().is_some_and(|parent| {
+                    rustix::fs::access(parent, rustix::fs::Access::WRITE_OK).is_ok()
+                })
+            });
+            let items = [
+                Some(MenuItem::new(tr!("copy-here"), choose(DropChoice::Copy))),
+                movable.then(|| MenuItem::new(tr!("move-here"), choose(DropChoice::Move))),
+                Some(MenuItem::new(tr!("link-here"), choose(DropChoice::Link))),
+            ];
+            let items = items.into_iter().flatten().collect();
+            menu_at(*at, true, menu(vec![items]), Message::DismissMenu(win_id))
+        }
+        ContextMenu::SidebarEmpty { at } => {
+            let sec = vec![
+                MenuItem::new(
+                    tr!("show-hidden-places"),
+                    Message::ToggleSidebarShowHidden(win_id),
+                )
+                .checked(win.sidebar_show_hidden),
+            ];
+            menu_at(*at, true, menu(vec![sec]), Message::DismissMenu(win_id))
+        }
+        ContextMenu::DesktopPlace { at, special } => {
+            let mut items = vec![MenuItem::new(
+                tr!("open"),
+                Message::DesktopOpenSpecial(special.location.clone()),
+            )];
+            if special.location == Location::Trash && crate::trash::is_full() {
+                items.push(MenuItem::new(
+                    tr!("empty-trash"),
+                    Message::AskEmptyTrash(win_id),
+                ));
+            }
+            let device = special
+                .device_id
+                .as_ref()
+                .and_then(|id| devices.iter().find(|device| &device.id == id))
+                .filter(|device| device.is_mounted && !device.is_system);
+            if let Some(device) = device {
+                let label = if device.can_eject {
+                    tr!("eject")
+                } else {
+                    tr!("unmount")
+                };
+                items.push(MenuItem::new(
+                    label,
+                    Message::EjectDevice(win_id, Box::new(device.clone())),
+                ));
+            }
+            menu_at(*at, true, menu(vec![items]), Message::DismissMenu(win_id))
+        }
+        ContextMenu::ComputerTile {
+            at,
+            device,
+            is_hidden,
+        } => {
+            let mut sec1 = vec![MenuItem::new(
+                if device.is_mounted {
+                    tr!("open")
+                } else if device.is_encrypted {
+                    tr!("unlock")
+                } else {
+                    tr!("mount")
+                },
+                Message::ActivateDevice(win_id, Box::new(device.clone())),
+            )];
+            if device.is_mounted && device.can_eject {
+                sec1.push(MenuItem::new(
+                    tr!("eject"),
+                    Message::EjectDevice(win_id, Box::new(device.clone())),
+                ));
+            }
+            let sec2 = vec![MenuItem::new(
+                if *is_hidden {
+                    tr!("show-on-computer-page")
+                } else {
+                    tr!("hide-from-computer-page")
+                },
+                Message::HideComputerPlace(win_id, device.id.clone(), !is_hidden),
+            )];
+            menu_at(
+                *at,
+                true,
+                menu(vec![sec1, sec2]),
+                Message::DismissMenu(win_id),
+            )
+        }
+    }
+}
+
+/// Compute `(old_name, new_name)` pairs for Batch Rename live preview and execution.
+#[expect(clippy::too_many_arguments, reason = "batch rename parameters")]
+pub fn compute_batch_renames(
+    entries: &[crate::file_utils::FileEntry],
+    mode: usize,
+    find: &str,
+    replace: &str,
+    add_text: &str,
+    at_end: bool,
+    prefix: &str,
+    start: u32,
+    pad: usize,
+) -> Vec<(String, String)> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let old = e.name.clone();
+            let new = match mode {
+                0 => {
+                    if find.is_empty() {
+                        old.clone()
+                    } else {
+                        old.replace(find, replace)
+                    }
+                }
+                1 => {
+                    if add_text.is_empty() {
+                        old.clone()
+                    } else if at_end {
+                        if let Some((stem, ext)) = split_ext(&old, e.is_dir) {
+                            format!("{stem}{add_text}{ext}")
+                        } else {
+                            format!("{old}{add_text}")
+                        }
+                    } else {
+                        format!("{add_text}{old}")
+                    }
+                }
+                _ => {
+                    let num = start.saturating_add(i as u32);
+                    let formatted = format!("{num:0>pad$}");
+                    let ext = split_ext(&old, e.is_dir).map(|(_, x)| x).unwrap_or("");
+                    format!("{prefix}{formatted}{ext}")
+                }
+            };
+            (old, new)
+        })
+        .collect()
+}
+
+fn split_ext(name: &str, is_dir: bool) -> Option<(&str, &str)> {
+    if is_dir {
+        return None;
+    }
+    let dot = name.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
+    Some((&name[..dot], &name[dot..]))
+}

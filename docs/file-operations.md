@@ -1,7 +1,8 @@
 # File operations
 
 Copy, move, trash, delete, rename, new folder and document, extract and compress all run
-as jobs on the main loop with async GIO calls. The button at the bottom of the sidebar
+as jobs, each on a thread of its own, which asks the window its questions and waits for
+the answers. The button at the bottom of the sidebar
 shows one pie per running job and opens a list with a progress bar, a detail line and a
 stop button for each. Detail lines look like "12.3 MB of 210.0 MB, 4 seconds left
 (52.1 MB/s)" once a job has run for a second; finished jobs linger for three seconds.
@@ -27,8 +28,8 @@ away. When the folder on screen is renamed or moved the view goes along with it;
 is deleted or trashed, the view goes up to the nearest folder that is still there.
 
 A copy counts its sources first, so the total is known before the rate clock starts, and
-then goes by bytes; inside a single file they come from GIO's callback, for a copy and for
-a move between filesystems alike. What is skipped counts for what it weighed, so a job
+then goes by bytes; a single file is copied in chunks with `copy_file_range`, counted as
+they go, for a copy and for a move between filesystems alike. What is skipped counts for what it weighed, so a job
 that finishes has reached its total, and an item that turns out to be larger than the
 counting pass found is part of the total by the time it is gone past.
 
@@ -42,10 +43,10 @@ rest of the run with a rate of nothing.
 
 ## Copy and move
 
-Symlinks are copied as symlinks and metadata (permissions, times, xattrs as far as GIO
-carries them) is preserved. A move tries a rename first; across filesystems GIO refuses to
-move a directory in one go, and the job copies the tree and deletes sources one by one as
-they arrive, so an interrupted move never leaves half a tree deleted.
+Symlinks are copied as symlinks, and permissions, times and extended attributes go with
+each copy. A move tries a rename first; across filesystems a rename is refused, and the job
+copies the tree and deletes sources one by one as they arrive, so an interrupted move never
+leaves half a tree deleted.
 
 Copying a folder into itself is refused. Moving something into the folder it is already
 in does nothing. Copying into the same folder produces `name (copy).ext`, then
@@ -58,8 +59,8 @@ Cancel, Retry or Skip.
 
 ## Trash
 
-Trashing goes through GIO, so files land in the freedesktop trash of their own
-filesystem and appear in `trash:///`. Where trashing is not possible the job offers to
+Files land in the freedesktop trash of their own filesystem, as the specification has it,
+and appear in `trash:///`. Where trashing is not possible the job offers to
 delete permanently instead. Permanent deletion always asks, is recursive, and cannot be
 undone. "Empty Trash" is in the folder menu inside Trash and in the menu of the sidebar's Trash entry.
 

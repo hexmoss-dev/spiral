@@ -8,8 +8,8 @@ Ctrl+? shows this list inside the application.
 | Ctrl+T | New tab |
 | Ctrl+W | Close tab |
 | Ctrl+Shift+T | Restore closed tab |
+| Ctrl+Shift+O | Show all tabs |
 | Ctrl+Shift+W | Close window |
-| Ctrl+Shift+O | Tab overview |
 | Ctrl+, | Preferences |
 | Ctrl+Q | Quit |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
@@ -18,7 +18,7 @@ Ctrl+? shows this list inside the application.
 | Backspace | Parent folder; back to the search in a folder opened from its results |
 | Alt+Home | Home |
 | Ctrl+L | Type a location |
-| F10 | Menu of the current folder |
+| F10 | Window menu, with the current folder's actions |
 | Ctrl+F | Search the folder |
 | F5, Ctrl+R | Reload |
 | Esc | Stop reading the folder or the search, keeping what has arrived; otherwise end the search |
@@ -33,7 +33,7 @@ Ctrl+? shows this list inside the application.
 | Ctrl+A | Select all |
 | Ctrl+S | Select the items matching a pattern |
 | Ctrl+Shift+I | Invert the selection |
-| Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste; Ctrl+C on a server entry copies its address |
+| Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
 | F2 | Rename; with more than one file selected, rename them all by one rule |
 | Ctrl+Shift+N | New folder |
 | Delete | Move to trash; inside Trash, delete permanently |
@@ -46,8 +46,8 @@ Ctrl+? shows this list inside the application.
 | Alt+Return, Ctrl+I | Properties |
 | Menu, Shift+F10 | Context menu |
 
-Tab switching with Ctrl+Page Up and Ctrl+Page Down is libadwaita's; Alt and a digit goes to
-that tab from anywhere in the window, the sidebar and the path bar included.
+Ctrl+Page Up and Ctrl+Page Down go to the tab before and after, wrapping round at the ends,
+and Alt and a digit goes to that tab.
 In the location entry, Tab accepts the completion and Esc cancels. Typing with the view
 focused starts a search; in the search box, Enter opens the selected result and Down goes
 to the results. In the preview, Left and Right move to the next file, Page Up and

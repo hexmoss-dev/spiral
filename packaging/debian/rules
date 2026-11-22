@@ -2,7 +2,6 @@
 
 export CARGO_HOME = $(CURDIR)/debian/cargo-home
 export SPIRAL_LIBEXECDIR = /usr/libexec
-export SPIRAL_LOCALEDIR = /usr/share/locale
 
 %:
 	dh $@

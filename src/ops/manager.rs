@@ -1,385 +1,236 @@
-//! Owns running jobs, keeps the app alive while they run, and holds the single undo/redo slot.
+//! Runs jobs on threads of their own, keeps what the window shows of them, and holds the
+//! one undo and the one redo, each worked out from what a job actually did.
 
-use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use futures_util::future::{Aborted, abortable};
-use gettextrs::{gettext, ngettext};
-use gtk::prelude::*;
-use gtk::subclass::prelude::*;
+use crate::ops::job::{JobId, JobKind, JobSnapshot, JobStatus, Outcome};
+use crate::ops::walk::{self, CancelToken, JobEvent};
 
-use crate::application::SpiralApplication;
-use crate::ops::job::{Job, JobKind, JobStatus};
-use crate::ops::walk::{self, Fail};
-use crate::window::SpiralWindow;
-use crate::{gio, glib, gtk};
+/// How long a finished job stays in the list, for it to be seen done.
+pub const KEPT_DONE: Duration = Duration::from_secs(3);
 
-mod imp {
-    use super::*;
-
-    #[derive(glib::Properties)]
-    #[properties(wrapper_type = super::JobManager)]
-    pub struct JobManager {
-        #[property(get)]
-        pub jobs: gio::ListStore,
-        #[property(get)]
-        pub running: Cell<u32>,
-        #[property(get)]
-        pub can_undo: Cell<bool>,
-        #[property(get)]
-        pub can_redo: Cell<bool>,
-        pub app: glib::WeakRef<SpiralApplication>,
-        pub undo: RefCell<Option<JobKind>>,
-        pub redo: RefCell<Option<JobKind>>,
-    }
-
-    impl Default for JobManager {
-        fn default() -> Self {
-            Self {
-                jobs: gio::ListStore::new::<Job>(),
-                running: Default::default(),
-                can_undo: Default::default(),
-                can_redo: Default::default(),
-                app: Default::default(),
-                undo: Default::default(),
-                redo: Default::default(),
-            }
-        }
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for JobManager {
-        const NAME: &'static str = "SpiralJobManager";
-        type Type = super::JobManager;
-    }
-
-    #[glib::derived_properties]
-    impl ObjectImpl for JobManager {}
+/// Why a job runs: asked for, or undoing or redoing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Asked,
+    Undo,
+    Redo,
 }
 
-glib::wrapper! {
-    pub struct JobManager(ObjectSubclass<imp::JobManager>);
+struct Entry {
+    kind: JobKind,
+    snapshot: JobSnapshot,
+    cancel: CancelToken,
+    role: Role,
+    started: Instant,
+    finished: Option<Instant>,
+}
+
+/// How a job ended, for the window to tell and to follow.
+#[derive(Debug)]
+pub struct Ended {
+    pub id: JobId,
+    pub kind: JobKind,
+    pub status: JobStatus,
+    pub failure: Option<String>,
+    pub outcome: Outcome,
+    /// How long it ran.
+    pub took: Duration,
+    /// It undid or redid another, as asked by Undo or Redo.
+    pub was_undo: bool,
+    /// What it did can be undone now.
+    pub undoable: bool,
+}
+
+pub struct JobManager {
+    next_id: u64,
+    jobs: Vec<(JobId, Entry)>,
+    undo: Option<JobKind>,
+    redo: Option<JobKind>,
+    events_tx: async_channel::Sender<JobEvent>,
+    events_rx: async_channel::Receiver<JobEvent>,
+}
+
+impl Default for JobManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl JobManager {
-    pub fn new(app: &SpiralApplication) -> Self {
-        let mgr: Self = glib::Object::new();
-        mgr.imp().app.set(Some(app));
-        // The operations list goes with the last window; a notification stands in for it
-        // until a window is back.
-        app.connect_window_removed(glib::clone!(
-            #[weak]
-            mgr,
-            move |_, _| mgr.tell_running()
-        ));
-        app.connect_window_added(|app, _| app.withdraw_notification(RUNNING));
-        mgr
-    }
-
-    fn has_window(&self) -> bool {
-        self.app().windows().iter().any(|w| w.is::<SpiralWindow>())
-    }
-
-    /// With no window open, say how many operations are running, or withdraw the word once
-    /// none are.
-    fn tell_running(&self) {
-        let app = self.app();
-        let running = self.imp().running.get();
-        if self.has_window() || running == 0 {
-            app.withdraw_notification(RUNNING);
-            return;
-        }
-        let n = gio::Notification::new(&gettext("File Operations"));
-        n.set_body(Some(
-            &ngettext(
-                "%d file operation running",
-                "%d file operations running",
-                running,
-            )
-            .replace("%d", &running.to_string()),
-        ));
-        n.set_category(Some("transfer"));
-        n.set_default_action("app.show-operations");
-        n.add_button(&gettext("Show Details"), "app.show-operations");
-        app.send_notification(Some(RUNNING), &n);
-    }
-
-    /// With no window open, say how an operation ended: what went wrong with one that
-    /// failed, and that they are all done once the last one is, unless it was stopped.
-    fn tell_end(&self, failure: Option<&str>, cancelled: bool) {
-        if self.has_window() {
-            return;
-        }
-        let app = self.app();
-        if let Some(message) = failure {
-            let n = gio::Notification::new(&gettext("File Operation Failed"));
-            n.set_body(Some(message));
-            n.set_category(Some("transfer.error"));
-            n.set_default_action("app.new-window");
-            app.send_notification(None, &n);
-        }
-        self.tell_running();
-        if self.imp().running.get() == 0 && failure.is_none() && !cancelled {
-            let n = gio::Notification::new(&gettext("File Operations"));
-            n.set_body(Some(&gettext("All file operations are done")));
-            n.set_category(Some("transfer.complete"));
-            n.set_default_action("app.new-window");
-            app.send_notification(Some(DONE), &n);
+    pub fn new() -> Self {
+        let (events_tx, events_rx) = async_channel::unbounded();
+        Self {
+            next_id: 1,
+            jobs: Vec::new(),
+            undo: None,
+            redo: None,
+            events_tx,
+            events_rx,
         }
     }
 
-    fn app(&self) -> SpiralApplication {
-        self.imp().app.upgrade().expect("application gone")
+    pub fn receiver(&self) -> async_channel::Receiver<JobEvent> {
+        self.events_rx.clone()
     }
 
-    /// Window to parent `job`'s dialogs on: the one it was started from, or when that has
-    /// been closed the active one, or a fresh one if all were closed.
-    pub fn parent_window(&self, job: &Job) -> gtk::Window {
-        if let Some(w) = job.imp().window.upgrade().filter(|w| w.is_visible()) {
-            return w;
-        }
-        let app = self.app();
-        if let Some(w) = app.active_window() {
-            return w;
-        }
-        let win = SpiralWindow::new(&app);
-        win.open_location(&gio::File::for_path(glib::home_dir()));
-        win.present();
-        win.upcast()
+    /// Starts `kind`; what it does can be undone once it is done.
+    pub fn start(&mut self, kind: JobKind) -> JobId {
+        self.start_as(kind, Role::Asked)
     }
 
-    /// Start a job. Returns immediately; the job runs on the main loop.
-    pub fn submit(&self, kind: JobKind) -> Job {
-        self.submit_inner(kind, true)
-    }
-
-    fn submit_inner(&self, kind: JobKind, record_undo: bool) -> Job {
-        let imp = self.imp();
-        let job = Job::new(kind);
-        job.imp().hold.replace(Some(self.app().hold()));
-        job.imp().window.set(self.app().active_window().as_ref());
-        imp.jobs.append(&job);
-        imp.running.set(imp.running.get() + 1);
-        self.notify_running();
-        job.set_status(JobStatus::Running);
-
-        let started = std::time::Instant::now();
-        let (fut, handle) = abortable(glib::clone!(
-            #[strong]
-            job,
-            #[strong(rename_to = mgr)]
-            self,
-            async move { walk::run(&job, &mgr).await }
-        ));
-        job.imp().abort.replace(Some(handle));
-
-        glib::spawn_future_local(glib::clone!(
-            #[strong]
-            job,
-            #[strong(rename_to = mgr)]
-            self,
-            async move {
-                let result = fut.await;
-                mgr.finish(&job, result, record_undo, started.elapsed())
-                    .await;
-            }
-        ));
-        job
-    }
-
-    async fn finish(
-        &self,
-        job: &Job,
-        result: Result<Result<(), Fail>, Aborted>,
-        record_undo: bool,
-        took: std::time::Duration,
-    ) {
-        let imp = self.imp();
-        let mut failure = None;
-        let status = match result {
-            Ok(Ok(())) => JobStatus::Done,
-            Ok(Err(Fail::Cancelled)) => JobStatus::Cancelled,
-            Ok(Err(Fail::Failed(msg))) => {
-                self.show_toast(job, &msg, false);
-                failure = Some(msg);
-                JobStatus::Failed
-            }
-            Err(Aborted) => {
-                if let Some(partial) = job.imp().in_flight.take() {
-                    let _ = partial.delete_future(glib::Priority::DEFAULT).await;
-                }
-                JobStatus::Cancelled
-            }
+    fn start_as(&mut self, kind: JobKind, role: Role) -> JobId {
+        let id = JobId(self.next_id);
+        self.next_id += 1;
+        let cancel = CancelToken::default();
+        let snapshot = JobSnapshot {
+            id,
+            description: kind.description(),
+            detail: String::new(),
+            fraction: 0.0,
+            status: JobStatus::Running,
         };
-        match status {
-            JobStatus::Done => {
-                job.set_description(job.done_message());
-                // Whatever the counting pass missed, done is done, on the bar and the pie.
-                job.set_fraction(1.0);
-            }
-            JobStatus::Cancelled => job.set_detail(gettext("Cancelled")),
-            JobStatus::Failed => job.set_detail(gettext("Failed")),
-            _ => {}
+        let (worker_kind, worker_cancel, tx) =
+            (kind.clone(), cancel.clone(), self.events_tx.clone());
+        let spawned = std::thread::Builder::new()
+            .name(format!("spiral-job-{}", id.0))
+            .spawn(move || walk::execute(id, &worker_kind, worker_cancel, tx));
+        if let Err(e) = spawned {
+            tracing::warn!("cannot start a thread for a file operation: {e}");
+            return id;
         }
-        job.set_status(status);
-        crate::folder_model::files_changed(&job.changes());
-        job.imp().hold.take();
-        imp.running.set(imp.running.get().saturating_sub(1));
-        self.notify_running();
-        self.tell_end(failure.as_deref(), status == JobStatus::Cancelled);
+        self.jobs.push((
+            id,
+            Entry {
+                kind,
+                snapshot,
+                cancel,
+                role,
+                started: Instant::now(),
+                finished: None,
+            },
+        ));
+        id
+    }
 
-        if status == JobStatus::Done {
-            let kind = job.kind();
-            if record_undo {
-                let undo = undo_for(job);
-                self.set_undo(undo, None);
-            }
-            // The operations list already shows what finished. Trashing gets a toast, so
-            // Undo is one click away, and so does what lands in a folder other than the
-            // one on screen, with the way there; or in that one, when it took long enough
-            // to have been forgotten.
-            if matches!(kind, JobKind::Trash { .. }) {
-                let undoable = record_undo && imp.undo.borrow().is_some();
-                self.show_toast(job, &job.done_message(), undoable);
-            } else if let Some(folder) = kind.destination()
-                && let Some(win) = self.toast_window(job)
-            {
-                win.show_done_toast(&job.done_message(), &folder, job.landed(), took >= SLOW);
-            }
-        }
-
-        // Keep the finished row visible briefly so the user sees it complete.
-        glib::timeout_future_seconds(3).await;
-        if let Some(pos) = imp.jobs.find(job) {
-            imp.jobs.remove(pos);
+    pub fn cancel(&self, id: JobId) {
+        if let Some((_, entry)) = self.jobs.iter().find(|(job, _)| *job == id) {
+            entry.cancel.cancel();
         }
     }
 
-    fn set_undo(&self, undo: Option<JobKind>, redo: Option<JobKind>) {
-        let imp = self.imp();
-        imp.undo.replace(undo);
-        imp.redo.replace(redo);
-        imp.can_undo.set(imp.undo.borrow().is_some());
-        imp.can_redo.set(imp.redo.borrow().is_some());
-        self.notify_can_undo();
-        self.notify_can_redo();
-    }
-
-    /// Stop every running job; partial files are cleaned up as on a manual stop.
+    /// Stops every running job; what each was writing is removed, as on a stop by hand.
     pub fn cancel_all(&self) {
-        for job in self.imp().jobs.iter::<Job>().flatten() {
-            job.cancel();
+        for (_, entry) in &self.jobs {
+            entry.cancel.cancel();
         }
     }
 
-    pub fn undo(&self) {
-        let Some(kind) = self.imp().undo.borrow_mut().take() else {
-            return;
-        };
-        // Undoing a trash needs the trash contents resolved first.
-        let mgr = self.clone();
-        glib::spawn_future_local(async move {
-            let kind = match kind {
-                JobKind::Trash { files } => match find_in_trash(&files).await {
-                    pairs if pairs.is_empty() => {
-                        mgr.set_undo(None, None);
-                        return;
-                    }
-                    pairs => JobKind::Restore { pairs },
-                },
-                other => other,
-            };
-            mgr.set_undo(None, None);
-            let job = mgr.submit_inner(kind, false);
-            mgr.select_when_done(&job);
-            // Redo reverses the undo, read from what the undo did: where a move put things
-            // back, and what a restore landed as. Not when something else has been done
-            // since, and not for an undone restore, which would need the trash looked up
-            // again.
-            job.connect_status_notify(glib::clone!(
-                #[weak]
-                mgr,
-                move |job| {
-                    if job.status() == JobStatus::Done
-                        && mgr.imp().undo.borrow().is_none()
-                        && !matches!(job.kind(), JobKind::Trash { .. })
-                    {
-                        mgr.set_undo(None, undo_for(job));
-                    }
-                }
-            ));
-        });
+    pub fn on_progress(&mut self, snapshot: JobSnapshot) {
+        if let Some((_, entry)) = self.jobs.iter_mut().find(|(id, _)| *id == snapshot.id) {
+            entry.snapshot = snapshot;
+        }
     }
 
-    pub fn redo(&self) {
-        let Some(kind) = self.imp().redo.borrow_mut().take() else {
-            return;
-        };
-        self.set_undo(None, None);
-        let job = self.submit_inner(kind, true);
-        self.select_when_done(&job);
-    }
-
-    /// Once `job` is done, select what it put in the folder on screen in the window it
-    /// was started from: what an undo brought back, with nothing else, rather than what
-    /// happened to be selected when it went away.
-    fn select_when_done(&self, job: &Job) {
-        let Some(view) = self.toast_window(job).and_then(|win| win.current_view()) else {
-            return;
-        };
-        let location = view.location();
-        let before = view.selection_snapshot();
-        job.connect_status_notify(glib::clone!(
-            #[weak]
-            view,
-            move |job| {
-                let Some(here) = location.as_ref() else {
-                    return;
-                };
-                if job.status() != JobStatus::Done
-                    || !view.location().is_some_and(|l| l.equal(here))
-                {
-                    return;
+    /// A job ended: what the window has to know of it. Undo and redo follow what it did.
+    pub fn on_finished(
+        &mut self,
+        snapshot: JobSnapshot,
+        failure: Option<String>,
+        outcome: Outcome,
+    ) -> Option<Ended> {
+        let (_, entry) = self.jobs.iter_mut().find(|(id, _)| *id == snapshot.id)?;
+        entry.snapshot = snapshot.clone();
+        entry.finished = Some(Instant::now());
+        let (kind, role, took) = (entry.kind.clone(), entry.role, entry.started.elapsed());
+        let status = snapshot.status;
+        if status == JobStatus::Done {
+            match role {
+                Role::Asked | Role::Redo => {
+                    self.undo = undo_for(&kind, &outcome);
+                    self.redo = None;
                 }
-                let files: Vec<gio::File> = job
-                    .landed()
-                    .into_iter()
-                    .filter(|f| f.parent().is_some_and(|p| p.equal(here)))
-                    .collect();
-                view.select_files_since(files, before.clone());
+                // Redo reverses the undo, read from what the undo did: where a move put
+                // things back, and what a restore landed as. Not when something else has
+                // been done since.
+                Role::Undo if self.undo.is_none() => self.redo = undo_for(&kind, &outcome),
+                Role::Undo => {}
             }
-        ));
-    }
-
-    /// Window to tell of `job`'s end in: the one it was started from while it is open, as
-    /// for its dialogs, or else the active one. Never a new one, just to say it is done.
-    fn toast_window(&self, job: &Job) -> Option<SpiralWindow> {
-        job.imp()
-            .window
-            .upgrade()
-            .filter(|w| w.is_visible())
-            .or_else(|| self.app().active_window())
-            .and_downcast::<SpiralWindow>()
-    }
-
-    fn show_toast(&self, job: &Job, message: &str, undoable: bool) {
-        if let Some(win) = self.toast_window(job) {
-            win.show_toast(message, undoable);
         }
+        Some(Ended {
+            id: snapshot.id,
+            undoable: status == JobStatus::Done && role != Role::Undo && self.undo.is_some(),
+            kind,
+            status,
+            failure,
+            outcome,
+            took,
+            was_undo: role == Role::Undo,
+        })
+    }
+
+    /// Takes away the jobs that finished longer than [`KEPT_DONE`] ago.
+    pub fn forget_finished(&mut self) {
+        self.jobs
+            .retain(|(_, entry)| entry.finished.is_none_or(|at| at.elapsed() < KEPT_DONE));
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.redo.is_some()
+    }
+
+    /// Starts the job that reverses the last one done: its id.
+    pub fn undo(&mut self) -> Option<JobId> {
+        let kind = self.undo.take()?;
+        self.redo = None;
+        Some(self.start_as(kind, Role::Undo))
+    }
+
+    pub fn redo(&mut self) -> Option<JobId> {
+        let kind = self.redo.take()?;
+        self.undo = None;
+        Some(self.start_as(kind, Role::Redo))
+    }
+
+    /// The jobs to show, running ones and those just finished, oldest first.
+    pub fn jobs(&self) -> Vec<JobSnapshot> {
+        self.jobs.iter().map(|(_, e)| e.snapshot.clone()).collect()
+    }
+
+    pub fn running(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|(_, e)| e.finished.is_none())
+            .count()
+    }
+
+    /// How far the running jobs are together, while any run.
+    pub fn overall_progress(&self) -> Option<f64> {
+        let running: Vec<f64> = self
+            .jobs
+            .iter()
+            .filter(|(_, e)| e.finished.is_none())
+            .map(|(_, e)| e.snapshot.fraction)
+            .collect();
+        #[expect(clippy::cast_precision_loss, reason = "a handful of jobs")]
+        (!running.is_empty()).then(|| running.iter().sum::<f64>() / running.len() as f64)
     }
 }
 
-/// Ids of the notifications about operations: the one counting those running, and the one
-/// saying they are done.
-const RUNNING: &str = "operations";
-const DONE: &str = "operations-done";
-
-/// How long an operation takes before its end is worth a toast in the folder it was for.
-const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// The job that reverses `job`, derived from what it actually did.
-pub(super) fn undo_for(job: &Job) -> Option<JobKind> {
-    let out = job.imp().outcome.borrow();
-    match job.kind() {
+/// The job that reverses `kind`, worked out from what it did.
+fn undo_for(kind: &JobKind, out: &Outcome) -> Option<JobKind> {
+    let back_to_parents = |moved: &[(PathBuf, PathBuf)]| -> Vec<(PathBuf, PathBuf)> {
+        moved
+            .iter()
+            .filter_map(|(src, dest)| Some((dest.clone(), src.parent()?.to_owned())))
+            .collect()
+    };
+    match kind {
         JobKind::Transfer { is_move: false, .. }
         | JobKind::CreateFolder { .. }
         | JobKind::CreateFile { .. }
@@ -390,43 +241,36 @@ pub(super) fn undo_for(job: &Job) -> Option<JobKind> {
             files: out.created.clone(),
         }),
         JobKind::Transfer { is_move: true, .. } => {
-            let pairs: Vec<_> = out
-                .moved
-                .iter()
-                .filter_map(|(src, dest)| src.parent().map(|p| (dest.clone(), p)))
-                .collect();
+            let pairs = back_to_parents(&out.moved);
             (!pairs.is_empty()).then_some(JobKind::Transfer {
                 pairs,
                 is_move: true,
             })
         }
-        JobKind::Trash { .. } => (!out.trashed.is_empty()).then(|| JobKind::Trash {
-            files: out.trashed.clone(),
-        }),
+        JobKind::Trash { .. } => {
+            let pairs: Vec<(PathBuf, PathBuf)> = out
+                .trashed
+                .iter()
+                .map(|(original, went)| (went.clone(), original.clone()))
+                .collect();
+            (!pairs.is_empty()).then_some(JobKind::Restore { pairs })
+        }
         JobKind::Rename { .. } => (!out.renamed.is_empty()).then(|| JobKind::Rename {
             renames: out.renamed.clone(),
         }),
         JobKind::Restore { .. } => {
-            let files: Vec<_> = out.moved.iter().map(|(_, orig)| orig.clone()).collect();
+            let files: Vec<PathBuf> = out.moved.iter().map(|(_, landed)| landed.clone()).collect();
             (!files.is_empty()).then_some(JobKind::Trash { files })
         }
-        JobKind::NewFolderWith { .. } => {
-            let folder = out.created.first()?.clone();
-            let pairs: Vec<_> = out
-                .moved
-                .iter()
-                .filter_map(|(src, dest)| src.parent().map(|p| (dest.clone(), p)))
-                .collect();
-            Some(JobKind::Unfold { folder, pairs })
-        }
+        JobKind::NewFolderWith { .. } => Some(JobKind::Unfold {
+            folder: out.created.first()?.clone(),
+            pairs: back_to_parents(&out.moved),
+        }),
         JobKind::Unfold { folder, .. } => {
-            let files: Vec<_> = out.moved.iter().map(|(_, dest)| dest.clone()).collect();
-            if files.is_empty() {
-                return None;
-            }
-            Some(JobKind::NewFolderWith {
-                parent: folder.parent()?,
-                name: crate::ops::name(&folder),
+            let files: Vec<PathBuf> = out.moved.iter().map(|(_, dest)| dest.clone()).collect();
+            (!files.is_empty()).then_some(JobKind::NewFolderWith {
+                parent: folder.parent()?.to_owned(),
+                name: crate::ops::job::name(folder),
                 files,
             })
         }
@@ -434,48 +278,494 @@ pub(super) fn undo_for(job: &Job) -> Option<JobKind> {
     }
 }
 
-/// Locate `originals` in trash:/// by original path, newest deletion first.
-async fn find_in_trash(originals: &[gio::File]) -> Vec<(gio::File, gio::File)> {
-    let trash = gio::File::for_uri("trash:///");
-    let Ok(en) = trash
-        .enumerate_children_future(
-            "standard::name,trash::orig-path,trash::deletion-date",
-            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-            glib::Priority::DEFAULT,
-        )
-        .await
-    else {
-        return Vec::new();
+/// The folders whose listing `kind` changed, by what it did.
+pub fn changed_folders(kind: &JobKind, out: &Outcome) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut parent_of = |path: &std::path::Path| {
+        if let Some(parent) = path.parent() {
+            folders.push(parent.to_owned());
+        }
     };
-    let mut items: Vec<(String, String, gio::File)> = Vec::new();
-    loop {
-        match en.next_files_future(64, glib::Priority::DEFAULT).await {
-            Ok(infos) if infos.is_empty() => break,
-            Ok(infos) => {
-                for info in infos {
-                    if let Some(orig) = info.attribute_byte_string("trash::orig-path") {
-                        let date = info
-                            .attribute_string("trash::deletion-date")
-                            .map(|s| s.to_string())
-                            .unwrap_or_default();
-                        items.push((orig.to_string(), date, en.child(&info)));
+    for (from, to) in out.relocated().iter().chain(&out.trashed) {
+        parent_of(from);
+        parent_of(to);
+    }
+    for path in out.created.iter().chain(&out.deleted) {
+        parent_of(path);
+    }
+    match kind {
+        JobKind::Delete { files } => files.iter().for_each(|f| parent_of(f)),
+        JobKind::Unfold { folder, .. } => parent_of(folder),
+        JobKind::SetPermissions { folder, .. } => {
+            parent_of(folder);
+            folders.push(folder.clone());
+        }
+        _ => {}
+    }
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::*;
+    use crate::ops::question::Question;
+
+    /// Every file under `at` with what it holds, by its path from `at`.
+    fn contents(at: &Path) -> Vec<(String, String)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() && !path.is_symlink() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((rel, fs::read_to_string(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(at, at, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A file at the top, one a folder down and one two folders down.
+    fn tree(at: &Path) {
+        fs::create_dir_all(at.join("sub/deep")).unwrap();
+        fs::write(at.join("a.txt"), "a").unwrap();
+        fs::write(at.join("sub/b.txt"), "b").unwrap();
+        fs::write(at.join("sub/deep/c.txt"), "c").unwrap();
+    }
+
+    /// Runs jobs through a manager, answering their questions with `answer`.
+    struct Jobs {
+        manager: JobManager,
+        answer: Box<dyn FnMut(Question)>,
+        questions: usize,
+        last: Option<Ended>,
+    }
+
+    impl Jobs {
+        fn new() -> Self {
+            Self::answering(|question| panic!("asked {question:?}"))
+        }
+
+        fn answering(answer: impl FnMut(Question) + 'static) -> Self {
+            Self {
+                manager: JobManager::new(),
+                answer: Box::new(answer),
+                questions: 0,
+                last: None,
+            }
+        }
+
+        /// Runs events until the job `id` ends.
+        fn finish(&mut self, id: JobId) -> &Ended {
+            let events = self.manager.receiver();
+            loop {
+                match events.recv_blocking().unwrap() {
+                    JobEvent::Progress(snapshot) => self.manager.on_progress(snapshot),
+                    JobEvent::Asked(asked) => {
+                        self.questions += 1;
+                        (self.answer)(asked.question);
+                    }
+                    JobEvent::Finished {
+                        snapshot,
+                        failure,
+                        outcome,
+                    } => {
+                        let done = snapshot.id;
+                        let ended = self.manager.on_finished(snapshot, failure, outcome);
+                        if done == id {
+                            self.last = ended;
+                            return self.last.as_ref().unwrap();
+                        }
                     }
                 }
             }
-            Err(_) => break,
+        }
+
+        fn run(&mut self, kind: JobKind) -> &Ended {
+            let id = self.manager.start(kind);
+            let ended = self.finish(id);
+            assert_eq!(ended.status, JobStatus::Done, "{:?}", ended.failure);
+            ended
+        }
+
+        fn undo(&mut self) -> &Ended {
+            let id = self.manager.undo().expect("something to undo");
+            self.finish(id)
+        }
+
+        fn redo(&mut self) -> &Ended {
+            let id = self.manager.redo().expect("something to redo");
+            self.finish(id)
         }
     }
-    let mut pairs = Vec::new();
-    for orig in originals {
-        let Some(path) = orig.path() else { continue };
-        let path = path.to_string_lossy().into_owned();
-        if let Some(best) = items
-            .iter()
-            .filter(|(p, _, _)| *p == path)
-            .max_by(|a, b| a.1.cmp(&b.1))
-        {
-            pairs.push((best.2.clone(), orig.clone()));
+
+    #[test]
+    fn a_copied_folder_holds_everything_and_undo_takes_the_copy_away() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let s = tempfile::tempdir().unwrap();
+        tree(&s.path().join("src/tree"));
+        fs::set_permissions(s.path().join("src/tree"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::create_dir(s.path().join("dest")).unwrap();
+        let mut jobs = Jobs::new();
+        let ended = jobs.run(JobKind::Transfer {
+            pairs: vec![(s.path().join("src/tree"), s.path().join("dest"))],
+            is_move: false,
+        });
+        assert!(ended.undoable);
+        assert_eq!(
+            contents(&s.path().join("dest/tree")),
+            contents(&s.path().join("src/tree"))
+        );
+        let mode = fs::metadata(s.path().join("dest/tree"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o750);
+        jobs.undo();
+        assert!(!s.path().join("dest/tree").exists());
+        assert_eq!(contents(&s.path().join("src/tree")).len(), 3);
+    }
+
+    #[test]
+    fn a_moved_folder_leaves_nothing_behind_and_undo_and_redo_go_back_and_forth() {
+        let s = tempfile::tempdir().unwrap();
+        tree(&s.path().join("src/tree"));
+        let before = contents(&s.path().join("src/tree"));
+        fs::create_dir(s.path().join("dest")).unwrap();
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::Transfer {
+            pairs: vec![(s.path().join("src/tree"), s.path().join("dest"))],
+            is_move: true,
+        });
+        assert!(!s.path().join("src/tree").exists());
+        assert_eq!(contents(&s.path().join("dest/tree")), before);
+        jobs.undo();
+        assert!(!s.path().join("dest/tree").exists());
+        assert_eq!(contents(&s.path().join("src/tree")), before);
+        assert!(jobs.manager.can_redo());
+        jobs.redo();
+        assert_eq!(contents(&s.path().join("dest/tree")), before);
+        assert!(jobs.manager.can_undo() && !jobs.manager.can_redo());
+    }
+
+    #[test]
+    fn a_copy_beside_the_original_is_named_as_one() {
+        let s = tempfile::tempdir().unwrap();
+        fs::write(s.path().join("report.txt"), "r").unwrap();
+        let mut jobs = Jobs::new();
+        for _ in 0..2 {
+            jobs.run(JobKind::Transfer {
+                pairs: vec![(s.path().join("report.txt"), s.path().to_owned())],
+                is_move: false,
+            });
+        }
+        let names: Vec<String> = contents(s.path()).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names,
+            ["report (copy 2).txt", "report (copy).txt", "report.txt"]
+        );
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_copy_holds_the_copy_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = tempfile::tempdir().unwrap();
+        fs::create_dir_all(s.path().join("from")).unwrap();
+        fs::create_dir_all(s.path().join("to")).unwrap();
+        fs::write(s.path().join("from/a.sh"), "new").unwrap();
+        fs::set_permissions(
+            s.path().join("from/a.sh"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        fs::write(s.path().join("to/a.sh"), "old").unwrap();
+        let mut jobs = Jobs::answering(|question| match question {
+            Question::Conflict { merge, reply, .. } => {
+                assert!(!merge);
+                reply
+                    .send((crate::ops::job::Resolution::Replace, false))
+                    .unwrap();
+            }
+            other => panic!("asked {other:?}"),
+        });
+        jobs.run(JobKind::Transfer {
+            pairs: vec![(s.path().join("from/a.sh"), s.path().join("to"))],
+            is_move: false,
+        });
+        assert_eq!(jobs.questions, 1);
+        assert_eq!(fs::read_to_string(s.path().join("to/a.sh")).unwrap(), "new");
+        let mode = fs::metadata(s.path().join("to/a.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o750);
+        assert_eq!(fs::read_dir(s.path().join("to")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn folders_merge_and_a_skip_for_all_keeps_every_file_there() {
+        let s = tempfile::tempdir().unwrap();
+        tree(&s.path().join("from/tree"));
+        tree(&s.path().join("to/tree"));
+        fs::write(s.path().join("to/tree/a.txt"), "kept").unwrap();
+        fs::write(s.path().join("from/tree/new.txt"), "n").unwrap();
+        let mut jobs = Jobs::answering(|question| match question {
+            Question::Conflict {
+                merge: true, reply, ..
+            } => {
+                reply
+                    .send((crate::ops::job::Resolution::Replace, false))
+                    .unwrap();
+            }
+            Question::Conflict {
+                merge: false,
+                reply,
+                ..
+            } => {
+                reply
+                    .send((crate::ops::job::Resolution::Skip, true))
+                    .unwrap();
+            }
+            other => panic!("asked {other:?}"),
+        });
+        jobs.run(JobKind::Transfer {
+            pairs: vec![(s.path().join("from/tree"), s.path().join("to"))],
+            is_move: false,
+        });
+        // The folder, then one file; skipping for all leaves the rest unasked.
+        assert_eq!(jobs.questions, 2);
+        assert_eq!(
+            fs::read_to_string(s.path().join("to/tree/a.txt")).unwrap(),
+            "kept"
+        );
+        assert!(s.path().join("to/tree/new.txt").exists());
+    }
+
+    #[test]
+    fn a_folder_copied_into_itself_is_told_once_and_left_alone() {
+        let s = tempfile::tempdir().unwrap();
+        tree(&s.path().join("tree"));
+        let mut jobs = Jobs::answering(|question| match question {
+            Question::IntoItself {
+                is_move: false,
+                reply,
+            } => reply.send(()).unwrap(),
+            other => panic!("asked {other:?}"),
+        });
+        jobs.run(JobKind::Transfer {
+            pairs: vec![(s.path().join("tree"), s.path().join("tree/sub"))],
+            is_move: false,
+        });
+        assert_eq!(jobs.questions, 1);
+        assert!(!s.path().join("tree/sub/tree").exists());
+    }
+
+    #[test]
+    fn a_deleted_folder_is_gone_with_everything_in_it_and_cannot_be_undone() {
+        let s = tempfile::tempdir().unwrap();
+        tree(&s.path().join("tree"));
+        let mut jobs = Jobs::new();
+        let ended = jobs.run(JobKind::Delete {
+            files: vec![s.path().join("tree")],
+        });
+        assert!(!ended.undoable);
+        assert!(!s.path().join("tree").exists());
+    }
+
+    #[test]
+    fn deleting_from_the_trash_takes_its_note_and_leaves_lookalikes_alone() {
+        let s = tempfile::tempdir().unwrap();
+        for dir in ["Trash", "project"] {
+            fs::create_dir_all(s.path().join(dir).join("files")).unwrap();
+            fs::create_dir_all(s.path().join(dir).join("info")).unwrap();
+            fs::write(s.path().join(dir).join("files/old.txt"), "old").unwrap();
+            fs::write(
+                s.path().join(dir).join("info/old.txt.trashinfo"),
+                "[Trash Info]",
+            )
+            .unwrap();
+        }
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::Delete {
+            files: vec![
+                s.path().join("Trash/files/old.txt"),
+                s.path().join("project/files/old.txt"),
+            ],
+        });
+        assert!(!s.path().join("Trash/info/old.txt.trashinfo").exists());
+        assert!(s.path().join("project/info/old.txt.trashinfo").exists());
+    }
+
+    #[test]
+    fn a_batch_can_swap_two_names_and_undo_the_swap() {
+        let s = tempfile::tempdir().unwrap();
+        fs::write(s.path().join("a.txt"), "a").unwrap();
+        fs::write(s.path().join("b.txt"), "b").unwrap();
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::Rename {
+            renames: vec![
+                (s.path().join("a.txt"), "b.txt".into()),
+                (s.path().join("b.txt"), "a.txt".into()),
+            ],
+        });
+        assert_eq!(fs::read_to_string(s.path().join("a.txt")).unwrap(), "b");
+        jobs.undo();
+        assert_eq!(fs::read_to_string(s.path().join("a.txt")).unwrap(), "a");
+        assert_eq!(fs::read_dir(s.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_rename_onto_a_name_taken_fails_and_leaves_both() {
+        let s = tempfile::tempdir().unwrap();
+        fs::write(s.path().join("a.txt"), "a").unwrap();
+        fs::write(s.path().join("b.txt"), "b").unwrap();
+        let mut jobs = Jobs::new();
+        let id = jobs.manager.start(JobKind::Rename {
+            renames: vec![(s.path().join("a.txt"), "b.txt".into())],
+        });
+        assert_eq!(jobs.finish(id).status, JobStatus::Failed);
+        assert_eq!(fs::read_to_string(s.path().join("b.txt")).unwrap(), "b");
+        assert!(s.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_new_folder_with_a_selection_holds_it_until_undone() {
+        let s = tempfile::tempdir().unwrap();
+        fs::write(s.path().join("x"), "x").unwrap();
+        fs::write(s.path().join("y"), "y").unwrap();
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::NewFolderWith {
+            parent: s.path().to_owned(),
+            name: "Box".into(),
+            files: vec![s.path().join("x"), s.path().join("y")],
+        });
+        assert!(s.path().join("Box/x").exists() && s.path().join("Box/y").exists());
+        jobs.undo();
+        assert!(s.path().join("x").exists() && !s.path().join("Box").exists());
+    }
+
+    #[test]
+    fn a_new_document_is_a_copy_of_its_template_until_undone() {
+        let s = tempfile::tempdir().unwrap();
+        fs::write(s.path().join("template.md"), "# Notes").unwrap();
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::CreateFile {
+            parent: s.path().to_owned(),
+            name: "today.md".into(),
+            template: Some(s.path().join("template.md")),
+        });
+        assert_eq!(
+            fs::read_to_string(s.path().join("today.md")).unwrap(),
+            "# Notes"
+        );
+        jobs.undo();
+        assert!(!s.path().join("today.md").exists());
+    }
+
+    #[test]
+    fn links_point_at_their_files_and_undo_takes_only_the_links() {
+        let s = tempfile::tempdir().unwrap();
+        fs::write(s.path().join("report.pdf"), "r").unwrap();
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::Link {
+            files: vec![s.path().join("report.pdf")],
+            dest: s.path().to_owned(),
+        });
+        let link = s.path().join("Link to report.pdf");
+        assert_eq!(fs::read_link(&link).unwrap(), s.path().join("report.pdf"));
+        jobs.undo();
+        assert!(!link.exists() && s.path().join("report.pdf").exists());
+    }
+
+    #[test]
+    fn permissions_go_down_the_tree_by_files_and_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = tempfile::tempdir().unwrap();
+        tree(&s.path().join("tree"));
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::SetPermissions {
+            folder: s.path().join("tree"),
+            files: (0o640, 0o777),
+            folders: (0o750, 0o777),
+        });
+        let mode = |p: &str| fs::metadata(s.path().join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("tree/sub/deep/c.txt"), 0o640);
+        assert_eq!(mode("tree/sub/deep"), 0o750);
+    }
+
+    #[test]
+    fn links_in_a_tree_are_changed_and_deleted_themselves_never_what_they_point_to() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let s = tempfile::tempdir().unwrap();
+        let outside = s.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("key"), "secret").unwrap();
+        fs::set_permissions(outside.join("key"), fs::Permissions::from_mode(0o600)).unwrap();
+        tree(&s.path().join("tree"));
+        symlink(outside.join("key"), s.path().join("tree/key")).unwrap();
+        symlink(&outside, s.path().join("tree/sub/elsewhere")).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let linked = mode(&outside);
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::SetPermissions {
+            folder: s.path().join("tree"),
+            files: (0o666, 0o777),
+            folders: (0o777, 0o777),
+        });
+        assert_eq!(mode(&s.path().join("tree/a.txt")), 0o666);
+        assert_eq!(mode(&outside.join("key")), 0o600, "not through a link");
+        assert_eq!(mode(&outside), linked, "the folder linked to");
+        jobs.run(JobKind::Delete {
+            files: vec![s.path().join("tree")],
+        });
+        assert!(!s.path().join("tree").exists());
+        assert_eq!(fs::read_to_string(outside.join("key")).unwrap(), "secret");
+    }
+
+    #[test]
+    fn a_stopped_copy_leaves_no_partial_file() {
+        let s = tempfile::tempdir().unwrap();
+        fs::create_dir(s.path().join("to")).unwrap();
+        fs::write(s.path().join("big"), vec![7u8; 64 * 1024 * 1024]).unwrap();
+        let mut jobs = Jobs::new();
+        let id = jobs.manager.start(JobKind::Transfer {
+            pairs: vec![(s.path().join("big"), s.path().join("to"))],
+            is_move: false,
+        });
+        jobs.manager.cancel(id);
+        let status = jobs.finish(id).status;
+        if status == JobStatus::Cancelled {
+            assert_eq!(fs::read_dir(s.path().join("to")).unwrap().count(), 0);
         }
     }
-    pairs
+
+    #[test]
+    fn what_a_job_changed_is_the_folders_it_touched() {
+        let kind = JobKind::Transfer {
+            pairs: vec![(PathBuf::from("/a/x"), PathBuf::from("/b"))],
+            is_move: true,
+        };
+        let out = Outcome {
+            moved: vec![(PathBuf::from("/a/x"), PathBuf::from("/b/x"))],
+            ..Outcome::default()
+        };
+        assert_eq!(
+            changed_folders(&kind, &out),
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+    }
 }

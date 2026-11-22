@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "A GTK4 file manager with a file chooser portal backend"
+description = "A Wayland file manager with a file chooser portal backend"
 publish = false
 
 [[bin]]

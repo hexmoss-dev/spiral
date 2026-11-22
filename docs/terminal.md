@@ -11,10 +11,8 @@ executable name; empty means automatic, which takes the first installed of:
 (Console), gnome-terminal, konsole, xfce4-terminal, tilix, terminator, xterm, urxvt.
 
 The same terminal opens an application that asks for one. A desktop entry with
-`Terminal=true`, an editor that runs in a terminal or anything of that kind, cannot be
-started by GIO, which will not go looking for a terminal emulator and refuses instead; set
-one as the default for `.rs` or `.py` files and opening one used to say only that it could
-not be opened. Spiral reads the entry's command line, puts the files where its field code
+`Terminal=true`, an editor that runs in a terminal or anything of that kind, needs one
+found for it. Spiral reads the entry's command line, puts the files where its field code
 says they go, and hands the lot to the chosen terminal, started in the file's folder. Both
 "Open" and "Open With…" go this way.
 

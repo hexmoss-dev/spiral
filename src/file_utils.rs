@@ -1,354 +1,323 @@
-//! Helpers over `gio::FileInfo` as a folder listing produces it.
+//! File inspection, MIME detection, human formatting, natural sorting, and launching.
 
 use std::cmp::Ordering;
+use std::ffi::CStr;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use gettextrs::{gettext, ngettext};
+use crate::tr;
+use jiff::{Timestamp, tz::TimeZone};
+use meridian_desktop::defaults::Associations;
+use meridian_desktop::exec::{Target, uri_of_path};
+use meridian_desktop::launch::{Launch, launch};
+use meridian_desktop::mime::Database as MimeDb;
+use meridian_desktop::{DesktopEntry, apps, terminal};
+use meridian_files::user;
 
-use crate::enums::SortKey;
-use crate::gio::prelude::*;
-use crate::{gdk, gio, glib, gtk};
+use crate::enums::{SizeUnits, SortKey};
 
-/// Attributes read for every file a view lists.
-/// The `thumbnail::` attributes are deliberately not among them: GIO answers those by
-/// hashing the name of every file in the folder and looking for the hash in three
-/// directories, listed or not, and Spiral asks the same question itself for the rows it
-/// actually shows.
-pub const ATTRIBUTES: &str = "standard::*,time::modified,time::access,time::created,\
-access::can-read,access::can-write,access::can-delete,access::can-rename,\
-access::can-execute,unix::mode,owner::user,owner::group,trash::orig-path,trash::deletion-date,\
-metadata::custom-icon,metadata::custom-icon-name,xattr::xdg.tags";
+static MIME_DB: OnceLock<Arc<MimeDb>> = OnceLock::new();
 
-/// Icon to draw for `info` now, honouring the `metadata::custom-icon` other file managers
-/// set. That is a picture, drawn once it has been decoded, never in this process (see
-/// [`crate::picture`]); until then the icon of the file's type stands in, and
-/// [`set_icon`] puts the picture in place when it is ready.
-pub fn icon_of(info: &gio::FileInfo) -> gio::Icon {
-    if let Some(texture) = custom_icon_file(info).and_then(|file| decoded_icon(&file).flatten()) {
-        return texture.upcast();
+pub fn mime_db() -> Arc<MimeDb> {
+    Arc::clone(MIME_DB.get_or_init(|| Arc::new(MimeDb::load())))
+}
+
+/// All installed desktop applications and MIME associations.
+pub fn load_apps() -> (Vec<DesktopEntry>, Associations) {
+    (apps::all(), Associations::load())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub display_name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_broken_symlink: bool,
+    pub is_hidden: bool,
+    pub is_executable: bool,
+    /// Shown with a lock: it cannot be read, or cannot be changed where
+    /// the folder it is in can be.
+    pub is_locked: bool,
+    pub size: u64,
+    pub modified: Option<Timestamp>,
+    pub accessed: Option<Timestamp>,
+    pub created: Option<Timestamp>,
+    pub mime_type: String,
+    pub icon_name: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub symlink_target: Option<PathBuf>,
+    pub tags: Vec<String>,
+    pub is_starred: bool,
+    pub item_count: Option<usize>,
+    /// Drawn in place of its icon: a file's thumbnail once it is found or
+    /// made, or the picture set as a folder's icon.
+    pub thumbnail: Option<PathBuf>,
+    /// For items in Trash: original location before trashing.
+    pub trash_original: Option<PathBuf>,
+    /// For items in Trash: deletion timestamp.
+    pub trash_deleted: Option<Timestamp>,
+    /// For items in Trash: the `.trashinfo` file path.
+    pub trash_info: Option<PathBuf>,
+}
+
+impl FileEntry {
+    pub fn uri(&self) -> String {
+        uri_of_path(&self.path)
     }
-    if let Some(name) = info.attribute_string("metadata::custom-icon-name") {
-        return gio::ThemedIcon::new(&name).upcast();
+
+    /// Icon name fallback chain from most specific to generic for themed icon lookup.
+    pub fn icon_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(3);
+        if !self.icon_name.is_empty() {
+            names.push(self.icon_name.clone());
+        }
+        if self.is_dir {
+            if !names.iter().any(|n| n == "folder") {
+                names.push("folder".to_owned());
+            }
+        } else {
+            let generic = mime_db().generic_icon(&self.mime_type);
+            if !generic.is_empty() && !names.iter().any(|n| n == &generic) {
+                names.push(generic);
+            }
+            if !names.iter().any(|n| n == "text-x-generic") {
+                names.push("text-x-generic".to_owned());
+            }
+        }
+        names
     }
-    info.icon()
-        .unwrap_or_else(|| gio::ThemedIcon::new("text-x-generic").upcast())
-}
 
-/// Largest picture decoded to be an icon, and the size it is kept at: enough for the
-/// largest icon drawn, twice over for a screen at double scale.
-const ICON_PIXELS: i64 = 100_000_000;
-const ICON_SIDE: i32 = 512;
+    pub fn type_description(&self) -> String {
+        if self.is_dir {
+            tr!("folder")
+        } else if self.is_broken_symlink {
+            tr!("broken-link")
+        } else {
+            mime_description(&self.mime_type)
+        }
+    }
 
-/// A picture set as an icon, as it was when last modified: decoded, or on its way.
-struct Decoded {
-    modified: Option<(i64, i32)>,
-    texture: futures_util::future::Shared<
-        futures_util::future::LocalBoxFuture<'static, Option<gdk::Texture>>,
-    >,
-}
+    /// The type as a word, for a column with little room: the extension,
+    /// lowercased, with the description kept for names that carry none.
+    pub fn short_type(&self) -> String {
+        if self.is_dir || self.is_broken_symlink {
+            return self.type_description();
+        }
+        extension(&self.display_name).unwrap_or_else(|| self.type_description())
+    }
 
-thread_local! {
-    /// Pictures set as icons, by URI; `None` for one that could not be decoded.
-    static ICONS: std::cell::RefCell<std::collections::HashMap<String, Decoded>> =
-        std::cell::RefCell::default();
-}
+    pub fn permissions_string(&self) -> String {
+        format_permissions(self.mode, self.is_dir, self.is_symlink)
+    }
 
-/// Which file an image is waiting to show as its icon.
-static ICON_FOR: crate::object_data::Key<String> = crate::object_data::Key::new("icon-for");
+    pub fn owner_name(&self) -> String {
+        username(self.uid).unwrap_or_else(|| self.uid.to_string())
+    }
 
-/// The picture `info` names as its icon, if it names one.
-pub fn custom_icon_file(info: &gio::FileInfo) -> Option<gio::File> {
-    let custom = info.attribute_string("metadata::custom-icon")?;
-    Some(if custom.starts_with('/') {
-        gio::File::for_path(custom.as_str())
-    } else {
-        gio::File::for_uri(&custom)
-    })
-}
+    pub fn group_name(&self) -> String {
+        groupname(self.gid).unwrap_or_else(|| self.gid.to_string())
+    }
 
-/// What decoding `file` as an icon last gave, if it has been decoded.
-fn decoded_icon(file: &gio::File) -> Option<Option<gdk::Texture>> {
-    ICONS.with(|icons| {
-        icons
-            .borrow()
-            .get(file.uri().as_str())?
-            .texture
-            .peek()
-            .cloned()
-    })
-}
+    pub fn caption(&self, kind: &str) -> Option<String> {
+        match kind {
+            "none" | "" => None,
+            "size" => {
+                if self.is_dir {
+                    self.item_count.map(format_item_count)
+                } else {
+                    Some(crate::prefs::size(self.size))
+                }
+            }
+            "date_modified" => self.modified.as_ref().map(crate::prefs::date),
+            "permissions" => Some(self.permissions_string()),
+            "type" => Some(self.type_description()),
+            "mime_type" => Some(self.mime_type.clone()),
+            "owner" => Some(self.owner_name()),
+            "group" => Some(self.group_name()),
+            _ => None,
+        }
+    }
 
-/// The picture in `file`, set as an icon, decoded off the main loop like any picture and
-/// kept for the session, until the picture is modified. Asked for again while it is being
-/// decoded, it is decoded once.
-pub async fn custom_icon(file: &gio::File) -> Option<gdk::Texture> {
-    use futures_util::FutureExt;
-    let modified = file
-        .query_info_future(
-            "time::modified,time::modified-usec",
-            gio::FileQueryInfoFlags::NONE,
-            glib::Priority::DEFAULT,
+    /// Whether this file is a local program that can be launched on click
+    /// (AppImage, ELF executable, or Type=Application `.desktop` entry).
+    pub fn is_launchable_program(&self) -> bool {
+        if self.is_dir || self.is_broken_symlink {
+            return false;
+        }
+        matches!(
+            self.mime_type.as_str(),
+            "application/vnd.appimage"
+                | "application/x-executable"
+                | "application/x-pie-executable"
+                | "application/x-sharedlib"
+                | "application/x-desktop"
         )
-        .await
-        .ok()
-        .and_then(|info| info.modification_date_time())
-        .map(|time| (time.to_unix(), time.microsecond()));
-    let uri = file.uri().to_string();
-    let texture = ICONS.with(|icons| {
-        let mut icons = icons.borrow_mut();
-        match icons.get(&uri) {
-            Some(decoded) if decoded.modified == modified => decoded.texture.clone(),
-            _ => {
-                let texture = decode_icon(file.clone()).boxed_local().shared();
-                icons.insert(
-                    uri,
-                    Decoded {
-                        modified,
-                        texture: texture.clone(),
-                    },
-                );
-                texture
-            }
+    }
+
+    pub fn is_script(&self) -> bool {
+        !self.is_dir
+            && (self.mime_type == "application/x-shellscript"
+                || self.mime_type == "text/x-python"
+                || self.mime_type == "text/x-perl"
+                || self.mime_type == "text/x-ruby")
+    }
+}
+
+/// Inspect a local filesystem path into a [`FileEntry`].
+pub fn inspect_path(path: &Path, read_tags: bool) -> Option<FileEntry> {
+    let sym = fs::symlink_metadata(path).ok()?;
+    let is_symlink = sym.file_type().is_symlink();
+    let symlink_target = if is_symlink {
+        fs::read_link(path).ok()
+    } else {
+        None
+    };
+    let (meta, is_broken_symlink) = if is_symlink {
+        match fs::metadata(path) {
+            Ok(target_meta) => (target_meta, false),
+            Err(_) => (sym.clone(), true),
         }
-    });
-    texture.await
+    } else {
+        (sym.clone(), false)
+    };
+    let is_dir = !is_broken_symlink && meta.is_dir();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let is_hidden = name.starts_with('.');
+    let mode = meta.permissions().mode();
+    let is_executable = !is_dir && (mode & 0o111) != 0;
+    let may = |path: &Path, access| rustix::fs::access(path, access).is_ok();
+    let is_locked = !is_broken_symlink
+        && (!may(path, rustix::fs::Access::READ_OK)
+            || (!may(path, rustix::fs::Access::WRITE_OK)
+                && path
+                    .parent()
+                    .is_some_and(|dir| may(dir, rustix::fs::Access::WRITE_OK))));
+
+    let db = mime_db();
+    let mime_type = if is_dir {
+        meridian_desktop::mime::FOLDER.to_owned()
+    } else if is_broken_symlink {
+        meridian_desktop::mime::UNKNOWN.to_owned()
+    } else {
+        db.guess_file(path)
+    };
+    let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, &db);
+    let tags = if read_tags {
+        crate::tags::read_xattr(path)
+    } else {
+        Vec::new()
+    };
+    let uri = uri_of_path(path);
+    let is_starred = crate::starred::is_starred_uri(&uri);
+    let thumbnail = is_dir.then(|| crate::custom_icon::of(path)).flatten();
+
+    Some(FileEntry {
+        path: path.to_path_buf(),
+        display_name: name.clone(),
+        name,
+        is_dir,
+        is_symlink,
+        is_broken_symlink,
+        is_hidden,
+        is_executable,
+        is_locked,
+        size: if is_dir { 0 } else { meta.len() },
+        modified: meta.modified().ok().and_then(system_time_to_timestamp),
+        accessed: meta.accessed().ok().and_then(system_time_to_timestamp),
+        created: meta.created().ok().and_then(system_time_to_timestamp),
+        mime_type,
+        icon_name,
+        mode,
+        uid: meta.uid(),
+        gid: meta.gid(),
+        symlink_target,
+        tags,
+        is_starred,
+        item_count: None,
+        thumbnail,
+        trash_original: None,
+        trash_deleted: None,
+        trash_info: None,
+    })
 }
 
-async fn decode_icon(file: gio::File) -> Option<gdk::Texture> {
-    let side = ICON_SIDE as u32;
-    match file.path() {
-        Some(path) => {
-            gio::spawn_blocking(move || crate::picture::load_file_within(&path, ICON_PIXELS, side))
-                .await
-                .ok()
-                .flatten()
+fn system_time_to_timestamp(t: SystemTime) -> Option<Timestamp> {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => Timestamp::new(d.as_secs() as i64, d.subsec_nanos() as i32).ok(),
+        Err(e) => {
+            let d = e.duration();
+            Timestamp::new(-(d.as_secs() as i64), -(d.subsec_nanos() as i32)).ok()
         }
-        None => match file.load_bytes_future().await {
-            Ok((bytes, _)) => gio::spawn_blocking(move || {
-                crate::picture::load_bytes_within(&bytes, ICON_PIXELS, side)
-            })
-            .await
-            .ok()
-            .flatten(),
-            Err(_) => None,
-        },
     }
 }
 
-/// Show the icon of `info` in `image`: [`icon_of`] now, and the picture set as its icon
-/// once that has been decoded, or decoded again for having been modified.
-pub fn set_icon(image: &gtk::Image, info: &gio::FileInfo) {
-    image.set_from_gicon(&icon_of(info));
-    match custom_icon_file(info) {
-        Some(file) => show_custom_icon(image, file),
-        None => {
-            ICON_FOR.take(image);
+pub fn icon_for(
+    path: &Path,
+    is_dir: bool,
+    is_broken_symlink: bool,
+    mime_type: &str,
+    db: &MimeDb,
+) -> String {
+    if is_broken_symlink {
+        return "dialog-warning".to_owned();
+    }
+    if is_dir {
+        if let Some(special) = user::icon_of(path) {
+            return special.to_owned();
         }
+        return "folder".to_owned();
+    }
+    let ic = db.icon(mime_type);
+    if ic.is_empty() {
+        db.generic_icon(mime_type)
+    } else {
+        ic
     }
 }
 
-/// Put the picture in `file` in `image` once it has been decoded, unless `image` has been
-/// given another file's icon meanwhile.
-pub fn show_custom_icon(image: &gtk::Image, file: gio::File) {
-    let uri = file.uri().to_string();
-    ICON_FOR.set(image, uri.clone());
-    glib::spawn_future_local(glib::clone!(
-        #[weak]
-        image,
-        async move {
-            let texture = custom_icon(&file).await;
-            if ICON_FOR.get(&image).as_deref() == Some(uri.as_str())
-                && let Some(texture) = texture
-            {
-                image.set_from_gicon(&texture);
-            }
-        }
-    ));
+/// Columns the list can show beside the name, in the order they show:
+/// key and title.
+pub fn optional_columns() -> [(&'static str, String); 8] {
+    [
+        ("size", tr!("size")),
+        ("type", tr!("type")),
+        ("modified", tr!("modified")),
+        ("accessed", tr!("accessed")),
+        ("created", tr!("created")),
+        ("owner", tr!("owner")),
+        ("group", tr!("group")),
+        ("permissions", tr!("permissions")),
+    ]
 }
 
-/// The `gio::File` a listing attaches to each info.
-pub fn file_of(info: &gio::FileInfo) -> gio::File {
-    info.attribute_object("standard::file")
-        .and_downcast::<gio::File>()
-        .expect("FileInfo without standard::file")
+/// What the grid can show under a name: key and title.
+pub fn caption_kinds() -> [(&'static str, String); 8] {
+    [
+        ("none", tr!("none")),
+        ("size", tr!("size")),
+        ("date_modified", tr!("date-modified")),
+        ("type", tr!("type")),
+        ("mime_type", tr!("mime-type")),
+        ("permissions", tr!("permissions")),
+        ("owner", tr!("owner")),
+        ("group", tr!("group")),
+    ]
 }
 
-/// An `access::` permission; missing (backends that do not report it) counts as allowed.
-pub fn allows(info: &gio::FileInfo, attribute: &str) -> bool {
-    !info.has_attribute(attribute) || info.boolean(attribute)
-}
-
-/// Lock emblem rule: unreadable files always; read-only files only when
-/// the folder around them is writable (so a read-only tree is not a wall of locks) and
-/// never in the trash, where everything is read-only.
-pub fn is_locked(info: &gio::FileInfo, folder_writable: bool) -> bool {
-    if !allows(info, "access::can-read") {
-        return true;
-    }
-    folder_writable
-        && !allows(info, "access::can-write")
-        && !file_of(info).uri().starts_with("trash:")
-}
-
-/// A file "Run as a Program" can start: executable bit set and a type that is a program.
-pub fn is_program(info: &gio::FileInfo) -> bool {
-    !is_dir(info)
-        && info.has_attribute("access::can-execute")
-        && info.boolean("access::can-execute")
-        && content_type_of(info).is_some_and(|ct| gio::content_type_can_be_executable(&ct))
-}
-
-/// A desktop entry: what it starts is the program it names.
-pub fn is_launcher(info: &gio::FileInfo) -> bool {
-    content_type_of(info).is_some_and(|ct| gio::content_type_is_a(&ct, "application/x-desktop"))
-}
-
-/// Programs this machine runs itself. GIO counts Windows executables among its
-/// executables too, and those belong to whatever opens them, Wine as a rule.
-const NATIVE_PROGRAMS: [&str; 4] = [
-    "application/x-executable",
-    "application/x-pie-executable",
-    "application/vnd.appimage",
-    "application/x-iso9660-appimage",
-];
-
-/// A program or launcher on this machine, which a click starts rather than opens. A program
-/// whose type has an application of its own, as AppImageLauncher makes itself for
-/// AppImages, goes to it instead. Scripts open in their editor all the same; they run only
-/// when asked to.
-pub fn starts_on_click(info: &gio::FileInfo) -> bool {
-    if is_dir(info) || !file_of(info).is_native() {
-        return false;
-    }
-    is_launcher(info)
-        || content_type_of(info).is_some_and(|ct| {
-            NATIVE_PROGRAMS
-                .iter()
-                .any(|program| gio::content_type_equals(&ct, program))
-                && gio::AppInfo::default_for_type(&ct, false).is_none()
-        })
-}
-
-pub fn is_dir(info: &gio::FileInfo) -> bool {
-    info.file_type() == gio::FileType::Directory
-}
-
-/// Where an entry that stands for somewhere else points: `network:///` lists a server
-/// this way and `computer:///` a place on the machine. The entry itself holds nothing;
-/// what it points at is the folder.
-pub fn target_of(info: &gio::FileInfo) -> Option<gio::File> {
-    if !matches!(
-        info.file_type(),
-        gio::FileType::Shortcut | gio::FileType::Mountable
-    ) {
-        return None;
-    }
-    info.attribute_string("standard::target-uri")
-        .map(|uri| gio::File::for_uri(&uri))
-}
-
-/// The size of `info`, or nothing where the backend gives none: `network:///`, the online
-/// accounts and other gvfs locations answer with an info that carries only what they know,
-/// and asking one of those for an attribute it has not got is an error in GLib, not a zero.
-pub fn size_of(info: &gio::FileInfo) -> u64 {
-    if !info.has_attribute("standard::size") {
-        return 0;
-    }
-    info.size().max(0) as u64
-}
-
-/// The content type of `info`, where the backend gives one: the same guarded ask, since
-/// a location that knows nothing of its entries fills none in.
-pub fn content_type_of(info: &gio::FileInfo) -> Option<glib::GString> {
-    if !info.has_attribute("standard::content-type") {
-        return None;
-    }
-    info.content_type()
-}
-
-/// Whether `info` is one of the files kept out of sight: hidden, or a backup. Asked the
-/// same guarded way, for the same reason.
-pub fn is_hidden(info: &gio::FileInfo) -> bool {
-    (info.has_attribute("standard::is-hidden") && info.is_hidden())
-        || (info.has_attribute("standard::is-backup") && info.is_backup())
-        || is_hidden_share(info)
-}
-
-/// A share whose name ends in `$` is one SMB servers keep out of their lists: `print$` with the
-/// printer drivers, `C$` and `ADMIN$` for administrators. gvfs lists whatever the server
-/// lets it see, so the convention is kept here, the way a dot keeps a file out of sight.
-fn is_hidden_share(info: &gio::FileInfo) -> bool {
-    target_of(info).is_some()
-        && info.has_attribute("standard::name")
-        && info.name().to_string_lossy().ends_with('$')
-        && info
-            .attribute_object("standard::file")
-            .and_downcast::<gio::File>()
-            .and_then(|f| f.uri_scheme())
-            .is_some_and(|s| s == "smb")
-}
-
-/// Whether `info` points at a location nothing installed here can open: a server listed
-/// on the network is reached by the backend for its protocol, and without that backend
-/// the entry is a dead end, so it is not listed at all.
-pub fn is_unreachable(info: &gio::FileInfo) -> bool {
-    target_of(info)
-        .and_then(|target| target.uri_scheme())
-        .is_some_and(|scheme| !crate::network::supports(&scheme))
-}
-
-/// Whether a size would mean anything for `info`. A folder has none worth showing, and
-/// neither has an entry that only points somewhere.
-fn sizeless(info: &gio::FileInfo) -> bool {
-    matches!(
-        info.file_type(),
-        gio::FileType::Directory | gio::FileType::Shortcut | gio::FileType::Mountable
-    )
-}
-
-pub fn display_name(info: &gio::FileInfo) -> glib::GString {
-    info.display_name()
-}
-
-/// The name `info` is listed under, where the backend gives one; asked the guarded way,
-/// like the rest of what a gvfs location may leave out.
-pub fn listed_as(info: &gio::FileInfo) -> Option<String> {
-    info.has_attribute("standard::display-name")
-        .then(|| info.display_name().to_string())
-}
-
-pub fn size_string(info: &gio::FileInfo) -> String {
-    if sizeless(info) {
-        return String::new();
-    }
-    crate::prefs::size(size_of(info))
-}
-
-pub fn type_string(info: &gio::FileInfo) -> String {
-    if is_dir(info) {
-        return gettext("Folder");
-    }
-    content_type_of(info)
-        .and_then(|ct| gio::content_type_get_description(&ct).into())
-        .map(|d: glib::GString| d.to_string())
-        .unwrap_or_default()
-}
-
-/// The Type column wants a word, not a sentence: the extension, lowercased, with the
-/// full description kept for names that carry none.
-pub fn short_type_string(info: &gio::FileInfo) -> String {
-    if is_dir(info) {
-        return gettext("Folder");
-    }
-    let name = info.display_name();
-    match extension(&name) {
-        Some(ext) => ext,
-        None => type_string(info),
-    }
-}
-
-/// The extension of `name`, if it looks like one: after a dot that is not the first
-/// character, short, alphanumeric and not a bare number, so `libfoo.so.6` and `page.1`
-/// keep their description. Compound archive suffixes keep their `tar`.
+/// The extension of `name`, if it looks like one: after a dot that is not
+/// the first character, short, alphanumeric and not a bare number, so
+/// `libfoo.so.6` and `page.1` keep their description. Compound archive
+/// suffixes keep their `tar`.
 fn extension(name: &str) -> Option<String> {
     let (stem, ext) = name.rsplit_once('.')?;
     if stem.is_empty()
@@ -365,580 +334,458 @@ fn extension(name: &str) -> Option<String> {
     }
 }
 
-pub fn modified_string(info: &gio::FileInfo) -> String {
-    info.modification_date_time()
-        .and_then(|d| d.to_local().ok())
-        .map(|d| crate::prefs::date(&d))
-        .unwrap_or_default()
+/// `folder` as a list says where an item is: from `~` within the home
+/// folder.
+pub fn folder_shown(folder: &Path) -> String {
+    let home = user::home();
+    match folder.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => folder.display().to_string(),
+    }
 }
 
-pub fn accessed_string(info: &gio::FileInfo) -> String {
-    info.access_date_time()
-        .and_then(|d| d.to_local().ok())
-        .map(|d| crate::prefs::date(&d))
-        .unwrap_or_default()
+pub fn mime_description(mime: &str) -> String {
+    if let Some(sub) = mime.strip_prefix("image/") {
+        return format!("{} {}", sub.to_uppercase(), tr!("image"));
+    }
+    if let Some(sub) = mime.strip_prefix("video/") {
+        return format!("{} {}", sub.to_uppercase(), tr!("video"));
+    }
+    if let Some(sub) = mime.strip_prefix("audio/") {
+        return format!("{} {}", sub.to_uppercase(), tr!("audio"));
+    }
+    match mime {
+        "inode/directory" => tr!("folder"),
+        "text/plain" => tr!("plain-text"),
+        "text/markdown" => tr!("markdown-document"),
+        "text/html" => tr!("html-document"),
+        "text/x-rust" => tr!("rust-source"),
+        "text/x-python" => tr!("python-script"),
+        "application/pdf" => tr!("pdf-document"),
+        "application/zip" => tr!("zip-archive"),
+        "application/x-tar" => tr!("tar-archive"),
+        "application/x-compressed-tar" => tr!("gzip-tar-archive"),
+        "application/x-xz-compressed-tar" => tr!("xz-tar-archive"),
+        "application/x-zstd-compressed-tar" => tr!("zstandard-tar-archive"),
+        "application/x-7z-compressed" => tr!("n-7-zip-archive"),
+        "application/vnd.appimage" => tr!("appimage"),
+        "application/x-executable" | "application/x-pie-executable" => tr!("program"),
+        "application/x-desktop" => tr!("desktop-entry"),
+        "application/json" => tr!("json-document"),
+        "application/toml" => tr!("toml-document"),
+        "application/octet-stream" => tr!("binary-file"),
+        other => other.to_owned(),
+    }
 }
 
-pub fn created_string(info: &gio::FileInfo) -> String {
-    info.creation_date_time()
-        .and_then(|d| d.to_local().ok())
-        .map(|d| crate::prefs::date(&d))
-        .unwrap_or_default()
-}
-
-/// Columns the list view can show besides the name, in display order: key and title.
-pub fn optional_columns() -> [(&'static str, String); 8] {
-    [
-        ("size", gettext("Size")),
-        ("type", gettext("Type")),
-        ("modified", gettext("Modified")),
-        ("accessed", gettext("Accessed")),
-        ("created", gettext("Created")),
-        ("owner", gettext("Owner")),
-        ("group", gettext("Group")),
-        ("permissions", gettext("Permissions")),
-    ]
-}
-
-/// Caption kinds for the grid view: key and title.
-pub fn caption_kinds() -> [(&'static str, String); 8] {
-    [
-        ("none", gettext("None")),
-        ("size", gettext("Size")),
-        ("date_modified", gettext("Date Modified")),
-        ("type", gettext("Type")),
-        ("mime_type", gettext("MIME Type")),
-        ("permissions", gettext("Permissions")),
-        ("owner", gettext("Owner")),
-        ("group", gettext("Group")),
-    ]
-}
-
-/// Relative date, for example "Today, 17:41", "Yesterday, 09:00", "3 days ago",
-/// "Last month", "2 years ago".
-pub fn relative_date(dt: &glib::DateTime) -> String {
-    let Ok(now) = glib::DateTime::now_local() else {
-        return String::new();
+pub fn format_size(bytes: u64, units: SizeUnits) -> String {
+    let (base, suffixes): (f64, &[&str]) = match units {
+        SizeUnits::Decimal => (1000.0, &["B", "kB", "MB", "GB", "TB", "PB"]),
+        SizeUnits::Binary => (1024.0, &["B", "KiB", "MiB", "GiB", "TiB", "PiB"]),
     };
-    let midnight = |d: &glib::DateTime| {
-        glib::DateTime::from_local(d.year(), d.month(), d.day_of_month(), 0, 0, 0.0).ok()
-    };
-    let (Some(today), Some(day)) = (midnight(&now), midnight(dt)) else {
-        return String::new();
-    };
-    let days = today.difference(&day).as_days();
-    let time = dt
-        .format("%H:%M")
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    let n = |v: i64| v.to_string();
-    match days {
-        d if d < 0 => dt.format("%x").map(|s| s.to_string()).unwrap_or_default(),
-        0 => gettext("Today, %s").replace("%s", &time),
-        1 => gettext("Yesterday, %s").replace("%s", &time),
-        d if d < 7 => ngettext("%d day ago", "%d days ago", d as u32).replace("%d", &n(d)),
-        d if d < 14 => gettext("Last week"),
-        d if d < 31 => {
-            ngettext("%d week ago", "%d weeks ago", (d / 7) as u32).replace("%d", &n(d / 7))
-        }
-        d if d < 61 => gettext("Last month"),
-        d if d < 365 => {
-            let m = (d as f64 / 30.4) as i64;
-            ngettext("%d month ago", "%d months ago", m as u32).replace("%d", &n(m))
-        }
-        d if d < 730 => gettext("Last year"),
-        d => {
-            let y = (d as f64 / 365.25) as i64;
-            ngettext("%d year ago", "%d years ago", y as u32).replace("%d", &n(y))
-        }
+    if bytes < base as u64 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= base && idx + 1 < suffixes.len() {
+        val /= base;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", suffixes[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", suffixes[idx])
+    } else {
+        format!("{val:.2} {}", suffixes[idx])
     }
 }
 
-/// "drwxr-xr-x" style permissions from `unix::mode`.
-pub fn permissions_string(info: &gio::FileInfo) -> Option<String> {
-    if !info.has_attribute("unix::mode") {
-        return None;
-    }
-    let mode = info.attribute_uint32("unix::mode");
-    let kind = match mode & 0o170000 {
-        0o040000 => 'd',
-        0o120000 => 'l',
-        0o060000 => 'b',
-        0o020000 => 'c',
-        0o010000 => 'p',
-        0o140000 => 's',
-        _ => '-',
-    };
-    let mut out = String::with_capacity(10);
-    out.push(kind);
-    let bits = [
-        (0o400, 'r'),
-        (0o200, 'w'),
-        (0o100, 'x'),
-        (0o040, 'r'),
-        (0o020, 'w'),
-        (0o010, 'x'),
-        (0o004, 'r'),
-        (0o002, 'w'),
-        (0o001, 'x'),
-    ];
-    for (i, (bit, ch)) in bits.iter().enumerate() {
-        let set = mode & bit != 0;
-        let special = match i {
-            2 => mode & 0o4000 != 0,
-            5 => mode & 0o2000 != 0,
-            8 => mode & 0o1000 != 0,
-            _ => false,
-        };
-        out.push(match (set, special, i) {
-            (true, true, 8) => 't',
-            (false, true, 8) => 'T',
-            (true, true, _) => 's',
-            (false, true, _) => 'S',
-            (true, false, _) => *ch,
-            (false, false, _) => '-',
-        });
-    }
-    Some(out)
+pub fn format_item_count(count: usize) -> String {
+    tr!("count-item", count = count)
 }
 
-/// Text for a grid caption. Folder item counts are produced asynchronously by the caller.
-pub fn caption(info: &gio::FileInfo, kind: &str) -> Option<String> {
-    match kind {
-        "size" if !sizeless(info) => Some(glib::format_size(size_of(info)).to_string()),
-        "date_modified" => Some(modified_string(info)).filter(|s| !s.is_empty()),
-        "permissions" => permissions_string(info),
-        "type" => Some(type_string(info)),
-        "mime_type" => content_type_of(info).map(|c| c.to_string()),
-        "owner" => info.attribute_string("owner::user").map(|s| s.to_string()),
-        "group" => info.attribute_string("owner::group").map(|s| s.to_string()),
-        _ => None,
+pub fn full_date(ts: &Timestamp) -> String {
+    let zoned = ts.to_zoned_datetime(TimeZone::system());
+    zoned.strftime("%Y-%m-%d, %H:%M").to_string()
+}
+
+pub fn relative_date(ts: &Timestamp) -> String {
+    let tz = TimeZone::system();
+    let now = Timestamp::now().to_zoned_datetime(tz.clone());
+    let then = ts.to_zoned_datetime(tz);
+    let today = now.date();
+    let date = then.date();
+    if date == today {
+        return then.strftime("%H:%M").to_string();
     }
-}
-
-pub fn items_string(n: u64) -> String {
-    match n {
-        0 => gettext("Empty"),
-        n => ngettext("%d item", "%d items", n as u32).replace("%d", &n.to_string()),
-    }
-}
-
-/// Folder holding `info`, shortened with "~" under home, for search results.
-pub fn location_of(info: &gio::FileInfo) -> String {
-    match file_of(info).parent() {
-        Some(parent) => folder_string(&parent),
-        None => String::new(),
-    }
-}
-
-/// The folder an item in the trash was trashed from, written as `location_of` writes one.
-pub fn trashed_from(info: &gio::FileInfo) -> String {
-    info.attribute_byte_string("trash::orig-path")
-        .and_then(|path| gio::File::for_path(path.as_str()).parent())
-        .map(|parent| folder_string(&parent))
-        .unwrap_or_default()
-}
-
-/// When an item in the trash was trashed. The trash keeps it as local time without a zone.
-pub fn trashed_on(info: &gio::FileInfo) -> Option<glib::DateTime> {
-    let date = info.attribute_string("trash::deletion-date")?;
-    glib::DateTime::from_iso8601(&date, Some(&glib::TimeZone::local())).ok()
-}
-
-pub fn trashed_on_string(info: &gio::FileInfo) -> String {
-    trashed_on(info)
-        .map(|d| crate::prefs::date(&d))
-        .unwrap_or_default()
-}
-
-fn folder_string(parent: &gio::File) -> String {
-    let home = gio::File::for_path(glib::home_dir());
-    if parent.equal(&home) {
-        return "~".into();
-    }
-    if let Some(rel) = home.relative_path(parent) {
-        return format!("~/{}", rel.to_string_lossy());
-    }
-    match parent.path() {
-        Some(p) => p.to_string_lossy().into_owned(),
-        None => parent.uri().to_string(),
-    }
-}
-
-/// Human-friendly name for a location, used for tabs, crumbs and titles.
-pub fn location_name(file: &gio::File) -> String {
-    if let Some(home) = glib::home_dir().to_str().map(gio::File::for_path)
-        && file.equal(&home)
+    if let Ok(yesterday) = today.yesterday()
+        && date == yesterday
     {
-        return gettext("Home");
+        return tr!("yesterday");
     }
-    if file.uri() == "trash:///" {
-        return gettext("Trash");
+    if date.year() == today.year() {
+        return then.strftime("%b %-d").to_string();
     }
-    if file.uri() == crate::network::NETWORK_URI {
-        return gettext("Network");
-    }
-    if crate::starred::is_starred_location(file) {
-        return gettext("Favorites");
-    }
-    if crate::computer::is_computer_location(file) {
-        return gettext("Computer");
-    }
-    if crate::tags::is_tag_location(file) {
-        return crate::tags::tag_of_location(file).unwrap_or_else(|| gettext("Tags"));
-    }
-    // Only a native file can be the root; asking another for its path blocks until gvfs
-    // has mounted it.
-    if file.is_native()
-        && let Some(path) = file.path()
-        && path.as_os_str() == "/"
-    {
-        return gettext("System");
-    }
-    match file.basename() {
-        Some(b) if !b.as_os_str().is_empty() && b.as_os_str() != "/" => {
-            b.to_string_lossy().into_owned()
-        }
-        // The root of a share has no name of its own; the mount it is the root of has.
-        _ => match crate::places_sidebar::mount_of(file) {
-            Some(mount) => mount.name().to_string(),
-            None => file.uri().to_string(),
-        },
-    }
+    then.strftime("%b %-d, %Y").to_string()
 }
 
-/// Directories first (unless turned off), then by key, then by name as a tiebreaker.
-pub fn compare(a: &gio::FileInfo, b: &gio::FileInfo, key: SortKey, reversed: bool) -> Ordering {
-    if crate::prefs::folders_first() {
-        match (is_dir(a), is_dir(b)) {
-            (true, false) => return Ordering::Less,
-            (false, true) => return Ordering::Greater,
-            _ => {}
-        }
-    }
-    let by_name = || name_cmp(a, b);
-    let ord = match key {
-        SortKey::Name => by_name(),
-        // The dates are written the same way throughout, so they sort as text.
-        SortKey::Trashed => a
-            .attribute_string("trash::deletion-date")
-            .cmp(&b.attribute_string("trash::deletion-date"))
-            .then_with(by_name),
-        SortKey::Size => size_of(a).cmp(&size_of(b)).then_with(by_name),
-        SortKey::Type => sort_key(a, TYPE_KEY, short_type_string)
-            .cmp(&sort_key(b, TYPE_KEY, short_type_string))
-            .then_with(by_name),
-        SortKey::Modified => a
-            .modification_date_time()
-            .cmp(&b.modification_date_time())
-            .then_with(by_name),
+pub fn format_permissions(mode: u32, is_dir: bool, is_symlink: bool) -> String {
+    let lead = if is_symlink {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
     };
-    if reversed { ord.reverse() } else { ord }
+    let bit = |mask: u32, ch: char| if mode & mask != 0 { ch } else { '-' };
+    format!(
+        "{lead}{}{}{}{}{}{}{}{}{}",
+        bit(0o400, 'r'),
+        bit(0o200, 'w'),
+        bit(0o100, 'x'),
+        bit(0o040, 'r'),
+        bit(0o020, 'w'),
+        bit(0o010, 'x'),
+        bit(0o004, 'r'),
+        bit(0o002, 'w'),
+        bit(0o001, 'x'),
+    )
 }
 
-/// Attributes Spiral keeps on the infos it is handed, holding what a sort would otherwise
-/// work out again for every comparison it makes. They are not asked of the filesystem, so
-/// nothing but Spiral ever writes them.
-const COLLATE_KEY: &str = "spiral::collate";
-const TYPE_KEY: &str = "spiral::type";
+/// The bits of one class (owner, group, others) each access level of a file
+/// gives: none, read only, read and write.
+pub const FILE_LEVELS: [u32; 3] = [0, 4, 6];
 
-/// The value `make` gives for this info, computed the first time it is wanted and kept on
-/// the info after that: sorting a folder of a hundred thousand files asks for it well over
-/// a million times, and collating a name is not cheap.
-fn sort_key(
-    info: &gio::FileInfo,
-    attribute: &str,
-    make: impl Fn(&gio::FileInfo) -> String,
-) -> glib::GString {
-    if let Some(key) = info.attribute_string(attribute) {
-        return key;
+/// The same for a folder: none, list files only, access files, create and
+/// delete files.
+pub const DIR_LEVELS: [u32; 4] = [0, 4, 5, 7];
+
+/// Which of its levels the class of `mode` at `shift` (6 owner, 3 group, 0
+/// others) has; for bits no level gives, the nearest one under them.
+pub fn access_level(mode: u32, shift: u32, is_dir: bool) -> usize {
+    let bits = (mode >> shift) & 7;
+    if is_dir {
+        match (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0) {
+            (false, _, _) => 0,
+            (true, false, false) => 1,
+            (true, false, true) => 2,
+            (true, true, _) => 3,
+        }
+    } else {
+        match bits & 6 {
+            0 => 0,
+            4 => 1,
+            _ => 2,
+        }
     }
-    let key = make(info);
-    info.set_attribute_string(attribute, &key);
-    key.into()
 }
 
-/// Drop the cached sort keys, for an info whose attributes are being replaced in place.
-pub fn forget_sort_keys(info: &gio::FileInfo) {
-    info.remove_attribute(COLLATE_KEY);
-    info.remove_attribute(TYPE_KEY);
+/// `mode` with the class at `shift` given `level`. A file keeps that
+/// class's execute bit, which the levels say nothing of.
+pub fn with_access_level(mode: u32, shift: u32, level: usize, is_dir: bool) -> u32 {
+    let class = (mode >> shift) & 7;
+    let bits = if is_dir {
+        DIR_LEVELS[level]
+    } else {
+        FILE_LEVELS[level] | (class & 1)
+    };
+    (mode & !(7 << shift)) | (bits << shift)
 }
 
-fn name_cmp(a: &gio::FileInfo, b: &gio::FileInfo) -> Ordering {
-    sort_key(a, COLLATE_KEY, collate).cmp(&sort_key(b, COLLATE_KEY, collate))
-}
-
-/// `g_utf8_collate_key_for_filename` as a plain string: the keys it makes compare byte by
-/// byte, which is what `glib::FilenameCollationKey` does behind a type that cannot be kept.
-fn collate(info: &gio::FileInfo) -> String {
-    let name = info.display_name();
+pub fn username(uid: u32) -> Option<String> {
+    // SAFETY: libc::getpwuid_r writes into our stack-allocated passwd and buffer.
     unsafe {
-        let key = glib::ffi::g_utf8_collate_key_for_filename(
-            name.as_ptr() as *const libc::c_char,
-            name.len() as isize,
+        let mut pwd = std::mem::zeroed::<libc::passwd>();
+        let mut buf = vec![0u8; 1024];
+        let mut result = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
         );
-        glib::translate::from_glib_full::<_, glib::GString>(key).into()
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned())
     }
 }
 
-/// Whether `name` matches a shell pattern: `*` stands for any run of characters, `?` for
-/// exactly one, and everything else for itself. The whole name has to match.
-pub fn matches_pattern(name: &str, pattern: &str) -> bool {
-    let name: Vec<char> = name.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    // A star is remembered rather than recursed on: when what follows it stops matching,
-    // the star takes one more character and the comparison goes on from there.
-    let (mut i, mut j) = (0, 0);
-    let (mut star, mut taken) = (None, 0);
-    while i < name.len() {
-        if j < pattern.len() && (pattern[j] == '?' || pattern[j] == name[i]) {
-            i += 1;
-            j += 1;
-        } else if j < pattern.len() && pattern[j] == '*' {
-            star = Some(j);
-            j += 1;
-            taken = i;
-        } else if let Some(s) = star {
-            taken += 1;
-            i = taken;
-            j = s + 1;
-        } else {
-            return false;
+pub fn groupname(gid: u32) -> Option<String> {
+    // SAFETY: libc::getgrgid_r writes into our stack-allocated group and buffer.
+    unsafe {
+        let mut grp = std::mem::zeroed::<libc::group>();
+        let mut buf = vec![0u8; 1024];
+        let mut result = std::ptr::null_mut();
+        let rc = libc::getgrgid_r(
+            gid,
+            &mut grp,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() || grp.gr_name.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(grp.gr_name).to_string_lossy().into_owned())
+    }
+}
+
+/// Natural case-insensitive comparison so `file2` comes before `file10`.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut an = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        an.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut bn = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        bn.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let at = an.trim_start_matches('0');
+                let bt = bn.trim_start_matches('0');
+                let ord = at
+                    .len()
+                    .cmp(&bt.len())
+                    .then_with(|| at.cmp(bt))
+                    .then_with(|| an.len().cmp(&bn.len()));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), Some(_)) => {
+                let ac = ai.next().unwrap_or_default().to_lowercase();
+                let bc = bi.next().unwrap_or_default().to_lowercase();
+                let ord = ac.cmp(bc);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
         }
     }
-    pattern[j..].iter().all(|&c| c == '*')
+}
+
+pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, folders_first: bool) {
+    entries.sort_by(|a, b| {
+        if folders_first && a.is_dir != b.is_dir {
+            return if a.is_dir {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let ord = match key {
+            SortKey::Name => natural_cmp(&a.display_name, &b.display_name),
+            SortKey::Size => a
+                .size
+                .cmp(&b.size)
+                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+            SortKey::Type => a
+                .type_description()
+                .cmp(&b.type_description())
+                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+            SortKey::Modified => a
+                .modified
+                .cmp(&b.modified)
+                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+            SortKey::Trashed => a
+                .trash_deleted
+                .cmp(&b.trash_deleted)
+                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+        };
+        if reversed { ord.reverse() } else { ord }
+    });
+}
+
+/// Find an executable in `PATH`.
+pub fn find_program_in_path(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.is_absolute() {
+        return is_executable_file(candidate).then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if is_executable_file(&full) {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+/// Open a local file with its default application.
+pub fn open_with_default(path: &Path) -> Result<(), String> {
+    let db = mime_db();
+    let mime = db.guess_file(path);
+    let (all_apps, assoc) = load_apps();
+    let Some(app) = assoc.default_for(&mime, &all_apps, &db) else {
+        return Err(tr!("no-application-is-installed-to-open"));
+    };
+    let app = app.clone();
+    let term = terminal::preferred(&all_apps, &[]).cloned();
+    let target = Target::Path(path.to_path_buf());
+    meridian_loop::Task::start(async move {
+        let opts = Launch {
+            terminal: term.as_ref(),
+            ..Launch::default()
+        };
+        if let Err(err) = launch(&app, &[target], &opts).await {
+            tracing::warn!("failed to open with {}: {err}", app.id());
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+/// Open files with a specific desktop entry.
+pub fn open_with_entry(app: DesktopEntry, paths: Vec<PathBuf>) {
+    let (all_apps, _) = load_apps();
+    let term = terminal::preferred(&all_apps, &[]).cloned();
+    let targets: Vec<Target> = paths.into_iter().map(Target::Path).collect();
+    meridian_loop::Task::start(async move {
+        let opts = Launch {
+            terminal: term.as_ref(),
+            ..Launch::default()
+        };
+        if let Err(err) = launch(&app, &targets, &opts).await {
+            tracing::warn!("failed to launch {}: {err}", app.id());
+        }
+    })
+    .detach();
+}
+
+/// Execute a local binary/AppImage directly, or launch a `.desktop` entry.
+pub fn run_program(path: &Path) -> Result<(), String> {
+    if path.extension().is_some_and(|e| e == "desktop") {
+        let id = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(entry) = DesktopEntry::load(id, path)
+            && entry.kind().as_deref() == Some("Application")
+        {
+            open_with_entry(entry, Vec::new());
+            return Ok(());
+        }
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    std::process::Command::new(path)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The command line the launcher at `path` starts, if it is one.
+pub fn launcher_command(path: &Path) -> Option<String> {
+    let id = path.file_name()?.to_string_lossy().into_owned();
+    DesktopEntry::load(id, path)
+        .filter(|entry| entry.kind().as_deref() == Some("Application"))?
+        .exec()
+}
+
+/// Make a file executable for every class that can read it.
+pub fn mark_executable(path: &Path) -> std::io::Result<()> {
+    let meta = fs::metadata(path)?;
+    let mode = meta.permissions().mode();
+    let add = ((mode & 0o444) >> 2) | 0o100;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | add))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A picture set as an icon is decoded once however many ask for it at once, and
-    /// again once it has been modified.
     #[test]
-    fn custom_icons_follow_their_picture() {
-        if crate::glycin::get().is_none() && crate::thumbnails::own_thumbnailer().is_none() {
-            eprintln!("nothing here decodes pictures; nothing to test");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("spiral-icon-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("icon.png");
-        let picture = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/data/screenshots/01-grid-view.png"
-        );
-        std::fs::copy(picture, &path).unwrap();
-        let modified = |seconds: u64| {
-            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
-            let file = std::fs::File::options().write(true).open(&path).unwrap();
-            file.set_modified(time).unwrap();
-        };
-        let file = gio::File::for_path(&path);
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| {
-                modified(1_000_000);
-                let (a, b) = context.block_on(futures_util::future::join(
-                    custom_icon(&file),
-                    custom_icon(&file),
-                ));
-                let (a, b) = (a.expect("decoded"), b.expect("decoded"));
-                assert_eq!(a, b, "decoded once");
-                assert_eq!(context.block_on(custom_icon(&file)), Some(a.clone()));
-                modified(2_000_000);
-                let c = context.block_on(custom_icon(&file)).expect("decoded again");
-                assert_ne!(a, c, "decoded again once modified");
-            })
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An icon theme's SVG names a size of a few dozen pixels; set as the icon of a large
-    /// tile, it is drawn at the size icons are kept at, not at that one and blown up.
-    #[test]
-    fn a_drawing_set_as_an_icon_is_drawn_at_full_size() {
-        use gdk::prelude::TextureExt;
-        if crate::glycin::get().is_none() {
-            eprintln!("glycin is missing; nothing to test");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("spiral-svg-icon-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("folder.svg");
-        std::fs::write(
-            &path,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#5294e2"/></svg>"##,
-        )
-        .unwrap();
-        let context = glib::MainContext::new();
-        let texture = context
-            .with_thread_default(|| context.block_on(custom_icon(&gio::File::for_path(&path))))
-            .unwrap()
-            .expect("decoded");
+    fn natural_sorting_orders_numbers_numerically() {
+        let mut names = vec!["file10.txt", "file2.txt", "File1.txt", "file20.txt"];
+        names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(
-            (texture.width(), texture.height()),
-            (ICON_SIDE, ICON_SIDE / 2)
+            names,
+            ["File1.txt", "file2.txt", "file10.txt", "file20.txt"]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn pointing_at(uri: &str) -> gio::FileInfo {
-        let info = gio::FileInfo::new();
-        info.set_file_type(gio::FileType::Mountable);
-        info.set_attribute_string("standard::target-uri", uri);
-        info
-    }
-
-    /// An entry of `network:///` or `computer:///` is worth listing only where what it
-    /// points at can be opened. Local files always can; a protocol with no backend on
-    /// this system cannot.
     #[test]
-    fn an_entry_pointing_nowhere_openable_is_unreachable() {
-        assert!(!is_unreachable(&pointing_at("file:///srv")));
-        assert!(is_unreachable(&pointing_at(
-            "nosuchprotocol://server/share"
-        )));
-        // A file of its own points at nothing and is never in question.
-        let plain = gio::FileInfo::new();
-        plain.set_file_type(gio::FileType::Regular);
-        assert!(!is_unreachable(&plain));
+    fn size_formatting_respects_decimal_and_binary() {
+        assert_eq!(format_size(500, SizeUnits::Decimal), "500 B");
+        assert_eq!(format_size(1500, SizeUnits::Decimal), "1.50 kB");
+        assert_eq!(format_size(1024, SizeUnits::Binary), "1.00 KiB");
     }
 
-    /// A share entry as gvfs lists it on an SMB server: a mountable of that name, on the
-    /// server, pointing at itself.
-    fn share(server: &str, name: &str) -> gio::FileInfo {
-        let info = gio::FileInfo::new();
-        info.set_name(name);
-        info.set_file_type(gio::FileType::Mountable);
-        let uri = format!("{server}{name}/");
-        info.set_attribute_string("standard::target-uri", &uri);
-        info.set_attribute_object("standard::file", &gio::File::for_uri(&uri));
-        info
-    }
-
-    /// The shares SMB servers keep out of their lists, the ones ending in `$`, are hidden here
-    /// too; a file of that name inside a share, or a share on another kind of server,
-    /// is not.
     #[test]
-    fn a_dollar_share_on_an_smb_server_is_hidden() {
-        assert!(is_hidden(&share("smb://server/", "print$")));
-        assert!(!is_hidden(&share("smb://server/", "Public")));
-        assert!(!is_hidden(&share("afp://server/", "print$")));
-        let file = share("smb://server/", "report$");
-        file.set_file_type(gio::FileType::Regular);
-        assert!(!is_hidden(&file));
+    fn a_type_is_a_word_from_the_name_where_it_has_an_extension() {
+        assert_eq!(extension("Report.PDF").as_deref(), Some("pdf"));
+        assert_eq!(extension("backup.tar.gz").as_deref(), Some("tar.gz"));
+        assert_eq!(extension(".bashrc"), None, "a dot first");
+        assert_eq!(extension("libfoo.so.6"), None, "a bare number");
+        assert_eq!(extension("notes.longer-than"), None);
+        assert_eq!(extension("photo.jpeg2000x"), None, "past eight");
+        assert_eq!(extension("Makefile"), None);
     }
 
-    fn named(name: &str) -> gio::FileInfo {
-        let info = gio::FileInfo::new();
-        info.set_display_name(name);
-        info
-    }
-
-    /// The cached key has to order names the way `FilenameCollationKey` does, and has to
-    /// go on ordering them that way once it has been stored on the info.
     #[test]
-    fn collation_keys_match_glib() {
-        let names = [
-            "b.txt",
-            "A.txt",
-            "a.txt",
-            "10.txt",
-            "9.txt",
-            "\u{e4}.txt",
-            "z",
-        ];
-        for a in names {
-            for b in names {
-                let want =
-                    glib::FilenameCollationKey::from(a).cmp(&glib::FilenameCollationKey::from(b));
-                let (ia, ib) = (named(a), named(b));
-                assert_eq!(name_cmp(&ia, &ib), want, "{a} vs {b}");
-                // Again, now that both infos carry the key.
-                assert_eq!(name_cmp(&ia, &ib), want, "{a} vs {b}, cached");
+    fn a_folder_in_the_home_folder_is_shown_from_the_tilde() {
+        let home = user::home();
+        assert_eq!(folder_shown(&home), "~");
+        assert_eq!(folder_shown(&home.join("Music/Live")), "~/Music/Live");
+        assert_eq!(folder_shown(Path::new("/usr/share")), "/usr/share");
+    }
+
+    #[test]
+    fn an_access_level_reads_back_as_it_was_set() {
+        for shift in [6, 3, 0] {
+            for level in 0..FILE_LEVELS.len() {
+                let mode = with_access_level(0o751, shift, level, false);
+                assert_eq!(access_level(mode, shift, false), level);
+            }
+            for level in 0..DIR_LEVELS.len() {
+                let mode = with_access_level(0o751, shift, level, true);
+                assert_eq!(access_level(mode, shift, true), level);
             }
         }
     }
 
     #[test]
-    fn patterns() {
-        for (name, pattern, want) in [
-            ("photo.png", "*.png", true),
-            ("photo.png", "*.jpg", false),
-            ("file01.txt", "file??.txt", true),
-            ("file1.txt", "file??.txt", false),
-            ("pict.001", "pict*.???", true),
-            ("anything", "*", true),
-            ("", "*", true),
-            ("plain", "plain", true),
-            ("plain", "plai", false),
-            ("a.tar.gz", "*.gz", true),
-            ("\u{e4}pfel.txt", "?pfel.txt", true),
-        ] {
-            assert_eq!(matches_pattern(name, pattern), want, "{name} vs {pattern}");
-        }
+    fn a_file_keeps_its_execute_bits_and_other_classes_through_a_level() {
+        assert_eq!(with_access_level(0o755, 3, 0, false), 0o715);
+        assert_eq!(with_access_level(0o644, 0, 2, false), 0o646);
+        assert_eq!(with_access_level(0o700, 6, 1, true), 0o400);
+        assert_eq!(access_level(0o300, 6, true), 0, "writing without reading");
+        assert_eq!(access_level(0o600, 6, true), 3);
     }
 
     #[test]
-    fn extensions() {
-        for (name, want) in [
-            ("banana.txt", Some("txt")),
-            ("Photo.JPG", Some("jpg")),
-            ("archive.tar.gz", Some("tar.gz")),
-            ("no-extension", None),
-            (".bashrc", None),
-            ("trailing.", None),
-            ("libfoo.so.6", None),
-            ("page.1", None),
-            ("long.extensionhere", None),
-        ] {
-            assert_eq!(
-                super::extension(name).as_deref(),
-                want,
-                "extension of {name}"
-            );
-        }
-    }
-
-    /// A click starts programs and desktop entries of this machine, and leaves scripts and
-    /// Windows programs to the applications that open them.
-    #[test]
-    fn a_click_starts_programs_and_launchers_only() {
-        let dir = std::env::temp_dir().join(format!("spiral-starts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // The head of a program is what its type is told by.
-        let mut appimage = std::fs::read("/proc/self/exe").unwrap();
-        appimage.truncate(4096);
-        appimage[8..11].copy_from_slice(b"AI\x02");
-        std::fs::write(dir.join("Tool.AppImage"), appimage).unwrap();
-        std::fs::write(
-            dir.join("tool.desktop"),
-            "[Desktop Entry]\nType=Application\nName=Tool\nExec=true\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("tool.sh"), "#!/bin/sh\ntrue\n").unwrap();
-        std::fs::write(dir.join("tool.exe"), b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
-        let starts = |name: &str| {
-            let file = gio::File::for_path(dir.join(name));
-            let info = file
-                .query_info(
-                    ATTRIBUTES,
-                    gio::FileQueryInfoFlags::NONE,
-                    gio::Cancellable::NONE,
-                )
-                .unwrap();
-            info.set_attribute_object("standard::file", &file);
-            starts_on_click(&info)
-        };
-        // Unless an application has taken AppImages for itself.
-        let appimages_taken =
-            gio::AppInfo::default_for_type("application/vnd.appimage", false).is_some();
-        assert_eq!(starts("Tool.AppImage"), !appimages_taken);
-        assert!(starts("tool.desktop"));
-        assert!(!starts("tool.sh"));
-        assert!(!starts("tool.exe"));
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn permissions_string_matches_unix_format() {
+        assert_eq!(format_permissions(0o755, true, false), "drwxr-xr-x");
+        assert_eq!(format_permissions(0o644, false, false), "-rw-r--r--");
+        assert_eq!(format_permissions(0o777, false, true), "lrwxrwxrwx");
     }
 }

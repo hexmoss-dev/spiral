@@ -1,0 +1,347 @@
+//! Locations Spiral can navigate to: filesystem paths and virtual views
+//! (`computer:///`, `trash:///`, `recent:///`, `starred:///`, `tag:///`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::tr;
+use meridian_desktop::exec::{path_of_uri, uri_of_path};
+use meridian_files::user;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Location {
+    Path(PathBuf),
+    Trash,
+    Recent,
+    Favorites,
+    Tag(String),
+    Computer,
+}
+
+impl Location {
+    pub fn home() -> Self {
+        Self::Path(user::home())
+    }
+
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        let trimmed = uri.trim();
+        if trimmed == "trash:" || trimmed.starts_with("trash:///") {
+            return Some(Self::Trash);
+        }
+        if trimmed == "recent:" || trimmed.starts_with("recent:///") {
+            return Some(Self::Recent);
+        }
+        if trimmed == "starred:" || trimmed.starts_with("starred:///") {
+            return Some(Self::Favorites);
+        }
+        if trimmed == "computer:" || trimmed.starts_with("computer:///") {
+            return Some(Self::Computer);
+        }
+        if let Some(rest) = trimmed.strip_prefix("tag:///") {
+            let decoded = percent_decode_str(rest).decode_utf8_lossy().into_owned();
+            let name = decoded.trim_matches('/');
+            if !name.is_empty() {
+                return Some(Self::Tag(name.to_owned()));
+            }
+            return None;
+        }
+        if trimmed.starts_with("file://") {
+            return path_of_uri(trimmed).map(Self::Path);
+        }
+        if trimmed.starts_with('/') {
+            return Some(Self::Path(PathBuf::from(trimmed)));
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return Some(Self::Path(user::home().join(rest)));
+        }
+        if trimmed == "~" {
+            return Some(Self::home());
+        }
+        None
+    }
+
+    /// Resolve text typed by the user in the location bar, relative to `current` when not absolute.
+    pub fn from_user_input(input: &str, current: &Self) -> Option<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(loc) = Self::from_uri(trimmed) {
+            return Some(loc);
+        }
+        if let Some(rest) = trimmed.strip_prefix('~')
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return Some(Self::Path(user::home().join(rest.trim_start_matches('/'))));
+        }
+        if let Self::Path(base) = current {
+            let joined = base.join(trimmed);
+            return Some(Self::Path(joined));
+        }
+        None
+    }
+
+    pub fn to_uri(&self) -> String {
+        match self {
+            Self::Path(p) => uri_of_path(p),
+            Self::Trash => "trash:///".to_owned(),
+            Self::Recent => "recent:///".to_owned(),
+            Self::Favorites => "starred:///".to_owned(),
+            Self::Computer => "computer:///".to_owned(),
+            Self::Tag(name) => {
+                let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC);
+                format!("tag:///{encoded}")
+            }
+        }
+    }
+
+    pub fn as_path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Path(_))
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        !self.is_local()
+    }
+
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Path(p) => {
+                if *p == user::home() {
+                    tr!("home")
+                } else if *p == Path::new("/") {
+                    tr!("file-system")
+                } else {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                }
+            }
+            Self::Trash => tr!("trash"),
+            Self::Recent => tr!("recent"),
+            Self::Favorites => tr!("favorites"),
+            Self::Computer => tr!("computer"),
+            Self::Tag(name) => name.clone(),
+        }
+    }
+
+    pub fn icon_name(&self) -> &'static str {
+        match self {
+            Self::Path(p) => {
+                if *p == Path::new("/") {
+                    "drive-harddisk-symbolic"
+                } else {
+                    user::icon_of(p).unwrap_or("folder-symbolic")
+                }
+            }
+            Self::Trash => "user-trash-symbolic",
+            Self::Recent => "document-open-recent-symbolic",
+            Self::Favorites => "starred-symbolic",
+            Self::Computer => "computer-symbolic",
+            Self::Tag(_) => "tag-symbolic",
+        }
+    }
+
+    pub fn parent(&self) -> Option<Self> {
+        match self {
+            Self::Path(p) => p.parent().map(|parent| Self::Path(parent.to_path_buf())),
+            _ => None,
+        }
+    }
+
+    /// Breadcrumb steps for the path bar: `(icon, label, target_location)`.
+    pub fn crumbs(&self) -> Vec<(Option<String>, String, Self)> {
+        match self {
+            Self::Path(p) => {
+                let home = user::home();
+                if let Ok(rel) = p.strip_prefix(&home) {
+                    let mut out = vec![(
+                        Some("user-home-symbolic".to_owned()),
+                        tr!("home"),
+                        Self::Path(home.clone()),
+                    )];
+                    let mut acc = home;
+                    for comp in rel.components() {
+                        acc.push(comp);
+                        out.push((
+                            None,
+                            comp.as_os_str().to_string_lossy().into_owned(),
+                            Self::Path(acc.clone()),
+                        ));
+                    }
+                    out
+                } else {
+                    let mut out = vec![(
+                        Some("drive-harddisk-symbolic".to_owned()),
+                        "/".to_owned(),
+                        Self::Path(PathBuf::from("/")),
+                    )];
+                    let mut acc = PathBuf::from("/");
+                    if let Ok(rel) = p.strip_prefix("/") {
+                        for comp in rel.components() {
+                            acc.push(comp);
+                            out.push((
+                                None,
+                                comp.as_os_str().to_string_lossy().into_owned(),
+                                Self::Path(acc.clone()),
+                            ));
+                        }
+                    }
+                    out
+                }
+            }
+            other => vec![(
+                Some(other.icon_name().to_owned()),
+                other.display_name(),
+                other.clone(),
+            )],
+        }
+    }
+
+    pub fn editable_text(&self) -> String {
+        match self {
+            Self::Path(p) => p.display().to_string(),
+            other => other.to_uri(),
+        }
+    }
+}
+
+/// What completes `typed`, a path being typed, with the folders in the
+/// one it names: the rest of the name all those starting with what follows
+/// its last slash share, ignoring case, and a slash after a name only one
+/// has. A path not from the root or the home folder is from `current`.
+pub fn folder_completion(typed: &str, current: &Location) -> Option<String> {
+    if typed.contains("://") || typed.ends_with('/') {
+        return None;
+    }
+    let (dir, prefix) = typed.rsplit_once('/')?;
+    let dir = if dir.is_empty() {
+        PathBuf::from("/")
+    } else {
+        Location::from_user_input(dir, current)?
+            .as_path()?
+            .to_owned()
+    };
+    let folded = prefix.to_lowercase();
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
+        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.to_lowercase().starts_with(&folded))
+        .collect();
+    names.sort_unstable();
+    let (first, rest) = names.split_first()?;
+    let common = rest.iter().fold(first.len(), |common, name| {
+        let shared = first
+            .char_indices()
+            .zip(name.chars())
+            .take_while(|((_, a), b)| a.to_lowercase().eq(b.to_lowercase()))
+            .last()
+            .map_or(0, |((at, a), _)| at + a.len_utf8());
+        common.min(shared)
+    });
+    let start = first
+        .char_indices()
+        .nth(prefix.chars().count())
+        .map_or(first.len(), |(at, _)| at);
+    let mut suffix = first.get(start..common)?.to_owned();
+    if rest.is_empty() {
+        suffix.push('/');
+    }
+    (!suffix.is_empty()).then_some(suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_and_path_uris_round_trip() {
+        assert_eq!(Location::from_uri("trash:///"), Some(Location::Trash));
+        assert_eq!(Location::from_uri("recent:///"), Some(Location::Recent));
+        assert_eq!(Location::from_uri("starred:///"), Some(Location::Favorites));
+        assert_eq!(Location::from_uri("computer:///"), Some(Location::Computer));
+        assert_eq!(
+            Location::from_uri("tag:///Work%20Files"),
+            Some(Location::Tag("Work Files".into()))
+        );
+        let tag = Location::Tag("Work Files".into());
+        assert_eq!(Location::from_uri(&tag.to_uri()), Some(tag));
+
+        let path = Location::Path(PathBuf::from("/tmp/hello world"));
+        assert_eq!(Location::from_uri(&path.to_uri()), Some(path));
+    }
+
+    #[test]
+    fn crumbs_root_under_home_when_inside_home() {
+        let home = user::home();
+        let sub = Location::Path(home.join("Documents/Reports"));
+        let crumbs = sub.crumbs();
+        assert_eq!(crumbs.len(), 3);
+        assert_eq!(crumbs[1].1, "Documents");
+        assert_eq!(crumbs[2].1, "Reports");
+    }
+
+    #[test]
+    fn a_folder_being_typed_completes_with_what_its_matches_share() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        for name in ["Documents", "Downloads", "docs-old", ".config"] {
+            fs::create_dir(dir.path().join(name)).expect("a folder");
+        }
+        fs::write(dir.path().join("Doctor.txt"), "").expect("a file");
+        std::os::unix::fs::symlink(dir.path().join("Documents"), dir.path().join("Linked"))
+            .expect("a link");
+        let base = dir.path().display().to_string();
+        let complete =
+            |typed: &str| folder_completion(&format!("{base}/{typed}"), &Location::Trash);
+        assert_eq!(complete("Docu").as_deref(), Some("ments/"));
+        assert_eq!(
+            complete("dow").as_deref(),
+            Some("nloads/"),
+            "in the folder's case"
+        );
+        assert_eq!(complete("Do"), None, "nothing all three share");
+        assert_eq!(complete("Doct"), None, "files are not completed");
+        assert_eq!(complete(".c").as_deref(), Some("onfig/"));
+        assert_eq!(
+            complete("Li").as_deref(),
+            Some("nked/"),
+            "a link to a folder"
+        );
+        assert_eq!(complete("Documents/"), None);
+        let current = Location::Path(dir.path().to_owned());
+        assert_eq!(
+            folder_completion("./Downl", &current).as_deref(),
+            Some("oads/"),
+            "from the folder shown"
+        );
+    }
+
+    #[test]
+    fn a_path_from_the_home_folder_is_typed_with_a_tilde() {
+        let here = Location::Path(PathBuf::from("/tmp"));
+        assert_eq!(
+            Location::from_user_input("~/Music", &here),
+            Some(Location::Path(user::home().join("Music")))
+        );
+        assert_eq!(
+            Location::from_user_input("~", &here),
+            Some(Location::home())
+        );
+        assert_eq!(
+            Location::from_user_input("~x", &here),
+            Some(Location::Path(PathBuf::from("/tmp/~x")))
+        );
+    }
+}
