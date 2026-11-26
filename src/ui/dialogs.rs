@@ -1597,6 +1597,7 @@ fn prop_grid(facts: Vec<(String, String)>) -> View<Message> {
                     View::from(
                         label(value)
                             .wrap()
+                            .selectable()
                             .align(Align::Start, Align::Start)
                             .cell(1, at, 1, 1),
                     ),
