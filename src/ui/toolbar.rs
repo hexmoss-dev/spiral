@@ -1,10 +1,11 @@
 //! Toolbar, path bar / location entry / search field, page menu, and tab bar.
 
 use crate::tr;
+use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, AppWindowMessage, Crumb, Insets, MenuItem, Page, PillAction, Side, View, Widget,
+    Align, AppWindowMessage, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, View, Widget,
     WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, button, capsule, entry, first_fitting,
-    icon_button, path_bar_with, pill, row, search_entry, tab_bar,
+    icon, icon_button, path_bar_with, pill, row, tab_bar,
 };
 
 use crate::enums::{SortKey, ViewMode};
@@ -73,11 +74,41 @@ pub fn decorate(
     page = page.leading(back_btn).leading(fwd_btn).up(up_btn);
 
     let middle: View<Message> = if pane.search_open {
-        search_entry(&pane.search.text, tr!("search-files"), move |text| {
-            Message::SearchInput(win_id, text)
-        })
+        let clear = (!pane.search.text.is_empty()).then(|| {
+            icon_button("edit-clear-symbolic", tr!("cancel"))
+                .flat()
+                .small()
+                .on_press(Message::SearchInput(win_id, String::new()))
+                .key("clear")
+        });
+        let field = row![
+            icon("system-search-symbolic", 16.0)
+                .opacity(DIM)
+                .align(Align::Center, Align::Center),
+            entry(&pane.search.text)
+                .placeholder(tr!("search-files"))
+                .role(Role::SearchInput)
+                .on_input(move |text| Message::SearchInput(win_id, text))
+                .focus_on_show()
+                .autofocus()
+                .expand_width()
+                .align(Align::Fill, Align::Center)
+                .key("field"),
+            ..clear,
+        ]
+        .spacing(6.0);
+        pill(
+            field,
+            Insets {
+                left: 12.0,
+                right: if pane.search.text.is_empty() { 12.0 } else { 3.0 },
+                top: 3.0,
+                bottom: 3.0,
+            },
+        )
         .max_width(420.0)
         .min_size(200.0, 34.0)
+        .focus_within()
         .shortcut("Escape", Message::ClearSearch(win_id))
         .key("search-bar")
     } else if pane.location_editing {

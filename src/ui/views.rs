@@ -8,11 +8,11 @@ use crate::tr;
 use meridian_style::{DIM, DISABLED};
 use meridian_toolkit::{
     Align, Axis, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font, Insets,
-    IntoView, Keystroke, Keysym, Modifiers, Paint, Selection, Sorted, Spring, TableColumn, Toggle,
-    View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
-    WidgetMotion, banner, button, check, column, empty, empty_state, fitted_picture, icon,
-    icon_button, label, lazy_grid, level_bar, overlay, paint, row, scroll, spinner, table,
-    themed_icon, toggle_group,
+    IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
+    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook,
+    WidgetMaterial, WidgetMotion, banner, button, check, column, empty, empty_state,
+    fitted_picture, icon, icon_button, label, lazy_grid, level_bar, overlay, paint, popover_card,
+    row, scroll, spinner, table, themed_icon,
 };
 
 use crate::disks::{DeviceGroup, DiskDevice};
@@ -247,6 +247,70 @@ fn pane_files(
     content
 }
 
+fn filter_dropdown(
+    current: String,
+    active: bool,
+    choices: Vec<(String, bool, Message)>,
+    key: &'static str,
+) -> View<Message> {
+    let menu = column(choices.into_iter().map(|(text, chosen, msg)| {
+        let item = overlay![
+            row![
+                label(text)
+                    .align(Align::Start, Align::Center)
+                    .expand_width(),
+                icon("object-select-symbolic", 16.0)
+                    .align(Align::Center, Align::Center)
+                    .opacity(if chosen { 1.0 } else { 0.0 }),
+            ]
+            .spacing(6.0)
+            .align(Align::Fill, Align::Center)
+            .margin(Insets::x(10.0))
+        ]
+        .min_size(0.0, 32.0)
+        .radius(8.0)
+        .hover_background(paint::ROW_HOVER)
+        .pressed_background(paint::LIST_ROW_PRESSED)
+        .on_press(msg)
+        .role(Role::MenuItemRadio)
+        .toggled(chosen);
+        if chosen { item.autofocus() } else { item }
+    }))
+    .arrow_navigation()
+    .role(Role::Menu);
+
+    overlay![
+        row![
+            label(current)
+                .font(Font::SMALL.bold())
+                .align(Align::Start, Align::Center),
+            icon("pan-down-symbolic", 14.0).align(Align::Center, Align::Center),
+        ]
+        .spacing(4.0)
+        .align(Align::Center, Align::Center)
+        .margin(Insets::x(12.0))
+    ]
+    .min_size(0.0, 28.0)
+    .radius(14.0)
+    .background(if active {
+        paint::ACCENT_SOFT
+    } else {
+        Paint::Foreground(0.08)
+    })
+    .foreground(if active {
+        paint::ACCENT_TEXT
+    } else {
+        paint::ON_WINDOW
+    })
+    .hover_background(Paint::Foreground(0.12))
+    .pressed_background(Paint::Foreground(0.18))
+    .role(Role::ComboBox)
+    .popover_on_press(Side::Bottom, popover_card(menu), None)
+    .align(Align::Start, Align::Center)
+    .key(key)
+    .into()
+}
+
 fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
     let kinds = [
         (SearchKind::Any, tr!("anything")),
@@ -259,15 +323,19 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
         (SearchKind::Text, tr!("text")),
         (SearchKind::Spreadsheets, tr!("spreadsheets")),
     ];
-    let kind_chosen = kinds.iter().position(|(k, _)| *k == pane.search.kind);
-    let kind_group = toggle_group(
-        kinds.into_iter().map(|(k, lbl)| {
-            Toggle::custom(
-                label(lbl).font(Font::SMALL),
-                Message::SearchKindChanged(win_id, k),
-            )
-        }),
-        kind_chosen,
+    let kind_label = kinds
+        .iter()
+        .find(|(k, _)| *k == pane.search.kind)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    let kind_pill = filter_dropdown(
+        kind_label,
+        pane.search.kind != SearchKind::Any,
+        kinds
+            .into_iter()
+            .map(|(k, lbl)| (lbl, k == pane.search.kind, Message::SearchKindChanged(win_id, k)))
+            .collect(),
+        "filter-kind",
     );
 
     let dates = [
@@ -278,15 +346,19 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
         (SearchDate::LastMonth, tr!("past-month")),
         (SearchDate::LastYear, tr!("past-year")),
     ];
-    let date_chosen = dates.iter().position(|(d, _)| *d == pane.search.date);
-    let date_group = toggle_group(
-        dates.into_iter().map(|(d, lbl)| {
-            Toggle::custom(
-                label(lbl).font(Font::SMALL),
-                Message::SearchDateChanged(win_id, d),
-            )
-        }),
-        date_chosen,
+    let date_label = dates
+        .iter()
+        .find(|(d, _)| *d == pane.search.date)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    let date_pill = filter_dropdown(
+        date_label,
+        pane.search.date != SearchDate::Any,
+        dates
+            .into_iter()
+            .map(|(d, lbl)| (lbl, d == pane.search.date, Message::SearchDateChanged(win_id, d)))
+            .collect(),
+        "filter-date",
     );
 
     let matches = [
@@ -294,31 +366,36 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
         (SearchMatch::Both, tr!("both")),
         (SearchMatch::Content, tr!("content")),
     ];
-    let match_chosen = matches
+    let match_label = matches
         .iter()
-        .position(|(m, _)| *m == pane.search.match_mode);
-    let match_group = toggle_group(
-        matches.into_iter().map(|(m, lbl)| {
-            Toggle::custom(
-                label(lbl).font(Font::SMALL),
-                Message::SearchMatchChanged(win_id, m),
-            )
-        }),
-        match_chosen,
+        .find(|(m, _)| *m == pane.search.match_mode)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    let match_pill = filter_dropdown(
+        match_label,
+        pane.search.match_mode != SearchMatch::Name,
+        matches
+            .into_iter()
+            .map(|(m, lbl)| {
+                (
+                    lbl,
+                    m == pane.search.match_mode,
+                    Message::SearchMatchChanged(win_id, m),
+                )
+            })
+            .collect(),
+        "filter-match",
     );
 
-    scroll(
-        Axis::Across,
-        row![kind_group, date_group, match_group]
-            .spacing(10.0)
-            .margin(Insets {
-                top: 0.0,
-                right: 16.0,
-                bottom: 8.0,
-                left: 16.0,
-            }),
-    )
-    .into()
+    row![kind_pill, date_pill, match_pill]
+        .spacing(8.0)
+        .margin(Insets {
+            top: 0.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0,
+        })
+        .into()
 }
 
 /// A key struck with the keyboard's focus on the files: Space previews
