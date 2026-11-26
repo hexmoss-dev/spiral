@@ -19,11 +19,10 @@ use meridian_style::{DIM, DISABLED};
 use meridian_toolkit::{
     Align, Answer, AppWindow, AppWindowMessage, Axis, Body, Component, Context, Crumb, Display,
     Font, Insets, MenuItem, Modifiers, Page, Paint, Running, Selection, Sender, Sorted, Surface,
-    TOOLBAR, TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook,
-    WidgetMaterial, WindowOptions, alert, button, capsule, column, combo_row, empty, empty_state,
-    entry, entry_row, first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint,
-    path_bar, pill, row, scrim, scroll, search_entry, sidebar, sidebar_item, sidebar_title,
-    spinner, switch_row, table,
+    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
+    WindowOptions, alert, button, capsule, column, combo_row, empty, empty_state, entry, entry_row,
+    first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar, pill, row,
+    scroll, search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row, table,
 };
 
 use crate::config::APP_ID;
@@ -796,7 +795,7 @@ impl Component for PortalApp {
                     title: s.title.clone(),
                     app_id: format!("{APP_ID}.Chooser"),
                     size: (920, 620),
-                    least: (420, 360),
+                    min_size: (420, 360),
                     parent: s.parent.clone(),
                     modal: s.modal,
                     ..WindowOptions::default()
@@ -1214,9 +1213,9 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     .on_press(Message::Navigate(id, location))
                     .accessible_name(tag.name.clone());
                     if chosen {
-                        item.background(Paint::Foreground(0.1))
+                        item.background(Paint::Foreground(0.1)).into()
                     } else {
-                        item
+                        item.into()
                     }
                 })
                 .collect()
@@ -1248,7 +1247,9 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         };
         crate::ui::views::computer_page(devices, s.view_mode == ViewMode::List, actions)
     } else if visible.is_empty() && s.searched() && s.searching {
-        overlay![spinner().align(Align::Center, Align::Center)].expand()
+        overlay![spinner().align(Align::Center, Align::Center)]
+            .expand()
+            .into()
     } else if visible.is_empty() && s.searched() {
         empty_state("system-search-symbolic", tr!("no-results-found"))
             .description(tr!("try-a-different-search-term-or"))
@@ -1295,11 +1296,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         // Search results come from folders in this one too: where each is
         // shows beside its name.
         let searched = s.search_results.is_some();
-        let column = |title, width, align| TableColumn {
-            title,
-            width,
-            align,
-            resizable: false,
+        let column = |title, width: Option<f32>, align| {
+            let col = TableColumn::new(title).align(align);
+            match width {
+                Some(w) => col.width(w),
+                None => col.fill(),
+            }
         };
         let mut cols = vec![column(tr!("name"), None, Align::Start)];
         let mut kinds = vec![Shown::Name];
@@ -1324,67 +1326,62 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         let kinds: Rc<[Shown]> = kinds.into();
         let sorting = Rc::clone(&kinds);
         View::from(
-            table(
-                &cols,
-                visible.len(),
-                sorted,
-                move |st| {
-                    let key = match sorting.get(st.column) {
-                        Some(Shown::Size) => SortKey::Size,
-                        Some(Shown::Modified) => SortKey::Modified,
-                        _ => SortKey::Name,
-                    };
-                    Message::SetSort(id, key, !st.ascending)
-                },
-                move |idx, _| Message::ItemClick(id, idx),
-                move |idx| sel.is_chosen(idx),
-                move |row_idx, col_idx| {
-                    let e = &vis_cell[row_idx];
-                    match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
-                        Shown::Name => row![
-                            {
-                                if thumbnails {
-                                    crate::thumbnails::want(e, row_idx);
-                                }
-                                crate::ui::views::file_icon(e, 20.0, 4.0)
-                                    .align(Align::Center, Align::Center)
-                            },
-                            label(e.display_name.clone())
-                                .ellipsize_in_middle()
-                                .expand_width(),
-                        ]
-                        .spacing(8.0)
-                        .into(),
-                        Shown::Location => label(
-                            e.path
-                                .parent()
-                                .map(crate::file_utils::folder_shown)
-                                .unwrap_or_default(),
-                        )
-                        .font(Font::SMALL)
-                        .opacity(DIM)
-                        .ellipsize()
-                        .into(),
-                        Shown::Size => label(if e.is_dir {
-                            "—".into()
-                        } else {
-                            crate::prefs::size(e.size)
-                        })
-                        .font(Font::SMALL)
-                        .opacity(DIM)
-                        .into(),
-                        Shown::Modified => label(
-                            e.modified
-                                .as_ref()
-                                .map(crate::prefs::date)
-                                .unwrap_or_default(),
-                        )
-                        .font(Font::SMALL)
-                        .opacity(DIM)
-                        .into(),
-                    }
-                },
-            )
+            table(cols, visible.len(), move |row_idx, col_idx| {
+                let e = &vis_cell[row_idx];
+                match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
+                    Shown::Name => row![
+                        {
+                            if thumbnails {
+                                crate::thumbnails::want(e, row_idx);
+                            }
+                            crate::ui::views::file_icon(e, 20.0, 4.0)
+                                .align(Align::Center, Align::Center)
+                        },
+                        label(e.display_name.clone())
+                            .ellipsize_in_middle()
+                            .expand_width(),
+                    ]
+                    .spacing(8.0)
+                    .into(),
+                    Shown::Location => label(
+                        e.path
+                            .parent()
+                            .map(crate::file_utils::folder_shown)
+                            .unwrap_or_default(),
+                    )
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .ellipsize()
+                    .into(),
+                    Shown::Size => label(if e.is_dir {
+                        "—".into()
+                    } else {
+                        crate::prefs::size(e.size)
+                    })
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .into(),
+                    Shown::Modified => label(
+                        e.modified
+                            .as_ref()
+                            .map(crate::prefs::date)
+                            .unwrap_or_default(),
+                    )
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .into(),
+                }
+            })
+            .sorted(sorted, move |st| {
+                let key = match sorting.get(st.column) {
+                    Some(Shown::Size) => SortKey::Size,
+                    Some(Shown::Modified) => SortKey::Modified,
+                    _ => SortKey::Name,
+                };
+                Message::SetSort(id, key, !st.ascending)
+            })
+            .on_press(move |idx, _| Message::ItemClick(id, idx))
+            .selected(move |idx| sel.is_chosen(idx))
             .row_spacing(8.0)
             .washed(),
         )
@@ -1476,11 +1473,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             .background(Paint::Foreground(meridian_style::LINE))
             .expand_width(),
         footer,
-    ]
-    .margin(Insets {
-        top: TOOLBAR,
-        ..Insets::default()
-    });
+    ];
 
     let mut page = Page::new(content)
         .leading(back)
@@ -1501,10 +1494,10 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
 
     let mut body = Body::sidebar(side, page);
     if let Some(name) = &s.new_folder {
-        body = body.over([scrim(None), new_folder_dialog(s, name)]);
+        body = body.over([new_folder_dialog(s, name)]);
     }
     if let Some(replacing) = &s.replacing {
-        body = body.over([scrim(None), replace_dialog(s, replacing)]);
+        body = body.over([replace_dialog(s, replacing)]);
     }
     [
         ("Escape", Message::Cancel(id)),
@@ -1610,13 +1603,11 @@ fn new_folder_dialog(s: &ChooserSession, name: &str) -> View<Message> {
         bottom: 16.0,
         left: 20.0,
     });
-    form_dialog(
-        tr!("new-folder"),
-        400.0,
-        (tr!("cancel"), Message::DismissNewFolder(id)),
-        (tr!("create"), confirm),
-        content,
-    )
+    form_dialog(tr!("new-folder"), content)
+        .width(400.0)
+        .cancel(tr!("cancel"), Message::DismissNewFolder(id))
+        .confirm(tr!("create"), confirm)
+        .into()
 }
 
 #[cfg(test)]

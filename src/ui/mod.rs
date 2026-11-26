@@ -4664,7 +4664,7 @@ impl Component for SpiralApp {
         self.keep_desktop_places();
     }
 
-    fn subscriptions(&self) -> Vec<Subscription<Message>> {
+    fn subscriptions(&self, _cx: &Context) -> Vec<Subscription<Message>> {
         let s = crate::prefs::settings();
         let mut subs = vec![
             s.followed::<General>().map(|_| Message::SettingsReloaded),
@@ -4719,13 +4719,13 @@ impl Component for SpiralApp {
                         MenuItem::new(tr!("new-tab"), Message::NewTab(wid, None)),
                         MenuItem::new(tr!("show-all-tabs"), Message::OpenTabOverview(wid)),
                         MenuItem::new(tr!("restore-closed-tab"), Message::RestoreClosedTab(wid))
-                            .sensitive(!win.closed_tabs.is_empty()),
+                            .enabled(!win.closed_tabs.is_empty()),
                     ],
                     vec![
                         MenuItem::new(tr!("undo"), Message::Undo(wid))
-                            .sensitive(self.jobs.can_undo()),
+                            .enabled(self.jobs.can_undo()),
                         MenuItem::new(tr!("redo"), Message::Redo(wid))
-                            .sensitive(self.jobs.can_redo()),
+                            .enabled(self.jobs.can_redo()),
                     ],
                     vec![MenuItem::new(
                         tr!("preferences"),
@@ -4750,7 +4750,7 @@ impl Component for SpiralApp {
                     title: format!("{} — Spiral", pane.location.display_name()),
                     app_id: APP_ID.to_owned(),
                     size: (wp.width, wp.height),
-                    least: (360, 348),
+                    min_size: (360, 348),
                     ..WindowOptions::default()
                 };
 

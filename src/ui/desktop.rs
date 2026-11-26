@@ -926,9 +926,9 @@ fn special_tile(
     })
     .accessible_name(special.label.clone());
     let tile = if chosen {
-        chosen_tile(tile, alone.then_some(height), true)
+        chosen_tile(tile.into(), alone.then_some(height), true)
     } else {
-        tile
+        tile.into()
     };
     tile.key(("special", special.id.clone()))
 }

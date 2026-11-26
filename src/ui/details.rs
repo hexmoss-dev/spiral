@@ -212,7 +212,7 @@ fn single_entry(
                         tag.name.clone(),
                         !active,
                     ));
-                item.key(("dt", tag.name))
+                item.key(("dt", tag.name)).into()
             })
             .collect();
         column![

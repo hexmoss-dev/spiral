@@ -65,7 +65,16 @@ pub fn overlays(
     // A preview waits a moment for its file before it shows.
     let waiting = matches!(&win.dialog, Some(WindowDialog::Preview(p)) if !p.revealed);
     if let Some(dlg) = win.dialog.as_ref().filter(|_| !waiting) {
-        out.push(scrim(Some(Message::DismissDialog(win_id))).key("dlg-scrim"));
+        let bundles_scrim = matches!(
+            dlg,
+            WindowDialog::NewTag {
+                custom: Some(_),
+                ..
+            } | WindowDialog::TagColour { .. }
+        );
+        if !bundles_scrim {
+            out.push(scrim(Some(Message::DismissDialog(win_id))).key("dlg-scrim"));
+        }
         out.push(build_dialog(win, dlg, win.chrome.size()).key("dlg-sheet"));
         if let WindowDialog::Properties {
             entry,
@@ -195,12 +204,10 @@ fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> 
     ]
     .spacing(16.0)
     .margin(dlg_insets());
-    dialog(
-        tr!("show-all-tabs"),
-        across as f32 * (TAB_TILE.0 + 12.0) + 28.0,
-        Message::DismissDialog(win_id),
-        content,
-    )
+    dialog(tr!("show-all-tabs"), Message::DismissDialog(win_id), content)
+        .width(across as f32 * (TAB_TILE.0 + 12.0) + 28.0)
+        .no_scrim()
+        .into()
 }
 
 fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
@@ -292,6 +299,7 @@ fn build_dialog(
                     Answer::Destructive,
                     Message::ConfirmDelete(win_id),
                 )
+                .no_scrim()
                 .into()
         }
         WindowDialog::ConfirmEmptyTrash => alert(tr!("empty-trash-2"))
@@ -302,6 +310,7 @@ fn build_dialog(
                 Answer::Destructive,
                 Message::ConfirmEmptyTrash(win_id),
             )
+            .no_scrim()
             .into(),
         WindowDialog::TrustExecutable { path, name, runs } => alert(tr!("run-program"))
             .body(match runs {
@@ -318,6 +327,7 @@ fn build_dialog(
                 Answer::Suggested,
                 Message::ConfirmTrustExecutable(win_id, path.clone()),
             )
+            .no_scrim()
             .into(),
         WindowDialog::OpenWith {
             search,
@@ -373,6 +383,7 @@ fn build_dialog(
                     Answer::Destructive,
                     Message::ConfirmRemoveTag(win_id),
                 )
+                .no_scrim()
                 .into()
         }
     }
@@ -401,13 +412,12 @@ fn new_folder_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> 
     ]
     .spacing(8.0)
     .margin(dlg_insets());
-    form_dialog(
-        tr!("new-folder"),
-        400.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("create"), confirm),
-        content,
-    )
+    form_dialog(tr!("new-folder"), content)
+        .width(400.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("create"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// Asks for the name of a file to make in `dir`.
@@ -434,13 +444,12 @@ fn new_file_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
     ]
     .spacing(8.0)
     .margin(dlg_insets());
-    form_dialog(
-        tr!("new-file"),
-        400.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("create"), confirm),
-        content,
-    )
+    form_dialog(tr!("new-file"), content)
+        .width(400.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("create"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// Asks for the name `file` is to take, `name` typed so far.
@@ -476,13 +485,12 @@ fn rename_dialog(win_id: WindowId, file: &FileEntry, name: &str) -> View<Message
     ]
     .spacing(8.0)
     .margin(dlg_insets());
-    form_dialog(
-        tr!("rename"),
-        420.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("rename"), confirm),
-        content,
-    )
+    form_dialog(tr!("rename"), content)
+        .width(420.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("rename"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// Renames `entries` together, one of three ways, showing what comes of it.
@@ -584,16 +592,15 @@ fn batch_rename_dialog(
     ]
     .spacing(12.0)
     .margin(dlg_insets());
-    form_dialog(
-        tr!("batch-rename"),
-        500.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (
+    form_dialog(tr!("batch-rename"), content)
+        .width(500.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(
             tr!("rename"),
             any_change.then_some(Message::ConfirmBatchRename(win_id)),
-        ),
-        content,
-    )
+        )
+        .no_scrim()
+        .into()
 }
 
 /// Asks for the name and format of an archive to make.
@@ -620,13 +627,12 @@ fn compress_dialog(win_id: WindowId, name: &str, format_idx: usize) -> View<Mess
     ]
     .spacing(8.0)
     .margin(dlg_insets());
-    form_dialog(
-        tr!("compress"),
-        460.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("create"), confirm),
-        content,
-    )
+    form_dialog(tr!("compress"), content)
+        .width(460.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("create"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// Picks the folder to copy, move or extract into, browsing from `current`.
@@ -674,6 +680,7 @@ fn folder_chooser_dialog(
             .selected(is_sel)
             .on_press(Message::FolderChooserSelect(win_id, i))
             .key(e.path.clone())
+            .into()
         })
         .collect();
     let content = column![
@@ -690,13 +697,12 @@ fn folder_chooser_dialog(
     ]
     .spacing(10.0)
     .margin(dlg_insets());
-    form_dialog(
-        title,
-        460.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (action, Some(Message::ConfirmFolderChooser(win_id))),
-        content,
-    )
+    form_dialog(title, content)
+        .width(460.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(action, Some(Message::ConfirmFolderChooser(win_id)))
+        .no_scrim()
+        .into()
 }
 
 /// Picks the app to open files of `mime` with.
@@ -787,13 +793,12 @@ fn open_with_dialog(
         Some(open) => content.shortcut("Return", open),
         None => content,
     };
-    form_dialog(
-        tr!("open-with"),
-        440.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("open"), open),
-        content,
-    )
+    form_dialog(tr!("open-with"), content)
+        .width(440.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("open"), open)
+        .no_scrim()
+        .into()
 }
 
 /// Asks for the passphrase of the drive `name`.
@@ -804,6 +809,7 @@ fn unlock_dialog(
 ) -> View<Message> {
     let confirm = (!passphrase.is_empty()).then_some(Message::ConfirmUnlock(win_id));
     let mut field = password_entry(passphrase)
+        .revealable()
         .on_password_input(move |s| Message::UnlockPassphrase(win_id, s))
         .autofocus();
     if let Some(m) = confirm.clone() {
@@ -817,13 +823,12 @@ fn unlock_dialog(
     ]
     .spacing(10.0)
     .margin(dlg_insets());
-    form_dialog(
-        tr!("unlock-drive"),
-        420.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("unlock"), confirm),
-        content,
-    )
+    form_dialog(tr!("unlock-drive"), content)
+        .width(420.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("unlock"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// Switches the list's optional columns on and off.
@@ -838,10 +843,12 @@ fn visible_columns_dialog(win_id: WindowId) -> View<Message> {
         });
     dialog(
         tr!("visible-columns"),
-        360.0,
         Message::DismissDialog(win_id),
         sections([section(String::new()).rows(columns)]).margin(dlg_insets()),
     )
+    .width(360.0)
+    .no_scrim()
+    .into()
 }
 
 /// Picks what the lines under file names tell.
@@ -869,12 +876,10 @@ fn captions_dialog(win_id: WindowId) -> View<Message> {
     ]
     .spacing(10.0)
     .margin(dlg_insets());
-    dialog(
-        tr!("captions"),
-        360.0,
-        Message::DismissDialog(win_id),
-        content,
-    )
+    dialog(tr!("captions"), Message::DismissDialog(win_id), content)
+        .width(360.0)
+        .no_scrim()
+        .into()
 }
 
 /// Asks for a pattern to choose the files matching it.
@@ -890,13 +895,12 @@ fn select_pattern_dialog(win_id: WindowId, pattern: &str) -> View<Message> {
     let content = column![entry_row(tr!("pattern"), field)]
         .spacing(8.0)
         .margin(dlg_insets());
-    form_dialog(
-        tr!("select-items-matching"),
-        400.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("select"), confirm),
-        content,
-    )
+    form_dialog(tr!("select-items-matching"), content)
+        .width(400.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("select"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// Asks for the name and colour of a tag to add.
@@ -919,13 +923,12 @@ fn new_tag_dialog(win_id: WindowId, name: &str, color: &str) -> View<Message> {
     ]
     .spacing(16.0)
     .margin(dlg_insets());
-    form_dialog(
-        tr!("new-tag"),
-        400.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("add"), confirm),
-        content,
-    )
+    form_dialog(tr!("new-tag"), content)
+        .width(400.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("add"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// Asks for the name a tag or bookmark is to take.
@@ -950,13 +953,12 @@ fn rename_place_dialog(win_id: WindowId, place: &NamedPlace, name: &str) -> View
     let content = column![entry_row(tr!("name"), field)]
         .spacing(8.0)
         .margin(dlg_insets());
-    form_dialog(
-        tr!("rename"),
-        420.0,
-        (tr!("cancel"), Message::DismissDialog(win_id)),
-        (tr!("rename"), confirm),
-        content,
-    )
+    form_dialog(tr!("rename"), content)
+        .width(420.0)
+        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .confirm(tr!("rename"), confirm)
+        .no_scrim()
+        .into()
 }
 
 /// How wide a dot picking a tag's colour is.
@@ -1037,6 +1039,7 @@ fn colour_dot(
         .role(Role::RadioButton)
         .toggled(picked)
         .on_press(pressed)
+        .into()
 }
 
 /// The colour dialog for a tag whose colour is `current`, `text` typed in it.
@@ -1073,7 +1076,7 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
         _ => Scope::Local,
     };
 
-    let views_page = sections([
+    let views_sections = [
         section(tr!("display")).rows([
             View::from(switch_row(
                 tr!("sort-folders-before-files"),
@@ -1166,10 +1169,9 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
                 Message::PrefUseTags,
             )),
         ]),
-    ])
-    .scrolled();
+    ];
 
-    let behaviour_page = sections([
+    let behaviour_sections = [
         section(tr!("interaction")).rows([
             View::from(combo_row(
                 tr!("open-items-with"),
@@ -1247,10 +1249,9 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
                 Message::PrefShowMoveTo,
             )),
         ]),
-    ])
-    .scrolled();
+    ];
 
-    let desktop_page = sections([
+    let desktop_sections = [
         section(tr!("layout")).rows([
             View::from(combo_row(
                 tr!("arrangement"),
@@ -1320,20 +1321,15 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
                 Message::PrefDesktopEveryDisplay,
             )),
         ]),
-    ])
-    .scrolled();
+    ];
 
-    settings_dialog(
-        tr!("preferences"),
-        vec![
-            (tr!("views"), views_page),
-            (tr!("behaviour"), behaviour_page),
-            (tr!("desktop"), desktop_page),
-        ],
-        page,
-        move |p| Message::SetPreferencesPage(win_id, p),
-        Message::DismissDialog(win_id),
-    )
+    settings_dialog(tr!("preferences"), Message::DismissDialog(win_id))
+        .page(tr!("views"), views_sections)
+        .page(tr!("behaviour"), behaviour_sections)
+        .page(tr!("desktop"), desktop_sections)
+        .shown(page, move |p| Message::SetPreferencesPage(win_id, p))
+        .no_scrim()
+        .into()
 }
 
 fn build_properties(
@@ -1400,6 +1396,7 @@ fn build_properties(
                 .on_press(Message::PickIcon(win_id, entry.path.clone()))
                 .tooltip(tr!("change-icon"))
                 .accessible_name(tr!("change-icon"))
+                .into()
         } else {
             icon
         };
@@ -1502,10 +1499,12 @@ fn build_properties(
 
     dialog(
         tr!("properties"),
-        500.0,
         Message::DismissDialog(win_id),
         column![switcher, pages].spacing(8.0),
     )
+    .width(500.0)
+    .no_scrim()
+    .into()
 }
 
 /// The disk a folder is on: how full it is, then what the volume and the
@@ -1528,9 +1527,12 @@ fn disk_page(disk: &DiskPage) -> View<Message> {
         list_row(tr!("used")).suffix(size(facts.used)),
         list_row(tr!("free")).suffix(size(facts.free)),
         list_row(tr!("capacity")).suffixes([
-            level_bar(full, if full > 0.9 { 0.9 } else { 1.0 })
-                .min_width(120.0)
-                .align(Align::End, Align::Center),
+            View::from(
+                level_bar(full, 1.0)
+                    .danger_at(0.9)
+                    .min_width(120.0)
+                    .align(Align::End, Align::Center),
+            ),
             size(facts.size).into(),
         ]),
     ]);
@@ -1641,12 +1643,6 @@ fn enclosed_access(
     let picked_any = picked.iter().flatten().any(|choice| *choice > 0);
     form_dialog(
         tr!("change-permissions-for-enclosed-files-2"),
-        420.0,
-        (tr!("cancel"), Message::DismissEnclosedAccess(win_id)),
-        (
-            tr!("change"),
-            picked_any.then_some(Message::ConfirmEnclosedAccess(win_id)),
-        ),
         column![
             label(tr!(
                 "for-name-and-everything-in-it",
@@ -1661,6 +1657,14 @@ fn enclosed_access(
         ]
         .spacing(16.0),
     )
+    .width(420.0)
+    .cancel(tr!("cancel"), Message::DismissEnclosedAccess(win_id))
+    .confirm(
+        tr!("change"),
+        picked_any.then_some(Message::ConfirmEnclosedAccess(win_id)),
+    )
+    .no_scrim()
+    .into()
 }
 
 /// Whether files can be made in or taken out of `dir`.
@@ -1758,8 +1762,8 @@ pub(super) fn item_menu(
         .filter(|dir| writable(dir));
     let mut transfer = vec![
         MenuItem::new(tr!("cut"), Message::CutSelected(win_id))
-            .sensitive(n > 0 && !in_trash && can_delete),
-        MenuItem::new(tr!("copy-2"), Message::CopySelected(win_id)).sensitive(n > 0),
+            .enabled(n > 0 && !in_trash && can_delete),
+        MenuItem::new(tr!("copy-2"), Message::CopySelected(win_id)).enabled(n > 0),
     ];
     if n > 0 && !in_trash && general.show_copy_to {
         transfer.push(MenuItem::new(
@@ -1882,11 +1886,11 @@ pub(super) fn item_menu(
     }
     remove.push(
         MenuItem::new(tr!("rename-2"), Message::OpenRename(win_id))
-            .sensitive(n > 0 && !in_trash && can_delete),
+            .enabled(n > 0 && !in_trash && can_delete),
     );
     remove.push(
         MenuItem::new(tr!("move-to-trash"), Message::TrashSelected(win_id))
-            .sensitive(n > 0 && !in_trash && can_delete),
+            .enabled(n > 0 && !in_trash && can_delete),
     );
     if n > 0 && can_delete && !in_trash && general.show_delete_permanently {
         remove.push(MenuItem::new(
@@ -1997,7 +2001,7 @@ fn background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Me
             .opens_submenu()
         });
     }
-    let mut edit = vec![MenuItem::new(tr!("paste"), Message::Paste(win_id)).sensitive(can_write)];
+    let mut edit = vec![MenuItem::new(tr!("paste"), Message::Paste(win_id)).enabled(can_write)];
     if can_write {
         edit.push(MenuItem::new(
             tr!("paste-as-link"),
@@ -2297,21 +2301,21 @@ fn build_context_menu(
             let (index, count) = (*index, win.tabs.len());
             let moving = vec![
                 MenuItem::new(tr!("move-tab-left"), Message::MoveTab(win_id, index, false))
-                    .sensitive(index > 0),
+                    .enabled(index > 0),
                 MenuItem::new(tr!("move-tab-right"), Message::MoveTab(win_id, index, true))
-                    .sensitive(index + 1 < count),
+                    .enabled(index + 1 < count),
                 MenuItem::new(
                     tr!("move-tab-to-new-window"),
                     Message::MoveTabToNewWindow(win_id, index),
                 )
-                .sensitive(count > 1),
+                .enabled(count > 1),
             ];
             let closing = vec![
                 MenuItem::new(
                     tr!("close-other-tabs"),
                     Message::CloseOtherTabs(win_id, index),
                 )
-                .sensitive(count > 1),
+                .enabled(count > 1),
                 MenuItem::new(tr!("close-tab"), Message::CloseTab(win_id, index)),
             ];
             menu_at(

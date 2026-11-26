@@ -498,7 +498,8 @@ pub(crate) fn build(
                     .max_width(shape.0)
                     .max_height(shape.1),
                 None => overlay![spinner().align(Align::Center, Align::Center)]
-                    .min_size(shape.0, shape.1),
+                    .min_size(shape.0, shape.1)
+                    .into(),
             }
         }
         (Shown::Nothing, false) => info_page(&preview.entry, shape),
@@ -508,10 +509,11 @@ pub(crate) fn build(
     let fit = Message::PreviewZoom(win_id, 0.0);
     let mut card = dialog(
         preview.entry.display_name.clone(),
-        shape.0,
         Message::DismissDialog(win_id),
         body,
-    );
+    )
+    .width(shape.0)
+    .no_scrim();
     for (key, message) in [
         ("space", Message::DismissDialog(win_id)),
         ("Return", Message::PreviewOpen(win_id)),
@@ -530,7 +532,7 @@ pub(crate) fn build(
     ] {
         card = card.shortcut(key, message);
     }
-    card
+    card.into()
 }
 
 /// Text to read: numbered down the side, its lines as written and scrolled sideways for
@@ -576,7 +578,9 @@ fn text_page(text: &Arc<TextLines>, shape: (f32, f32)) -> View<Message> {
 /// A picture or a PDF page: fitted to the card until zoomed, then moved by dragging it.
 fn picture_page(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<Message> {
     let Some((path, size)) = preview.picture() else {
-        return overlay![spinner().align(Align::Center, Align::Center)].min_size(shape.0, shape.1);
+        return overlay![spinner().align(Align::Center, Align::Center)]
+            .min_size(shape.0, shape.1)
+            .into();
     };
     // Laid out fitted and drawn larger, so that the card keeps its size as it zooms.
     let fit = fit_scale(size, shape);
@@ -610,7 +614,7 @@ fn picture_page(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<
         Shown::Pages { pages, .. } => Some((preview.page, pages.len())),
         _ => None,
     };
-    overlay![frame, zoom_controls(win_id, preview.zoom, pages)]
+    overlay![frame, zoom_controls(win_id, preview.zoom, pages)].into()
 }
 
 /// The zoom of a picture at `zoom` (none while it fits), and the page and the count of

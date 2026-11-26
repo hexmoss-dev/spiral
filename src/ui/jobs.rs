@@ -319,6 +319,7 @@ pub fn question_view(asking: &Asking) -> View<Message> {
             Answer::Suggested,
             reply(Reply::Error(ErrorChoice::Skip)),
         )
+        .no_scrim()
         .into(),
         Question::PermanentDelete { file, more, .. } => {
             let body = if *more {
@@ -334,6 +335,7 @@ pub fn question_view(asking: &Asking) -> View<Message> {
                     Answer::Destructive,
                     reply(Reply::Delete(true)),
                 )
+                .no_scrim()
                 .into()
         }
         Question::IntoItself { is_move, .. } => alert(if *is_move {
@@ -343,6 +345,7 @@ pub fn question_view(asking: &Asking) -> View<Message> {
         })
         .body(tr!("the-destination-folder-is-inside-the"))
         .answer(tr!("ok"), Answer::Suggested, reply(Reply::Understood))
+        .no_scrim()
         .into(),
         Question::Password {
             archive,
@@ -350,6 +353,7 @@ pub fn question_view(asking: &Asking) -> View<Message> {
             ..
         } => {
             let field = password_entry(&asking.password)
+                .revealable()
                 .on_password_input(Message::QuestionPassword)
                 .on_submit(reply(Reply::Password(true)))
                 .autofocus();
@@ -370,6 +374,7 @@ pub fn question_view(asking: &Asking) -> View<Message> {
                     Answer::Suggested,
                     reply(Reply::Password(true)),
                 )
+                .no_scrim()
                 .into()
         }
     }
@@ -463,6 +468,7 @@ fn conflict_view(asking: &Asking, destination: &Path, merge: bool) -> View<Messa
             Message::Answer(Reply::Conflict(Resolution::Skip)),
         )
         .answer(last.0, Answer::Suggested, Message::Answer(last.1))
+        .no_scrim()
         .into()
 }
 
@@ -577,6 +583,7 @@ pub fn jobs_button(jobs: &JobManager) -> Option<View<Message>> {
             .hover_background(paint::LIST_ROW_HOVER)
             .accessible_name(tr!("show-file-operations"))
             .popover_on_press(Side::Top, jobs_list(jobs), None)
-            .margin(Insets::all(8.0)),
+            .margin(Insets::all(8.0))
+            .into(),
     )
 }

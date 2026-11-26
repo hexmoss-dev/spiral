@@ -349,7 +349,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
             if row_hidden || !dev.is_mounted {
                 item = item.opacity(DISABLED);
             }
-            items.push(item.key(("dev", dev.id.clone())));
+            items.push(item.key(("dev", dev.id.clone())).into());
         }
         if !items.is_empty() {
             sections.push((sidebar_title(tr!("devices")).key("sec-devices"), items));
@@ -416,6 +416,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                             .min_size(0.0, 40.0)
                             .radius(8.0)
                             .background(meridian_toolkit::Paint::Foreground(0.1))
+                            .into()
                     })
                     .on_drop(move |ev| {
                         let moved = |key: &str, after| match Location::from_uri(key)? {
@@ -441,7 +442,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 if row_hidden {
                     item = item.opacity(DISABLED);
                 }
-                items.push(item.key(("tag", tag.name)));
+                items.push(item.key(("tag", tag.name)).into());
             }
             if !items.is_empty() {
                 sections.push((sidebar_title(tr!("tags")).key("sec-tags"), items));

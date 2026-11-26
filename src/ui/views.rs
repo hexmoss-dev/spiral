@@ -8,10 +8,11 @@ use crate::tr;
 use meridian_style::{DIM, DISABLED};
 use meridian_toolkit::{
     Align, Axis, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font, Insets,
-    IntoView, Keystroke, Keysym, Modifiers, Paint, Selection, Sorted, Spring, TableColumn, View,
-    Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, WidgetMotion,
-    banner, button, check, column, empty, empty_state, fitted_picture, icon, icon_button, label,
-    lazy_grid, level_bar, overlay, paint, row, scroll, spinner, table, themed_icon, toggle_group,
+    IntoView, Keystroke, Keysym, Modifiers, Paint, Selection, Sorted, Spring, TableColumn, Toggle,
+    View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
+    WidgetMotion, banner, button, check, column, empty, empty_state, fitted_picture, icon,
+    icon_button, label, lazy_grid, level_bar, overlay, paint, row, scroll, spinner, table,
+    themed_icon, toggle_group,
 };
 
 use crate::disks::{DeviceGroup, DiskDevice};
@@ -101,13 +102,7 @@ pub fn build_content(
         build_pane(win.id, tab.active_pane, tab.pane(), devices, cut)
     };
 
-    column![..tabs_strip, body.expand()]
-        .margin(Insets {
-            top: meridian_toolkit::TOOLBAR,
-            ..Insets::default()
-        })
-        .expand()
-        .into()
+    column![..tabs_strip, body.expand()].expand().into()
 }
 
 fn build_pane(
@@ -198,7 +193,9 @@ fn pane_files(
             .description(err.clone())
             .into()
     } else if pane.loading && pane.entries.is_empty() {
-        overlay![spinner().align(Align::Center, Align::Center)].expand()
+        overlay![spinner().align(Align::Center, Align::Center)]
+            .expand()
+            .into()
     } else if pane.visible_entries().is_empty() {
         let (ic, title, desc) = if pane.search_open && !pane.search.text.is_empty() {
             (
@@ -231,6 +228,7 @@ fn pane_files(
         overlay![state]
             .expand()
             .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+            .into()
     } else {
         match pane.view_mode {
             ViewMode::Grid => build_grid(win_id, pane_idx, pane, cut),
@@ -264,9 +262,8 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
     let kind_chosen = kinds.iter().position(|(k, _)| *k == pane.search.kind);
     let kind_group = toggle_group(
         kinds.into_iter().map(|(k, lbl)| {
-            (
-                label(lbl).font(Font::SMALL).into(),
-                String::new(),
+            Toggle::custom(
+                label(lbl).font(Font::SMALL),
                 Message::SearchKindChanged(win_id, k),
             )
         }),
@@ -284,9 +281,8 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
     let date_chosen = dates.iter().position(|(d, _)| *d == pane.search.date);
     let date_group = toggle_group(
         dates.into_iter().map(|(d, lbl)| {
-            (
-                label(lbl).font(Font::SMALL).into(),
-                String::new(),
+            Toggle::custom(
+                label(lbl).font(Font::SMALL),
                 Message::SearchDateChanged(win_id, d),
             )
         }),
@@ -303,9 +299,8 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
         .position(|(m, _)| *m == pane.search.match_mode);
     let match_group = toggle_group(
         matches.into_iter().map(|(m, lbl)| {
-            (
-                label(lbl).font(Font::SMALL).into(),
-                String::new(),
+            Toggle::custom(
+                label(lbl).font(Font::SMALL),
                 Message::SearchMatchChanged(win_id, m),
             )
         }),
@@ -403,6 +398,7 @@ fn pile(
         ]
         .min_size(cell.0, 0.0)
         .max_width(cell.0)
+        .into()
     };
     let mut layers: Vec<View<Message>> = Vec::new();
     // The farthest under the rest, the nearest just under the lead.
@@ -436,7 +432,7 @@ fn pile(
         .max_width(cell.0)
         .radius(12.0)
         .washed_item(true);
-        layers.push(placed(tile, origin));
+        layers.push(placed(tile.into(), origin));
         let count = overlay![
             label(gathered.to_string())
                 .font(Font::SMALL.bold())
@@ -450,7 +446,7 @@ fn pile(
         .align(Align::End, Align::Start)
         .margin(Insets::all(PILE_COUNT_INSET));
         let corner = overlay![count].min_size(cell.0, 0.0).max_width(cell.0);
-        layers.push(placed(corner, origin));
+        layers.push(placed(corner.into(), origin));
     }
     let size = (
         right - left + 2.0 * PILE_ROOM,
@@ -461,6 +457,7 @@ fn pile(
         .max_width(size.0)
         .max_height(size.1)
         .drag_hotspot(origin.0 + preview.from.0, origin.1 + preview.from.1)
+        .into()
 }
 
 /// How narrow the list's Name column gets before the columns after it
@@ -662,9 +659,9 @@ impl GridTiles {
             tile = tile.opacity(HIDDEN);
         }
         let tile = if alone || (chosen && self.on_wallpaper) {
-            chosen_tile(tile, alone.then_some(cell_h), self.on_wallpaper)
+            chosen_tile(tile.into(), alone.then_some(cell_h), self.on_wallpaper)
         } else {
-            tile
+            tile.into()
         };
         tile.key(entry.path.clone())
     }
@@ -690,8 +687,8 @@ pub(crate) fn chosen_tile(
         tile.align(Align::Fill, Align::Start)
     ];
     match cell_height {
-        Some(height) => tile.visible_height(height).input_overflow(),
-        None => tile,
+        Some(height) => tile.visible_height(height).input_overflow().into(),
+        None => tile.into(),
     }
 }
 
@@ -807,12 +804,8 @@ fn build_list(
         });
     let star = ("star", String::new(), Some(STAR), None, shown("star"));
     let beside = beside.into_iter().chain(optional).chain([star]);
-    let mut columns = vec![TableColumn {
-        title: tr!("name"),
-        width: None,
-        align: Align::Start,
-        resizable: false,
-    }];
+    let mut columns = vec![TableColumn::new(tr!("name")).fill()];
+    let mut widths_vec = vec![0.0f32];
     let mut col_keys: Vec<Option<SortKey>> = vec![Some(SortKey::Name)];
     let mut col_ids: Vec<&'static str> = vec!["name"];
     for (id, title, width, key, shows) in beside {
@@ -823,12 +816,16 @@ fn build_list(
             } else {
                 Align::Start
             };
-            columns.push(TableColumn {
-                title,
-                width,
-                align,
-                resizable: id != "star",
-            });
+            let mut col = TableColumn::new(title).align(align);
+            col = match width {
+                Some(w) => col.width(w),
+                None => col.fill(),
+            };
+            if id != "star" {
+                col = col.resizable();
+            }
+            columns.push(col);
+            widths_vec.push(width.unwrap_or_default());
             col_keys.push(key);
             col_ids.push(id);
         }
@@ -845,10 +842,7 @@ fn build_list(
     let col_keys_sort = col_keys.clone();
     let col_ids_rc: Rc<[&'static str]> = col_ids.into();
     let resized_ids = Rc::clone(&col_ids_rc);
-    let widths: Rc<[f32]> = columns
-        .iter()
-        .map(|column| column.width.unwrap_or_default())
-        .collect();
+    let widths: Rc<[f32]> = widths_vec.into();
     let selection = pane.selection.clone();
     let sel_mode = pane.selection_mode;
     let icon_size = list_icon_size(pane);
@@ -863,20 +857,7 @@ fn build_list(
     let (row_entries, row_selection) = (Rc::clone(&entries), selection.clone());
     let chosen = selection.clone();
     let cut = cut.clone();
-    let tbl = table(
-        &columns,
-        entries.len(),
-        sorted,
-        move |s| {
-            if let Some(Some(key)) = col_keys_sort.get(s.column) {
-                Message::SetSort(win_id, *key, !s.ascending)
-            } else {
-                Message::Noop
-            }
-        },
-        move |at, keys| Message::ItemClick(win_id, pane_idx, at, keys),
-        move |at| chosen.is_chosen(at),
-        move |at, col_idx| {
+    let tbl = table(columns, entries.len(), move |at, col_idx| {
             let entry = &entries[at];
             let col_id = col_ids_rc.get(col_idx).copied().unwrap_or("name");
             match col_id {
@@ -990,8 +971,16 @@ fn build_list(
                 }
                 _ => empty(),
             }
-        },
-    )
+        })
+    .sorted(sorted, move |s| {
+        if let Some(Some(key)) = col_keys_sort.get(s.column) {
+            Message::SetSort(win_id, *key, !s.ascending)
+        } else {
+            Message::Noop
+        }
+    })
+    .on_press(move |at, keys| Message::ItemClick(win_id, pane_idx, at, keys))
+    .selected(move |at| chosen.is_chosen(at))
     .each_row(move |at, row| {
         let Some(entry) = row_entries.get(at) else {
             return row;
@@ -1075,6 +1064,7 @@ fn build_list(
     ]
     .expand()
     .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+    .into()
 }
 
 /// Text in a list's column beside the name, dimmed.
@@ -1200,6 +1190,7 @@ fn strip_row(entry: &FileEntry, icon_size: f32, at: usize, thumbnails: bool) -> 
     .radius(8.0)
     .hover_background(paint::LIST_ROW_HOVER)
     .pressed_background(paint::LIST_ROW_PRESSED)
+    .into()
 }
 
 /// A column of the Columns view as wide as each, scrolling its rows.
@@ -1449,7 +1440,8 @@ pub(crate) fn computer_page<M: Clone + 'static>(
             overlay![header]
                 .radius(14.0)
                 .background(paint::CARD)
-                .border(1.0, Paint::Foreground(meridian_style::LINE)),
+                .border(1.0, Paint::Foreground(meridian_style::LINE))
+                .into(),
         );
     }
 
@@ -1552,13 +1544,12 @@ fn device_tile<M: Clone + 'static>(
         dev.free_bytes,
         dev.total_bytes,
     ) {
-        let top = if frac > 0.9 { 0.9 } else { 1.0 };
         let subtitle = tr!(
             "free-free-of-total",
             free = crate::prefs::size(free),
             total = crate::prefs::size(total)
         );
-        Some((Some((frac, top)), subtitle))
+        Some((Some(frac), subtitle))
     } else if dev.is_encrypted && !dev.is_mounted {
         Some((None, tr!("locked-click-to-unlock")))
     } else if !dev.is_mounted {
@@ -1578,7 +1569,7 @@ fn device_tile<M: Clone + 'static>(
 
     let bar = usage
         .as_ref()
-        .and_then(|(bar_vals, _)| bar_vals.map(|(frac, top)| level_bar(frac, top)));
+        .and_then(|(frac, _)| frac.map(|frac| level_bar(frac, 1.0).danger_at(0.9)));
     let sub = usage
         .as_ref()
         .map(|(_, s)| label(s.clone()).font(Font::SMALL).opacity(DIM).ellipsize());
@@ -1623,7 +1614,7 @@ fn device_tile<M: Clone + 'static>(
     if is_hidden || !dev.is_mounted {
         card = card.opacity(DISABLED);
     }
-    card.key(("disk", dev.id.clone()))
+    card.key(("disk", dev.id.clone())).into()
 }
 
 /// Helper kept for banners in secondary surfaces if needed.
