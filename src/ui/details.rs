@@ -5,7 +5,7 @@ use meridian_style::DIM;
 use meridian_toolkit::{
     Align, Axis, Font, Insets, Paint, View, Widget, WidgetAccess, WidgetInput, WidgetLayout,
     WidgetLook, column, empty, fitted_picture, icon_button, label, overlay, row, scroll,
-    themed_icon,
+    themed_icon, wrap_box,
 };
 
 use crate::file_utils::FileEntry;
@@ -192,6 +192,7 @@ fn single_entry(
                     .min_size(10.0, 10.0)
                     .max_width(10.0)
                     .max_height(10.0)
+                    .center()
                     .radius(5.0)
                     .background(tags::rgba(&tag.color));
                 let item = overlay![dot]
@@ -217,7 +218,7 @@ fn single_entry(
             .collect();
         column![
             label(tr!("tags")).font(Font::SMALL).opacity(DIM),
-            row(pills).spacing(6.0),
+            wrap_box(pills).spacing(6.0),
         ]
         .spacing(6.0)
         .into()
