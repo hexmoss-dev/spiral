@@ -1,5 +1,6 @@
 //! File chooser windows shown for `org.freedesktop.impl.portal.FileChooser` requests.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -163,6 +164,12 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
         eprintln!("xdg-desktop-portal-spiral: cannot connect to Wayland display");
         return ExitCode::FAILURE;
     };
+    let failed = Rc::new(Cell::new(false));
+    let failure = Rc::clone(&failed);
+    display.on_lost(move || {
+        failure.set(true);
+        meridian_loop::quit();
+    });
     let shown_on = display.clone();
     let _running = Running::new(&display, move |sender| {
         let thumbnails = sender.clone();
@@ -174,6 +181,7 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
             while let Ok(req) = rx.recv().await {
                 s.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
             }
+            meridian_loop::quit();
         });
         PortalApp {
             display: shown_on,
@@ -185,7 +193,11 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
         }
     });
     let _ = event_loop.run();
-    ExitCode::SUCCESS
+    if failed.get() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 impl PortalApp {
