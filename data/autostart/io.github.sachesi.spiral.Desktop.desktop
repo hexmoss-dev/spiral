@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name[ru]=Значки рабочего стола
+Name[uk]=Піктограми стільниці
+Name=Desktop Icons
+Comment[ru]=Показывать файлы папки рабочего стола на обоях
+Comment[uk]=Показувати файли теки стільниці на шпалерах
+Comment=Show the files of the desktop folder on the wallpaper
+Exec=spiral-desktop
+TryExec=spiral-desktop
+Icon=io.github.sachesi.spiral
+Terminal=false
+Type=Application
+OnlyShowIn=meridian;

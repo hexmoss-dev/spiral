@@ -100,6 +100,7 @@ pub fn run() -> ExitCode {
 pub fn run_desktop() -> ExitCode {
     Program::new(DESKTOP_APP_ID)
         .name("Spiral Desktop")
+        .action("quit", Message::Quit)
         .keeps_running()
         .run_component(SpiralApp::desktop)
 }
@@ -1592,6 +1593,9 @@ impl SpiralApp {
             }
             Message::Quit => {
                 self.windows.clear();
+                if self.desktop.is_some() {
+                    meridian_loop::quit();
+                }
             }
             Message::NewWindow(loc) => {
                 let target = loc.unwrap_or_else(Self::default_start_location);

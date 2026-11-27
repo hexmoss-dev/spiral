@@ -15,6 +15,7 @@ libexec := prefix + "/libexec"
 bindir := destdir + prefix + "/bin"
 libexecdir := destdir + libexec
 datadir := destdir + prefix + "/share"
+autostartdir := if prefix == "/usr" { destdir + "/etc/xdg/autostart" } else if prefix == "/usr/local" { destdir + "/etc/xdg/autostart" } else { destdir + env("XDG_CONFIG_HOME", env("HOME") + "/.config") + "/autostart" }
 release := "target/release"
 check_dir := "target/check"
 # The English is built in; each other language is read from the data folder.
@@ -64,6 +65,7 @@ install:
     install -Dm755 {{release}}/spiral-thumbnailer {{libexecdir}}/spiral-thumbnailer
     install -Dm644 data/{{app_id}}.desktop {{datadir}}/applications/{{app_id}}.desktop
     install -Dm644 data/{{app_id}}.Desktop.desktop {{datadir}}/applications/{{app_id}}.Desktop.desktop
+    install -Dm644 data/autostart/{{app_id}}.Desktop.desktop {{autostartdir}}/{{app_id}}.Desktop.desktop
     install -Dm644 data/{{app_id}}.metainfo.xml {{datadir}}/metainfo/{{app_id}}.metainfo.xml
     install -Dm644 data/icons/hicolor/scalable/apps/{{app_id}}.svg {{datadir}}/icons/hicolor/scalable/apps/{{app_id}}.svg
     install -Dm644 data/icons/hicolor/symbolic/apps/{{app_id}}-symbolic.svg {{datadir}}/icons/hicolor/symbolic/apps/{{app_id}}-symbolic.svg
@@ -83,6 +85,7 @@ install:
 uninstall:
     rm -f {{bindir}}/spiral {{bindir}}/spiral-desktop {{libexecdir}}/xdg-desktop-portal-spiral {{libexecdir}}/spiral-thumbnailer
     rm -f {{datadir}}/applications/{{app_id}}.desktop {{datadir}}/applications/{{app_id}}.Desktop.desktop {{datadir}}/applications/xdg-desktop-portal-spiral.desktop {{datadir}}/metainfo/{{app_id}}.metainfo.xml
+    rm -f {{autostartdir}}/{{app_id}}.Desktop.desktop
     rm -f {{datadir}}/icons/hicolor/scalable/apps/{{app_id}}.svg {{datadir}}/icons/hicolor/symbolic/apps/{{app_id}}-symbolic.svg
     for icon in {{action_icons}}; do rm -f {{datadir}}/icons/hicolor/scalable/actions/$icon.svg; done
     rm -f {{datadir}}/xdg-desktop-portal/portals/spiral.portal

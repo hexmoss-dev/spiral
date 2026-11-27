@@ -76,6 +76,8 @@ install -Dpm 0755 "$target/spiral-thumbnailer" %{buildroot}%{_libexecdir}/spiral
 install -Dpm 0644 data/%{app_id}.desktop %{buildroot}%{_datadir}/applications/%{app_id}.desktop
 install -Dpm 0644 data/%{app_id}.Desktop.desktop \
   %{buildroot}%{_datadir}/applications/%{app_id}.Desktop.desktop
+install -Dpm 0644 data/autostart/%{app_id}.Desktop.desktop \
+  %{buildroot}%{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
 install -Dpm 0644 data/%{app_id}.metainfo.xml %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
 install -Dpm 0644 data/icons/hicolor/scalable/apps/%{app_id}.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
@@ -115,6 +117,7 @@ test -x %{buildroot}%{_bindir}/spiral
 %{_libexecdir}/spiral-thumbnailer
 %{_datadir}/applications/%{app_id}.desktop
 %{_datadir}/applications/%{app_id}.Desktop.desktop
+%{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
 %{_datadir}/applications/xdg-desktop-portal-spiral.desktop
 %{_metainfodir}/%{app_id}.metainfo.xml
 %{_datadir}/locale/*/%{name}.ftl
