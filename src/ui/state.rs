@@ -26,26 +26,11 @@ use crate::search::{SearchDate, SearchKind, SearchMatch, SearchQuery};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ItemSubmenu {
-    Tags,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BgSubmenu {
-    NewDocument,
-    /// The desktop's ways to arrange its icons.
-    Arrange,
-    /// The desktop's sort orders.
-    SortBy,
-}
-
 #[derive(Debug, Clone)]
 pub enum ContextMenu {
     Item {
         at: (f32, f32),
         paths: Vec<PathBuf>,
-        submenu: Option<ItemSubmenu>,
         /// A finger held long opened it, which offers selection mode.
         by_finger: bool,
     },
@@ -53,12 +38,9 @@ pub enum ContextMenu {
         at: (f32, f32),
         /// The folder on screen; none in a list of files from all over.
         dir: Option<PathBuf>,
-        submenu: Option<BgSubmenu>,
     },
     SidebarPlace {
         at: (f32, f32),
-        /// A tag's colours are shown in the menu's place.
-        colours: bool,
         key: String,
         location: Option<Location>,
         section: &'static str,
@@ -759,8 +741,6 @@ pub struct WindowState {
     pub details_path: Option<PathBuf>,
     pub details_facts: Option<Arc<Facts>>,
     pub toast: Option<ToastNotice>,
-    /// The submenu the window menu shows in place of its items.
-    pub window_submenu: Option<WindowSubmenu>,
     /// The toolbar left out the edit button beside the path for want of
     /// room, and the window menu holds it.
     pub edit_left_out: bool,
@@ -772,12 +752,6 @@ pub struct WindowState {
 pub enum WindowKind {
     Window,
     Desktop,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowSubmenu {
-    View,
-    Sort,
 }
 
 #[derive(Debug, Clone)]
@@ -1016,9 +990,6 @@ pub enum Message {
     OpenSidebarPlaceMenu(Box<SidebarMenuTarget>),
     OpenSidebarEmptyMenu(WindowId, (f32, f32)),
     OpenComputerTileMenu(WindowId, Box<DiskDevice>, bool, (f32, f32)),
-    SetItemSubmenu(WindowId, Option<ItemSubmenu>),
-    SetBgSubmenu(WindowId, Option<BgSubmenu>),
-    SetWindowSubmenu(WindowId, Option<WindowSubmenu>),
     EditLeftOut(WindowId, bool),
     DismissMenu(WindowId),
 
@@ -1053,8 +1024,6 @@ pub enum Message {
     /// The tag put on the files, or taken off them.
     TagFiles(WindowId, Vec<PathBuf>, String, bool),
     Tagged(WindowId, Box<crate::tags::Tagging>),
-    /// The tag menu's colours shown in its place, or the menu again.
-    TagColours(WindowId, bool),
     SetTagColour(WindowId, String, String),
     /// A colour of the user's own picked for a tag, or for the one being made.
     OpenTagColour(WindowId, Option<String>),

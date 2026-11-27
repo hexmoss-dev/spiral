@@ -383,7 +383,6 @@ impl SpiralApp {
             details_path: None,
             details_facts: None,
             toast: None,
-            window_submenu: None,
             edit_left_out: false,
         };
         self.windows.push(win);
@@ -681,13 +680,6 @@ impl SpiralApp {
                     .filter_map(|(p, ..)| p.parent().map(Path::to_path_buf))
                     .collect();
                 self.reload_panes_in(&dirs);
-            }
-            Message::TagColours(wid, shown) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(ContextMenu::SidebarPlace { colours, .. }) = &mut w.context_menu
-                {
-                    *colours = shown;
-                }
             }
             Message::SetTagColour(wid, tag, color) => {
                 crate::tags::set_color(&tag, &color);
@@ -2571,7 +2563,6 @@ impl SpiralApp {
                         w.context_menu = Some(ContextMenu::Item {
                             at,
                             paths,
-                            submenu: None,
                             by_finger,
                         });
                     }
@@ -2582,11 +2573,7 @@ impl SpiralApp {
                     w.tab_mut().active_pane = pane_idx;
                     if w.pane().location != Location::Computer {
                         let dir = w.pane().location.as_path().map(Path::to_path_buf);
-                        w.context_menu = Some(ContextMenu::Background {
-                            at,
-                            dir,
-                            submenu: None,
-                        });
+                        w.context_menu = Some(ContextMenu::Background { at, dir });
                     }
                 }
             }
@@ -2595,7 +2582,6 @@ impl SpiralApp {
                 if let Some(w) = self.win_mut(target.win) {
                     w.context_menu = Some(ContextMenu::SidebarPlace {
                         at: target.at,
-                        colours: false,
                         key: target.key,
                         location: target.location,
                         section: target.section,
@@ -2619,28 +2605,9 @@ impl SpiralApp {
                     });
                 }
             }
-            Message::SetItemSubmenu(wid, sub) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(ContextMenu::Item { submenu, .. }) = &mut w.context_menu
-                {
-                    *submenu = sub;
-                }
-            }
-            Message::SetBgSubmenu(wid, sub) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(ContextMenu::Background { submenu, .. }) = &mut w.context_menu
-                {
-                    *submenu = sub;
-                }
-            }
             Message::EditLeftOut(wid, out) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.edit_left_out = out;
-                }
-            }
-            Message::SetWindowSubmenu(wid, sub) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.window_submenu = sub;
                 }
             }
             Message::DismissMenu(wid) => {
@@ -3026,7 +2993,6 @@ impl SpiralApp {
             }
             message @ (Message::TagFiles(..)
             | Message::Tagged(..)
-            | Message::TagColours(..)
             | Message::SetTagColour(..)
             | Message::OpenTagColour(..)
             | Message::TagColourInput(..)
@@ -4554,7 +4520,6 @@ impl SpiralApp {
                         Some(ContextMenu::Item {
                             at,
                             paths,
-                            submenu: None,
                             by_finger: false,
                         })
                     };

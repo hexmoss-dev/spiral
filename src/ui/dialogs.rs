@@ -12,7 +12,7 @@ use meridian_toolkit::{
     column, combo_row, desktop_icon, dialog, empty, entry, entry_row, form_dialog, grid, icon,
     icon_button, label, level_bar, list_row, menu, menu_at, overlay, paint, parse_hex,
     password_entry, row, scrim, scroll, search_entry, section, sections, settings_dialog, spin_row,
-    stack, submenu, switch_row, themed_icon, view_switcher,
+    stack, switch_row, themed_icon, view_switcher,
 };
 
 use crate::disks::DiskDevice;
@@ -25,8 +25,8 @@ use crate::naming::{self, Verdict};
 use crate::tags;
 use crate::ui::jobs::{self, Asking};
 use crate::ui::state::{
-    BgSubmenu, Choosing, ContextMenu, DiskPage, DropChoice, ItemSubmenu, Message, NamedPlace,
-    ToastAction, ToastNotice, WindowDialog, WindowId, WindowKind, WindowState,
+    Choosing, ContextMenu, DiskPage, DropChoice, Message, NamedPlace, ToastAction, ToastNotice,
+    WindowDialog, WindowId, WindowKind, WindowState,
 };
 
 fn dlg_insets() -> Insets {
@@ -1869,13 +1869,19 @@ pub(super) fn item_menu(
         ));
     }
     if n > 0 && !in_trash && tags::enabled() {
-        favorites.push(
-            MenuItem::new(
-                tr!("tags"),
-                Message::SetItemSubmenu(win_id, Some(ItemSubmenu::Tags)),
-            )
-            .opens_submenu(),
-        );
+        let chosen = win.pane().selected_entries();
+        let tag_items: Vec<MenuItem<Message>> = tags::all()
+            .into_iter()
+            .map(|t| {
+                let all = !chosen.is_empty() && chosen.iter().all(|e| e.tags.contains(&t.name));
+                MenuItem::new(
+                    t.name.clone(),
+                    Message::TagFiles(win_id, paths.to_vec(), t.name, !all),
+                )
+                .checked(all)
+            })
+            .collect();
+        favorites.push(MenuItem::submenu(tr!("tags"), vec![tag_items]));
     }
 
     let mut remove = Vec::new();
@@ -1949,17 +1955,39 @@ fn desktop_background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<Men
     let mut groups = background_menu(win, dir);
     groups.truncate(3);
     let arranging = crate::prefs::desktop().arrangement;
+    let arrange_items = [
+        (tr!("in-a-grid"), Arrangement::Grid),
+        (tr!("by-sort-order"), Arrangement::Auto),
+        (tr!("anywhere"), Arrangement::Free),
+    ]
+    .into_iter()
+    .map(|(label, arrangement)| {
+        MenuItem::new(label, Message::SetDesktopArrangement(win_id, arrangement))
+            .checked(arranging == arrangement)
+    })
+    .collect();
+    let prefs = crate::prefs::desktop();
+    let sort_keys = [
+        (tr!("name"), SortKey::Name),
+        (tr!("size"), SortKey::Size),
+        (tr!("type"), SortKey::Type),
+        (tr!("modified"), SortKey::Modified),
+    ]
+    .into_iter()
+    .map(|(label, key)| {
+        MenuItem::new(label, Message::SetDesktopSort(win_id, key)).checked(prefs.sort_key == key)
+    })
+    .collect();
+    let sort_order = vec![
+        MenuItem::new(
+            tr!("reversed-order"),
+            Message::ToggleDesktopSortReversed(win_id),
+        )
+        .checked(prefs.sort_reversed),
+    ];
     let mut arrange = vec![
-        MenuItem::new(
-            tr!("arrange-icons"),
-            Message::SetBgSubmenu(win_id, Some(BgSubmenu::Arrange)),
-        )
-        .opens_submenu(),
-        MenuItem::new(
-            tr!("sort-by"),
-            Message::SetBgSubmenu(win_id, Some(BgSubmenu::SortBy)),
-        )
-        .opens_submenu(),
+        MenuItem::submenu(tr!("arrange-icons"), vec![arrange_items]),
+        MenuItem::submenu(tr!("sort-by"), vec![sort_keys, sort_order]),
     ];
     if arranging != Arrangement::Auto {
         arrange.push(MenuItem::new(
@@ -1992,14 +2020,19 @@ fn background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Me
         ));
         // A single entry while the templates folder is empty, the menu of what is in it
         // where it is not.
-        new.push(if crate::templates::list().is_empty() {
+        let templates = crate::templates::list();
+        new.push(if templates.is_empty() {
             MenuItem::new(tr!("new-document"), Message::OpenNewFile(win_id))
         } else {
-            MenuItem::new(
-                tr!("new-document-2"),
-                Message::SetBgSubmenu(win_id, Some(BgSubmenu::NewDocument)),
-            )
-            .opens_submenu()
+            let tpl_items: Vec<MenuItem<Message>> = templates
+                .into_iter()
+                .map(|tpl| MenuItem::new(tpl.label, Message::CreateFromTemplate(win_id, tpl.path)))
+                .collect();
+            let empty = vec![MenuItem::new(
+                tr!("empty-document"),
+                Message::OpenNewFile(win_id),
+            )];
+            MenuItem::submenu(tr!("new-document-2"), vec![tpl_items, empty])
         });
     }
     let mut edit = vec![MenuItem::new(tr!("paste"), Message::Paste(win_id)).enabled(can_write)];
@@ -2051,142 +2084,20 @@ fn build_context_menu(
         ContextMenu::Item {
             at,
             paths,
-            submenu: sub,
             by_finger,
         } => {
             let dismiss = Message::DismissMenu(win_id);
-            let card: View<Message> = match sub {
-                Some(ItemSubmenu::Tags) => {
-                    let chosen = win.pane().selected_entries();
-                    let items: Vec<MenuItem<Message>> = tags::all()
-                        .into_iter()
-                        .map(|t| {
-                            let all = !chosen.is_empty()
-                                && chosen.iter().all(|e| e.tags.contains(&t.name));
-                            MenuItem::new(
-                                t.name.clone(),
-                                Message::TagFiles(win_id, paths.clone(), t.name, !all),
-                            )
-                            .checked(all)
-                        })
-                        .collect();
-                    submenu(
-                        tr!("tags"),
-                        Message::SetItemSubmenu(win_id, None),
-                        vec![items],
-                    )
-                }
-                None => menu(item_menu(win, paths, devices, *by_finger)),
-            };
+            let card = menu(item_menu(win, paths, devices, *by_finger));
             menu_at(*at, true, card, dismiss)
         }
-        ContextMenu::Background {
-            at,
-            dir,
-            submenu: sub,
-        } => {
+        ContextMenu::Background { at, dir } => {
             let dismiss = Message::DismissMenu(win_id);
-            let card: View<Message> = match sub {
-                Some(BgSubmenu::NewDocument) => {
-                    let templates: Vec<MenuItem<Message>> = crate::templates::list()
-                        .into_iter()
-                        .map(|tpl| {
-                            MenuItem::new(tpl.label, Message::CreateFromTemplate(win_id, tpl.path))
-                        })
-                        .collect();
-                    let empty = vec![MenuItem::new(
-                        tr!("empty-document"),
-                        Message::OpenNewFile(win_id),
-                    )];
-                    submenu(
-                        tr!("new-document-2"),
-                        Message::SetBgSubmenu(win_id, None),
-                        vec![templates, empty],
-                    )
-                }
-                Some(BgSubmenu::Arrange) => {
-                    let now = crate::prefs::desktop().arrangement;
-                    let items = [
-                        (tr!("in-a-grid"), Arrangement::Grid),
-                        (tr!("by-sort-order"), Arrangement::Auto),
-                        (tr!("anywhere"), Arrangement::Free),
-                    ]
-                    .into_iter()
-                    .map(|(label, arrangement)| {
-                        MenuItem::new(label, Message::SetDesktopArrangement(win_id, arrangement))
-                            .checked(now == arrangement)
-                    })
-                    .collect();
-                    submenu(
-                        tr!("arrange-icons"),
-                        Message::SetBgSubmenu(win_id, None),
-                        vec![items],
-                    )
-                }
-                Some(BgSubmenu::SortBy) => {
-                    let prefs = crate::prefs::desktop();
-                    let keys = [
-                        (tr!("name"), SortKey::Name),
-                        (tr!("size"), SortKey::Size),
-                        (tr!("type"), SortKey::Type),
-                        (tr!("modified"), SortKey::Modified),
-                    ]
-                    .into_iter()
-                    .map(|(label, key)| {
-                        MenuItem::new(label, Message::SetDesktopSort(win_id, key))
-                            .checked(prefs.sort_key == key)
-                    })
-                    .collect();
-                    let order = vec![
-                        MenuItem::new(
-                            tr!("reversed-order"),
-                            Message::ToggleDesktopSortReversed(win_id),
-                        )
-                        .checked(prefs.sort_reversed),
-                    ];
-                    submenu(
-                        tr!("sort-by"),
-                        Message::SetBgSubmenu(win_id, None),
-                        vec![keys, order],
-                    )
-                }
-                None if win.kind == WindowKind::Desktop => {
-                    menu(desktop_background_menu(win, dir.as_deref()))
-                }
-                None => menu(background_menu(win, dir.as_deref())),
+            let card = if win.kind == WindowKind::Desktop {
+                menu(desktop_background_menu(win, dir.as_deref()))
+            } else {
+                menu(background_menu(win, dir.as_deref()))
             };
             menu_at(*at, true, card, dismiss)
-        }
-        ContextMenu::SidebarPlace {
-            at,
-            colours: true,
-            location: Some(Location::Tag(tag)),
-            ..
-        } => {
-            let current = tags::color_of(tag).unwrap_or_default();
-            let named = tags::COLORS
-                .iter()
-                .map(|&color| {
-                    MenuItem::new(
-                        tags::color_name(color),
-                        Message::SetTagColour(win_id, tag.clone(), color.to_owned()),
-                    )
-                    .checked(current == color)
-                })
-                .collect();
-            let custom = vec![
-                MenuItem::new(
-                    tr!("custom-2"),
-                    Message::OpenTagColour(win_id, Some(tag.clone())),
-                )
-                .checked(tags::is_custom(&current)),
-            ];
-            let card = submenu(
-                tr!("tag-colour"),
-                Message::TagColours(win_id, false),
-                vec![named, custom],
-            );
-            menu_at(*at, true, card, Message::DismissMenu(win_id))
         }
         ContextMenu::SidebarPlace {
             at,
@@ -2219,10 +2130,25 @@ fn build_context_menu(
                     ));
                 }
                 if let Location::Tag(tag) = loc {
-                    naming.push(
-                        MenuItem::new(tr!("tag-colour"), Message::TagColours(win_id, true))
-                            .opens_submenu(),
-                    );
+                    let current = tags::color_of(tag).unwrap_or_default();
+                    let named: Vec<MenuItem<Message>> = tags::COLORS
+                        .iter()
+                        .map(|&color| {
+                            MenuItem::new(
+                                tags::color_name(color),
+                                Message::SetTagColour(win_id, tag.clone(), color.to_owned()),
+                            )
+                            .checked(current == color)
+                        })
+                        .collect();
+                    let custom = vec![
+                        MenuItem::new(
+                            tr!("custom-2"),
+                            Message::OpenTagColour(win_id, Some(tag.clone())),
+                        )
+                        .checked(tags::is_custom(&current)),
+                    ];
+                    naming.push(MenuItem::submenu(tr!("tag-colour"), vec![named, custom]));
                     naming.push(MenuItem::new(
                         tr!("rename-2"),
                         Message::OpenRenamePlace(win_id, NamedPlace::Tag(tag.clone())),

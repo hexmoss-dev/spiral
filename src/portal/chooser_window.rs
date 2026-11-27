@@ -91,7 +91,6 @@ struct ChooserSession {
     location_input: Option<String>,
     /// What completes `location_input`, as it was when it was typed.
     location_completion: Option<String>,
-    sort_menu: bool,
     grid_zoom: u32,
     /// The name of the folder being made, while it is asked for.
     new_folder: Option<String>,
@@ -131,7 +130,6 @@ enum Message {
     LocationCompleted(u64, String, String),
     SubmitLocation(u64),
     CancelEditLocation(u64),
-    SortMenu(u64, bool),
     Zoom(u64, bool),
     OpenNewFolder(u64),
     NewFolderInput(u64, String),
@@ -425,7 +423,6 @@ impl Component for PortalApp {
                     v.chooser_sort_reversed = rev;
                 });
                 if let Some(s) = self.session_mut(id) {
-                    s.sort_menu = false;
                     s.sort_key = key;
                     s.sort_reversed = rev;
                     let folders_first = crate::prefs::folders_first();
@@ -716,11 +713,6 @@ impl Component for PortalApp {
                     s.location_completion = None;
                 }
             }
-            Message::SortMenu(id, open) => {
-                if let Some(s) = self.session_mut(id) {
-                    s.sort_menu = open;
-                }
-            }
             Message::Zoom(id, inward) => {
                 if let Some(s) = self.session_mut(id) {
                     s.grid_zoom =
@@ -996,7 +988,6 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
         chrome,
         location_input: None,
         location_completion: None,
-        sort_menu: false,
         grid_zoom: vp.grid_zoom,
         new_folder: None,
         replacing: None,
@@ -1108,19 +1099,6 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             }
     );
 
-    let mut menu = Vec::new();
-    if !computer {
-        menu.push(MenuItem::new(tr!("sort"), Message::SortMenu(id, true)).opens_submenu());
-    }
-    menu.push(
-        MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(id)).checked(s.show_hidden),
-    );
-    if s.view_mode == ViewMode::Grid && !computer {
-        menu.extend([
-            MenuItem::new(tr!("larger-icons"), Message::Zoom(id, true)),
-            MenuItem::new(tr!("smaller-icons"), Message::Zoom(id, false)),
-        ]);
-    }
     let sorts = [
         (tr!("a-z"), SortKey::Name, false),
         (tr!("z-a"), SortKey::Name, true),
@@ -1136,6 +1114,19 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         MenuItem::new(label, Message::SetSort(id, key, reversed)).checked(on)
     })
     .collect();
+    let mut menu = Vec::new();
+    if !computer {
+        menu.push(MenuItem::submenu(tr!("sort"), vec![sorts]));
+    }
+    menu.push(
+        MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(id)).checked(s.show_hidden),
+    );
+    if s.view_mode == ViewMode::Grid && !computer {
+        menu.extend([
+            MenuItem::new(tr!("larger-icons"), Message::Zoom(id, true)),
+            MenuItem::new(tr!("smaller-icons"), Message::Zoom(id, false)),
+        ]);
+    }
 
     let place_row = |icon: &str, name: String, location: Location| {
         sidebar_item(
@@ -1488,9 +1479,6 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         );
     }
     page = page.action(switch_view).menu(menu);
-    if s.sort_menu {
-        page = page.submenu(tr!("sort"), Message::SortMenu(id, false), vec![sorts]);
-    }
 
     let mut body = Body::sidebar(side, page);
     if let Some(name) = &s.new_folder {

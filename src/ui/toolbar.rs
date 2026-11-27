@@ -11,7 +11,7 @@ use meridian_toolkit::{
 use crate::enums::{SortKey, ViewMode};
 use crate::location::Location;
 use crate::ops::JobManager;
-use crate::ui::state::{Message, WindowState, WindowSubmenu};
+use crate::ui::state::{Message, WindowState};
 
 /// How wide a typed location's field is where the toolbar has room.
 pub(crate) const LOCATION_WIDE: f32 = 240.0;
@@ -236,6 +236,59 @@ pub fn decorate(
         );
     }
 
+    let modes = [
+        (tr!("grid"), ViewMode::Grid),
+        (tr!("list"), ViewMode::List),
+        (tr!("columns"), ViewMode::Columns),
+    ]
+    .into_iter()
+    .map(|(label, mode)| {
+        MenuItem::new(label, Message::SetViewMode(win_id, mode)).checked(pane.view_mode == mode)
+    })
+    .collect();
+    let size = vec![
+        MenuItem::new(tr!("larger-icons"), Message::ZoomIn(win_id)),
+        MenuItem::new(tr!("smaller-icons"), Message::ZoomOut(win_id)),
+        MenuItem::new(tr!("normal-size"), Message::ZoomReset(win_id)),
+    ];
+    let mut details = vec![
+        MenuItem::new(
+            tr!("show-details"),
+            Message::Chrome(win_id, AppWindowMessage::Info),
+        )
+        .checked(!win.chrome.is_info_hidden()),
+    ];
+    let files = pane.location != Location::Computer;
+    match pane.view_mode {
+        ViewMode::List if files => details.insert(
+            0,
+            MenuItem::new(
+                tr!("visible-columns-2"),
+                Message::OpenVisibleColumns(win_id),
+            ),
+        ),
+        ViewMode::Grid if files => details.insert(
+            0,
+            MenuItem::new(tr!("captions-2"), Message::OpenCaptions(win_id)),
+        ),
+        _ => {}
+    }
+    let sorts = [
+        (tr!("a-z"), SortKey::Name, false),
+        (tr!("z-a"), SortKey::Name, true),
+        (tr!("last-modified"), SortKey::Modified, true),
+        (tr!("first-modified"), SortKey::Modified, false),
+        (tr!("size"), SortKey::Size, true),
+        (tr!("type"), SortKey::Type, false),
+    ]
+    .into_iter()
+    .map(|(label, key, reversed)| {
+        let on = pane.sort_key == key
+            && (pane.sort_reversed == reversed || !matches!(key, SortKey::Name | SortKey::Modified));
+        MenuItem::new(label, Message::SetSort(win_id, key, reversed)).checked(on)
+    })
+    .collect();
+
     let mut page_menu = Vec::new();
     if win.edit_left_out && !pane.location_editing && !pane.search_open {
         page_menu.push(MenuItem::new(
@@ -244,16 +297,8 @@ pub fn decorate(
         ));
     }
     page_menu.extend([
-        MenuItem::new(
-            tr!("view"),
-            Message::SetWindowSubmenu(win_id, Some(WindowSubmenu::View)),
-        )
-        .opens_submenu(),
-        MenuItem::new(
-            tr!("sort"),
-            Message::SetWindowSubmenu(win_id, Some(WindowSubmenu::Sort)),
-        )
-        .opens_submenu(),
+        MenuItem::submenu(tr!("view"), vec![modes, size, details]),
+        MenuItem::submenu(tr!("sort"), vec![sorts]),
         MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
             .checked(pane.show_hidden),
     ]);
@@ -263,73 +308,7 @@ pub fn decorate(
                 .checked(win.tab().panes.len() > 1),
         );
     }
-    page = page.menu(page_menu);
-    let back = Message::SetWindowSubmenu(win_id, None);
-    match win.window_submenu {
-        Some(WindowSubmenu::View) => {
-            let modes = [
-                (tr!("grid"), ViewMode::Grid),
-                (tr!("list"), ViewMode::List),
-                (tr!("columns"), ViewMode::Columns),
-            ]
-            .into_iter()
-            .map(|(label, mode)| {
-                MenuItem::new(label, Message::SetViewMode(win_id, mode))
-                    .checked(pane.view_mode == mode)
-            })
-            .collect();
-            let size = vec![
-                MenuItem::new(tr!("larger-icons"), Message::ZoomIn(win_id)),
-                MenuItem::new(tr!("smaller-icons"), Message::ZoomOut(win_id)),
-                MenuItem::new(tr!("normal-size"), Message::ZoomReset(win_id)),
-            ];
-            let mut details = vec![
-                MenuItem::new(
-                    tr!("show-details"),
-                    Message::Chrome(win_id, AppWindowMessage::Info),
-                )
-                .checked(!win.chrome.is_info_hidden()),
-            ];
-            // Each view has its own: captions under the grid's icons, the
-            // list's columns. The Columns view shows names only.
-            let files = pane.location != Location::Computer;
-            match pane.view_mode {
-                ViewMode::List if files => details.insert(
-                    0,
-                    MenuItem::new(
-                        tr!("visible-columns-2"),
-                        Message::OpenVisibleColumns(win_id),
-                    ),
-                ),
-                ViewMode::Grid if files => details.insert(
-                    0,
-                    MenuItem::new(tr!("captions-2"), Message::OpenCaptions(win_id)),
-                ),
-                _ => {}
-            }
-            page.submenu(tr!("view"), back, vec![modes, size, details])
-        }
-        Some(WindowSubmenu::Sort) => {
-            let sorts = [
-                (tr!("a-z"), SortKey::Name, false),
-                (tr!("z-a"), SortKey::Name, true),
-                (tr!("last-modified"), SortKey::Modified, true),
-                (tr!("first-modified"), SortKey::Modified, false),
-                (tr!("size"), SortKey::Size, true),
-                (tr!("type"), SortKey::Type, false),
-            ]
-            .into_iter()
-            .map(|(label, key, reversed)| {
-                let on = pane.sort_key == key
-                    && (pane.sort_reversed == reversed
-                        || !matches!(key, SortKey::Name | SortKey::Modified));
-                MenuItem::new(label, Message::SetSort(win_id, key, reversed)).checked(on)
-            })
-            .collect();
-            page.submenu(tr!("sort"), back, vec![sorts])
-        }
-        None => page,
-    }
+    page.menu(page_menu)
 }
 
 /// Horizontal tab bar shown below the toolbar when a window has more than one tab, or
