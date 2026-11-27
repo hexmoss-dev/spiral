@@ -14,6 +14,10 @@ impl Lines {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.items.borrow().is_empty()
+    }
+
     pub fn to_vec(&self) -> Vec<String> {
         self.items.borrow().clone()
     }

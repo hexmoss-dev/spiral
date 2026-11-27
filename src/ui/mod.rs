@@ -5731,6 +5731,15 @@ mod tests {
         assert_eq!(strip(&mut driver), (path.clone(), None));
 
         let parent = dir.path().parent().unwrap().to_path_buf();
+        driver.run_until("initial strip load", |d| {
+            d.with(|app| {
+                app.windows[0]
+                    .pane()
+                    .strip
+                    .last()
+                    .is_some_and(|c| c.entries.is_some())
+            })
+        });
         driver.send(Message::StripLoaded {
             win: wid,
             dir: parent.clone(),

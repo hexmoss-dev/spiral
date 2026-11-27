@@ -27,6 +27,10 @@ pub fn paths() -> Vec<PathBuf> {
         .collect()
 }
 
+pub fn is_empty() -> bool {
+    LIST.with(Lines::is_empty)
+}
+
 pub fn is_starred_uri(uri: &str) -> bool {
     LIST.with(|l| l.contains(uri))
 }

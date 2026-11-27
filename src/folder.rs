@@ -97,10 +97,11 @@ pub fn read_directory(
         Ok(r) => r,
         Err(e) => return Some(crate::ops::walk::describe(&e)),
     };
+    let parent_writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
     let mut read = read.flatten().peekable();
     while read.peek().is_some() && !cancel.load(Ordering::Relaxed) {
         let batch: Vec<FileEntry> = (read.by_ref().take(BATCH))
-            .filter_map(|item| entry_of(&item, show_hidden, read_tags, count_items))
+            .filter_map(|item| entry_of(&item, show_hidden, read_tags, count_items, parent_writable))
             .collect();
         if !batch.is_empty() {
             found(batch);
@@ -114,13 +115,14 @@ fn entry_of(
     show_hidden: bool,
     read_tags: bool,
     count_items: bool,
+    parent_writable: bool,
 ) -> Option<FileEntry> {
     let name = item.file_name().to_string_lossy().into_owned();
     if crate::ops::archive::is_work_folder_name(&name) || (!show_hidden && name.starts_with('.')) {
         return None;
     }
     let path = item.path();
-    let mut entry = file_utils::inspect_path(&path, read_tags)?;
+    let mut entry = file_utils::inspect_path_in_dir(&path, Some(parent_writable), read_tags)?;
     if count_items
         && entry.is_dir
         && let Ok(sub) = fs::read_dir(&path)

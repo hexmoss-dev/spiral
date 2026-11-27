@@ -834,7 +834,11 @@ fn build_list(
     cut: &HashSet<String>,
 ) -> View<Message> {
     let entries: Rc<[FileEntry]> = pane.visible_entries().into();
-    let depths: Rc<[usize]> = (0..entries.len()).map(|at| pane.depth(at)).collect();
+    let depths: Rc<[usize]> = if pane.search_results.is_some() {
+        Rc::from([])
+    } else {
+        pane.tree_depths.as_slice().into()
+    };
     let unfolds = pane.unfolds() && !pane.search_open;
 
     let visible_cols = crate::prefs::views().visible_columns;
@@ -939,7 +943,7 @@ fn build_list(
             let col_id = col_ids_rc.get(col_idx).copied().unwrap_or("name");
             match col_id {
                 "name" => {
-                    let depth = depths[at];
+                    let depth = depths.get(at).copied().unwrap_or(0);
                     let indent =
                         (depth > 0).then(|| empty().min_size(depth as f32 * EXPANDER, 1.0));
                     let expander = unfolds.then(|| -> View<Message> {

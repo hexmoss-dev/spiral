@@ -172,6 +172,16 @@ impl FileEntry {
 
 /// Inspect a local filesystem path into a [`FileEntry`].
 pub fn inspect_path(path: &Path, read_tags: bool) -> Option<FileEntry> {
+    inspect_path_in_dir(path, None, read_tags)
+}
+
+/// Inspect `path`, reusing `parent_writable` when listing a directory so
+/// `access(parent, W_OK)` is checked once per folder rather than per entry.
+pub fn inspect_path_in_dir(
+    path: &Path,
+    parent_writable: Option<bool>,
+    read_tags: bool,
+) -> Option<FileEntry> {
     let sym = fs::symlink_metadata(path).ok()?;
     let is_symlink = sym.file_type().is_symlink();
     let symlink_target = if is_symlink {
@@ -185,7 +195,7 @@ pub fn inspect_path(path: &Path, read_tags: bool) -> Option<FileEntry> {
             Err(_) => (sym.clone(), true),
         }
     } else {
-        (sym.clone(), false)
+        (sym, false)
     };
     let is_dir = !is_broken_symlink && meta.is_dir();
     let name = path
@@ -199,9 +209,10 @@ pub fn inspect_path(path: &Path, read_tags: bool) -> Option<FileEntry> {
     let is_locked = !is_broken_symlink
         && (!may(path, rustix::fs::Access::READ_OK)
             || (!may(path, rustix::fs::Access::WRITE_OK)
-                && path
-                    .parent()
-                    .is_some_and(|dir| may(dir, rustix::fs::Access::WRITE_OK))));
+                && parent_writable.unwrap_or_else(|| {
+                    path.parent()
+                        .is_some_and(|dir| may(dir, rustix::fs::Access::WRITE_OK))
+                })));
 
     let db = mime_db();
     let mime_type = if is_dir {
@@ -209,7 +220,7 @@ pub fn inspect_path(path: &Path, read_tags: bool) -> Option<FileEntry> {
     } else if is_broken_symlink {
         meridian_desktop::mime::UNKNOWN.to_owned()
     } else {
-        db.guess_file(path)
+        db.guess_file_with_metadata(path, &meta)
     };
     let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, &db);
     let tags = if read_tags {
@@ -217,8 +228,11 @@ pub fn inspect_path(path: &Path, read_tags: bool) -> Option<FileEntry> {
     } else {
         Vec::new()
     };
-    let uri = uri_of_path(path);
-    let is_starred = crate::starred::is_starred_uri(&uri);
+    let is_starred = if crate::starred::is_empty() {
+        false
+    } else {
+        crate::starred::is_starred_uri(&uri_of_path(path))
+    };
     let thumbnail = is_dir.then(|| crate::custom_icon::of(path)).flatten();
 
     Some(FileEntry {
@@ -536,57 +550,66 @@ pub fn groupname(gid: u32) -> Option<String> {
 
 /// Natural case-insensitive comparison so `file2` comes before `file10`.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
-    loop {
-        match (ai.peek(), bi.peek()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
-                let mut an = String::new();
-                while let Some(&c) = ai.peek() {
-                    if c.is_ascii_digit() {
-                        an.push(c);
-                        ai.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut bn = String::new();
-                while let Some(&c) = bi.peek() {
-                    if c.is_ascii_digit() {
-                        bn.push(c);
-                        bi.next();
-                    } else {
-                        break;
-                    }
-                }
-                let at = an.trim_start_matches('0');
-                let bt = bn.trim_start_matches('0');
-                let ord = at
-                    .len()
-                    .cmp(&bt.len())
-                    .then_with(|| at.cmp(bt))
-                    .then_with(|| an.len().cmp(&bn.len()));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        let (ac, bc) = (ab[i], bb[j]);
+        if ac.is_ascii_digit() && bc.is_ascii_digit() {
+            let a0 = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
             }
-            (Some(_), Some(_)) => {
-                let ac = ai.next().unwrap_or_default().to_lowercase();
-                let bc = bi.next().unwrap_or_default().to_lowercase();
-                let ord = ac.cmp(bc);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+            let b0 = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
             }
+            let an = &ab[a0..i];
+            let bn = &bb[b0..j];
+            let at = an
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&[][..], |p| &an[p..]);
+            let bt = bn
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&[][..], |p| &bn[p..]);
+            let ord = at
+                .len()
+                .cmp(&bt.len())
+                .then_with(|| at.cmp(bt))
+                .then_with(|| an.len().cmp(&bn.len()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else if ac.is_ascii() && bc.is_ascii() {
+            let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        } else {
+            let ach = a[i..].chars().next().unwrap_or_default();
+            let bch = b[j..].chars().next().unwrap_or_default();
+            let ord = ach.to_lowercase().cmp(bch.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += ach.len_utf8();
+            j += bch.len_utf8();
         }
+    }
+    if i < ab.len() {
+        Ordering::Greater
+    } else if j < bb.len() {
+        Ordering::Less
+    } else {
+        a.cmp(b)
     }
 }
 
 pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, folders_first: bool) {
-    entries.sort_by(|a, b| {
+    entries.sort_unstable_by(|a, b| {
         if folders_first && a.is_dir != b.is_dir {
             return if a.is_dir {
                 Ordering::Less
