@@ -5,18 +5,18 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rustix::fs::OFlags;
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, Timespec, Timestamps};
 
 use crate::tr;
 
@@ -477,7 +477,7 @@ impl Run {
             self.check()?;
             let more = at + 1 < total;
             loop {
-                match meridian_files::trash::put(file) {
+                match crate::trash::put_file(file) {
                     Ok(went) => {
                         self.outcome.trashed.push((file.clone(), went));
                         break;
@@ -496,13 +496,14 @@ impl Run {
                         to_delete.push(file.clone());
                         break;
                     }
-                    Err(meridian_files::trash::Error::Io { source, .. }) => {
-                        match self.ask_about(Verb::Trashing, file, &source) {
-                            ErrorChoice::Skip => break,
-                            ErrorChoice::Retry => {}
-                            ErrorChoice::Cancel => return Err(Fail::Cancelled),
-                        }
-                    }
+                    Err(
+                        meridian_files::trash::Error::Io { source, .. }
+                        | meridian_files::trash::Error::PutBack { source, .. },
+                    ) => match self.ask_about(Verb::Trashing, file, &source) {
+                        ErrorChoice::Skip => break,
+                        ErrorChoice::Retry => {}
+                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                    },
                 }
             }
             self.files_done += 1;
@@ -552,20 +553,37 @@ impl Run {
     }
 
     fn count_one(&mut self, file: &Path, items: &mut u64, bytes: &mut u64) {
-        let Ok(meta) = fs::symlink_metadata(file) else {
+        let Ok((parent, name)) = opened_parent(file) else {
+            return;
+        };
+        self.count_at(parent.as_fd(), &name, file, items, bytes);
+    }
+
+    fn count_at(
+        &mut self,
+        parent: BorrowedFd<'_>,
+        name: &OsStr,
+        file: &Path,
+        items: &mut u64,
+        bytes: &mut u64,
+    ) {
+        let Ok(stat) = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) else {
             return;
         };
         *items += 1;
-        if !meta.is_dir() {
-            *bytes += meta.len();
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            *bytes += u64::try_from(stat.st_size).unwrap_or(0);
             return;
         }
+        let Some(dir) = opened_folder(parent, name) else {
+            return;
+        };
         let before = (*items - 1, *bytes);
-        for child in children(file) {
+        for child in names_in(&dir) {
             if self.is_cancelled() {
                 return;
             }
-            self.count_one(&file.join(child), items, bytes);
+            self.count_at(dir.as_fd(), &child, &file.join(&child), items, bytes);
             self.report_counting(*items);
         }
         self.weights
@@ -596,17 +614,55 @@ impl Run {
         dest_name: &str,
         is_move: bool,
     ) -> Res<Option<PathBuf>> {
-        let mut dest = dest_dir.join(dest_name);
+        let verb = if is_move { Verb::Moving } else { Verb::Copying };
+        let Some((src_parent, src_name)) = self.parent_or_ask(verb, src)? else {
+            return Ok(None);
+        };
+        let Some(dest_parent) = self.dir_or_ask(verb, dest_dir)? else {
+            return Ok(None);
+        };
+        self.transfer_at(
+            src_parent.as_fd(),
+            &src_name,
+            src,
+            dest_parent.as_fd(),
+            dest_dir,
+            OsStr::new(dest_name),
+            is_move,
+        )
+    }
+
+    /// Copies or moves `src_name` in `src_parent` into `dest_parent` as `dest_name`.
+    /// Every step operates relative to open directory descriptors with `NOFOLLOW` so
+    /// a symlink swapped in mid-transfer cannot escape either tree.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "anchored source and destination handles with display paths"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles conflict, rename, directory, symlink and file transfer with retry"
+    )]
+    fn transfer_at(
+        &mut self,
+        src_parent: BorrowedFd<'_>,
+        src_name: &OsStr,
+        src: &Path,
+        dest_parent: BorrowedFd<'_>,
+        dest_dir: &Path,
+        dest_name: &OsStr,
+        is_move: bool,
+    ) -> Res<Option<PathBuf>> {
+        let mut dest_name_os = dest_name.to_owned();
+        let mut dest = dest_dir.join(&dest_name_os);
         let mut overwrite = false;
         let verb = if is_move { Verb::Moving } else { Verb::Copying };
-        // Where the job stood before this item. However the item ends, moved, copied or
-        // skipped, the job stands its weight further on, so the total is reached at the end.
         let before = (self.files_done, self.bytes_done);
         loop {
             self.check()?;
-            let meta = match fs::symlink_metadata(src) {
-                Ok(meta) => meta,
-                Err(e) => match self.ask_about(verb, src, &e) {
+            let stat = match rustix::fs::statat(src_parent, src_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(e) => match self.ask_about(verb, src, &io::Error::from(e)) {
                     ErrorChoice::Skip => {
                         self.settle(before, (1, 0));
                         return Ok(None);
@@ -615,51 +671,54 @@ impl Run {
                     ErrorChoice::Cancel => return Err(Fail::Cancelled),
                 },
             };
-            let is_dir = meta.is_dir();
+            let file_type = FileType::from_raw_mode(stat.st_mode);
+            let is_dir = file_type == FileType::Directory;
             let mut weight = if is_dir {
                 self.weights.get(src).copied().unwrap_or((1, 0))
             } else {
-                (1, meta.len())
+                (1, u64::try_from(stat.st_size).unwrap_or(0))
             };
-            let taken = fs::symlink_metadata(&dest).ok();
-            if let Some(taken) = &taken
-                && !overwrite
-            {
-                match self.resolve_conflict(src, &dest, is_dir && taken.is_dir())? {
+            let taken =
+                rustix::fs::statat(dest_parent, &dest_name_os, AtFlags::SYMLINK_NOFOLLOW).ok();
+            let taken_is_dir = taken
+                .as_ref()
+                .is_some_and(|t| FileType::from_raw_mode(t.st_mode) == FileType::Directory);
+            if taken.is_some() && !overwrite {
+                match self.resolve_conflict(src, &dest, is_dir && taken_is_dir)? {
                     Step::Skip => {
                         self.settle(before, weight);
                         return Ok(None);
                     }
                     Step::Overwrite => overwrite = true,
-                    Step::Rename(new_name) => dest = dest_dir.join(new_name),
+                    Step::Rename(new_name) => {
+                        dest_name_os = OsString::from(new_name);
+                        dest = dest_dir.join(&dest_name_os);
+                    }
                 }
                 continue;
             }
-            let merging = is_dir && taken.as_ref().is_some_and(Metadata::is_dir);
+            let merging = is_dir && taken_is_dir;
 
             if is_move && !merging {
-                // What is replaced goes first; a rename onto it would refuse.
-                if taken.is_some() && !self.remove_tree_or_ask(verb, &dest)? {
+                if taken.is_some()
+                    && !self.remove_tree_at(verb, dest_parent, &dest_name_os, &dest)?
+                {
                     self.settle(before, weight);
                     return Ok(None);
                 }
-                match rename_noreplace(src, &dest) {
+                match rename_noreplace_at(src_parent, src_name, dest_parent, &dest_name_os) {
                     Ok(()) => {
                         self.settle(before, weight);
                         return Ok(Some(dest));
                     }
                     Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                        // A folder that has to be gone through item by item after all, in
-                        // a job that counted nothing: what it holds is counted now and
-                        // added to the total, so the bar does not run past its own end.
                         if is_dir && !self.counted && !self.weights.contains_key(src) {
                             let (mut items, mut bytes) = (0, 0);
-                            self.count_one(src, &mut items, &mut bytes);
+                            self.count_at(src_parent, src_name, src, &mut items, &mut bytes);
                             self.files_total += items.saturating_sub(1);
                             weight = (items, 0);
                         }
                     }
-                    // Something took the name since it was looked at.
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                         overwrite = false;
                         continue;
@@ -676,19 +735,41 @@ impl Run {
             }
 
             if is_dir {
+                let src_dir = match rustix::fs::openat(
+                    src_parent,
+                    src_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(dir) => dir,
+                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => continue,
+                    Err(e) => match self.ask_about(verb, src, &io::Error::from(e)) {
+                        ErrorChoice::Skip => {
+                            self.settle(before, weight);
+                            return Ok(None);
+                        }
+                        ErrorChoice::Retry => continue,
+                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                    },
+                };
                 if !merging {
-                    // Replacing a file with a folder: the file goes first.
-                    if taken.is_some() && !self.remove_tree_or_ask(verb, &dest)? {
+                    if taken.is_some()
+                        && !self.remove_tree_at(verb, dest_parent, &dest_name_os, &dest)?
+                    {
                         self.settle(before, weight);
                         return Ok(None);
                     }
-                    match fs::create_dir(&dest) {
+                    match rustix::fs::mkdirat(
+                        dest_parent,
+                        &dest_name_os,
+                        Mode::from_raw_mode(0o700),
+                    ) {
                         Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        Err(rustix::io::Errno::EXIST) => {
                             overwrite = false;
                             continue;
                         }
-                        Err(e) => match self.ask_about(verb, src, &e) {
+                        Err(e) => match self.ask_about(verb, src, &io::Error::from(e)) {
                             ErrorChoice::Skip => {
                                 self.settle(before, weight);
                                 return Ok(None);
@@ -698,27 +779,61 @@ impl Run {
                         },
                     }
                 }
+                let dest_dir_fd = match rustix::fs::openat(
+                    dest_parent,
+                    &dest_name_os,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(dir) => dir,
+                    Err(e) => match self.ask_about(verb, &dest, &io::Error::from(e)) {
+                        ErrorChoice::Skip => {
+                            self.settle(before, weight);
+                            return Ok(None);
+                        }
+                        ErrorChoice::Retry => continue,
+                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                    },
+                };
                 self.files_done += 1;
                 self.report(false);
                 let mut all_moved = true;
-                for child in children(src) {
-                    let name = child.to_string_lossy().into_owned();
-                    let went = self.transfer_one(&src.join(&child), &dest, &name, is_move)?;
+                for child in names_in(&src_dir) {
+                    let went = self.transfer_at(
+                        src_dir.as_fd(),
+                        &child,
+                        &src.join(&child),
+                        dest_dir_fd.as_fd(),
+                        &dest,
+                        &child,
+                        is_move,
+                    )?;
                     all_moved &= went.is_some();
                 }
-                keep_metadata(&meta, &dest);
-                // What it held has moved; a folder that cannot be removed then stays
-                // behind, empty, and says why.
+                keep_metadata_fd(&stat, dest_dir_fd.as_fd());
                 if is_move && all_moved {
-                    self.remove_or_ask(verb, src)?;
+                    self.remove_at_or_ask(verb, src_parent, src_name, src)?;
                 }
                 return Ok(Some(dest));
             }
 
-            let copied = if meta.file_type().is_symlink() {
-                copy_symlink(src, &dest, taken.is_some())
-            } else if meta.is_file() {
-                self.copy_file(src, &dest, &meta, taken.is_some(), before.1)
+            if taken_is_dir && !self.remove_tree_at(verb, dest_parent, &dest_name_os, &dest)? {
+                self.settle(before, weight);
+                return Ok(None);
+            }
+            let replaces = taken.is_some() && !taken_is_dir;
+            let copied = if file_type == FileType::Symlink {
+                copy_symlink_at(src_parent, src_name, dest_parent, &dest_name_os, replaces)
+            } else if file_type == FileType::RegularFile {
+                self.copy_file_at(
+                    src_parent,
+                    src_name,
+                    dest_parent,
+                    &dest_name_os,
+                    &stat,
+                    replaces,
+                    before.1,
+                )
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -728,9 +843,7 @@ impl Run {
             match copied {
                 Ok(()) => {
                     self.settle(before, weight);
-                    // The copy is made; a source that cannot be removed leaves the file in
-                    // both places, and it does not count as moved.
-                    if is_move && !self.remove_or_ask(verb, src)? {
+                    if is_move && !self.remove_at_or_ask(verb, src_parent, src_name, src)? {
                         return Ok(None);
                     }
                     return Ok(Some(dest));
@@ -754,50 +867,69 @@ impl Run {
         }
     }
 
-    /// Copies the regular file `src` to `dest`, its mode, times and extended attributes
-    /// with it. One that `replaces` what is at `dest` is written beside it and renamed
-    /// over it once whole, so a copy that fails or is stopped leaves the old file as it
-    /// was. Whatever the copy leaves of itself on the way out is removed.
-    fn copy_file(
+    /// Copies the regular file `src_name` in `src_parent` to `dest_name` in `dest_parent`
+    /// using `NOFOLLOW` descriptors. One that `replaces` is written beside it and renamed
+    /// over once whole so a failure leaves the original intact.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "anchored source and destination descriptors plus progress baseline"
+    )]
+    fn copy_file_at(
         &mut self,
-        src: &Path,
-        dest: &Path,
-        meta: &Metadata,
+        src_parent: BorrowedFd<'_>,
+        src_name: &OsStr,
+        dest_parent: BorrowedFd<'_>,
+        dest_name: &OsStr,
+        stat: &Stat,
         replaces: bool,
         bytes_before: u64,
     ) -> io::Result<()> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let target = if replaces {
-            dest.with_file_name(format!(
+        let input_fd = rustix::fs::openat(
+            src_parent,
+            src_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let input_stat = rustix::fs::fstat(&input_fd)?;
+        if FileType::from_raw_mode(input_stat.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                tr!("only-files-folders-and-links-can"),
+            ));
+        }
+        let mut input = File::from(input_fd);
+
+        let target_name = if replaces {
+            OsString::from(format!(
                 ".spiral-copy-{}-{}",
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ))
         } else {
-            dest.to_owned()
+            dest_name.to_owned()
         };
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)?;
+        let out_fd = rustix::fs::openat(
+            dest_parent,
+            &target_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        let mut out = File::from(out_fd);
+
         let written = (|| {
-            let mut input = File::open(src)?;
             self.copy_contents(&mut input, &mut out, bytes_before)?;
-            out.set_permissions(meta.permissions())?;
-            let times = fs::FileTimes::new()
-                .set_accessed(meta.accessed()?)
-                .set_modified(meta.modified()?);
-            out.set_times(times)?;
+            rustix::fs::fchmod(&out, Mode::from_raw_mode(stat.st_mode & 0o7777))?;
+            let _ = rustix::fs::futimens(&out, &timestamps_of(stat));
             copy_xattrs(&input, &out);
             drop(out);
             if replaces {
-                fs::rename(&target, dest)?;
+                rustix::fs::renameat(dest_parent, &target_name, dest_parent, dest_name)?;
             }
             Ok(())
         })();
         if written.is_err() {
-            let _ = fs::remove_file(&target);
+            let _ = rustix::fs::unlinkat(dest_parent, &target_name, AtFlags::empty());
         }
         written
     }
@@ -939,6 +1071,23 @@ impl Run {
         }
     }
 
+    fn dir_or_ask(&mut self, verb: Verb, dir: &Path) -> Res<Option<OwnedFd>> {
+        loop {
+            match rustix::fs::open(
+                dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(opened) => return Ok(Some(opened)),
+                Err(e) => match self.ask_about(verb, dir, &io::Error::from(e)) {
+                    ErrorChoice::Skip => return Ok(None),
+                    ErrorChoice::Retry => {}
+                    ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                },
+            }
+        }
+    }
+
     /// Removes `name` in the folder `parent` is open on, `path`, a file, a link or an
     /// empty folder, asking what to do when it cannot be: false when the answer was to
     /// pass it over. One already gone counts as removed.
@@ -962,33 +1111,7 @@ impl Run {
         }
     }
 
-    /// Removes `file`, a file, a link or an empty folder, asking what to do when it
-    /// cannot be: false when the answer was to pass it over. One already gone counts as
-    /// removed.
-    fn remove_or_ask(&mut self, verb: Verb, file: &Path) -> Res<bool> {
-        loop {
-            match remove_entry(file) {
-                Ok(()) => return Ok(true),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-                Err(e) => match self.ask_about(verb, file, &e) {
-                    ErrorChoice::Skip => return Ok(false),
-                    ErrorChoice::Retry => {}
-                    ErrorChoice::Cancel => return Err(Fail::Cancelled),
-                },
-            }
-        }
-    }
-
-    /// Removes `file` with all it holds, for what is to be replaced: whether it is gone.
-    fn remove_tree_or_ask(&mut self, verb: Verb, file: &Path) -> Res<bool> {
-        let Some((parent, name)) = self.parent_or_ask(verb, file)? else {
-            return Ok(false);
-        };
-        self.remove_tree_at(verb, parent.as_fd(), &name, file)
-    }
-
-    /// The same for `name` in the folder `parent` is open on, `path`, walked as
-    /// [`Run::delete_at`] walks it.
+    /// Removes `name` in the folder `parent` is open on, `path`, and all it holds.
     fn remove_tree_at(
         &mut self,
         verb: Verb,
@@ -1191,13 +1314,6 @@ impl Aside {
     }
 }
 
-/// The names of what `dir` holds; none where it cannot be read.
-fn children(dir: &Path) -> Vec<std::ffi::OsString> {
-    fs::read_dir(dir)
-        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
-        .unwrap_or_default()
-}
-
 /// The folder `path` is in, open, and `path`'s name there: where a walk that follows no
 /// link starts. The folder itself is where the user pointed, through a link or not.
 fn opened_parent(path: &Path) -> io::Result<(OwnedFd, OsString)> {
@@ -1268,26 +1384,31 @@ fn chmod_opened(node: &OwnedFd, mode: u32) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-/// Removes a file, a link, or an empty folder.
-fn remove_entry(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
 /// Renames `from` to `to` where nothing is at `to`; one that is there is an error, never
 /// replaced. A filesystem that cannot say so in the rename itself is asked first.
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+    rename_noreplace_at(
+        rustix::fs::CWD,
+        from.as_os_str(),
+        rustix::fs::CWD,
+        to.as_os_str(),
+    )
+}
+
+fn rename_noreplace_at(
+    from_dir: BorrowedFd<'_>,
+    from_name: &OsStr,
+    to_dir: BorrowedFd<'_>,
+    to_name: &OsStr,
+) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat, renameat_with};
+    match renameat_with(from_dir, from_name, to_dir, to_name, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
-            if fs::symlink_metadata(to).is_ok() {
+            if rustix::fs::statat(to_dir, to_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
                 Err(io::Error::from(io::ErrorKind::AlreadyExists))
             } else {
-                fs::rename(from, to)
+                renameat(from_dir, from_name, to_dir, to_name).map_err(io::Error::from)
             }
         }
         Err(e) => Err(e.into()),
@@ -1303,27 +1424,52 @@ fn renames_only(pairs: &[(PathBuf, PathBuf)]) -> bool {
         .all(|(src, dest_dir)| device(src).is_some() && device(src) == device(dest_dir))
 }
 
-/// A link like `src`, at `dest`; what `replaces` is there goes first.
-fn copy_symlink(src: &Path, dest: &Path, replaces: bool) -> io::Result<()> {
-    let target = fs::read_link(src)?;
+/// Copies the symlink `src_name` in `src_parent` to `dest_name` in `dest_parent`
+/// without following links at either end.
+fn copy_symlink_at(
+    src_parent: BorrowedFd<'_>,
+    src_name: &OsStr,
+    dest_parent: BorrowedFd<'_>,
+    dest_name: &OsStr,
+    replaces: bool,
+) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = rustix::fs::readlinkat(src_parent, src_name, Vec::new())?;
+    let target = OsStr::from_bytes(target.as_bytes());
     if replaces {
-        fs::remove_file(dest)?;
+        let temp = OsString::from(format!(
+            ".spiral-link-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        rustix::fs::symlinkat(target, dest_parent, &temp)?;
+        if let Err(err) = rustix::fs::renameat(dest_parent, &temp, dest_parent, dest_name) {
+            let _ = rustix::fs::unlinkat(dest_parent, &temp, AtFlags::empty());
+            return Err(err.into());
+        }
+        Ok(())
+    } else {
+        rustix::fs::symlinkat(target, dest_parent, dest_name).map_err(io::Error::from)
     }
-    std::os::unix::fs::symlink(target, dest)
 }
 
-/// The mode and times of `meta` given to the folder `dir`, once what it holds is in it.
-fn keep_metadata(meta: &Metadata, dir: &Path) {
-    let _ = fs::set_permissions(dir, meta.permissions());
-    if let (Ok(file), Ok(accessed), Ok(modified)) =
-        (File::open(dir), meta.accessed(), meta.modified())
-    {
-        let _ = file.set_times(
-            fs::FileTimes::new()
-                .set_accessed(accessed)
-                .set_modified(modified),
-        );
+fn timestamps_of(stat: &Stat) -> Timestamps {
+    Timestamps {
+        last_access: Timespec {
+            tv_sec: stat.st_atime,
+            tv_nsec: i64::try_from(stat.st_atime_nsec).unwrap_or(0),
+        },
+        last_modification: Timespec {
+            tv_sec: stat.st_mtime,
+            tv_nsec: i64::try_from(stat.st_mtime_nsec).unwrap_or(0),
+        },
     }
+}
+
+/// Applies the mode and timestamps of `stat` directly to an open directory descriptor.
+fn keep_metadata_fd(stat: &Stat, dir: BorrowedFd<'_>) {
+    let _ = rustix::fs::fchmod(dir, Mode::from_raw_mode(stat.st_mode & 0o7777));
+    let _ = rustix::fs::futimens(dir, &timestamps_of(stat));
 }
 
 /// The user's extended attributes of `from` given to `to`: tags, and where a download
@@ -1493,5 +1639,112 @@ mod tests {
         remove_at(parent.as_fd(), OsStr::new("folder")).unwrap();
         assert!(target.join("kept").exists());
         assert!(!s.path().join("folder").exists());
+    }
+
+    #[test]
+    fn copying_a_tree_preserves_symlinks_without_following_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        let src = root.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("plain.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("dir_link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), src.join("file_link")).unwrap();
+
+        let dest_parent = root.path().join("dest");
+        fs::create_dir(&dest_parent).unwrap();
+
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(JobId(1), String::new(), CancelToken::default(), tx);
+        let copied = run
+            .transfer_one(&src, &dest_parent, "src", false)
+            .ok()
+            .flatten()
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(copied.join("plain.txt")).unwrap(),
+            "hello"
+        );
+        assert!(
+            fs::symlink_metadata(copied.join("dir_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(copied.join("dir_link")).unwrap(), outside);
+        assert!(
+            fs::symlink_metadata(copied.join("file_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(copied.join("file_link")).unwrap(),
+            outside.join("secret.txt")
+        );
+    }
+
+    #[test]
+    fn copy_file_at_refuses_to_follow_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join("secret.txt");
+        fs::write(&secret, "secret").unwrap();
+        let link = root.path().join("link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let dest_dir = root.path().join("dest");
+        fs::create_dir(&dest_dir).unwrap();
+
+        let (src_parent, src_name) = opened_parent(&link).unwrap();
+        let dest_fd = rustix::fs::open(
+            &dest_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let stat =
+            rustix::fs::statat(src_parent.as_fd(), &src_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(JobId(2), String::new(), CancelToken::default(), tx);
+        let err = run
+            .copy_file_at(
+                src_parent.as_fd(),
+                &src_name,
+                dest_fd.as_fd(),
+                OsStr::new("out.txt"),
+                &stat,
+                false,
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert!(!dest_dir.join("out.txt").exists());
+    }
+
+    #[test]
+    fn overwriting_a_directory_with_a_file_replaces_it_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("note.txt");
+        fs::write(&src, "replacement").unwrap();
+
+        let dest_dir = root.path().join("dest");
+        let existing_dir = dest_dir.join("note.txt");
+        fs::create_dir_all(existing_dir.join("nested")).unwrap();
+        fs::write(existing_dir.join("nested").join("old.txt"), "old").unwrap();
+
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(JobId(3), String::new(), CancelToken::default(), tx);
+        run.apply_all = Some(Resolution::Replace);
+        let written = run
+            .transfer_one(&src, &dest_dir, "note.txt", false)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert!(written.is_file());
+        assert_eq!(fs::read_to_string(&written).unwrap(), "replacement");
     }
 }

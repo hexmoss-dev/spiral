@@ -1,9 +1,14 @@
 //! Freedesktop Trash listing, trashing, restoring and emptying on top of `meridian_files::trash`.
 
-use std::fs;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use jiff::{Timestamp, civil, tz::TimeZone};
+use jiff::{Timestamp, ZonedDateTime, civil, tz::TimeZone};
 use meridian_files::trash as mtrash;
 use percent_encoding::percent_decode_str;
 
@@ -18,9 +23,183 @@ pub fn is_full() -> bool {
 }
 
 pub fn put(path: &Path) -> Result<PathBuf, mtrash::Error> {
-    let trashed = mtrash::put(path)?;
+    let trashed = put_file(path)?;
     crate::starred::trashed(path);
     Ok(trashed)
+}
+
+/// Moves `path` to the trash without updating UI-thread indexes; handles
+/// Linux bind mounts where `st_dev` matches home or a parent mount so the
+/// first rename fails with `EXDEV`.
+pub(crate) fn put_file(path: &Path) -> Result<PathBuf, mtrash::Error> {
+    match mtrash::put(path) {
+        Ok(trashed) => Ok(trashed),
+        Err(mtrash::Error::Io { source, .. }) if source.kind() == io::ErrorKind::CrossesDevices => {
+            put_on_bind_mount(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn put_on_bind_mount(path: &Path) -> Result<PathBuf, mtrash::Error> {
+    let failed = |source| mtrash::Error::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let abs = absolute_keeping_name(path).map_err(failed)?;
+    let tops = mtrash::drive_tops();
+    let Some(top) = deepest_mount(&abs, &tops) else {
+        return Err(mtrash::Error::SystemDrive(abs));
+    };
+    let uid = rustix::process::getuid().as_raw();
+    put_on_top(&abs, top, uid).map_err(failed)
+}
+
+fn absolute_keeping_name(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    Ok(parent.canonicalize()?.join(name))
+}
+
+fn deepest_mount<'a>(path: &Path, tops: &'a [PathBuf]) -> Option<&'a Path> {
+    tops.iter()
+        .filter(|top| path.starts_with(top) && path != top.as_path())
+        .max_by_key(|top| top.as_os_str().len())
+        .map(PathBuf::as_path)
+}
+
+fn put_on_top(abs: &Path, top: &Path, uid: u32) -> io::Result<PathBuf> {
+    let trash = mount_trash_dir(top, uid)?;
+    for part in ["files", "info"] {
+        let dir = trash.join(part);
+        make_private_dir(&dir)?;
+        if !owned_dir(&dir, uid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not owned by uid {uid}", dir.display()),
+            ));
+        }
+    }
+    let rel = abs.strip_prefix(top).unwrap_or(abs);
+    let info = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        escape_trash_path(rel),
+        ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S")
+    );
+    move_into_trash_dir(&trash, abs, &info)
+}
+
+fn mount_trash_dir(top: &Path, uid: u32) -> io::Result<PathBuf> {
+    let shared = top.join(".Trash");
+    if shared
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o1000 != 0)
+    {
+        let own = shared.join(uid.to_string());
+        if make_private_dir(&own).is_ok() && owned_dir(&own, uid) {
+            return Ok(own);
+        }
+    }
+    let own = top.join(format!(".Trash-{uid}"));
+    make_private_dir(&own)?;
+    if owned_dir(&own, uid) {
+        Ok(own)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not owned by uid {uid}", own.display()),
+        ))
+    }
+}
+
+fn make_private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+fn owned_dir(dir: &Path, uid: u32) -> bool {
+    dir.symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid)
+}
+
+fn move_into_trash_dir(trash: &Path, path: &Path, info: &str) -> io::Result<PathBuf> {
+    let base = path.file_name().unwrap_or_default();
+    let (stem, ext) = match base.as_bytes().iter().rposition(|b| *b == b'.') {
+        Some(dot) if dot > 0 => base.as_bytes().split_at(dot),
+        _ => (base.as_bytes(), &[][..]),
+    };
+    for number in 1_u32.. {
+        let name = if number == 1 {
+            base.to_owned()
+        } else {
+            let mut numbered = stem.to_vec();
+            numbered.extend_from_slice(format!(".{number}").as_bytes());
+            numbered.extend_from_slice(ext);
+            OsString::from_vec(numbered)
+        };
+        let mut info_name = name.clone();
+        info_name.push(".trashinfo");
+        let info_file = trash.join("info").join(info_name);
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_file)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = file.write_all(info.as_bytes()) {
+            let _ = fs::remove_file(&info_file);
+            return Err(err);
+        }
+        drop(file);
+        let dest = trash.join("files").join(&name);
+        match rename_no_replace(path, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&info_file);
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&info_file);
+                return Err(err);
+            }
+        }
+    }
+    unreachable!("unique trash filename found before u32 overflow")
+}
+
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
+            if to.symlink_metadata().is_ok() {
+                Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            } else {
+                fs::rename(from, to)
+            }
+        }
+        res => res.map_err(io::Error::from),
+    }
+}
+
+fn escape_trash_path(path: &Path) -> String {
+    let mut escaped = String::new();
+    for byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                escaped.push(char::from(*byte));
+            }
+            byte => {
+                let _ = write!(escaped, "%{byte:02X}");
+            }
+        }
+    }
+    escaped
 }
 
 /// Empty only the trash folders residing under `mount_point`.
@@ -161,6 +340,47 @@ mod tests {
         .unwrap();
         let (orig, deleted) = parse_trashinfo(&info, None);
         assert_eq!(orig, Some(PathBuf::from("/home/user/My Doc.txt")));
+        assert!(deleted.is_some());
+    }
+
+    #[test]
+    fn deepest_mount_selects_most_specific_bind_mount() {
+        let tops = vec![
+            PathBuf::from("/mnt/data-0"),
+            PathBuf::from("/mnt/data-0/sub"),
+            PathBuf::from("/media/usb"),
+        ];
+        assert_eq!(
+            deepest_mount(Path::new("/mnt/data-0/sub/dir/file.txt"), &tops),
+            Some(Path::new("/mnt/data-0/sub"))
+        );
+        assert_eq!(
+            deepest_mount(Path::new("/mnt/data-0/other.txt"), &tops),
+            Some(Path::new("/mnt/data-0"))
+        );
+        assert_eq!(deepest_mount(Path::new("/mnt/data-0"), &tops), None);
+        assert_eq!(deepest_mount(Path::new("/tmp/foo"), &tops), None);
+    }
+
+    #[test]
+    fn put_on_top_moves_file_and_writes_relative_trashinfo() {
+        let top = tempfile::tempdir().unwrap();
+        let sub = top.path().join("nested");
+        fs::create_dir(&sub).unwrap();
+        let src = sub.join("hello world.txt");
+        fs::write(&src, "data").unwrap();
+        let uid = rustix::process::getuid().as_raw();
+
+        let trashed = put_on_top(&src, top.path(), uid).unwrap();
+        assert!(!src.exists());
+        assert!(trashed.exists());
+        let info_path = top
+            .path()
+            .join(format!(".Trash-{uid}"))
+            .join("info")
+            .join("hello world.txt.trashinfo");
+        let (orig, deleted) = parse_trashinfo(&info_path, Some(top.path()));
+        assert_eq!(orig, Some(src));
         assert!(deleted.is_some());
     }
 }
