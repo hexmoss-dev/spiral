@@ -660,7 +660,7 @@ struct Places {
 impl Places {
     fn read() -> Self {
         Self {
-            home: meridian_files::user::home(),
+            home: meridian_dirs::home(),
             user: user_name(),
             fstab: fs::read_to_string("/etc/fstab").unwrap_or_default(),
         }

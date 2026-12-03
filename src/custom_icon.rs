@@ -32,7 +32,7 @@ const ATTRIBUTE: &str = "user.spiral.icon";
 /// The icons of the folders that cannot hold the attribute.
 static KEPT: LazyLock<Kept> = LazyLock::new(|| {
     Kept::new(
-        meridian_files::user::data_home()
+        meridian_dirs::data_home()
             .join("spiral")
             .join("folder-icons"),
     )

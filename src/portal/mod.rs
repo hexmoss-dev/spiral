@@ -1,5 +1,5 @@
-//! xdg-desktop-portal FileChooser backend. The D-Bus side (`backend`) runs on a tokio thread and
-//! forwards each request to the GTK main loop, where `chooser_window` shows the dialog.
+//! xdg-desktop-portal FileChooser backend. The D-Bus side (`backend`) runs on a background
+//! thread and forwards each request to the UI event loop, where `chooser_window` shows the dialog.
 
 pub mod backend;
 pub mod chooser_window;

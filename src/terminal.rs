@@ -5,6 +5,22 @@ use std::process::{Command, Stdio};
 
 use meridian_desktop::{DesktopEntry, apps, terminal};
 
+/// Installed terminal emulators as `(desktop_id, display_name)`, sorted by name.
+pub fn installed() -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = apps::all()
+        .into_iter()
+        .filter(terminal::is_terminal)
+        .map(|app| (app.id().to_owned(), app.name().to_owned()))
+        .collect();
+    found.sort_by(|a, b| {
+        a.1.to_lowercase()
+            .cmp(&b.1.to_lowercase())
+            .then(a.0.cmp(&b.0))
+    });
+    found.dedup_by(|a, b| a.0 == b.0);
+    found
+}
+
 /// Pick the user's configured terminal, or fall back to `xdg-terminals.list` / installed terminals.
 fn chosen(all: &[DesktopEntry]) -> Option<DesktopEntry> {
     let pref = crate::prefs::general().terminal;

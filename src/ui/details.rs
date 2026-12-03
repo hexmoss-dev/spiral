@@ -3,9 +3,9 @@
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Axis, Font, Insets, Paint, View, Widget, WidgetAccess, WidgetInput, WidgetLayout,
-    WidgetLook, column, empty, fitted_picture, icon_button, label, overlay, row, scroll,
-    themed_icon, wrap_box,
+    Align, Axis, Font, Insets, Paint, Spring, View, Widget, WidgetAccess, WidgetInput,
+    WidgetLayout, WidgetLook, WidgetMotion, column, empty, fitted_picture, icon_button, label,
+    overlay, row, scroll, swatch, themed_icon, wrap_box,
 };
 
 use crate::file_utils::FileEntry;
@@ -188,16 +188,15 @@ fn single_entry(
             .into_iter()
             .map(|tag| {
                 let active = entry.tags.iter().any(|t| t == &tag.name);
-                let dot = empty()
+                let dot = swatch(tags::rgba(&tag.color))
                     .min_size(10.0, 10.0)
                     .max_width(10.0)
                     .max_height(10.0)
                     .center()
-                    .radius(5.0)
-                    .background(tags::rgba(&tag.color));
+                    .radius(meridian_style::control_radius(10.0));
                 let item = overlay![dot]
                     .min_size(24.0, 24.0)
-                    .radius(12.0)
+                    .radius(meridian_style::control_radius(24.0))
                     .border(
                         if active { 2.0 } else { 1.0 },
                         if active {
@@ -206,6 +205,8 @@ fn single_entry(
                             Paint::Foreground(0.15)
                         },
                     )
+                    .color_transition(Spring::QUICK)
+                    .press_scale()
                     .tooltip(tag.name.clone())
                     .on_press(Message::TagFiles(
                         win_id,

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use meridian_desktop::exec::uri_of_path;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Anchor, DIALOG_RADIUS, DragData, DropData, DropPhase, Font, Insets,
+    Align, Anchor, DIALOG_RADIUS, DragData, DragPreview, DropData, DropPhase, Font, Insets,
     KeyboardInteractivity, Keystroke, Keysym, Layer, LayerOptions, Modifiers, Output, Spring,
     Surface, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
     WidgetMotion, WindowOptions, accelerator, column, empty, label, layer, overlay, paint, row,
@@ -28,7 +28,10 @@ use crate::location::Location;
 use crate::prefs::DesktopPrefs;
 use crate::tr;
 use crate::ui::state::{Message, WindowId, WindowState};
-use crate::ui::views::{EMBLEM, GridTiles, WALLPAPER_TEXT, chosen_tile, dropped_files, grid_cell};
+use crate::ui::views::{
+    DragPreviewFn, EMBLEM, GridTiles, PileFellow, WALLPAPER_TEXT, build_pile, chosen_tile,
+    dropped_files, file_icon, grid_cell,
+};
 
 /// How long files dropped from elsewhere are waited for to put them where
 /// they were let go.
@@ -297,6 +300,41 @@ impl Desktop {
                 continue;
             };
             let (_, _, placed) = self.arranged(output, items, cell, &prefs);
+            let total_chosen = pane.selection.len() + self.chosen.len();
+            let desktop_pile = (total_chosen > 1).then(|| {
+                let pile_items = items
+                    .iter()
+                    .filter_map(|item| {
+                        let chosen = match item {
+                            Item::File(idx, _) => pane.selection.is_chosen(*idx),
+                            Item::Special(special) => self.chosen.contains(&special.id),
+                        };
+                        if !chosen {
+                            return None;
+                        }
+                        let place = item.place();
+                        let at = placed
+                            .get(&place)
+                            .copied()
+                            .unwrap_or(Point::new(EDGE, EDGE));
+                        let icon = match item {
+                            Item::File(idx, _) => DesktopPileIcon::File(*idx),
+                            Item::Special(special) => DesktopPileIcon::Special(vec![
+                                special.icon_name.clone(),
+                                "folder".to_owned(),
+                            ]),
+                        };
+                        Some((place, at, icon))
+                    })
+                    .collect();
+                Rc::new(DesktopPile {
+                    gathered: total_chosen,
+                    zoom,
+                    cell,
+                    entries: Rc::clone(&entries),
+                    items: pile_items,
+                })
+            });
             let mut items: Vec<_> = items.iter().collect();
             // The one chosen alone last, drawn over those under it.
             items.sort_by_key(|item| match item {
@@ -309,7 +347,23 @@ impl Desktop {
                     .copied()
                     .unwrap_or(Point::new(EDGE, EDGE));
                 let tile = match item {
-                    Item::File(idx, _) => tiles.tile(*idx),
+                    Item::File(idx, entry) => {
+                        let custom = desktop_pile.as_ref().map(|pile| {
+                            let pile = Rc::clone(pile);
+                            let lead = item.place();
+                            let lead_name = entry.display_name.clone();
+                            let lead_idx = *idx;
+                            Rc::new(move |preview: &DragPreview| {
+                                pile.view(
+                                    &lead,
+                                    &lead_name,
+                                    DesktopPileIcon::File(lead_idx),
+                                    preview,
+                                )
+                            }) as DragPreviewFn
+                        });
+                        tiles.tile_with_drag_preview(*idx, custom)
+                    }
                     Item::Special(special) => special_tile(
                         win.id,
                         special,
@@ -320,6 +374,7 @@ impl Desktop {
                         zoom,
                         cell,
                         (&captions, self.facts.get(&special.id)),
+                        desktop_pile.as_ref(),
                     ),
                 };
                 // Held in a view of its own that glides to a new place, so
@@ -376,7 +431,6 @@ impl Desktop {
                 output: Some(output.name.clone()),
                 namespace: "spiral-desktop".to_owned(),
                 passive: false,
-                pull_extent: 0,
             };
             surfaces.push(layer(("desktop", output.name.clone()), options, root));
         }
@@ -856,6 +910,71 @@ fn desktop_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
     typed.then(|| Message::DesktopType(win_id, keystroke.text.clone()))
 }
 
+struct DesktopPile {
+    gathered: usize,
+    zoom: f32,
+    cell: (f32, f32),
+    entries: Rc<[FileEntry]>,
+    items: Vec<(Place, Point, DesktopPileIcon)>,
+}
+
+enum DesktopPileIcon {
+    File(usize),
+    Special(Vec<String>),
+}
+
+impl DesktopPile {
+    fn icon_view(&self, kind: &DesktopPileIcon) -> View<Message> {
+        match kind {
+            DesktopPileIcon::File(idx) => self
+                .entries
+                .get(*idx)
+                .map(|entry| file_icon(entry, self.zoom, 8.0))
+                .unwrap_or_else(empty),
+            DesktopPileIcon::Special(names) => themed_icon(names.clone(), self.zoom).into(),
+        }
+    }
+
+    fn view(
+        &self,
+        lead: &Place,
+        lead_name: &str,
+        lead_icon: DesktopPileIcon,
+        preview: &DragPreview,
+    ) -> View<Message> {
+        let cell = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
+            preview.size
+        } else {
+            self.cell
+        };
+        let lead_at = self
+            .items
+            .iter()
+            .find(|(place, _, _)| place == lead)
+            .map(|(_, at, _)| *at)
+            .unwrap_or(Point::new(0.0, 0.0));
+        let fellows = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (place, _, _))| place != lead)
+            .map(|(key, (_, at, kind))| PileFellow {
+                icon: self.icon_view(kind),
+                offset: ((at.x - lead_at.x) as f32, (at.y - lead_at.y) as f32),
+                key,
+            })
+            .collect();
+        build_pile(
+            (self.icon_view(&lead_icon), lead_name.to_owned()),
+            fellows,
+            cell,
+            preview.from,
+            preview.by_touch,
+            self.gathered,
+        )
+    }
+}
+
 fn special_tile(
     win_id: WindowId,
     special: &SpecialItem,
@@ -863,6 +982,7 @@ fn special_tile(
     zoom: f32,
     (width, height): (f32, f32),
     (captions, facts): (&[String], Option<&PlaceFacts>),
+    pile: Option<&Rc<DesktopPile>>,
 ) -> View<Message> {
     let caption_views: Vec<View<Message>> = facts
         .map(|facts| {
@@ -882,10 +1002,14 @@ fn special_tile(
         })
         .unwrap_or_default();
     let id = special.id.clone();
+    let touch_id = special.id.clone();
     let menu_id = special.id.clone();
     let drag_id = special.id.clone();
     let names = vec![special.icon_name.clone(), "folder".to_owned()];
     let drag_names = names.clone();
+    let drag_pile = (chosen).then(|| pile.cloned()).flatten();
+    let lead_place = Place::Special(special.id.clone());
+    let lead_label = special.label.clone();
     // Between the margins a file's emblems take, so its icon and name
     // stand where the files' do.
     let icon = row![
@@ -919,10 +1043,20 @@ fn special_tile(
     .selected(chosen)
     .washed_item(chosen)
     .on_press_with(move |keys| Message::DesktopSpecialClick(win_id, id.clone(), keys))
+    .on_touch_press(Message::DesktopSpecialTouchOpen(win_id, touch_id))
     .on_secondary_press(move |x, y| Message::DesktopSpecialMenu(win_id, menu_id.clone(), (x, y)))
     .on_drag(move |drag| Message::DesktopPlaceDrag(win_id, drag_id.clone(), drag))
-    .draggable_internal(PLACES_CARRIED, move |_| {
-        themed_icon(drag_names.clone(), 40.0).into()
+    .draggable_internal(PLACES_CARRIED, move |preview| {
+        if let Some(pile) = &drag_pile {
+            pile.view(
+                &lead_place,
+                &lead_label,
+                DesktopPileIcon::Special(drag_names.clone()),
+                preview,
+            )
+        } else {
+            themed_icon(drag_names.clone(), 40.0).into()
+        }
     })
     .accessible_name(special.label.clone());
     let tile = if chosen {
@@ -942,13 +1076,16 @@ pub(crate) fn card_window(win: WindowId, at: usize, card: View<Message>) -> Surf
     let options = WindowOptions {
         title: tr!("desktop"),
         app_id: DESKTOP_APP_ID.to_owned(),
+        modal: true,
         corners: DIALOG_RADIUS as u32,
         ..WindowOptions::default()
     };
     window(
         ("desktop-card", at),
         options,
-        card.window_handle().whole_window(),
+        card.margin(Insets::default())
+            .window_handle()
+            .whole_window(),
     )
     .on_close(Message::DismissDialog(win))
 }
@@ -980,19 +1117,24 @@ pub(crate) fn open_in_files(location: &Location) {
 mod tests {
     use super::*;
 
+    fn test_output(name: &str, x: i32) -> Output {
+        Output {
+            name: name.to_owned(),
+            description: String::new(),
+            x,
+            y: 0,
+            width: 1280,
+            height: 800,
+            transform: meridian_toolkit::Transform::Normal,
+            mode: None,
+        }
+    }
+
     #[test]
     fn a_file_added_takes_a_free_cell_and_the_others_stay_where_they_were() {
         let state = tempfile::tempdir().unwrap();
         let files = tempfile::tempdir().unwrap();
-        let output = Output {
-            name: "HEADLESS-1".to_owned(),
-            description: String::new(),
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 800,
-            mobile: false,
-        };
+        let output = test_output("HEADLESS-1", 0);
         let mut desktop = Desktop::new(
             WindowId(1),
             vec![output.clone()],
@@ -1031,18 +1173,12 @@ mod tests {
     fn icons_dragged_keep_their_places_to_each_other_or_stack_on_another_display() {
         let state = tempfile::tempdir().unwrap();
         let files = tempfile::tempdir().unwrap();
-        let output = |name: &str, x: i32| Output {
-            name: name.to_owned(),
-            description: String::new(),
-            x,
-            y: 0,
-            width: 1280,
-            height: 800,
-            mobile: false,
-        };
         let mut desktop = Desktop::new(
             WindowId(1),
-            vec![output("HEADLESS-1", 0), output("HEADLESS-2", 1280)],
+            vec![
+                test_output("HEADLESS-1", 0),
+                test_output("HEADLESS-2", 1280),
+            ],
             Displays::open(&state.path().join("displays")),
             Positions::open(&state.path().join("positions")),
         );
@@ -1113,15 +1249,7 @@ mod tests {
     fn a_file_dropped_from_elsewhere_stands_where_it_was_let_go_once_it_arrives() {
         let state = tempfile::tempdir().unwrap();
         let files = tempfile::tempdir().unwrap();
-        let output = Output {
-            name: "HEADLESS-1".to_owned(),
-            description: String::new(),
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 800,
-            mobile: false,
-        };
+        let output = test_output("HEADLESS-1", 0);
         let mut desktop = Desktop::new(
             WindowId(1),
             vec![output.clone()],
@@ -1162,15 +1290,7 @@ mod tests {
     fn a_band_chooses_the_icons_it_touches_and_no_others() {
         let state = tempfile::tempdir().unwrap();
         let files = tempfile::tempdir().unwrap();
-        let output = Output {
-            name: "HEADLESS-1".to_owned(),
-            description: String::new(),
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 800,
-            mobile: false,
-        };
+        let output = test_output("HEADLESS-1", 0);
         let mut desktop = Desktop::new(
             WindowId(1),
             vec![output.clone()],

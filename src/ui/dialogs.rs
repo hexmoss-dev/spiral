@@ -7,12 +7,12 @@ use crate::tr;
 use meridian_desktop::DesktopEntry;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Answer, Axis, Font, Insets, MenuItem, Paint, Role, Steps, View, Widget, WidgetAccess,
-    WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, alert, button, card_list, color_chooser,
-    column, combo_row, desktop_icon, dialog, empty, entry, entry_row, form_dialog, grid, icon,
-    icon_button, label, level_bar, list_row, menu, menu_at, overlay, paint, parse_hex,
-    password_entry, row, scrim, scroll, search_entry, section, sections, settings_dialog, spin_row,
-    stack, switch_row, themed_icon, view_switcher,
+    Align, Answer, Axis, Font, Insets, MenuItem, Paint, Role, Spring, Steps, View, Widget,
+    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, WidgetMotion, alert,
+    button, card_list, color_chooser, column, combo_row, desktop_icon, dialog, empty, entry,
+    entry_row, form_dialog, grid, icon, icon_button, label, level_bar, list_row, menu, menu_at,
+    overlay, paint, parse_hex, password_entry, row, scrim, scroll, search_entry, section, sections,
+    settings_dialog, spin_row, stack, switch_row, themed_icon, view_switcher,
 };
 
 use crate::disks::DiskDevice;
@@ -204,10 +204,14 @@ fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> 
     ]
     .spacing(16.0)
     .margin(dlg_insets());
-    dialog(tr!("show-all-tabs"), Message::DismissDialog(win_id), content)
-        .width(across as f32 * (TAB_TILE.0 + 12.0) + 28.0)
-        .no_scrim()
-        .into()
+    dialog(
+        tr!("show-all-tabs"),
+        Message::DismissDialog(win_id),
+        content,
+    )
+    .width(across as f32 * (TAB_TILE.0 + 12.0) + 28.0)
+    .no_scrim()
+    .into()
 }
 
 fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
@@ -235,15 +239,19 @@ fn build_dialog(
     let win_id = win.id;
     match dlg {
         WindowDialog::TabOverview => tab_overview(win, window),
-        WindowDialog::Preferences { page } => build_preferences(win_id, *page),
+        WindowDialog::Preferences {
+            page,
+            terminals,
+            displays,
+        } => build_preferences(win_id, *page, terminals, displays),
         WindowDialog::Properties {
             entry,
             page,
             facts,
             mode,
             dir_summary,
-            enclosed: _,
             disk,
+            ..
         } => build_properties(
             win_id,
             entry,
@@ -253,6 +261,9 @@ fn build_dialog(
             *dir_summary,
             disk.as_ref(),
         ),
+        WindowDialog::MultiProperties {
+            entries, summary, ..
+        } => build_multi_properties(win_id, entries, *summary),
         WindowDialog::Preview(preview) => crate::ui::preview::build(win_id, preview, window),
         WindowDialog::NewFolder { dir, name, .. } => new_folder_dialog(win_id, dir, name),
         WindowDialog::NewFile { dir, name, .. } => new_file_dialog(win_id, dir, name),
@@ -758,6 +769,7 @@ fn open_with_dialog(
             .into()
     } else {
         card_list(rows)
+            .animated()
             .scrolled(APP_LIST_HEIGHT)
             .align(Align::Fill, Align::Start)
             .into()
@@ -766,7 +778,8 @@ fn open_with_dialog(
     let content = column![
         search_entry(search, tr!("filter-applications"), move |t| {
             Message::OpenWithSearch(win_id, t)
-        }),
+        })
+        .autofocus(),
         list,
         section(String::new()).rows([
             View::from(
@@ -1031,13 +1044,14 @@ fn colour_dot(
     });
     overlay![fill.expand(), ..tick]
         .min_size(TAG_DOT, TAG_DOT)
-        .radius(TAG_DOT / 2.0)
+        .radius(meridian_style::control_radius(TAG_DOT))
         .clip()
         .border(1.0, Paint::Foreground(0.15))
         .tooltip(name.clone())
         .accessible_name(name)
         .role(Role::RadioButton)
         .toggled(picked)
+        .press_scale()
         .on_press(pressed)
         .into()
 }
@@ -1059,7 +1073,12 @@ fn tag_colour_chooser(win_id: WindowId, current: &str, text: &str) -> View<Messa
 /// The Desktop page among the preferences' pages.
 const DESKTOP_PREFERENCES: usize = 2;
 
-fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
+fn build_preferences(
+    win_id: WindowId,
+    page: usize,
+    terminals: &[(String, String)],
+    displays: &[String],
+) -> View<Message> {
     let general = crate::prefs::general();
     let views = crate::prefs::views();
     let desk = crate::prefs::desktop();
@@ -1171,6 +1190,21 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
         ]),
     ];
 
+    let mut term_labels = vec![tr!("automatic")];
+    let mut term_ids = vec![String::new()];
+    for (id, name) in terminals {
+        term_labels.push(name.clone());
+        term_ids.push(id.clone());
+    }
+    if !general.terminal.is_empty() && !term_ids.contains(&general.terminal) {
+        term_labels.push(general.terminal.clone());
+        term_ids.push(general.terminal.clone());
+    }
+    let term_idx = term_ids
+        .iter()
+        .position(|id| id == &general.terminal)
+        .unwrap_or(0);
+
     let behaviour_sections = [
         section(tr!("interaction")).rows([
             View::from(combo_row(
@@ -1189,6 +1223,15 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
                 tr!("ask-on-drag-and-drop"),
                 general.ask_on_drop,
                 Message::PrefAskOnDrop,
+            )),
+            View::from(combo_row(
+                tr!("terminal"),
+                &term_labels,
+                term_idx,
+                move |i| {
+                    let chosen = term_ids.get(i).cloned().unwrap_or_default();
+                    Message::PrefTerminal(chosen)
+                },
             )),
         ]),
         section(tr!("performance")).rows([
@@ -1251,6 +1294,23 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
         ]),
     ];
 
+    let sort_idx = match desk.sort_key {
+        SortKey::Size => 1,
+        SortKey::Type => 2,
+        SortKey::Modified => 3,
+        _ => 0,
+    };
+    let mut display_labels = vec![tr!("automatic")];
+    let mut display_keys = vec![String::new()];
+    for key in displays {
+        display_labels.push(key.clone());
+        display_keys.push(key.clone());
+    }
+    let display_idx = display_keys
+        .iter()
+        .position(|k| k == &desk.main_display)
+        .unwrap_or(0);
+
     let desktop_sections = [
         section(tr!("layout")).rows([
             View::from(combo_row(
@@ -1268,6 +1328,24 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
                         _ => Arrangement::Grid,
                     })
                 },
+            )),
+            View::from(combo_row(
+                tr!("sort-order"),
+                &[tr!("name"), tr!("size"), tr!("type"), tr!("modified")],
+                sort_idx,
+                |i| {
+                    Message::PrefDesktopSortKey(match i {
+                        1 => SortKey::Size,
+                        2 => SortKey::Type,
+                        3 => SortKey::Modified,
+                        _ => SortKey::Name,
+                    })
+                },
+            )),
+            View::from(switch_row(
+                tr!("reversed-order"),
+                desk.sort_reversed,
+                Message::PrefDesktopSortReversed,
             )),
             View::from(combo_row(
                 tr!("alignment"),
@@ -1320,6 +1398,15 @@ fn build_preferences(win_id: WindowId, page: usize) -> View<Message> {
                 desk.every_display,
                 Message::PrefDesktopEveryDisplay,
             )),
+            View::from(combo_row(
+                tr!("main-display"),
+                &display_labels,
+                display_idx,
+                move |i| {
+                    let chosen = display_keys.get(i).cloned().unwrap_or_default();
+                    Message::PrefDesktopMainDisplay(chosen)
+                },
+            )),
         ]),
     ];
 
@@ -1362,29 +1449,70 @@ fn build_properties(
         } else {
             crate::prefs::size(entry.size)
         };
-        let mut facts_shown = vec![(tr!("type"), entry.type_description())];
+        let mut facts_shown: Vec<PropFact> = vec![(tr!("type"), entry.type_description(), None)];
         if !entry.is_dir {
-            facts_shown.push((tr!("mime-type"), entry.mime_type.clone()));
+            facts_shown.push((tr!("mime-type"), entry.mime_type.clone(), None));
         }
-        facts_shown.extend([
-            (tr!("size"), size_text),
-            (
+        facts_shown.push((tr!("size"), size_text, None));
+        if let Some(parent) = entry.path.parent() {
+            let reveal = Message::RevealFromProperties(
+                win_id,
+                parent.to_path_buf(),
+                Some(entry.path.clone()),
+            );
+            facts_shown.push((
                 tr!("location"),
-                entry
-                    .path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-            ),
-        ]);
+                parent.display().to_string(),
+                Some((tr!("open-parent-folder"), reveal)),
+            ));
+        }
+        if let Some(target) = &entry.symlink_target {
+            let resolved = if target.is_absolute() {
+                target.clone()
+            } else if let Some(parent) = entry.path.parent() {
+                parent.join(target)
+            } else {
+                target.clone()
+            };
+            let reveal = resolved.parent().map(|dir| {
+                (
+                    tr!("open-link-target-location"),
+                    Message::RevealFromProperties(
+                        win_id,
+                        dir.to_path_buf(),
+                        Some(resolved.clone()),
+                    ),
+                )
+            });
+            facts_shown.push((tr!("link-target"), target.display().to_string(), reveal));
+        }
+        if let Some(orig) = &entry.trash_original
+            && let Some(orig_dir) = orig.parent()
+        {
+            let reveal = (
+                tr!("open-original-folder"),
+                Message::RevealFromProperties(win_id, orig_dir.to_path_buf(), None),
+            );
+            facts_shown.push((
+                tr!("original-location"),
+                orig_dir.display().to_string(),
+                Some(reveal),
+            ));
+        }
+        if let Some(deleted) = &entry.trash_deleted {
+            facts_shown.push((tr!("trashed-on"), crate::prefs::date(deleted), None));
+        }
         if let Some(m) = &entry.modified {
-            facts_shown.push((tr!("modified"), crate::prefs::date(m)));
+            facts_shown.push((tr!("modified"), crate::prefs::date(m), None));
+        }
+        if let Some(a) = &entry.accessed {
+            facts_shown.push((tr!("accessed"), crate::prefs::date(a), None));
         }
         if let Some(c) = &entry.created {
-            facts_shown.push((tr!("created"), crate::prefs::date(c)));
+            facts_shown.push((tr!("created"), crate::prefs::date(c), None));
         }
         if let Some(f) = facts {
-            facts_shown.extend(f.rows());
+            facts_shown.extend(f.rows().into_iter().map(|(k, v)| (k, v, None)));
         }
         let icon: View<Message> = crate::ui::views::file_icon(entry, 96.0, 8.0);
         // A folder's icon is pressed to change it, as a picture.
@@ -1495,7 +1623,8 @@ fn build_properties(
                     .max_content_size(440.0)
                     .key(at)
             }),
-    );
+    )
+    .crossfade(Spring::QUICK);
 
     dialog(
         tr!("properties"),
@@ -1579,14 +1708,97 @@ fn fields_card(fields: &[(String, String)]) -> View<Message> {
         .into()
 }
 
+/// Properties dialog for several selected items together.
+fn build_multi_properties(
+    win_id: WindowId,
+    entries: &[crate::file_utils::FileEntry],
+    summary: Option<(u64, usize)>,
+) -> View<Message> {
+    let first_type = entries
+        .first()
+        .map(crate::file_utils::FileEntry::type_description);
+    let kind = match first_type {
+        Some(t) if entries.iter().all(|e| e.type_description() == t) => t,
+        _ => tr!("mixed"),
+    };
+    let size_text = match summary {
+        Some((bytes, count)) => format!(
+            "{} ({})",
+            crate::prefs::size(bytes),
+            crate::file_utils::format_item_count(count)
+        ),
+        None => tr!("calculating"),
+    };
+    let common_parent = entries
+        .first()
+        .and_then(|e| e.path.parent())
+        .filter(|p| entries.iter().all(|e| e.path.parent() == Some(*p)));
+    let mut facts_shown: Vec<PropFact> =
+        vec![(tr!("type"), kind, None), (tr!("size"), size_text, None)];
+    match common_parent {
+        Some(dir) => facts_shown.push((
+            tr!("location"),
+            dir.display().to_string(),
+            Some((
+                tr!("open-parent-folder"),
+                Message::RevealFromProperties(win_id, dir.to_path_buf(), None),
+            )),
+        )),
+        None => facts_shown.push((tr!("location"), tr!("mixed"), None)),
+    }
+    let body = column![
+        column![
+            themed_icon(["text-x-generic".to_owned()], 72.0).align(Align::Center, Align::Start),
+            label(tr!("count-item", count = entries.len() as u32))
+                .font(Font::TITLE)
+                .centered()
+                .align(Align::Center, Align::Start),
+        ]
+        .spacing(12.0),
+        prop_grid(facts_shown),
+    ]
+    .spacing(20.0)
+    .margin(Insets::all(20.0));
+    dialog(tr!("properties"), Message::DismissDialog(win_id), body)
+        .width(460.0)
+        .no_scrim()
+        .into()
+}
+
+type PropFact = (String, String, Option<(String, Message)>);
+
 /// What a file has, each title dim at the end of the window's left half and
 /// its value at the start of the right, so the facts line up on the middle.
-fn prop_grid(facts: Vec<(String, String)>) -> View<Message> {
+fn prop_grid(facts: Vec<PropFact>) -> View<Message> {
     grid(
         facts
             .into_iter()
             .enumerate()
-            .flat_map(|(at, (title, value))| {
+            .flat_map(|(at, (title, value, action))| {
+                let value_view: View<Message> = match action {
+                    Some((tip, msg)) => row![
+                        label(value)
+                            .wrap()
+                            .selectable()
+                            .align(Align::Start, Align::Center)
+                            .expand_width(),
+                        icon_button("go-next-symbolic", tip)
+                            .flat()
+                            .small()
+                            .on_press(msg),
+                    ]
+                    .spacing(4.0)
+                    .align(Align::Fill, Align::Start)
+                    .cell(1, at, 1, 1)
+                    .into(),
+                    None => View::from(
+                        label(value)
+                            .wrap()
+                            .selectable()
+                            .align(Align::Start, Align::Start)
+                            .cell(1, at, 1, 1),
+                    ),
+                };
                 [
                     View::from(
                         label(title)
@@ -1594,13 +1806,7 @@ fn prop_grid(facts: Vec<(String, String)>) -> View<Message> {
                             .align(Align::End, Align::Start)
                             .cell(0, at, 1, 1),
                     ),
-                    View::from(
-                        label(value)
-                            .wrap()
-                            .selectable()
-                            .align(Align::Start, Align::Start)
-                            .cell(1, at, 1, 1),
-                    ),
+                    value_view,
                 ]
             }),
     )
@@ -1869,15 +2075,15 @@ pub(super) fn item_menu(
         ));
     }
     if n > 0 && !in_trash && tags::enabled() {
-        let chosen = win.pane().selected_entries();
         let tag_items: Vec<MenuItem<Message>> = tags::all()
             .into_iter()
             .map(|t| {
-                let all = !chosen.is_empty() && chosen.iter().all(|e| e.tags.contains(&t.name));
+                let all = !entries.is_empty() && entries.iter().all(|e| e.tags.contains(&t.name));
                 MenuItem::new(
                     t.name.clone(),
                     Message::TagFiles(win_id, paths.to_vec(), t.name, !all),
                 )
+                .swatch(tags::rgba(&t.color))
                 .checked(all)
             })
             .collect();
@@ -1900,16 +2106,19 @@ pub(super) fn item_menu(
             .enabled(n > 0 && !in_trash && can_delete),
     );
     if n > 0 && can_delete && !in_trash && general.show_delete_permanently {
-        remove.push(MenuItem::new(
-            tr!("delete-permanently-3"),
-            Message::AskDeleteSelected(win_id),
-        ));
+        remove.push(
+            MenuItem::new(
+                tr!("delete-permanently-3"),
+                Message::AskDeleteSelected(win_id),
+            )
+            .destructive(),
+        );
     }
     if n > 0 && can_delete && in_trash {
-        remove.push(MenuItem::new(
-            tr!("delete-from-trash"),
-            Message::AskDeleteSelected(win_id),
-        ));
+        remove.push(
+            MenuItem::new(tr!("delete-from-trash"), Message::AskDeleteSelected(win_id))
+                .destructive(),
+        );
     }
 
     // A drive listed in the folder can be sent away from here as from the sidebar; one
@@ -1933,9 +2142,12 @@ pub(super) fn item_menu(
 
     let properties = vec![MenuItem::new(
         tr!("properties"),
-        Message::OpenProperties(win_id, entries.first().map(|e| Box::new((*e).clone()))),
+        Message::OpenProperties(
+            win_id,
+            (entries.len() == 1).then(|| Box::new(entries[0].clone())),
+        ),
     )];
-    let select = if by_finger && n > 0 && !pane.selection_mode {
+    let select = if by_finger && n > 0 && !pane.selection_mode && win.kind != WindowKind::Desktop {
         vec![MenuItem::new(
             tr!("select"),
             Message::EnterSelectionMode(win_id),
@@ -2059,10 +2271,7 @@ fn background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Me
     }
     let mut last = Vec::new();
     if in_trash && !pane.entries.is_empty() {
-        last.push(MenuItem::new(
-            tr!("empty-trash"),
-            Message::AskEmptyTrash(win_id),
-        ));
+        last.push(MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive());
     }
     if pane.location != Location::Computer {
         last.push(MenuItem::new(
@@ -2138,28 +2347,42 @@ fn build_context_menu(
                                 tags::color_name(color),
                                 Message::SetTagColour(win_id, tag.clone(), color.to_owned()),
                             )
+                            .swatch(tags::rgba(color))
                             .checked(current == color)
                         })
                         .collect();
-                    let custom = vec![
-                        MenuItem::new(
-                            tr!("custom-2"),
-                            Message::OpenTagColour(win_id, Some(tag.clone())),
-                        )
-                        .checked(tags::is_custom(&current)),
-                    ];
-                    naming.push(MenuItem::submenu(tr!("tag-colour"), vec![named, custom]));
+                    let is_custom = tags::is_custom(&current);
+                    let custom_item = MenuItem::new(
+                        tr!("custom-2"),
+                        Message::OpenTagColour(win_id, Some(tag.clone())),
+                    )
+                    .checked(is_custom);
+                    let custom_item = if is_custom {
+                        custom_item.swatch(tags::rgba(&current))
+                    } else {
+                        custom_item
+                    };
+                    naming.push(MenuItem::submenu(
+                        tr!("tag-colour"),
+                        vec![named, vec![custom_item]],
+                    ));
                     naming.push(MenuItem::new(
                         tr!("rename-2"),
                         Message::OpenRenamePlace(win_id, NamedPlace::Tag(tag.clone())),
                     ));
-                    naming.push(MenuItem::new(
-                        tr!("remove-2"),
-                        Message::AskRemoveTag(win_id, tag.clone()),
-                    ));
+                    naming.push(
+                        MenuItem::new(tr!("remove-2"), Message::AskRemoveTag(win_id, tag.clone()))
+                            .destructive(),
+                    );
                     if tags::all().len() < tags::MAX {
                         making.push(MenuItem::new(tr!("new-tag-2"), Message::OpenNewTag(win_id)));
                     }
+                }
+                if loc == &Location::Trash && crate::trash::is_full() {
+                    naming.push(
+                        MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id))
+                            .destructive(),
+                    );
                 }
             }
             let sec2 = vec![
@@ -2285,10 +2508,9 @@ fn build_context_menu(
                 Message::DesktopOpenSpecial(special.location.clone()),
             )];
             if special.location == Location::Trash && crate::trash::is_full() {
-                items.push(MenuItem::new(
-                    tr!("empty-trash"),
-                    Message::AskEmptyTrash(win_id),
-                ));
+                items.push(
+                    MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive(),
+                );
             }
             let device = special
                 .device_id

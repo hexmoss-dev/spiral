@@ -3,9 +3,10 @@
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, AppWindowMessage, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, View, Widget,
-    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, button, capsule, entry, first_fitting,
-    icon, icon_button, path_bar_with, pill, row, tab_bar,
+    Align, AppWindowMessage, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring,
+    TabItem, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
+    button, capsule, entry, first_fitting, icon, icon_button, path_bar_with, pill, row,
+    tab_bar_items,
 };
 
 use crate::enums::{SortKey, ViewMode};
@@ -79,6 +80,7 @@ pub fn decorate(
                 .flat()
                 .small()
                 .on_press(Message::SearchInput(win_id, String::new()))
+                .fade_transition(Spring::QUICK)
                 .key("clear")
         });
         let field = row![
@@ -101,7 +103,11 @@ pub fn decorate(
             field,
             Insets {
                 left: 12.0,
-                right: if pane.search.text.is_empty() { 12.0 } else { 3.0 },
+                right: if pane.search.text.is_empty() {
+                    12.0
+                } else {
+                    3.0
+                },
                 top: 3.0,
                 bottom: 3.0,
             },
@@ -284,7 +290,8 @@ pub fn decorate(
     .into_iter()
     .map(|(label, key, reversed)| {
         let on = pane.sort_key == key
-            && (pane.sort_reversed == reversed || !matches!(key, SortKey::Name | SortKey::Modified));
+            && (pane.sort_reversed == reversed
+                || !matches!(key, SortKey::Name | SortKey::Modified));
         MenuItem::new(label, Message::SetSort(win_id, key, reversed)).checked(on)
     })
     .collect();
@@ -318,19 +325,43 @@ pub fn tabs_strip(win: &WindowState, taking_tab: bool) -> Option<View<Message>> 
         return None;
     }
     let win_id = win.id;
-    let titles: Vec<String> = win
+    let count = win.tabs.len();
+    let active = win.active_tab;
+    let items: Vec<TabItem<Message>> = win
         .tabs
         .iter()
-        .map(crate::ui::state::TabState::title)
+        .map(|tab| {
+            let loc = &tab.pane().location;
+            let tip = loc
+                .as_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| loc.display_name());
+            TabItem::new(tab.title())
+                .leading(icon(loc.icon_name(), 14.0).align(Align::Center, Align::Center))
+                .tooltip(tip)
+        })
         .collect();
-    let bar = tab_bar(
-        titles,
-        win.active_tab,
+    let bar = tab_bar_items(
+        items,
+        active,
         move |idx| Message::SelectTab(win_id, idx),
         move |idx| Message::CloseTab(win_id, idx),
     )
     .menu(move |idx, x, y| Message::OpenTabMenu(win_id, idx, (x, y)))
     .new_tab(Message::NewTab(win_id, None))
+    .on_wheel(move |dx, dy| {
+        if count <= 1 {
+            return Message::Noop;
+        }
+        let step = if dy != 0.0 { dy } else { dx };
+        if step > 0.0 {
+            Message::SelectTab(win_id, (active + 1) % count)
+        } else if step < 0.0 {
+            Message::SelectTab(win_id, (active + count - 1) % count)
+        } else {
+            Message::Noop
+        }
+    })
     .movable(
         move |idx, phase| Message::DragTab(win_id, idx, phase),
         move |idx| Message::TabOver(win_id, idx),

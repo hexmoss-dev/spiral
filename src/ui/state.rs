@@ -100,6 +100,8 @@ pub enum DropChoice {
 pub enum WindowDialog {
     Preferences {
         page: usize,
+        terminals: Vec<(String, String)>,
+        displays: Vec<String>,
     },
     Properties {
         entry: FileEntry,
@@ -112,6 +114,12 @@ pub enum WindowDialog {
         enclosed: Option<[[usize; 3]; 2]>,
         /// A folder's Disk page; a file has none.
         disk: Option<DiskPage>,
+        summary_gen: u64,
+    },
+    MultiProperties {
+        entries: Vec<FileEntry>,
+        summary: Option<(u64, usize)>,
+        summary_gen: u64,
     },
     Preview(crate::ui::preview::Preview),
     /// Every tab of the window, to go to, close or open another.
@@ -693,6 +701,9 @@ pub struct StripColumn {
 pub struct TabState {
     pub active_pane: usize,
     pub panes: Vec<PaneState>,
+    pub split_ratio: f32,
+    pub split_width: f32,
+    pub split_drag_from: Option<f32>,
 }
 
 impl TabState {
@@ -700,6 +711,9 @@ impl TabState {
         Self {
             active_pane: 0,
             panes: vec![PaneState::new(location)],
+            split_ratio: 0.5,
+            split_width: 0.0,
+            split_drag_from: None,
         }
     }
 
@@ -744,6 +758,8 @@ pub struct WindowState {
     /// The toolbar left out the edit button beside the path for want of
     /// room, and the window menu holds it.
     pub edit_left_out: bool,
+    pub maximized: bool,
+    pub last_size: Option<(u32, u32)>,
 }
 
 /// A window of the file manager, or the desktop's icons on a layer under
@@ -830,6 +846,16 @@ pub struct SidebarMenuTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct StripMenuTarget {
+    pub win: WindowId,
+    pub pane: usize,
+    pub dir: PathBuf,
+    pub item: Option<PathBuf>,
+    pub at: (f32, f32),
+    pub by_finger: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     // Window chrome and lifecycle
     Chrome(WindowId, AppWindowMessage),
@@ -859,6 +885,8 @@ pub enum Message {
     RestoreClosedTab(WindowId),
     ToggleSplitPane(WindowId),
     FocusPane(WindowId, usize),
+    SplitSized(WindowId, f32),
+    DragSplit(WindowId, meridian_toolkit::Drag),
 
     // Navigation and toolbar
     Navigate(WindowId, usize, Location),
@@ -987,6 +1015,7 @@ pub enum Message {
     /// A file's menu at a place, opened by a finger held long or not.
     OpenItemMenu(WindowId, usize, usize, (f32, f32), bool),
     OpenBgMenu(WindowId, usize, (f32, f32)),
+    OpenStripMenu(Box<StripMenuTarget>),
     OpenSidebarPlaceMenu(Box<SidebarMenuTarget>),
     OpenSidebarEmptyMenu(WindowId, (f32, f32)),
     OpenComputerTileMenu(WindowId, Box<DiskDevice>, bool, (f32, f32)),
@@ -1070,6 +1099,8 @@ pub enum Message {
     DesktopOpenSpecial(Location),
     /// Home, the trash or a drive on the desktop pressed, by its id.
     DesktopSpecialClick(WindowId, String, Modifiers),
+    /// Home, the trash or a drive on the desktop tapped on a touchscreen.
+    DesktopSpecialTouchOpen(WindowId, String),
     DesktopSpecialMenu(WindowId, String, (f32, f32)),
     /// Files' icons taken up by a drag, from where it came down on the
     /// surface; the menu goes.
@@ -1117,7 +1148,7 @@ pub enum Message {
     OpenPreferencesAt(WindowId, usize),
     OpenProperties(WindowId, Option<Box<FileEntry>>),
     SetPropertiesPage(WindowId, usize),
-    PropertiesSummaryReady(WindowId, u64, usize),
+    PropertiesSummaryReady(WindowId, u64, u64, usize),
     ToggleExecutableBit(WindowId, PathBuf),
     /// The access level of a class of the file in Properties, by its shift.
     SetAccessLevel(WindowId, u32, usize),
@@ -1158,7 +1189,11 @@ pub enum Message {
     /// Zoom the picture previewed by a factor, or back to the fit with 0.
     PreviewZoom(WindowId, f32),
     PreviewZoomToggle(WindowId),
+    PreviewPinch(WindowId, meridian_toolkit::Pinch),
+    PreviewScroll(WindowId, meridian_toolkit::ScrollDelta),
     PreviewPan(WindowId, meridian_toolkit::Drag),
+    PreviewVideo(WindowId, meridian_toolkit::VideoEvent),
+    PreviewVideoTick(WindowId, u64),
     OpenNewFolder(WindowId),
     NewFolderInput(WindowId, String),
     ConfirmNewFolder(WindowId),
@@ -1228,7 +1263,10 @@ pub enum Message {
     PrefShowOpenNewWindow,
     PrefShowCopyTo,
     PrefShowMoveTo,
+    PrefTerminal(String),
     PrefDesktopArrangement(Arrangement),
+    PrefDesktopSortKey(SortKey),
+    PrefDesktopSortReversed,
     PrefDesktopAlignment(Alignment),
     PrefDesktopIconSize(f64),
     PrefDesktopIconSpacing(f64),
@@ -1236,7 +1274,9 @@ pub enum Message {
     PrefDesktopShowTrash,
     PrefDesktopShowDrives,
     PrefDesktopEveryDisplay,
+    PrefDesktopMainDisplay(String),
     PrefDesktopShowCaptions,
+    RevealFromProperties(WindowId, PathBuf, Option<PathBuf>),
     SettingsReloaded,
 
     // The question a file operation asks

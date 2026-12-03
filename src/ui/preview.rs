@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Axis, Drag, DragPhase, Font, Insets, KeptPicture, View, WidgetInput, WidgetLayout,
-    WidgetLook, capsule, column, dialog, fitted_picture, icon_button, label, lazy_grid, overlay,
-    row, scroll, spinner, themed_icon,
+    Align, Axis, Display, Drag, DragPhase, Font, Insets, KeptPicture, Phase, Pinch, ScrollDelta,
+    Transform, VideoEvent, VideoPlayer, View, WidgetInput, WidgetLayout, WidgetLook, capsule,
+    column, dialog, fitted_picture, icon_button, label, lazy_grid, overlay, row, scroll, spinner,
+    themed_icon,
 };
 
 use crate::file_utils::{self, FileEntry};
@@ -60,6 +61,9 @@ const PAGE_POINTS: (f32, f32) = (595.28, 841.89);
 const ZOOM_STEP: f32 = 1.25;
 const ZOOM_MIN: f32 = 0.05;
 const ZOOM_MAX: f32 = 8.0;
+/// Dialog header height from the toolkit HIG, used to locate the picture
+/// frame's center inside a centered dialog.
+const DIALOG_HEADER: f32 = 47.0;
 /// How long the PDF tool may take over one page before it is killed.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -76,6 +80,78 @@ pub enum Shown {
         pages: Vec<Option<PathBuf>>,
         size: Option<(f32, f32)>,
     },
+    /// A video's upright aspect shape, held while stepping to another file.
+    VideoShape((f32, f32)),
+}
+
+struct VideoInner {
+    player: VideoPlayer,
+    size: (f32, f32),
+    _tick_task: meridian_loop::Task,
+}
+
+/// Active MP4 video playback held on the UI thread.
+#[derive(Clone)]
+pub struct Video(Rc<VideoInner>);
+
+impl Video {
+    pub(crate) fn open(
+        path: &Path,
+        display: &Display,
+        on_tick: impl Fn() + 'static,
+    ) -> Option<Self> {
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        let player = VideoPlayer::open_notifying(path, display.frame_sink(), move || {
+            let _ = wake_tx.try_send(());
+        })
+        .ok()?;
+        let state = player.state();
+        let size = upright_video(state.coded_size, state.transform);
+        player.play();
+        let tick_task = meridian_loop::Task::start(async move {
+            while wake_rx.recv().await.is_ok() {
+                on_tick();
+            }
+        });
+        Some(Self(Rc::new(VideoInner {
+            player,
+            size,
+            _tick_task: tick_task,
+        })))
+    }
+
+    pub(crate) fn apply(&self, event: VideoEvent) {
+        self.0.player.apply(event);
+    }
+
+    pub(crate) fn size(&self) -> (f32, f32) {
+        self.0.size
+    }
+}
+
+impl PartialEq for Video {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Video {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Video")
+    }
+}
+
+/// Whether `mime` is an MP4 container that `meridian-toolkit`'s video player can open.
+pub(crate) fn is_mp4_video(mime: &str) -> bool {
+    matches!(mime, "video/mp4" | "video/quicktime" | "video/x-m4v")
+}
+
+fn upright_video((w, h): (u32, u32), transform: Transform) -> (f32, f32) {
+    let (w, h) = (w as f32, h as f32);
+    match transform {
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => (h, w),
+        _ => (w, h),
+    }
 }
 
 /// The lines of a text file as they are drawn, tabs spread out, and how many characters
@@ -156,6 +232,14 @@ impl std::fmt::Debug for Reading {
     }
 }
 
+/// Zoom, pan, and midpoint at the start of an active pinch gesture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinchStart {
+    pub zoom: f32,
+    pub pan: (f32, f32),
+    pub focal: (f32, f32),
+}
+
 /// A preview over a window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preview {
@@ -168,6 +252,8 @@ pub struct Preview {
     /// began.
     pub pan: (f32, f32),
     pub panned_from: (f32, f32),
+    /// Zoom, pan, and focal point at the start of an active pinch gesture.
+    pub pinch_start: Option<PinchStart>,
     pub loading: bool,
     /// Counts the files shown, so that what was loaded for one passed over is dropped.
     pub generation: u64,
@@ -182,6 +268,9 @@ pub struct Preview {
     /// its place and shape.
     pub picture_read: bool,
     pub reading: Option<Reading>,
+    pub video: Option<Video>,
+    /// Bumped when the video worker reports position or state changes so controls redraw.
+    pub video_tick: u64,
 }
 
 impl Preview {
@@ -193,21 +282,28 @@ impl Preview {
             zoom: None,
             pan: (0.0, 0.0),
             panned_from: (0.0, 0.0),
+            pinch_start: None,
             loading: true,
             generation,
             held: None,
             revealed: false,
             picture_read: false,
             reading: None,
+            video: None,
+            video_tick: 0,
         }
     }
 
     /// The preview of `entry`, stepped to from this one: shown at once, in this one's
     /// shape until it is loaded.
     pub(crate) fn stepped_to(&self, entry: FileEntry, generation: u64) -> Self {
-        let held = match (&self.shown, &self.held) {
-            (Shown::Nothing, Some(held)) => held.clone(),
-            (shown, _) => shown.clone(),
+        let held = if let Some(video) = &self.video {
+            Shown::VideoShape(video.size())
+        } else {
+            match (&self.shown, &self.held) {
+                (Shown::Nothing, Some(held)) => held.clone(),
+                (shown, _) => shown.clone(),
+            }
         };
         Self {
             held: Some(held),
@@ -254,6 +350,10 @@ impl Preview {
 
     /// The shape of what it holds, within `room`.
     pub(crate) fn shape(&self, room: (f32, f32)) -> (f32, f32) {
+        if let Some(video) = &self.video {
+            let (width, height) = video.size();
+            return filled(width, height, room);
+        }
         match self.shaped_by() {
             Shown::Text(_) => (TEXT_SHAPE.0.min(room.0), TEXT_SHAPE.1.min(room.1)),
             Shown::Picture(_, Some((width, height))) => fitted(*width, *height, room),
@@ -262,6 +362,7 @@ impl Preview {
                 let (width, height) = size.unwrap_or(PAGE_POINTS);
                 filled(width, height, room)
             }
+            Shown::VideoShape((width, height)) => filled(*width, *height, room),
             Shown::Nothing => match &self.entry.thumbnail {
                 Some(_) if self.loading => IMAGE_SHAPE,
                 _ => INFO_SHAPE,
@@ -292,6 +393,81 @@ impl Preview {
         let (_, size) = self.picture()?;
         let fit = fit_scale(size, shape);
         Some(if fit >= 1.0 { 2.0 * fit } else { 1.0 })
+    }
+
+    /// Updates zoom continuously during a touchpad or touchscreen pinch gesture,
+    /// anchoring the picture under the pinch midpoint.
+    pub(crate) fn pinch(&mut self, pinch: Pinch, shape: (f32, f32), window: Option<(f32, f32)>) {
+        let Some((_, size)) = self.picture() else {
+            self.pinch_start = None;
+            return;
+        };
+        let fit = fit_scale(size, shape);
+        let center = window.map_or((shape.0 / 2.0, shape.1 / 2.0), |(w, h)| {
+            (w / 2.0, (h + DIALOG_HEADER) / 2.0)
+        });
+        match pinch.phase {
+            Phase::Down => {
+                self.pinch_start = Some(PinchStart {
+                    zoom: self.zoom.unwrap_or(fit),
+                    pan: self.pan,
+                    focal: (pinch.x, pinch.y),
+                });
+            }
+            Phase::Moved => {
+                let start = *self.pinch_start.get_or_insert(PinchStart {
+                    zoom: self.zoom.unwrap_or(fit),
+                    pan: self.pan,
+                    focal: (pinch.x, pinch.y),
+                });
+                let wanted = (start.zoom * pinch.scale).clamp(ZOOM_MIN, ZOOM_MAX * fit.max(1.0));
+                self.zoom = (wanted > fit).then_some(wanted);
+                self.pan = match self.zoom {
+                    Some(to) if start.zoom > 0.0 => {
+                        let ratio = to / start.zoom;
+                        let drawn = (size.0 * to, size.1 * to);
+                        let f0 = (start.focal.0 - center.0, start.focal.1 - center.1);
+                        let f1 = (pinch.x - center.0, pinch.y - center.1);
+                        let pan = (
+                            start.pan.0 * ratio + f1.0 - f0.0 * ratio,
+                            start.pan.1 * ratio + f1.1 - f0.1 * ratio,
+                        );
+                        placed(drawn, shape, pan)
+                    }
+                    _ => (0.0, 0.0),
+                };
+            }
+            Phase::Up | Phase::Cancelled => {
+                self.pinch_start = None;
+            }
+        }
+    }
+
+    /// Zooms on Ctrl+scroll (wheel notches or smooth touchpad pixels) or pans while zoomed.
+    pub(crate) fn scroll(&mut self, delta: ScrollDelta, shape: (f32, f32)) {
+        let Some((_, size)) = self.picture() else {
+            return;
+        };
+        if delta.keys.control {
+            let factor = if delta.notches {
+                ZOOM_STEP.powf(-delta.dy)
+            } else {
+                1.005_f32.powf(-delta.dy)
+            };
+            let before = self.zoom;
+            self.zoom = self.zoomed(factor, shape);
+            self.pan = match (before, self.zoom) {
+                (Some(from), Some(to)) => {
+                    let ratio = to / from;
+                    let drawn = (size.0 * to, size.1 * to);
+                    placed(drawn, shape, (self.pan.0 * ratio, self.pan.1 * ratio))
+                }
+                _ => (0.0, 0.0),
+            };
+        } else if let Some(zoom) = self.zoom {
+            let drawn = (size.0 * zoom, size.1 * zoom);
+            self.pan = placed(drawn, shape, (self.pan.0 - delta.dx, self.pan.1 - delta.dy));
+        }
     }
 }
 
@@ -487,22 +663,26 @@ pub(crate) fn build(
     window: Option<(f32, f32)>,
 ) -> View<Message> {
     let shape = preview.shape(room(window));
-    let body: View<Message> = match (&preview.shown, preview.loading) {
-        (Shown::Text(text), _) => text_page(text, shape),
-        (Shown::Picture(..) | Shown::Pages { .. }, _) => picture_page(win_id, preview, shape),
-        (Shown::Nothing, true) => {
-            // The thumbnail stands in while the file loads, in the shape a picture takes.
-            match &preview.entry.thumbnail {
-                Some(thumb) => fitted_picture(thumb.clone())
-                    .min_size(shape.0, shape.1)
-                    .max_width(shape.0)
-                    .max_height(shape.1),
-                None => overlay![spinner().align(Align::Center, Align::Center)]
-                    .min_size(shape.0, shape.1)
-                    .into(),
+    let body: View<Message> = if let Some(video) = &preview.video {
+        video_page(win_id, video, shape)
+    } else {
+        match (&preview.shown, preview.loading) {
+            (Shown::Text(text), _) => text_page(text, shape),
+            (Shown::Picture(..) | Shown::Pages { .. }, _) => picture_page(win_id, preview, shape),
+            (Shown::Nothing | Shown::VideoShape(_), true) => {
+                // The thumbnail stands in while the file loads, in the shape a picture takes.
+                match &preview.entry.thumbnail {
+                    Some(thumb) => fitted_picture(thumb.clone())
+                        .min_size(shape.0, shape.1)
+                        .max_width(shape.0)
+                        .max_height(shape.1),
+                    None => overlay![spinner().align(Align::Center, Align::Center)]
+                        .min_size(shape.0, shape.1)
+                        .into(),
+                }
             }
+            (Shown::Nothing | Shown::VideoShape(_), false) => info_page(&preview.entry, shape),
         }
-        (Shown::Nothing, false) => info_page(&preview.entry, shape),
     };
     let zoom_in = Message::PreviewZoom(win_id, ZOOM_STEP);
     let zoom_out = Message::PreviewZoom(win_id, 1.0 / ZOOM_STEP);
@@ -532,13 +712,38 @@ pub(crate) fn build(
     ] {
         card = card.shortcut(key, message);
     }
+    if preview.video.is_some() {
+        card = card
+            .shortcut("k", Message::PreviewVideo(win_id, VideoEvent::TogglePlay))
+            .shortcut("m", Message::PreviewVideo(win_id, VideoEvent::ToggleMute));
+    }
     card.into()
+}
+
+fn video_page(win_id: WindowId, video: &Video, shape: (f32, f32)) -> View<Message> {
+    let surface = video
+        .0
+        .player
+        .surface::<Message>()
+        .on_press(Message::PreviewVideo(win_id, VideoEvent::TogglePlay));
+    let controls = video
+        .0
+        .player
+        .controls(move |ev| Message::PreviewVideo(win_id, ev))
+        .align(Align::Fill, Align::End)
+        .margin(Insets::all(12.0));
+    overlay![surface, controls]
+        .min_size(shape.0, shape.1)
+        .max_width(shape.0)
+        .max_height(shape.1)
+        .clip()
+        .into()
 }
 
 /// Text to read: numbered down the side, its lines as written and scrolled sideways for
 /// the long ones, since source is read the way it was written. Only the lines in sight
 /// are laid out, so a long file opens as fast as a short one.
-fn text_page(text: &Arc<TextLines>, shape: (f32, f32)) -> View<Message> {
+fn text_page<M: 'static>(text: &Arc<TextLines>, shape: (f32, f32)) -> View<M> {
     let size = Font::MONOSPACE.pixels();
     let (advance, line) = (size * MONOSPACE_ADVANCE, (size * MONOSPACE_LINE).round());
     let count = text.lines.len();
@@ -603,7 +808,8 @@ fn picture_page(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<
         .max_width(shape.0)
         .max_height(shape.1)
         .clip()
-        .on_zoom(move |notches| Message::PreviewZoom(win_id, ZOOM_STEP.powf(notches)))
+        .on_pinch(move |pinch| Message::PreviewPinch(win_id, pinch))
+        .on_scroll(move |delta| Message::PreviewScroll(win_id, delta))
         .on_double_tap(Message::PreviewZoomToggle(win_id));
     let frame = if preview.zoom.is_some() {
         frame.on_drag(move |drag: Drag| Message::PreviewPan(win_id, drag))
@@ -677,7 +883,7 @@ fn zoom_controls(
 }
 
 /// What has nothing to show: its icon, type and size.
-fn info_page(entry: &FileEntry, shape: (f32, f32)) -> View<Message> {
+fn info_page<M: 'static>(entry: &FileEntry, shape: (f32, f32)) -> View<M> {
     column![
         themed_icon(entry.icon_names(), 72.0).align(Align::Center, Align::Start),
         label(entry.type_description())
@@ -692,6 +898,65 @@ fn info_page(entry: &FileEntry, shape: (f32, f32)) -> View<Message> {
     .align(Align::Center, Align::Center)
     .min_size(shape.0, shape.1)
     .into()
+}
+
+/// A self-contained Space preview card for secondary surfaces such as the file chooser.
+pub(crate) fn quick_card<M: Clone + 'static>(
+    entry: &FileEntry,
+    shown: &Shown,
+    loading: bool,
+    window: Option<(f32, f32)>,
+    on_close: M,
+) -> View<M> {
+    let available = room(window);
+    let shape = match shown {
+        Shown::Text(_) => (TEXT_SHAPE.0.min(available.0), TEXT_SHAPE.1.min(available.1)),
+        Shown::Picture(_, Some((w, h))) => fitted(*w, *h, available),
+        Shown::Picture(_, None) => (
+            IMAGE_SHAPE.0.min(available.0),
+            IMAGE_SHAPE.1.min(available.1),
+        ),
+        Shown::Pages { size, .. } => {
+            let (w, h) = size.unwrap_or(PAGE_POINTS);
+            filled(w, h, available)
+        }
+        Shown::VideoShape((w, h)) => filled(*w, *h, available),
+        Shown::Nothing => match &entry.thumbnail {
+            Some(_) if loading => IMAGE_SHAPE,
+            _ => INFO_SHAPE,
+        },
+    };
+    let body: View<M> = match (shown, loading) {
+        (Shown::Text(text), _) => text_page(text, shape),
+        (Shown::Picture(path, _), _) => fitted_picture(path.clone())
+            .min_size(shape.0, shape.1)
+            .max_width(shape.0)
+            .max_height(shape.1),
+        (Shown::Pages { pages, .. }, _) => match pages.first().and_then(Option::as_ref) {
+            Some(page) => fitted_picture(page.clone())
+                .min_size(shape.0, shape.1)
+                .max_width(shape.0)
+                .max_height(shape.1),
+            None => overlay![spinner().align(Align::Center, Align::Center)]
+                .min_size(shape.0, shape.1)
+                .into(),
+        },
+        (Shown::Nothing | Shown::VideoShape(_), true) => match &entry.thumbnail {
+            Some(thumb) => fitted_picture(thumb.clone())
+                .min_size(shape.0, shape.1)
+                .max_width(shape.0)
+                .max_height(shape.1),
+            None => overlay![spinner().align(Align::Center, Align::Center)]
+                .min_size(shape.0, shape.1)
+                .into(),
+        },
+        (Shown::Nothing | Shown::VideoShape(_), false) => info_page(entry, shape),
+    };
+    dialog(entry.display_name.clone(), on_close.clone(), body)
+        .width(shape.0)
+        .shortcut("space", on_close.clone())
+        .shortcut("Escape", on_close)
+        .into()
 }
 
 /// Where a drag of the zoomed picture leaves it.
@@ -843,5 +1108,120 @@ mod tests {
             None,
             "the first"
         );
+    }
+
+    #[test]
+    fn continuous_pinch_and_scroll_zoom_and_pan_preview() {
+        use meridian_toolkit::{Modifiers, ScrollSource};
+        let shape = (1000.0, 500.0);
+        let mut preview = picture(2000.0, 1000.0);
+
+        preview.pinch(
+            Pinch {
+                phase: Phase::Down,
+                scale: 1.0,
+                x: 500.0,
+                y: 250.0,
+            },
+            shape,
+            None,
+        );
+        preview.pinch(
+            Pinch {
+                phase: Phase::Moved,
+                scale: 2.0,
+                x: 500.0,
+                y: 250.0,
+            },
+            shape,
+            None,
+        );
+        assert_eq!(preview.zoom, Some(1.0));
+        preview.pinch(
+            Pinch {
+                phase: Phase::Up,
+                scale: 2.0,
+                x: 500.0,
+                y: 250.0,
+            },
+            shape,
+            None,
+        );
+        assert!(preview.pinch_start.is_none());
+
+        preview.scroll(
+            ScrollDelta {
+                dx: 40.0,
+                dy: -25.0,
+                notches: false,
+                keys: Modifiers::default(),
+                x: 500.0,
+                y: 250.0,
+                source: ScrollSource::Finger,
+            },
+            shape,
+        );
+        assert_eq!(preview.pan, (-40.0, 25.0));
+
+        preview.scroll(
+            ScrollDelta {
+                dx: 0.0,
+                dy: -1.0,
+                notches: true,
+                keys: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                x: 500.0,
+                y: 250.0,
+                source: ScrollSource::Wheel,
+            },
+            shape,
+        );
+        assert_eq!(preview.zoom, Some(ZOOM_STEP));
+    }
+
+    #[test]
+    fn pinch_anchors_zoom_and_translation_around_focal_point() {
+        let shape = (1000.0, 500.0);
+        let mut preview = picture(2000.0, 1000.0);
+
+        // Pinching at (600, 250) — 100 px right of frame center (500, 250) —
+        // at 2x zoom shifts pan by -100 px so that image point stays under (600, 250).
+        preview.pinch(
+            Pinch {
+                phase: Phase::Down,
+                scale: 1.0,
+                x: 600.0,
+                y: 250.0,
+            },
+            shape,
+            None,
+        );
+        preview.pinch(
+            Pinch {
+                phase: Phase::Moved,
+                scale: 2.0,
+                x: 600.0,
+                y: 250.0,
+            },
+            shape,
+            None,
+        );
+        assert_eq!(preview.zoom, Some(1.0));
+        assert_eq!(preview.pan, (-100.0, 0.0));
+
+        // Translating the two-finger midpoint +25 px right pans with the fingers.
+        preview.pinch(
+            Pinch {
+                phase: Phase::Moved,
+                scale: 2.0,
+                x: 625.0,
+                y: 260.0,
+            },
+            shape,
+            None,
+        );
+        assert_eq!(preview.pan, (-75.0, 10.0));
     }
 }

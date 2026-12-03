@@ -4,12 +4,11 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
-use meridian_files::user;
 
 use crate::lines::Lines;
 
 fn path() -> PathBuf {
-    user::data_home().join("spiral").join("starred")
+    meridian_dirs::data_home().join("spiral").join("starred")
 }
 
 thread_local! {

@@ -168,6 +168,10 @@ impl Displays {
         keys.into_iter().flatten().collect()
     }
 
+    pub fn known_keys(&self) -> Vec<String> {
+        self.records.iter().map(|r| r.key.clone()).collect()
+    }
+
     pub fn home(&self, place: &Place) -> Option<&str> {
         self.homes.get(place).map(String::as_str)
     }

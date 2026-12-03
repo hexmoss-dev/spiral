@@ -7,9 +7,9 @@ use meridian_desktop::exec::path_of_uri;
 use meridian_files::user::{self, Folder};
 use meridian_style::DISABLED;
 use meridian_toolkit::{
-    Align, DragData, DropData, DropEvent, DropPhase, Insets, View, Widget, WidgetAccess,
-    WidgetInput, WidgetLayout, WidgetLook, column, empty, icon, icon_button, label, overlay, paint,
-    row, sidebar, sidebar_item, sidebar_title,
+    Align, DragData, DropData, DropEvent, DropPhase, Insets, Spring, View, Widget, WidgetAccess,
+    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, density_sized, icon, icon_button,
+    label, overlay, paint, row, sidebar, sidebar_item, sidebar_title, swatch,
 };
 
 use crate::bookmarks;
@@ -18,7 +18,7 @@ use crate::location::Location;
 use crate::ops::JobManager;
 use crate::tags;
 use crate::ui::state::{Message, SidebarMenuTarget, WindowState};
-use crate::ui::views::{dropped_files, takes_files};
+use crate::ui::views::{dropped_files, menu_left, takes_files};
 
 /// The Places rows as the settings show them: each one's icon, name and
 /// where it goes.
@@ -28,7 +28,7 @@ pub(crate) fn places() -> Vec<(&'static str, String, Location)> {
     if prefs.show_computer {
         rows.push(("computer-symbolic", tr!("computer"), Location::Computer));
     }
-    let home = user::home();
+    let home = meridian_dirs::home();
     rows.push((
         "user-home-symbolic",
         tr!("home"),
@@ -67,7 +67,7 @@ pub(crate) fn places() -> Vec<(&'static str, String, Location)> {
 /// then the bookmarks file's but home and those already listed; each one's
 /// icon, name, where it goes and whether it is a bookmark.
 pub(crate) fn bookmarked() -> Vec<(&'static str, String, Location, bool)> {
-    let home = user::home();
+    let home = meridian_dirs::home();
     let mut rows: Vec<(&'static str, String, Location, bool)> = Vec::new();
     for (folder, icon_name) in [
         (Folder::Documents, "folder-documents-symbolic"),
@@ -126,12 +126,11 @@ fn reordering(
 
 /// A tag row's dot and name.
 pub(crate) fn tag_content<M: 'static>(tag: &tags::Tag) -> View<M> {
-    let dot = empty()
+    let dot = swatch(tags::rgba(&tag.color))
         .min_size(10.0, 10.0)
         .max_width(10.0)
         .max_height(10.0)
-        .radius(5.0)
-        .background(tags::rgba(&tag.color))
+        .radius(meridian_style::control_radius(10.0))
         .align(Align::Center, Align::Center);
     row![
         overlay![dot].min_size(16.0, 16.0),
@@ -259,6 +258,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                     .draggable(key.clone(), move |_| {
                         sidebar_item(icon_name, title.clone(), true, Message::Noop)
                     })
+                    .on_drag(move |drag| menu_left(win_id, &drag))
                     .on_drop(move |ev| {
                         let moved = |key: &str, after| {
                             let moved = Location::from_uri(key)?;
@@ -319,11 +319,13 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
             } else {
                 row_content
             };
+            let row_h = density_sized(40.0, 48.0);
             let mut item = overlay![row_content]
-                .min_size(0.0, 40.0)
+                .min_size(0.0, row_h)
                 .radius(8.0)
                 .hover_background(paint::LIST_ROW_HOVER)
                 .pressed_background(paint::LIST_ROW_PRESSED)
+                .color_transition(Spring::QUICK)
                 .on_press(Message::ActivateDevice(win_id, Box::new(dev.clone())))
                 .on_secondary_press({
                     let id = dev.id.clone();
@@ -343,6 +345,12 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 })
                 .tooltip(dev.tooltip())
                 .accessible_name(dev.name.clone());
+            if dev.is_mounted
+                && let Some(dest) = loc
+            {
+                let opens = Message::Navigate(win_id, win.tab().active_pane, dest.clone());
+                item = takes_files(item, win_id, dest, Some(opens));
+            }
             if chosen {
                 item = item.background(meridian_toolkit::Paint::Foreground(0.1));
             }
@@ -379,11 +387,13 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 } else {
                     content
                 };
+                let row_h = density_sized(40.0, 48.0);
                 let item = overlay![content]
-                    .min_size(0.0, 40.0)
+                    .min_size(0.0, row_h)
                     .radius(8.0)
                     .hover_background(paint::LIST_ROW_HOVER)
                     .pressed_background(paint::LIST_ROW_PRESSED)
+                    .color_transition(Spring::QUICK)
                     .on_press(Message::Navigate(
                         win_id,
                         win.tab().active_pane,
@@ -413,11 +423,12 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 let mut item = item
                     .draggable(key.clone(), move |_| {
                         overlay![tag_content(&dragged)]
-                            .min_size(0.0, 40.0)
+                            .min_size(0.0, row_h)
                             .radius(8.0)
                             .background(meridian_toolkit::Paint::Foreground(0.1))
                             .into()
                     })
+                    .on_drag(move |drag| menu_left(win_id, &drag))
                     .on_drop(move |ev| {
                         let moved = |key: &str, after| match Location::from_uri(key)? {
                             Location::Tag(moved) => {

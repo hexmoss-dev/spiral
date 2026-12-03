@@ -155,9 +155,7 @@ pub fn set_color(name: &str, color: &str) {
 
 #[cfg(not(test))]
 fn index_path() -> PathBuf {
-    meridian_files::user::data_home()
-        .join("spiral")
-        .join("tags")
+    meridian_dirs::data_home().join("spiral").join("tags")
 }
 
 #[cfg(test)]

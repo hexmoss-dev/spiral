@@ -101,7 +101,9 @@ pub fn read_directory(
     let mut read = read.flatten().peekable();
     while read.peek().is_some() && !cancel.load(Ordering::Relaxed) {
         let batch: Vec<FileEntry> = (read.by_ref().take(BATCH))
-            .filter_map(|item| entry_of(&item, show_hidden, read_tags, count_items, parent_writable))
+            .filter_map(|item| {
+                entry_of(&item, show_hidden, read_tags, count_items, parent_writable)
+            })
             .collect();
         if !batch.is_empty() {
             found(batch);

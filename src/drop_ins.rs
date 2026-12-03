@@ -4,9 +4,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use meridian_desktop::apps::data_folders;
 use meridian_desktop::entry::DesktopEntry;
 use meridian_desktop::mime::Database;
+use meridian_dirs::data_folders;
 
 pub const ITEM_MENU: &str = "item-menu";
 

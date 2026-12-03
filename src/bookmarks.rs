@@ -10,7 +10,7 @@ pub type Entry = (Location, Option<String>);
 
 #[cfg(not(test))]
 pub fn path() -> PathBuf {
-    meridian_files::user::config_home()
+    meridian_dirs::config_home()
         .join("gtk-3.0")
         .join("bookmarks")
 }

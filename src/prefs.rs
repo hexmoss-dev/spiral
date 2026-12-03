@@ -252,6 +252,8 @@ pub struct WindowPrefs {
     /// Window height in logical pixels.
     #[key(range = 360..=4320)]
     pub height: u32,
+    /// Open the window maximized.
+    pub maximized: bool,
     /// Show places sidebar.
     pub sidebar_visible: bool,
     /// Show details panel.
@@ -265,6 +267,7 @@ impl Default for WindowPrefs {
         Self {
             width: 1000,
             height: 680,
+            maximized: false,
             sidebar_visible: true,
             details_visible: false,
             split_view: false,

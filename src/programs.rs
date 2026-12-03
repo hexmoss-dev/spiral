@@ -96,6 +96,22 @@ pub fn thumbnailer() -> ExitCode {
             }
         };
     }
+    if let [_, flag, input, output, size] = args.as_slice()
+        && flag == "--video"
+    {
+        let size = size.parse().unwrap_or(256);
+        return match crate::thumbnails::render_video_thumbnail(
+            Path::new(input),
+            Path::new(output),
+            size,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("spiral-thumbnailer: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [_, flag, input, output, orientation] = args.as_slice()
         && flag == "--decode"
     {

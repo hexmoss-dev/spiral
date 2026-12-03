@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use jiff::Timestamp;
 use meridian_desktop::exec::path_of_uri;
-use meridian_files::user;
 
 #[derive(Debug, Clone)]
 pub struct RecentItem {
@@ -14,7 +13,7 @@ pub struct RecentItem {
 
 /// Local files from `recently-used.xbel`, most recent first.
 pub fn list() -> Vec<RecentItem> {
-    let xbel = user::data_home().join("recently-used.xbel");
+    let xbel = meridian_dirs::data_home().join("recently-used.xbel");
     let Ok(text) = std::fs::read_to_string(&xbel) else {
         return Vec::new();
     };

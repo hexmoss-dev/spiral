@@ -220,7 +220,7 @@ pub fn inspect_path_in_dir(
     } else if is_broken_symlink {
         meridian_desktop::mime::UNKNOWN.to_owned()
     } else {
-        db.guess_file_with_metadata(path, &meta)
+        db.guess_file(path)
     };
     let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, &db);
     let tags = if read_tags {
@@ -351,7 +351,7 @@ fn extension(name: &str) -> Option<String> {
 /// `folder` as a list says where an item is: from `~` within the home
 /// folder.
 pub fn folder_shown(folder: &Path) -> String {
-    let home = user::home();
+    let home = meridian_dirs::home();
     match folder.strip_prefix(&home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Ok(rest) => format!("~/{}", rest.display()),
@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn a_folder_in_the_home_folder_is_shown_from_the_tilde() {
-        let home = user::home();
+        let home = meridian_dirs::home();
         assert_eq!(folder_shown(&home), "~");
         assert_eq!(folder_shown(&home.join("Music/Live")), "~/Music/Live");
         assert_eq!(folder_shown(Path::new("/usr/share")), "/usr/share");

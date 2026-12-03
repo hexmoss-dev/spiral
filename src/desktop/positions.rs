@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use meridian_files::user;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 use super::placement::{Point, rescale};
@@ -184,10 +183,7 @@ impl Positions {
 }
 
 pub fn state_home() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| user::home().join(".local/state"))
+    meridian_dirs::state_home()
 }
 
 pub fn key_of(place: &Place) -> String {

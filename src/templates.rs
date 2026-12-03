@@ -15,7 +15,7 @@ const MAX_DEPTH: u32 = 5;
 
 fn folder() -> Option<PathBuf> {
     let path = user::folder(Folder::Templates)?;
-    (path != user::home() && path.is_dir()).then_some(path)
+    (path != meridian_dirs::home() && path.is_dir()).then_some(path)
 }
 
 #[derive(Debug, Clone)]

@@ -15,15 +15,15 @@ use ashpd::desktop::file_chooser::{Choice, FileFilter, SelectedFiles};
 use ashpd::{Uri, WindowIdentifierType};
 use futures_channel::oneshot;
 use meridian_desktop::exec::uri_of_path;
-use meridian_files::user;
 use meridian_style::{DIM, DISABLED};
 use meridian_toolkit::{
-    Align, Answer, AppWindow, AppWindowMessage, Axis, Body, Component, Context, Crumb, Display,
-    Font, Insets, MenuItem, Modifiers, Page, Paint, Running, Selection, Sender, Sorted, Surface,
-    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
-    WindowOptions, alert, button, capsule, column, combo_row, empty, empty_state, entry, entry_row,
-    first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar, pill, row,
-    scroll, search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row, table,
+    Align, Answer, AppWindow, AppWindowMessage, Axis, Band, Body, Component, Context, Crumb,
+    Display, Font, Insets, Keystroke, Keysym, MenuItem, Modifiers, Page, Paint, Running, Selection,
+    Sender, Sorted, Surface, TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout,
+    WidgetLook, WidgetMaterial, WindowOptions, alert, button, capsule, check, column, combo_row,
+    density_sized, empty, empty_state, entry, entry_row, first_fitting, form_dialog, icon_button,
+    label, lazy_grid, overlay, paint, path_bar, pill, row, scroll, search_entry, sidebar,
+    sidebar_item, sidebar_title, spinner, switch_row, table,
 };
 
 use crate::config::APP_ID;
@@ -56,6 +56,13 @@ enum Mode {
     SaveFiles(Vec<PathBuf>),
 }
 
+struct ChooserPreview {
+    entry: FileEntry,
+    shown: crate::ui::preview::Shown,
+    loading: bool,
+    generation: u64,
+}
+
 struct ChooserSession {
     id: u64,
     title: String,
@@ -72,6 +79,10 @@ struct ChooserSession {
     history_pos: usize,
     entries: Vec<FileEntry>,
     selection: Selection,
+    selection_mode: bool,
+    cursor: Option<PathBuf>,
+    stepped: u64,
+    band_base: Option<Selection>,
     view_mode: ViewMode,
     sort_key: SortKey,
     sort_reversed: bool,
@@ -93,6 +104,7 @@ struct ChooserSession {
     /// What completes `location_input`, as it was when it was typed.
     location_completion: Option<String>,
     grid_zoom: u32,
+    list_zoom: u32,
     /// The name of the folder being made, while it is asked for.
     new_folder: Option<String>,
     /// Files saving would replace, while the user is asked whether to.
@@ -101,6 +113,9 @@ struct ChooserSession {
     replace_agreed: Vec<PathBuf>,
     /// The folder just made, chosen once the listing has it.
     select_after: Option<PathBuf>,
+    preview: Option<ChooserPreview>,
+    preview_gen: u64,
+    load_gen: u64,
 }
 
 #[derive(Clone)]
@@ -119,10 +134,22 @@ enum Message {
     SaveNameInput(u64, String),
     SelectFilter(u64, usize),
     SetChoice(u64, String, String),
-    ItemClick(u64, usize),
+    ItemClick(u64, usize, Modifiers),
+    ItemTouchOpen(u64, usize),
+    EnterSelectionMode(u64, usize),
+    ExitSelectionMode(u64),
+    Step(u64, usize, Modifiers),
+    BandSelect(u64, Band),
+    SelectAll(u64),
+    ActivateSelection(u64),
+    Reload(u64),
+    TogglePreview(u64),
+    PreviewLoaded(u64, u64, crate::ui::preview::Shown),
+    DismissPreview(u64),
+    EscapePressed(u64),
     Accept(u64),
     Cancel(u64),
-    FolderLoaded(u64, Vec<FileEntry>),
+    FolderLoaded(u64, u64, Vec<FileEntry>),
     Chrome(u64, AppWindowMessage),
     GoUp(u64),
     StartEditLocation(u64),
@@ -132,6 +159,8 @@ enum Message {
     SubmitLocation(u64),
     CancelEditLocation(u64),
     Zoom(u64, bool),
+    ZoomSteps(u64, i32),
+    ZoomReset(u64),
     OpenNewFolder(u64),
     NewFolderInput(u64, String),
     ConfirmNewFolder(u64),
@@ -146,13 +175,13 @@ enum Message {
 }
 
 struct PortalApp {
-    display: Display,
+    display: Option<Display>,
     sender: Sender<Message>,
     next_id: u64,
     sessions: Vec<ChooserSession>,
     /// The disks the sidebar lists, as last read.
     devices: Vec<DiskDevice>,
-    _rx_task: meridian_loop::Task,
+    _rx_task: Option<meridian_loop::Task>,
 }
 
 pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
@@ -184,12 +213,12 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
             meridian_loop::quit();
         });
         PortalApp {
-            display: shown_on,
+            display: Some(shown_on),
             sender,
             next_id: 1,
             sessions: Vec::new(),
             devices: Vec::new(),
-            _rx_task: rx_task,
+            _rx_task: Some(rx_task),
         }
     });
     let _ = event_loop.run();
@@ -205,12 +234,25 @@ impl PortalApp {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
-    fn load_session(&self, id: u64, loc: Location, show_hidden: bool, sort: SortKey, rev: bool) {
+    fn load_session(
+        &mut self,
+        id: u64,
+        loc: Location,
+        show_hidden: bool,
+        sort: SortKey,
+        rev: bool,
+    ) {
+        let Some(generation) = self.session_mut(id).map(|s| {
+            s.load_gen += 1;
+            s.load_gen
+        }) else {
+            return;
+        };
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             let listing =
                 blocking::unblock(move || crate::folder::load(&loc, show_hidden, sort, rev)).await;
-            sender.send(Message::FolderLoaded(id, listing.entries));
+            sender.send(Message::FolderLoaded(id, generation, listing.entries));
         })
         .detach();
     }
@@ -297,7 +339,7 @@ impl Component for PortalApp {
                 let id = self.next_id;
                 self.next_id += 1;
                 let chrome = AppWindow::new(
-                    Some(&self.display),
+                    self.display.as_ref(),
                     crate::ui::SpiralApp::about(),
                     &self.sender,
                     move |told| Message::Chrome(id, told),
@@ -353,8 +395,7 @@ impl Component for PortalApp {
                     s.history.push(loc.clone());
                     s.history_pos = s.history.len() - 1;
                     s.location = loc.clone();
-                    s.selection.clear();
-                    s.end_search();
+                    s.reset_for_navigation();
                     s.error = None;
                     (s.show_hidden, s.sort_key, s.sort_reversed)
                 });
@@ -372,8 +413,7 @@ impl Component for PortalApp {
                     }
                     s.history_pos -= 1;
                     s.location = s.history[s.history_pos].clone();
-                    s.selection.clear();
-                    s.end_search();
+                    s.reset_for_navigation();
                     Some((
                         s.location.clone(),
                         s.show_hidden,
@@ -392,8 +432,7 @@ impl Component for PortalApp {
                     }
                     s.history_pos += 1;
                     s.location = s.history[s.history_pos].clone();
-                    s.selection.clear();
-                    s.end_search();
+                    s.reset_for_navigation();
                     Some((
                         s.location.clone(),
                         s.show_hidden,
@@ -497,7 +536,7 @@ impl Component for PortalApp {
                     s.choice_values.insert(key, value);
                 }
             }
-            Message::ItemClick(id, idx) => {
+            Message::ItemClick(id, idx, keys) => {
                 let mut open_dir = None;
                 let mut accept_now = false;
                 if let Some(s) = self.session_mut(id) {
@@ -508,22 +547,23 @@ impl Component for PortalApp {
                             li == idx && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
                         });
                         s.last_click = Some((idx, now));
+                        s.cursor = Some(entry.path.clone());
                         let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
-                        if multiple && !is_double {
-                            s.selection.press(
-                                idx,
-                                Modifiers {
-                                    control: true,
-                                    ..Modifiers::default()
-                                },
-                            );
+                        let click_keys = if multiple && s.selection_mode {
+                            Modifiers {
+                                control: true,
+                                ..Modifiers::default()
+                            }
+                        } else if multiple && !is_double {
+                            keys
                         } else {
-                            s.selection.press(idx, Modifiers::default());
-                        }
+                            Modifiers::default()
+                        };
+                        s.selection.press(idx, click_keys);
                         if matches!(s.mode, Mode::Save) && !entry.is_dir {
                             s.save_name = entry.display_name.clone();
                         }
-                        if is_double {
+                        if is_double && !s.selection_mode {
                             if entry.is_dir {
                                 open_dir = Some(Location::Path(entry.path));
                             } else {
@@ -538,14 +578,226 @@ impl Component for PortalApp {
                     self.update(Message::Accept(id));
                 }
             }
-            Message::FolderLoaded(id, entries) => {
+            Message::ItemTouchOpen(id, idx) => {
+                let mut open_dir = None;
+                let mut accept_now = false;
                 if let Some(s) = self.session_mut(id) {
+                    let visible = s.visible_entries();
+                    if let Some(entry) = visible.get(idx).cloned() {
+                        s.cursor = Some(entry.path.clone());
+                        let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+                        if multiple && s.selection_mode {
+                            s.selection.press(
+                                idx,
+                                Modifiers {
+                                    control: true,
+                                    ..Modifiers::default()
+                                },
+                            );
+                        } else if entry.is_dir {
+                            s.selection.press(idx, Modifiers::default());
+                            open_dir = Some(Location::Path(entry.path));
+                        } else if matches!(s.mode, Mode::Save) {
+                            s.selection.press(idx, Modifiers::default());
+                            s.save_name = entry.display_name;
+                        } else {
+                            s.selection.press(idx, Modifiers::default());
+                            accept_now = true;
+                        }
+                    }
+                }
+                if let Some(loc) = open_dir {
+                    self.update(Message::Navigate(id, loc));
+                } else if accept_now {
+                    self.update(Message::Accept(id));
+                }
+            }
+            Message::EnterSelectionMode(id, idx) => {
+                if let Some(s) = self.session_mut(id)
+                    && matches!(s.mode, Mode::Open { multiple: true, .. })
+                {
+                    s.selection_mode = true;
+                    if !s.selection.is_chosen(idx) {
+                        s.selection.press(
+                            idx,
+                            Modifiers {
+                                control: true,
+                                ..Modifiers::default()
+                            },
+                        );
+                    }
+                }
+            }
+            Message::ExitSelectionMode(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.selection_mode = false;
+                    s.selection.clear();
+                }
+            }
+            Message::Step(id, to, keys) => {
+                if let Some(s) = self.session_mut(id) {
+                    let visible = s.visible_entries();
+                    if let Some(entry) = visible.get(to) {
+                        s.cursor = Some(entry.path.clone());
+                        s.stepped += 1;
+                        let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+                        let step_keys = if multiple { keys } else { Modifiers::default() };
+                        if !step_keys.control {
+                            s.selection.press(to, step_keys);
+                        }
+                        if matches!(s.mode, Mode::Save) && !entry.is_dir {
+                            s.save_name = entry.display_name.clone();
+                        }
+                    }
+                }
+            }
+            Message::BandSelect(id, band) => {
+                if let Some(s) = self.session_mut(id) {
+                    let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+                    if multiple {
+                        let base = s.band_base.get_or_insert_with(|| s.selection.clone());
+                        let mut selection = base.clone();
+                        selection.band(band.cells, band.keys);
+                        s.selection = selection;
+                        if band.ended {
+                            s.band_base = None;
+                        }
+                    } else if let Some(&first) = band.cells.first() {
+                        s.selection.press(first, Modifiers::default());
+                    }
+                }
+            }
+            Message::SelectAll(id) => {
+                if let Some(s) = self.session_mut(id)
+                    && matches!(s.mode, Mode::Open { multiple: true, .. })
+                {
+                    let len = s.visible_entries().len();
+                    s.selection.all(len);
+                }
+            }
+            Message::ActivateSelection(id) => {
+                let target = self.session_mut(id).and_then(|s| {
+                    let visible = s.visible_entries();
+                    let chosen: Vec<&FileEntry> = s
+                        .selection
+                        .chosen()
+                        .filter_map(|i| visible.get(i))
+                        .collect();
+                    match chosen.as_slice() {
+                        [only] if only.is_dir => Some(Location::Path(only.path.clone())),
+                        _ => None,
+                    }
+                });
+                if let Some(loc) = target {
+                    self.update(Message::Navigate(id, loc));
+                } else {
+                    self.update(Message::Accept(id));
+                }
+            }
+            Message::Reload(id) => {
+                let params = self.session_mut(id).map(|s| {
+                    (
+                        s.location.clone(),
+                        s.show_hidden,
+                        s.sort_key,
+                        s.sort_reversed,
+                    )
+                });
+                if let Some((loc, h, k, r)) = params {
+                    self.load_session(id, loc, h, k, r);
+                }
+            }
+            Message::TogglePreview(id) => {
+                let to_load = self.session_mut(id).and_then(|s| {
+                    if s.preview.is_some() {
+                        s.preview = None;
+                        return None;
+                    }
+                    let visible = s.visible_entries();
+                    let entry = s
+                        .selection
+                        .chosen()
+                        .next()
+                        .and_then(|i| visible.get(i))
+                        .cloned()?;
+                    if entry.is_dir {
+                        return None;
+                    }
+                    s.preview_gen += 1;
+                    let generation = s.preview_gen;
+                    s.preview = Some(ChooserPreview {
+                        entry: entry.clone(),
+                        shown: crate::ui::preview::Shown::Nothing,
+                        loading: true,
+                        generation,
+                    });
+                    Some((entry, generation))
+                });
+                if let Some((entry, generation)) = to_load {
+                    let sender = self.sender.clone();
+                    meridian_loop::Task::start(async move {
+                        let shown =
+                            blocking::unblock(move || crate::ui::preview::load(&entry)).await;
+                        sender.send(Message::PreviewLoaded(id, generation, shown));
+                    })
+                    .detach();
+                }
+            }
+            Message::PreviewLoaded(id, generation, shown) => {
+                if let Some(s) = self.session_mut(id)
+                    && let Some(preview) = &mut s.preview
+                    && preview.generation == generation
+                {
+                    preview.shown = shown;
+                    preview.loading = false;
+                }
+            }
+            Message::DismissPreview(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.preview = None;
+                }
+            }
+            Message::EscapePressed(id) => {
+                let dismissed = self.session_mut(id).is_some_and(|s| {
+                    if s.preview.is_some() {
+                        s.preview = None;
+                        true
+                    } else if s.new_folder.is_some() {
+                        s.new_folder = None;
+                        true
+                    } else if s.replacing.is_some() {
+                        s.replacing = None;
+                        true
+                    } else if s.location_input.is_some() {
+                        s.location_input = None;
+                        s.location_completion = None;
+                        true
+                    } else if s.search_open {
+                        s.end_search();
+                        true
+                    } else if s.selection_mode {
+                        s.selection_mode = false;
+                        s.selection.clear();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !dismissed {
+                    self.update(Message::Cancel(id));
+                }
+            }
+            Message::FolderLoaded(id, generation, entries) => {
+                if let Some(s) = self.session_mut(id)
+                    && s.load_gen == generation
+                {
                     s.entries = entries;
                     if let Some(made) = s.select_after.take()
                         && let Some(at) = s.visible_entries().iter().position(|e| e.path == made)
                     {
                         s.selection.clear();
                         s.selection.press(at, Modifiers::default());
+                        s.cursor = Some(made);
                     }
                 }
             }
@@ -727,10 +979,33 @@ impl Component for PortalApp {
             }
             Message::Zoom(id, inward) => {
                 if let Some(s) = self.session_mut(id) {
-                    s.grid_zoom =
-                        crate::ui::zoomed(&crate::ui::GRID_ZOOM_SIZES, s.grid_zoom, inward);
-                    let size = s.grid_zoom;
-                    crate::prefs::change_views(|v| v.grid_zoom = size);
+                    if s.view_mode == ViewMode::Grid {
+                        s.grid_zoom =
+                            crate::ui::zoomed(&crate::ui::GRID_ZOOM_SIZES, s.grid_zoom, inward);
+                        let size = s.grid_zoom;
+                        crate::prefs::change_views(|v| v.chooser_grid_zoom = size);
+                    } else {
+                        s.list_zoom =
+                            crate::ui::zoomed(&crate::ui::LIST_ZOOM_SIZES, s.list_zoom, inward);
+                        let size = s.list_zoom;
+                        crate::prefs::change_views(|v| v.chooser_list_zoom = size);
+                    }
+                }
+            }
+            Message::ZoomSteps(id, steps) => {
+                for _ in 0..steps.unsigned_abs() {
+                    self.update(Message::Zoom(id, steps > 0));
+                }
+            }
+            Message::ZoomReset(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    if s.view_mode == ViewMode::Grid {
+                        s.grid_zoom = 96;
+                        crate::prefs::change_views(|v| v.chooser_grid_zoom = 96);
+                    } else {
+                        s.list_zoom = 32;
+                        crate::prefs::change_views(|v| v.chooser_list_zoom = 32);
+                    }
                 }
             }
             Message::OpenNewFolder(id) => {
@@ -818,6 +1093,15 @@ impl Component for PortalApp {
 }
 
 impl ChooserSession {
+    fn reset_for_navigation(&mut self) {
+        self.selection.clear();
+        self.selection_mode = false;
+        self.cursor = None;
+        self.band_base = None;
+        self.preview = None;
+        self.end_search();
+    }
+
     /// Ends the search it shows, going back to the folder's files.
     fn end_search(&mut self) {
         self.search_cancel.store(true, Ordering::Relaxed);
@@ -947,7 +1231,9 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
         .and_then(|cur| filters.iter().position(|f| f == cur))
         .unwrap_or(0);
 
-    let start_dir = start.filter(|p| p.is_dir()).unwrap_or_else(user::home);
+    let start_dir = start
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(meridian_dirs::home);
     let start_loc = Location::Path(start_dir);
 
     let mut choice_values = HashMap::new();
@@ -985,6 +1271,10 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
         location: start_loc,
         entries: Vec::new(),
         selection: Selection::default(),
+        selection_mode: false,
+        cursor: None,
+        stepped: 0,
+        band_base: None,
         view_mode: vp.chooser_view_mode,
         sort_key: vp.chooser_sort_key,
         sort_reversed: vp.chooser_sort_reversed,
@@ -1000,11 +1290,15 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
         chrome,
         location_input: None,
         location_completion: None,
-        grid_zoom: vp.grid_zoom,
+        grid_zoom: vp.chooser_grid_zoom,
+        list_zoom: vp.chooser_list_zoom,
         new_folder: None,
         replacing: None,
         replace_agreed: Vec::new(),
         select_after: None,
+        preview: None,
+        preview_gen: 0,
+        load_gen: 0,
         last_click: None,
         reply: Some(req.reply),
     }
@@ -1027,10 +1321,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         search_entry(&s.search_text, tr!("search-folder"), move |t| {
             Message::SearchInput(id, t)
         })
+        .autofocus()
         .max_width(360.0)
         .min_size(200.0, 34.0)
         .shortcut("Escape", Message::ToggleSearch(id))
         .key("search-bar")
+        .into()
     } else if let Some(typed) = &s.location_input {
         // The location typed on a pill in place of the path's, the edit
         // button lit on its own pill beside it.
@@ -1209,7 +1505,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     } else {
                         content
                     }]
-                    .min_size(0.0, 40.0)
+                    .min_size(0.0, density_sized(40.0, 48.0))
                     .radius(8.0)
                     .hover_background(paint::LIST_ROW_HOVER)
                     .pressed_background(paint::LIST_ROW_PRESSED)
@@ -1239,6 +1535,8 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
 
     let visible: Rc<[FileEntry]> = s.visible_entries().into();
     let thumbnails = crate::prefs::thumbnails_for(&s.location);
+    let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+    let sel_mode = multiple && s.selection_mode;
     let list_area: View<Message> = if computer {
         let actions = crate::ui::views::ComputerActions {
             activate: Rc::new(move |dev: &DiskDevice| {
@@ -1247,6 +1545,8 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             eject: None,
             menu: None,
             show_hidden: None,
+            on_drop: None,
+            ask_drop: false,
         };
         crate::ui::views::computer_page(devices, s.view_mode == ViewMode::List, actions)
     } else if visible.is_empty() && s.searched() && s.searching {
@@ -1261,6 +1561,10 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         empty_state("folder-open-symbolic", tr!("folder-is-empty")).into()
     } else if s.view_mode == ViewMode::Grid {
         let sel = s.selection.clone();
+        let cursor = s
+            .cursor
+            .as_ref()
+            .and_then(|c| visible.iter().position(|e| &e.path == c));
         #[expect(clippy::cast_precision_loss, reason = "an icon size")]
         let zoom = s.grid_zoom as f32;
         let cell = crate::ui::views::grid_cell(zoom, 0.0);
@@ -1271,7 +1575,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                 crate::thumbnails::want(e, idx);
             }
             let ic: View<Message> = crate::ui::views::file_icon(e, zoom, 8.0);
-            overlay![
+            let check_badge = sel_mode.then(|| {
+                check(chosen)
+                    .align(Align::End, Align::Start)
+                    .margin(Insets::all(6.0))
+            });
+            let tile = overlay![
                 column![
                     ic.align(Align::Center, Align::Start),
                     label(e.display_name.clone())
@@ -1282,16 +1591,31 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                         .align(Align::Center, Align::Start),
                 ]
                 .spacing(6.0)
-                .margin(Insets::all(8.0))
+                .margin(Insets::all(8.0)),
+                ..check_badge,
             ]
             .radius(10.0)
             .selected(chosen)
             .washed_item(chosen)
-            .on_press(Message::ItemClick(id, idx))
-            .key(e.path.clone())
+            .on_press_with(move |keys| Message::ItemClick(id, idx, keys))
+            .on_touch_press(Message::ItemTouchOpen(id, idx));
+            let tile = if multiple {
+                tile.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
+            } else {
+                tile
+            };
+            tile.key(e.path.clone())
         })
         .spacing(6.0)
-        .fit_columns(2, 8);
+        .fit_columns(2, 8)
+        .on_band(move |band| Message::BandSelect(id, band))
+        .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
+        .on_key(move |keystroke| chooser_files_key(id, keystroke))
+        .autofocus();
+        let grid = match cursor {
+            Some(at) => grid.scroll_into_view(at, at, s.stepped),
+            None => grid,
+        };
         scroll(Axis::Down, grid.margin(Insets::all(10.0)))
             .expand()
             .into()
@@ -1299,6 +1623,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         // Search results come from folders in this one too: where each is
         // shows beside its name.
         let searched = s.search_results.is_some();
+        let cursor = s
+            .cursor
+            .as_ref()
+            .and_then(|c| visible.iter().position(|e| &e.path == c));
+        #[expect(clippy::cast_precision_loss, reason = "an icon size")]
+        let icon_size = s.list_zoom.clamp(16, 64) as f32;
         let column = |title, width: Option<f32>, align| {
             let col = TableColumn::new(title).align(align);
             match width {
@@ -1316,6 +1646,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         cols.push(column(tr!("modified"), Some(128.0), Align::Start));
         kinds.extend([Shown::Size, Shown::Modified]);
         let sel = s.selection.clone();
+        let row_sel = sel.clone();
         let vis_cell = Rc::clone(&visible);
         let sorted_by = |kind| kinds.iter().position(|&k| k == kind).unwrap_or(0);
         let sorted = Some(Sorted {
@@ -1328,72 +1659,100 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         });
         let kinds: Rc<[Shown]> = kinds.into();
         let sorting = Rc::clone(&kinds);
-        View::from(
-            table(cols, visible.len(), move |row_idx, col_idx| {
-                let e = &vis_cell[row_idx];
-                match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
-                    Shown::Name => row![
-                        {
-                            if thumbnails {
-                                crate::thumbnails::want(e, row_idx);
-                            }
-                            crate::ui::views::file_icon(e, 20.0, 4.0)
-                                .align(Align::Center, Align::Center)
-                        },
-                        label(e.display_name.clone())
-                            .ellipsize_in_middle()
-                            .expand_width(),
-                    ]
-                    .spacing(8.0)
-                    .into(),
-                    Shown::Location => label(
-                        e.path
-                            .parent()
-                            .map(crate::file_utils::folder_shown)
-                            .unwrap_or_default(),
-                    )
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .ellipsize()
-                    .into(),
-                    Shown::Size => label(if e.is_dir {
-                        "—".into()
-                    } else {
-                        crate::prefs::size(e.size)
-                    })
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .into(),
-                    Shown::Modified => label(
-                        e.modified
-                            .as_ref()
-                            .map(crate::prefs::date)
-                            .unwrap_or_default(),
-                    )
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .into(),
-                }
-            })
-            .sorted(sorted, move |st| {
-                let key = match sorting.get(st.column) {
-                    Some(Shown::Size) => SortKey::Size,
-                    Some(Shown::Modified) => SortKey::Modified,
-                    _ => SortKey::Name,
-                };
-                Message::SetSort(id, key, !st.ascending)
-            })
-            .on_press(move |idx, _| Message::ItemClick(id, idx))
-            .selected(move |idx| sel.is_chosen(idx))
-            .row_spacing(8.0)
-            .washed(),
-        )
-        .margin(Insets {
-            top: 0.0,
-            right: 12.0,
-            bottom: 8.0,
-            left: 12.0,
+        let tbl = table(cols, visible.len(), move |row_idx, col_idx| {
+            let e = &vis_cell[row_idx];
+            match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
+                Shown::Name => row![
+                    ..sel_mode.then(|| check(row_sel.is_chosen(row_idx))),
+                    {
+                        if thumbnails {
+                            crate::thumbnails::want(e, row_idx);
+                        }
+                        crate::ui::views::file_icon(e, icon_size, 4.0)
+                            .align(Align::Center, Align::Center)
+                    },
+                    label(e.display_name.clone())
+                        .ellipsize_in_middle()
+                        .expand_width(),
+                ]
+                .spacing(8.0)
+                .into(),
+                Shown::Location => label(
+                    e.path
+                        .parent()
+                        .map(crate::file_utils::folder_shown)
+                        .unwrap_or_default(),
+                )
+                .font(Font::SMALL)
+                .opacity(DIM)
+                .ellipsize()
+                .into(),
+                Shown::Size => label(if e.is_dir {
+                    "—".into()
+                } else {
+                    crate::prefs::size(e.size)
+                })
+                .font(Font::SMALL)
+                .opacity(DIM)
+                .into(),
+                Shown::Modified => label(
+                    e.modified
+                        .as_ref()
+                        .map(crate::prefs::date)
+                        .unwrap_or_default(),
+                )
+                .font(Font::SMALL)
+                .opacity(DIM)
+                .into(),
+            }
         })
+        .sorted(sorted, move |st| {
+            let key = match sorting.get(st.column) {
+                Some(Shown::Size) => SortKey::Size,
+                Some(Shown::Modified) => SortKey::Modified,
+                _ => SortKey::Name,
+            };
+            Message::SetSort(id, key, !st.ascending)
+        })
+        .on_press(move |idx, keys| Message::ItemClick(id, idx, keys))
+        .selected(move |idx| sel.is_chosen(idx))
+        .each_row(move |idx, row| {
+            let row = row.on_touch_press(Message::ItemTouchOpen(id, idx));
+            if multiple {
+                row.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
+            } else {
+                row
+            }
+        })
+        .row_height((icon_size + 12.0).max(density_sized(0.0, 48.0)))
+        .row_spacing(8.0)
+        .washed()
+        .on_band(move |band| Message::BandSelect(id, band))
+        .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
+        .autofocus();
+        let tbl = match cursor {
+            Some(at) => tbl.scroll_into_view(at, at, s.stepped),
+            None => tbl,
+        };
+        View::from(tbl)
+            .on_key(move |keystroke| chooser_files_key(id, keystroke))
+            .margin(Insets {
+                top: 0.0,
+                right: 12.0,
+                bottom: 8.0,
+                left: 12.0,
+            })
+    };
+
+    let list_area = if computer {
+        list_area
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "notches of a wheel, a few at a time"
+        )]
+        let zoomed = move |steps: f32| Message::ZoomSteps(id, steps as i32);
+        list_area.on_zoom(zoomed)
     };
 
     let save_input = matches!(s.mode, Mode::Save).then(|| {
@@ -1443,12 +1802,19 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         })
         .collect();
 
+    let exit_select = sel_mode.then(|| {
+        button(tr!("done"))
+            .flat()
+            .on_press(Message::ExitSelectionMode(id))
+    });
+
     let footer = column![
         ..s.error
             .as_ref()
             .map(|e| label(e.clone()).font(Font::SMALL).color(paint::ERROR_TEXT)),
         ..(!choice_controls.is_empty()).then(|| column(choice_controls).spacing(4.0)),
         row![
+            ..exit_select,
             ..filter_picker,
             ..save_input,
             empty().expand_width(),
@@ -1493,28 +1859,64 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
     page = page.action(switch_view).menu(menu);
 
     let mut body = Body::sidebar(side, page);
+    let mut overlays = Vec::new();
+    if let Some(preview) = &s.preview {
+        overlays.push(crate::ui::preview::quick_card(
+            &preview.entry,
+            &preview.shown,
+            preview.loading,
+            s.chrome.size(),
+            Message::DismissPreview(id),
+        ));
+    }
     if let Some(name) = &s.new_folder {
-        body = body.over([new_folder_dialog(s, name)]);
+        overlays.push(new_folder_dialog(s, name));
     }
     if let Some(replacing) = &s.replacing {
-        body = body.over([replace_dialog(s, replacing)]);
+        overlays.push(replace_dialog(s, replacing));
     }
-    [
-        ("Escape", Message::Cancel(id)),
+    if !overlays.is_empty() {
+        body = body.over(overlays);
+    }
+    let mut shortcuts = vec![
+        ("Escape", Message::EscapePressed(id)),
         ("<Control>h", Message::ToggleHidden(id)),
         ("<Control>f", Message::ToggleSearch(id)),
         ("<Control>l", Message::StartEditLocation(id)),
         ("<Alt>Left", Message::GoBack(id)),
         ("<Alt>Right", Message::GoForward(id)),
         ("<Alt>Up", Message::GoUp(id)),
+        ("F5", Message::Reload(id)),
+        ("<Control>r", Message::Reload(id)),
         ("<Control>plus", Message::Zoom(id, true)),
         ("<Control>equal", Message::Zoom(id, true)),
         ("<Control>minus", Message::Zoom(id, false)),
-    ]
-    .into_iter()
-    .fold(body, |body, (accelerator, told)| {
-        body.shortcut(accelerator, told)
-    })
+        ("<Control>0", Message::ZoomReset(id)),
+        ("<Control>KP_0", Message::ZoomReset(id)),
+    ];
+    if matches!(s.mode, Mode::Open { multiple: true, .. }) {
+        shortcuts.push(("<Control>a", Message::SelectAll(id)));
+    }
+    if makes_folders {
+        shortcuts.push(("<Control><Shift>n", Message::OpenNewFolder(id)));
+    }
+    shortcuts
+        .into_iter()
+        .fold(body, |body, (accelerator, told)| {
+            body.shortcut(accelerator, told)
+        })
+}
+
+fn chooser_files_key(id: u64, keystroke: &Keystroke) -> Option<Message> {
+    if !keystroke.pressed || keystroke.modifiers != Modifiers::default() {
+        return None;
+    }
+    match keystroke.keysym {
+        Keysym::space if !keystroke.repeat => Some(Message::TogglePreview(id)),
+        Keysym::Return | Keysym::KP_Enter => Some(Message::ActivateSelection(id)),
+        Keysym::BackSpace => Some(Message::GoUp(id)),
+        _ => None,
+    }
 }
 
 /// The files of `paths` that are there already, which saving replaces; an error when one
@@ -1655,5 +2057,210 @@ mod tests {
             filter_matches(&FileFilter::new("All"), &song),
             "a filter of nothing"
         );
+    }
+
+    #[test]
+    fn headless_chooser_supports_modifiers_step_band_zoom_preview_and_escape_chain() {
+        use std::sync::{Arc, Mutex};
+
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+        use futures_channel::oneshot;
+        use meridian_toolkit::{Band, Modifiers};
+
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "hello world").unwrap();
+        std::fs::write(dir.path().join("beta.txt"), "second file").unwrap();
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(OpenFileOptions::default().set_multiple(true)),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+
+        let mut driver = meridian_toolkit::testing::Driver::new(|sender| PortalApp {
+            display: None,
+            sender,
+            next_id: 1,
+            sessions: Vec::new(),
+            devices: Vec::new(),
+            _rx_task: None,
+        });
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.sessions[0].id);
+        driver.send(Message::Navigate(
+            id,
+            Location::Path(dir.path().to_path_buf()),
+        ));
+        driver.run_until("chooser entries loaded", |d| {
+            d.with(|app| {
+                app.sessions[0].location == Location::Path(dir.path().to_path_buf())
+                    && app.sessions[0].entries.len() == 3
+            })
+        });
+
+        // Plain click selects one; Ctrl+click adds a second.
+        driver.send(Message::ItemClick(id, 1, Modifiers::default()));
+        driver.send(Message::ItemClick(
+            id,
+            2,
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        ));
+        let chosen: Vec<usize> = driver.with(|app| app.sessions[0].selection.chosen().collect());
+        assert_eq!(chosen, vec![1, 2]);
+
+        // Space opens quick preview on the first chosen file; Escape dismisses preview first.
+        driver.send(Message::TogglePreview(id));
+        driver.run_until("chooser preview loaded", |d| {
+            d.with(|app| app.sessions[0].preview.as_ref().is_some_and(|p| !p.loading))
+        });
+        driver.send(Message::EscapePressed(id));
+        assert!(driver.with(|app| app.sessions[0].preview.is_none() && app.sessions.len() == 1));
+
+        // Rubber-band and SelectAll select across visible items.
+        driver.send(Message::BandSelect(
+            id,
+            Band {
+                cells: vec![0, 1],
+                keys: Modifiers::default(),
+                ended: true,
+            },
+        ));
+        let banded: Vec<usize> = driver.with(|app| app.sessions[0].selection.chosen().collect());
+        assert_eq!(banded, vec![0, 1]);
+        driver.send(Message::SelectAll(id));
+        assert_eq!(driver.with(|app| app.sessions[0].selection.len()), 3);
+
+        // Zoom + reset persist in both Grid and List views.
+        driver.send(Message::Zoom(id, true));
+        let zoomed_grid = driver.with(|app| app.sessions[0].grid_zoom);
+        assert_eq!(zoomed_grid, crate::prefs::views().chooser_grid_zoom);
+        driver.send(Message::ZoomReset(id));
+        assert_eq!(driver.with(|app| app.sessions[0].grid_zoom), 96);
+
+        driver.send(Message::ToggleView(id));
+        driver.send(Message::Zoom(id, true));
+        let zoomed_list = driver.with(|app| app.sessions[0].list_zoom);
+        assert_eq!(zoomed_list, crate::prefs::views().chooser_list_zoom);
+        driver.send(Message::ZoomReset(id));
+        assert_eq!(driver.with(|app| app.sessions[0].list_zoom), 32);
+
+        // Navigating clears any active preview and cursor.
+        driver.send(Message::Step(id, 1, Modifiers::default()));
+        driver.send(Message::TogglePreview(id));
+        driver.send(Message::Navigate(id, Location::Path(sub)));
+        assert!(
+            driver.with(|app| {
+                app.sessions[0].preview.is_none() && app.sessions[0].cursor.is_none()
+            })
+        );
+
+        // Final Escape with no overlays cancels the session and delivers reply.
+        driver.send(Message::EscapePressed(id));
+        assert!(driver.with(|app| app.sessions.is_empty()));
+        assert!(reply_rx.try_recv().unwrap().is_some());
+    }
+
+    #[test]
+    fn touch_tap_opens_folders_and_long_press_enters_multi_selection_mode() {
+        use std::sync::{Arc, Mutex};
+
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+        use futures_channel::oneshot;
+
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "one").unwrap();
+        std::fs::write(dir.path().join("beta.txt"), "two").unwrap();
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(OpenFileOptions::default().set_multiple(true)),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+
+        let mut driver = meridian_toolkit::testing::Driver::new(|sender| PortalApp {
+            display: None,
+            sender,
+            next_id: 1,
+            sessions: Vec::new(),
+            devices: Vec::new(),
+            _rx_task: None,
+        });
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.sessions[0].id);
+        driver.send(Message::Navigate(
+            id,
+            Location::Path(dir.path().to_path_buf()),
+        ));
+        driver.run_until("chooser entries loaded", |d| {
+            d.with(|app| app.sessions[0].entries.len() == 3)
+        });
+
+        // Long press enters touch selection mode with that file chosen; further taps toggle.
+        driver.send(Message::EnterSelectionMode(id, 1));
+        driver.send(Message::ItemTouchOpen(id, 2));
+        assert!(driver.with(|app| {
+            let s = &app.sessions[0];
+            s.selection_mode && s.selection.chosen().collect::<Vec<_>>() == [1, 2]
+        }));
+
+        // Escape exits selection mode before cancelling the chooser.
+        driver.send(Message::EscapePressed(id));
+        assert!(driver.with(|app| {
+            let s = &app.sessions[0];
+            !s.selection_mode && s.selection.is_empty() && app.sessions.len() == 1
+        }));
+
+        // Pinch zoom steps the active view's icon size.
+        driver.send(Message::ZoomReset(id));
+        let zoom_of = |app: &PortalApp| {
+            let s = &app.sessions[0];
+            if s.view_mode == ViewMode::Grid {
+                s.grid_zoom
+            } else {
+                s.list_zoom
+            }
+        };
+        let before_zoom = driver.with(zoom_of);
+        driver.send(Message::ZoomSteps(id, 1));
+        assert!(driver.with(zoom_of) > before_zoom);
+        driver.send(Message::ZoomReset(id));
+
+        // Plain touch tap on a folder opens it immediately.
+        driver.send(Message::ItemTouchOpen(id, 0));
+        assert_eq!(
+            driver.with(|app| app.sessions[0].location.clone()),
+            Location::Path(sub)
+        );
+        assert!(reply_rx.try_recv().unwrap().is_none());
+
+        // Plain touch tap on a file opens it and finishes the open chooser.
+        driver.send(Message::Navigate(
+            id,
+            Location::Path(dir.path().to_path_buf()),
+        ));
+        driver.run_until("chooser back in dir", |d| {
+            d.with(|app| {
+                app.sessions[0].location == Location::Path(dir.path().to_path_buf())
+                    && app.sessions[0].entries.len() == 3
+            })
+        });
+        driver.send(Message::ItemTouchOpen(id, 1));
+        assert!(driver.with(|app| app.sessions.is_empty()));
+        assert!(reply_rx.try_recv().unwrap().is_some());
     }
 }

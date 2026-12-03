@@ -39,8 +39,8 @@ use crate::ops::{JobId, JobKind};
 use crate::prefs::{DesktopPrefs, General, Views};
 use crate::ui::state::{
     Choosing, ContextMenu, DiskPage, DropChoice, Dropped, Message, NamedPlace, PaneState, Pasting,
-    StripColumn, TabDrag, TabState, ToastAction, ToastNotice, WindowDialog, WindowId, WindowKind,
-    WindowState,
+    StripColumn, StripMenuTarget, TabDrag, TabState, ToastAction, ToastNotice, WindowDialog,
+    WindowId, WindowKind, WindowState,
 };
 
 const DOUBLE_CLICK_MS: u128 = 450;
@@ -53,7 +53,7 @@ const LIST_HANDOVER: Duration = Duration::from_millis(100);
 /// The icon sizes zooming steps through in the grid, and in the list and
 /// columns.
 pub(crate) const GRID_ZOOM_SIZES: [u32; 5] = [48, 64, 96, 168, 256];
-const LIST_ZOOM_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
+pub(crate) const LIST_ZOOM_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 /// How narrow a column of the list can be dragged.
 const COLUMN_LEAST: f32 = 48.0;
 
@@ -77,6 +77,7 @@ pub struct SpiralApp {
     /// Counts the files previewed, in any window, so that what was loaded for one passed
     /// over is dropped.
     preview_generation: u64,
+    props_generation: u64,
     /// Counts the folder reads begun, in any pane, so that a read's
     /// result goes to no other pane come to its place.
     folder_reads: u64,
@@ -207,6 +208,7 @@ impl SpiralApp {
             cut: HashSet::new(),
             desktop: None,
             preview_generation: 0,
+            props_generation: 0,
             folder_reads: 0,
             tab_drag: None,
             _fm1_task: fm1_task,
@@ -233,6 +235,7 @@ impl SpiralApp {
             cut: HashSet::new(),
             desktop: None,
             preview_generation: 0,
+            props_generation: 0,
             folder_reads: 0,
             tab_drag: None,
             _fm1_task: None,
@@ -261,6 +264,8 @@ impl SpiralApp {
             issues: Some("https://github.com/sachesi/spiral/issues".to_owned()),
             license: "GPL-3.0-or-later".to_owned(),
             copyright: String::new(),
+            comments: String::new(),
+            translators: String::new(),
         }
     }
 
@@ -385,9 +390,26 @@ impl SpiralApp {
             details_facts: None,
             toast: None,
             edit_left_out: false,
+            maximized: wp.maximized,
+            last_size: None,
         };
         self.windows.push(win);
         id
+    }
+
+    fn persist_window_geometry(&self, wid: WindowId) {
+        let Some(w) = self.win(wid).filter(|w| w.kind == WindowKind::Window) else {
+            return;
+        };
+        let size = w.last_size;
+        let maximized = w.maximized;
+        crate::prefs::change_window(|wp| {
+            if let Some((width, height)) = size {
+                wp.width = width.clamp(360, 7680);
+                wp.height = height.clamp(360, 4320);
+            }
+            wp.maximized = maximized;
+        });
     }
 
     /// Moves the tab at `from` to `to`, shown there, closing the window it
@@ -1430,6 +1452,52 @@ impl SpiralApp {
         self.load_pane(win_id, tab_idx, pane_idx);
     }
 
+    fn open_strip_menu(&mut self, target: StripMenuTarget) {
+        let loc = Location::Path(target.dir.clone());
+        let (needs_nav, cached) = self
+            .win(target.win)
+            .and_then(|w| w.tab().panes.get(target.pane))
+            .map(|pane| {
+                let cached = pane
+                    .strip
+                    .iter()
+                    .chain(&pane.strip_next)
+                    .find(|col| col.dir == target.dir)
+                    .and_then(|col| col.entries.clone());
+                (pane.location != loc, cached)
+            })
+            .unwrap_or((false, None));
+        if needs_nav {
+            self.navigate_pane(target.win, target.pane, loc);
+        }
+        let Some(w) = self.win_mut(target.win) else {
+            return;
+        };
+        w.tab_mut().active_pane = target.pane;
+        let pane = w.pane_mut();
+        if needs_nav && let Some(entries) = cached {
+            pane.entries = entries;
+            pane.loading = false;
+        }
+        if let Some(path) = target.item {
+            pane.select_paths(std::slice::from_ref(&path));
+            pane.cursor = Some(path.clone());
+            if needs_nav {
+                pane.show_once_read(vec![path.clone()]);
+            }
+            w.context_menu = Some(ContextMenu::Item {
+                at: target.at,
+                paths: vec![path],
+                by_finger: target.by_finger,
+            });
+        } else {
+            w.context_menu = Some(ContextMenu::Background {
+                at: target.at,
+                dir: Some(target.dir),
+            });
+        }
+    }
+
     fn resort_pane(&mut self, win_id: WindowId) {
         let folders_first = crate::prefs::folders_first();
         if let Some(w) = self.win_mut(win_id) {
@@ -1570,9 +1638,28 @@ impl SpiralApp {
             Message::Noop => {}
             Message::Chrome(wid, msg) => {
                 let mut save_panels = false;
+                let mut save_maximized = None;
                 if let Some(w) = self.win_mut(wid) {
-                    if matches!(msg, AppWindowMessage::Sidebar | AppWindowMessage::Info) {
-                        save_panels = true;
+                    match &msg {
+                        AppWindowMessage::Sidebar | AppWindowMessage::Info => {
+                            save_panels = true;
+                        }
+                        AppWindowMessage::State(state) if w.kind == WindowKind::Window => {
+                            if w.maximized != state.maximized {
+                                w.maximized = state.maximized;
+                                save_maximized = Some(state.maximized);
+                            }
+                        }
+                        AppWindowMessage::Sized(width, height)
+                            if w.kind == WindowKind::Window && !w.maximized =>
+                        {
+                            let width = width.round().max(0.0) as u32;
+                            let height = height.round().max(0.0) as u32;
+                            if width >= 360 && height >= 348 {
+                                w.last_size = Some((width, height));
+                            }
+                        }
+                        _ => {}
                     }
                     w.chrome.update(msg);
                     if save_panels {
@@ -1584,14 +1671,27 @@ impl SpiralApp {
                         });
                     }
                 }
+                if let Some(maximized) = save_maximized {
+                    crate::prefs::change_window(|wp| wp.maximized = maximized);
+                }
                 if save_panels {
                     self.refresh_details_metadata(wid);
                 }
             }
             Message::CloseWindow(wid) => {
+                self.persist_window_geometry(wid);
                 self.windows.retain(|w| w.id != wid);
             }
             Message::Quit => {
+                if let Some(wid) = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.kind == WindowKind::Window)
+                    .map(|w| w.id)
+                {
+                    self.persist_window_geometry(wid);
+                }
                 self.windows.clear();
                 if self.desktop.is_some() {
                     meridian_loop::quit();
@@ -1602,7 +1702,7 @@ impl SpiralApp {
                 self.open_window(target);
             }
             Message::OpenArguments(args) => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| meridian_files::user::home());
+                let cwd = std::env::current_dir().unwrap_or_else(|_| meridian_dirs::home());
                 let cur = Location::Path(cwd);
                 let locs: Vec<Location> = args
                     .iter()
@@ -1742,6 +1842,7 @@ impl SpiralApp {
             }
             Message::DragTab(wid, index, phase) => match phase {
                 DragPhase::Began => {
+                    self.close_menu(wid);
                     let shown = self.win(wid).map_or(index, |w| w.active_tab);
                     self.tab_drag = Some(TabDrag {
                         from: (wid, index),
@@ -1855,6 +1956,36 @@ impl SpiralApp {
                     }
                 }
                 self.refresh_details_metadata(wid);
+            }
+            Message::SplitSized(wid, width) => {
+                if let Some(w) = self.win_mut(wid) {
+                    w.tab_mut().split_width = width;
+                }
+            }
+            Message::DragSplit(wid, drag) => {
+                let Some(w) = self.win_mut(wid) else {
+                    return;
+                };
+                let tab = w.tab_mut();
+                match drag.phase {
+                    DragPhase::Began => tab.split_drag_from = Some(tab.split_ratio),
+                    DragPhase::Moved => {
+                        let available = tab.split_width - 7.0;
+                        if available > 0.0 {
+                            let base = *tab.split_drag_from.get_or_insert(tab.split_ratio);
+                            let min_ratio = (160.0 / available).clamp(0.15, 0.5);
+                            let max_ratio = (1.0 - min_ratio).max(min_ratio);
+                            tab.split_ratio =
+                                (base + drag.dx / available).clamp(min_ratio, max_ratio);
+                        }
+                    }
+                    DragPhase::Ended => tab.split_drag_from = None,
+                    DragPhase::Refused => {
+                        if let Some(prev) = tab.split_drag_from.take() {
+                            tab.split_ratio = prev;
+                        }
+                    }
+                }
             }
 
             Message::Navigate(wid, pane_idx, loc) => {
@@ -2527,7 +2658,9 @@ impl SpiralApp {
             Message::EnterSelectionMode(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.context_menu = None;
-                    w.pane_mut().selection_mode = true;
+                    if w.kind != WindowKind::Desktop {
+                        w.pane_mut().selection_mode = true;
+                    }
                 }
             }
             Message::ExitSelectionMode(wid) => {
@@ -2580,6 +2713,9 @@ impl SpiralApp {
                         w.context_menu = Some(ContextMenu::Background { at, dir });
                     }
                 }
+            }
+            Message::OpenStripMenu(target) => {
+                self.open_strip_menu(*target);
             }
             Message::OpenSidebarPlaceMenu(target) => {
                 let target = *target;
@@ -3256,19 +3392,91 @@ impl SpiralApp {
 
             Message::OpenPreferences(wid) => self.handle(Message::OpenPreferencesAt(wid, 0)),
             Message::OpenPreferencesAt(wid, page) => {
+                let terminals = crate::terminal::installed();
+                let mut displays = crate::desktop::displays::Displays::open(
+                    &crate::desktop::displays::Displays::default_path(),
+                )
+                .known_keys();
+                if let Some(desktop) = &self.desktop {
+                    for key in desktop.displays.known_keys() {
+                        if !displays.contains(&key) {
+                            displays.push(key);
+                        }
+                    }
+                }
+                let chosen_display = crate::prefs::desktop().main_display;
+                if !chosen_display.is_empty() && !displays.contains(&chosen_display) {
+                    displays.push(chosen_display);
+                }
                 if let Some(w) = self.win_mut(wid) {
                     w.context_menu = None;
-                    w.dialog = Some(WindowDialog::Preferences { page });
+                    w.dialog = Some(WindowDialog::Preferences {
+                        page,
+                        terminals,
+                        displays,
+                    });
                 }
             }
             Message::SetPreferencesPage(wid, page) => {
                 if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Preferences { page: slot }) = &mut w.dialog
+                    && let Some(WindowDialog::Preferences { page: slot, .. }) = &mut w.dialog
                 {
                     *slot = page;
                 }
             }
             Message::OpenProperties(wid, explicit) => {
+                if explicit.is_none()
+                    && let Some(selected) = self.win(wid).map(|w| {
+                        w.pane()
+                            .selected_entries()
+                            .into_iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    && selected.len() > 1
+                {
+                    self.props_generation += 1;
+                    let summary_gen = self.props_generation;
+                    let paths: Vec<(PathBuf, bool, u64)> = selected
+                        .iter()
+                        .map(|e| (e.path.clone(), e.is_dir, e.size))
+                        .collect();
+                    if let Some(w) = self.win_mut(wid) {
+                        w.context_menu = None;
+                        w.dialog = Some(WindowDialog::MultiProperties {
+                            entries: selected,
+                            summary: None,
+                            summary_gen,
+                        });
+                    }
+                    let sender = self.sender.clone();
+                    meridian_loop::Task::start(async move {
+                        let (bytes, count) = blocking::unblock(move || {
+                            let mut total_bytes = 0u64;
+                            let mut total_items = 0usize;
+                            for (path, is_dir, size) in paths {
+                                if is_dir {
+                                    let (b, c) = dir_size(&path);
+                                    total_bytes = total_bytes.saturating_add(b);
+                                    total_items = total_items.saturating_add(c);
+                                } else {
+                                    total_bytes = total_bytes.saturating_add(size);
+                                    total_items = total_items.saturating_add(1);
+                                }
+                            }
+                            (total_bytes, total_items)
+                        })
+                        .await;
+                        sender.send(Message::PropertiesSummaryReady(
+                            wid,
+                            summary_gen,
+                            bytes,
+                            count,
+                        ));
+                    })
+                    .detach();
+                    return;
+                }
                 let entry = explicit.map(|e| *e).or_else(|| {
                     let w = self.win(wid)?;
                     w.pane()
@@ -3286,6 +3494,8 @@ impl SpiralApp {
                 let Some(entry) = entry else {
                     return;
                 };
+                self.props_generation += 1;
+                let summary_gen = self.props_generation;
                 let is_dir = entry.is_dir;
                 let path = entry.path.clone();
                 if let Some(w) = self.win_mut(wid) {
@@ -3298,6 +3508,7 @@ impl SpiralApp {
                         dir_summary: None,
                         enclosed: None,
                         disk: is_dir.then_some(DiskPage::Reading),
+                        summary_gen,
                     });
                 }
                 let sender = self.sender.clone();
@@ -3305,7 +3516,12 @@ impl SpiralApp {
                     let (sizing, disk_sender) = (path.clone(), sender.clone());
                     meridian_loop::Task::start(async move {
                         let (bytes, count) = blocking::unblock(move || dir_size(&sizing)).await;
-                        sender.send(Message::PropertiesSummaryReady(wid, bytes, count));
+                        sender.send(Message::PropertiesSummaryReady(
+                            wid,
+                            summary_gen,
+                            bytes,
+                            count,
+                        ));
                     })
                     .detach();
                     meridian_loop::Task::start(async move {
@@ -3356,11 +3572,46 @@ impl SpiralApp {
                     tracing::warn!("cannot start {tool} for {device}: {e}");
                 }
             }
-            Message::PropertiesSummaryReady(wid, bytes, count) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Properties { dir_summary, .. }) = &mut w.dialog
-                {
-                    *dir_summary = Some((bytes, count));
+            Message::PropertiesSummaryReady(wid, generation, bytes, count) => {
+                if let Some(w) = self.win_mut(wid) {
+                    match &mut w.dialog {
+                        Some(WindowDialog::Properties {
+                            dir_summary,
+                            summary_gen,
+                            ..
+                        }) if *summary_gen == generation => {
+                            *dir_summary = Some((bytes, count));
+                        }
+                        Some(WindowDialog::MultiProperties {
+                            summary,
+                            summary_gen,
+                            ..
+                        }) if *summary_gen == generation => {
+                            *summary = Some((bytes, count));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Message::RevealFromProperties(wid, dir, select) => {
+                let (is_desktop, pane_idx) = self
+                    .win(wid)
+                    .map(|w| (w.kind == WindowKind::Desktop, w.tab().active_pane))
+                    .unwrap_or((false, 0));
+                if let Some(w) = self.win_mut(wid) {
+                    w.dialog = None;
+                }
+                if is_desktop {
+                    desktop::open_in_files(&Location::Path(dir));
+                } else if let Some(target) = select {
+                    self.handle(Message::NavigateChoosing(
+                        wid,
+                        pane_idx,
+                        Location::Path(dir),
+                        target,
+                    ));
+                } else {
+                    self.navigate_pane(wid, pane_idx, Location::Path(dir));
                 }
             }
             Message::ToggleExecutableBit(wid, path) => {
@@ -3518,6 +3769,24 @@ impl SpiralApp {
                 }) else {
                     return;
                 };
+                if preview::is_mp4_video(&entry.mime_type)
+                    && let Some(display) = &self.display
+                {
+                    let notify = self.sender.clone();
+                    if let Some(video) = preview::Video::open(&entry.path, display, move || {
+                        notify.send(Message::PreviewVideoTick(wid, generation));
+                    }) {
+                        if let Some(w) = self.win_mut(wid)
+                            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+                            && preview.generation == generation
+                        {
+                            preview.video = Some(video);
+                            preview.loading = false;
+                            preview.revealed = true;
+                        }
+                        return;
+                    }
+                }
                 let sender = self.sender.clone();
                 meridian_loop::Task::start(async move {
                     let shown = blocking::unblock(move || preview::load(&entry)).await;
@@ -3656,11 +3925,46 @@ impl SpiralApp {
                     }
                 }
             }
+            Message::PreviewPinch(wid, pinch) => {
+                if let Some(w) = self.win_mut(wid) {
+                    let size = w.chrome.size();
+                    let room = preview::room(size);
+                    if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
+                        let shape = preview.shape(room);
+                        preview.pinch(pinch, shape, size);
+                    }
+                }
+            }
+            Message::PreviewScroll(wid, delta) => {
+                if let Some(w) = self.win_mut(wid) {
+                    let room = preview::room(w.chrome.size());
+                    if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
+                        let shape = preview.shape(room);
+                        preview.scroll(delta, shape);
+                    }
+                }
+            }
             Message::PreviewPan(wid, drag) => {
                 if let Some(w) = self.win_mut(wid)
                     && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
                 {
                     preview::panned(preview, drag);
+                }
+            }
+            Message::PreviewVideo(wid, event) => {
+                if let Some(w) = self.win(wid)
+                    && let Some(WindowDialog::Preview(preview)) = &w.dialog
+                    && let Some(video) = &preview.video
+                {
+                    video.apply(event);
+                }
+            }
+            Message::PreviewVideoTick(wid, generation) => {
+                if let Some(w) = self.win_mut(wid)
+                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+                    && preview.generation == generation
+                {
+                    preview.video_tick = preview.video_tick.wrapping_add(1);
                 }
             }
 
@@ -3959,7 +4263,7 @@ impl SpiralApp {
                             .location
                             .as_path()
                             .map(Path::to_path_buf)
-                            .unwrap_or_else(meridian_files::user::home);
+                            .unwrap_or_else(meridian_dirs::home);
                         let listing = crate::folder::load(
                             &Location::Path(current.clone()),
                             false,
@@ -4108,7 +4412,7 @@ impl SpiralApp {
                     })
                     .unwrap_or_default();
                 if let Some(mime) = mime_to_set {
-                    let _ = meridian_desktop::defaults::set_default(&mime, app.id());
+                    let _ = meridian_desktop::defaults::set_default(&[mime.as_str()], app.id());
                 }
                 if !paths.is_empty() {
                     file_utils::open_with_entry(*app, paths);
@@ -4307,8 +4611,17 @@ impl SpiralApp {
             Message::PrefShowMoveTo => {
                 crate::prefs::change_general(|g| g.show_move_to = !g.show_move_to);
             }
+            Message::PrefTerminal(term) => {
+                crate::prefs::change_general(|g| g.terminal = term);
+            }
             Message::PrefDesktopArrangement(a) => {
                 crate::prefs::change_desktop(|d| d.arrangement = a);
+            }
+            Message::PrefDesktopSortKey(key) => {
+                crate::prefs::change_desktop(|d| d.sort_key = key);
+            }
+            Message::PrefDesktopSortReversed => {
+                crate::prefs::change_desktop(|d| d.sort_reversed = !d.sort_reversed);
             }
             Message::PrefDesktopAlignment(a) => {
                 crate::prefs::change_desktop(|d| d.alignment = a);
@@ -4330,6 +4643,9 @@ impl SpiralApp {
             }
             Message::PrefDesktopEveryDisplay => {
                 crate::prefs::change_desktop(|d| d.every_display = !d.every_display);
+            }
+            Message::PrefDesktopMainDisplay(display) => {
+                crate::prefs::change_desktop(|d| d.main_display = display);
             }
             Message::PrefDesktopShowCaptions => {
                 crate::prefs::change_desktop(|d| d.show_captions = !d.show_captions);
@@ -4383,6 +4699,12 @@ impl SpiralApp {
                         if !keys.control && !keys.shift {
                             desktop.chosen.clear();
                         }
+                    }
+                    Message::ItemTouchOpen(_, _, idx) => {
+                        desktop.cursor = entries
+                            .get(*idx)
+                            .map(|entry| Place::File(entry.name.clone()));
+                        desktop.chosen.clear();
                     }
                     Message::ClearSelection(_) => desktop.chosen.clear(),
                     Message::OpenItemMenu(..) if pressed_unchosen => desktop.chosen.clear(),
@@ -4492,6 +4814,25 @@ impl SpiralApp {
                     if let Some(w) = self.win_mut(wid) {
                         w.pane_mut().selection.clear();
                     }
+                }
+                if let Some(location) = open {
+                    desktop::open_in_files(&location);
+                }
+            }
+            Message::DesktopSpecialTouchOpen(wid, id) => {
+                self.close_menu(wid);
+                let open = self.desktop.as_mut().and_then(|desktop| {
+                    desktop.cursor = Some(Place::Special(id.clone()));
+                    desktop.last_click = None;
+                    desktop.chosen = HashSet::from([id.clone()]);
+                    desktop
+                        .specials
+                        .iter()
+                        .find(|special| special.id == id)
+                        .map(|special| special.location.clone())
+                });
+                if let Some(w) = self.win_mut(wid) {
+                    w.pane_mut().selection.clear();
                 }
                 if let Some(location) = open {
                     desktop::open_in_files(&location);
@@ -4720,6 +5061,7 @@ impl Component for SpiralApp {
                     app_id: APP_ID.to_owned(),
                     size: (wp.width, wp.height),
                     min_size: (360, 348),
+                    maximized: wp.maximized,
                     ..WindowOptions::default()
                 };
 
@@ -5467,7 +5809,8 @@ mod tests {
                 y: 0,
                 width: 1280,
                 height: 800,
-                mobile: false,
+                transform: meridian_toolkit::Transform::Normal,
+                mode: None,
             };
             let mut desktop = desktop::Desktop::new(
                 app.windows[0].id,
@@ -5886,6 +6229,102 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_tab_closes_an_open_context_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["a"]);
+        driver.send(Message::OpenTabMenu(wid, 0, (12.0, 12.0)));
+        assert!(driver.with(|app| app.windows[0].context_menu.is_some()));
+        driver.send(Message::DragTab(wid, 0, DragPhase::Began));
+        assert!(driver.with(|app| app.windows[0].context_menu.is_none()));
+    }
+
+    #[test]
+    fn desktop_finger_menu_omits_select_and_ignores_selection_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_as(dir.path(), &["a", "b"], |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+        });
+        driver.send(Message::OpenItemMenu(wid, 0, 0, (10.0, 10.0), true));
+        let has_select = driver.with(|app| {
+            let win = &app.windows[0];
+            let Some(ContextMenu::Item {
+                paths, by_finger, ..
+            }) = &win.context_menu
+            else {
+                return false;
+            };
+            dialogs::item_menu(win, paths, &app.devices, *by_finger)
+                .into_iter()
+                .flatten()
+                .any(|item| item.label() == tr!("select"))
+        });
+        assert!(!has_select);
+        driver.send(Message::EnterSelectionMode(wid));
+        assert!(!driver.with(|app| app.windows[0].pane().selection_mode));
+    }
+
+    #[test]
+    fn strip_menu_opens_item_and_background_menus_for_other_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let sibling = dir.path().join("sibling.txt");
+        std::fs::write(&sibling, "hi").unwrap();
+
+        let (mut driver, wid) = driven(&child, &["inside.txt"]);
+        driver.send(Message::SetViewMode(wid, ViewMode::Columns));
+        let parent_entries = vec![
+            crate::file_utils::inspect_path(&child, false).unwrap(),
+            crate::file_utils::inspect_path(&sibling, false).unwrap(),
+        ];
+        driver.send(Message::StripLoaded {
+            win: wid,
+            dir: dir.path().to_path_buf(),
+            entries: parent_entries,
+        });
+
+        driver.send(Message::OpenStripMenu(Box::new(StripMenuTarget {
+            win: wid,
+            pane: 0,
+            dir: dir.path().to_path_buf(),
+            item: Some(sibling.clone()),
+            at: (20.0, 30.0),
+            by_finger: true,
+        })));
+        driver.with(|app| {
+            let win = &app.windows[0];
+            assert_eq!(
+                win.pane().location,
+                Location::Path(dir.path().to_path_buf())
+            );
+            assert_eq!(win.pane().selected_paths(), vec![sibling.clone()]);
+            assert!(matches!(
+                &win.context_menu,
+                Some(ContextMenu::Item {
+                    paths,
+                    by_finger: true,
+                    ..
+                }) if paths == &vec![sibling.clone()]
+            ));
+        });
+
+        driver.send(Message::OpenStripMenu(Box::new(StripMenuTarget {
+            win: wid,
+            pane: 0,
+            dir: dir.path().to_path_buf(),
+            item: None,
+            at: (40.0, 50.0),
+            by_finger: false,
+        })));
+        driver.with(|app| {
+            assert!(matches!(
+                &app.windows[0].context_menu,
+                Some(ContextMenu::Background { dir: Some(bg), .. }) if bg == dir.path()
+            ));
+        });
+    }
+
+    #[test]
     fn a_band_chooses_what_it_covers_and_adds_to_what_was_chosen_with_ctrl() {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &["a", "b", "c", "d"]);
@@ -6183,6 +6622,8 @@ mod tests {
         let struck = |keysym, text: &str, repeat| meridian_toolkit::Keystroke {
             keysym,
             plain: keysym,
+            latin_keysym: Some(keysym),
+            keycode: 0,
             text: text.to_owned(),
             modifiers: Modifiers::default(),
             pressed: true,
@@ -6385,5 +6826,145 @@ mod tests {
         assert_eq!(chosen(&mut driver), [0]);
         driver.send(Message::UnfoldAtCursor(wid, 0, false));
         assert!(!unfolded(&mut driver));
+    }
+
+    #[test]
+    fn window_geometry_persists_unmaximized_size_and_maximized_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::Chrome(wid, AppWindowMessage::Sized(1240.0, 820.0)));
+        driver.send(Message::Chrome(
+            wid,
+            AppWindowMessage::State(meridian_toolkit::WindowState {
+                maximized: true,
+                ..Default::default()
+            }),
+        ));
+        // Maximized resize must not overwrite the restored unmaximized dimensions.
+        driver.send(Message::Chrome(
+            wid,
+            AppWindowMessage::Sized(1920.0, 1080.0),
+        ));
+        driver.send(Message::CloseWindow(wid));
+        let wp = crate::prefs::window();
+        assert_eq!((wp.width, wp.height, wp.maximized), (1240, 820, true));
+    }
+
+    #[test]
+    fn split_divider_drag_clamps_and_reverts_on_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::ToggleSplitPane(wid));
+        driver.send(Message::SplitSized(wid, 807.0));
+        let drag = |phase, dx| meridian_toolkit::Drag {
+            phase,
+            finger: meridian_toolkit::Finger::Pointer,
+            dx,
+            dy: 0.0,
+            x: 400.0 + dx,
+            y: 100.0,
+            keys: Modifiers::default(),
+        };
+        driver.send(Message::DragSplit(wid, drag(DragPhase::Began, 0.0)));
+        driver.send(Message::DragSplit(wid, drag(DragPhase::Moved, 200.0)));
+        let ratio = driver.with(|app| app.windows[0].tab().split_ratio);
+        assert!((ratio - 0.75).abs() < 1e-4, "ratio={ratio}");
+
+        driver.send(Message::DragSplit(wid, drag(DragPhase::Moved, 1000.0)));
+        let clamped = driver.with(|app| app.windows[0].tab().split_ratio);
+        assert!((clamped - 0.8).abs() < 1e-4, "clamped={clamped}");
+
+        driver.send(Message::DragSplit(wid, drag(DragPhase::Refused, 1000.0)));
+        let reverted = driver.with(|app| app.windows[0].tab().split_ratio);
+        assert!((reverted - 0.5).abs() < 1e-4, "reverted={reverted}");
+
+        driver.send(Message::DragSplit(wid, drag(DragPhase::Began, 0.0)));
+        driver.send(Message::DragSplit(wid, drag(DragPhase::Moved, -100.0)));
+        driver.send(Message::DragSplit(wid, drag(DragPhase::Ended, -100.0)));
+        let settled = driver.with(|app| app.windows[0].tab().split_ratio);
+        assert!((settled - 0.375).abs() < 1e-4, "settled={settled}");
+    }
+
+    #[test]
+    fn multi_selection_properties_computes_summary_and_ignores_stale_results() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        fs::write(dir.path().join("b.txt"), "world!!").unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::SelectAll(wid));
+        driver.send(Message::OpenProperties(wid, None));
+        let (count, summary_gen) = driver.with(|app| match &app.windows[0].dialog {
+            Some(WindowDialog::MultiProperties {
+                entries,
+                summary_gen,
+                ..
+            }) => (entries.len(), *summary_gen),
+            other => panic!("expected MultiProperties, got {other:?}"),
+        });
+        assert_eq!(count, 2);
+
+        driver.send(Message::PropertiesSummaryReady(
+            wid,
+            summary_gen + 99,
+            999,
+            999,
+        ));
+        let after_stale = driver.with(|app| match &app.windows[0].dialog {
+            Some(WindowDialog::MultiProperties { summary, .. }) => *summary,
+            _ => None,
+        });
+        assert_ne!(after_stale, Some((999, 999)));
+
+        driver.run_until("multi-properties summary ready", |d| {
+            d.with(|app| match &app.windows[0].dialog {
+                Some(WindowDialog::MultiProperties { summary, .. }) => *summary == Some((12, 2)),
+                _ => false,
+            })
+        });
+    }
+
+    #[test]
+    fn reveal_from_properties_navigates_and_selects_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let target = sub.join("note.txt");
+        fs::write(&target, "hi").unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let entry = crate::file_utils::inspect_path(&target, false).unwrap();
+        driver.send(Message::OpenProperties(wid, Some(Box::new(entry))));
+        driver.send(Message::RevealFromProperties(
+            wid,
+            sub.clone(),
+            Some(target.clone()),
+        ));
+        driver.run_until("revealed target selected", |d| {
+            d.with(|app| {
+                app.windows[0].dialog.is_none()
+                    && app.windows[0].pane().location == Location::Path(sub.clone())
+                    && app.windows[0]
+                        .pane()
+                        .selected_entries()
+                        .iter()
+                        .any(|e| e.path == target)
+            })
+        });
+    }
+
+    #[test]
+    fn preferences_handlers_update_terminal_and_desktop_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::OpenPreferences(wid));
+        driver.send(Message::PrefTerminal("org.example.Term.desktop".into()));
+        driver.send(Message::PrefDesktopSortKey(SortKey::Modified));
+        driver.send(Message::PrefDesktopSortReversed);
+        driver.send(Message::PrefDesktopMainDisplay("DP-2".into()));
+
+        assert_eq!(crate::prefs::general().terminal, "org.example.Term.desktop");
+        let dp = crate::prefs::desktop();
+        assert_eq!(dp.sort_key, SortKey::Modified);
+        assert!(dp.sort_reversed);
+        assert_eq!(dp.main_display, "DP-2");
     }
 }

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Answer, Font, Insets, Secret, Side, View, Widget, WidgetAccess, WidgetInput,
-    WidgetLayout, WidgetLook, alert, button, column, entry, icon, icon_button, label, overlay,
-    paint, password_entry, popover_card, progress, row, spinner, switch_row, themed_icon,
+    Align, Answer, Font, Insets, Secret, Side, Spring, View, Widget, WidgetAccess, WidgetInput,
+    WidgetLayout, WidgetLook, WidgetMotion, alert, button, column, empty, entry, expander_row,
+    icon, icon_button, label, overlay, paint, password_entry, popover_card, progress, row, section,
+    spinner, switch_row, themed_icon,
 };
 
 use crate::file_utils::{self, FileEntry};
@@ -409,42 +410,49 @@ fn conflict_view(asking: &Asking, destination: &Path, merge: bool) -> View<Messa
         .as_ref()
         .map(|typed| typed.trim())
         .filter(|typed| !typed.is_empty() && *typed != dest_name);
-    match &asking.rename {
-        None => parts.push(
-            button(tr!("select-a-new-name-for-the"))
-                .flat()
-                .on_press(Message::QuestionName(Some(dest_name.clone())))
-                .align(Align::Start, Align::Center)
-                .into(),
-        ),
-        Some(typed) => {
-            let mut field = entry(typed)
-                .on_input(|text| Message::QuestionName(Some(text)))
-                .autofocus()
-                .expand_width();
-            if let Some(new_name) = renaming {
-                field = field.on_submit(Message::Answer(Reply::Conflict(Resolution::Rename(
-                    new_name.to_owned(),
-                ))));
-            }
-            parts.push(
-                row![
-                    field,
-                    button(tr!("reset")).on_press(Message::QuestionName(Some(dest_name.clone())))
-                ]
-                .spacing(6.0)
-                .into(),
-            );
+    let expanded = asking.rename.is_some();
+    let toggle_rename = if expanded {
+        Message::QuestionName(None)
+    } else {
+        Message::QuestionName(Some(dest_name.clone()))
+    };
+    let rename_child: View<Message> = if let Some(typed) = &asking.rename {
+        let mut field = entry(typed)
+            .on_input(|text| Message::QuestionName(Some(text)))
+            .autofocus()
+            .expand_width();
+        if let Some(new_name) = renaming {
+            field = field.on_submit(Message::Answer(Reply::Conflict(Resolution::Rename(
+                new_name.to_owned(),
+            ))));
         }
-    }
+        row![
+            field,
+            button(tr!("reset")).on_press(Message::QuestionName(Some(dest_name.clone())))
+        ]
+        .spacing(6.0)
+        .margin(Insets::xy(12.0, 8.0))
+        .into()
+    } else {
+        empty()
+    };
     parts.push(
-        switch_row(
-            tr!("apply-this-action-to-all-files"),
-            asking.apply_all && renaming.is_none(),
-            Message::QuestionApplyAll,
-        )
-        .enabled(renaming.is_none())
-        .into(),
+        section(String::new())
+            .rows([
+                View::from(
+                    expander_row(tr!("select-a-new-name-for-the"), [rename_child])
+                        .expanded(expanded, toggle_rename),
+                ),
+                View::from(
+                    switch_row(
+                        tr!("apply-this-action-to-all-files"),
+                        asking.apply_all && renaming.is_none(),
+                        Message::QuestionApplyAll,
+                    )
+                    .enabled(renaming.is_none()),
+                ),
+            ])
+            .into(),
     );
     let last = match renaming {
         Some(new_name) => (
@@ -560,30 +568,62 @@ pub fn jobs_button(jobs: &JobManager) -> Option<View<Message>> {
     let lines: Vec<View<Message>> = shown
         .iter()
         .map(|job| {
-            let state: View<Message> = if job.is_finished() {
-                icon("object-select-symbolic", 16.0).into()
+            if job.is_finished() {
+                row![
+                    icon("object-select-symbolic", 16.0).align(Align::Start, Align::Center),
+                    label(job.description.clone())
+                        .ellipsize()
+                        .align(Align::Start, Align::Center)
+                        .expand_width(),
+                ]
+                .spacing(9.0)
+                .key(("job-line", job.id.0))
+                .into()
+            } else if job.fraction > 0.0 {
+                let pct = (job.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+                column![
+                    row![
+                        label(job.description.clone())
+                            .ellipsize()
+                            .align(Align::Start, Align::Center)
+                            .expand_width(),
+                        label(format!("{pct}%"))
+                            .font(Font::SMALL)
+                            .opacity(DIM)
+                            .align(Align::End, Align::Center),
+                    ]
+                    .spacing(6.0),
+                    progress(paint::ACCENT, job.fraction as f32),
+                ]
+                .spacing(4.0)
+                .key(("job-line", job.id.0))
+                .into()
             } else {
-                spinner()
-            };
-            row![
-                state.align(Align::Start, Align::Center),
-                label(job.description.clone())
-                    .ellipsize()
-                    .align(Align::Start, Align::Center)
-                    .expand_width(),
-            ]
-            .spacing(9.0)
-            .key(("job-line", job.id.0))
-            .into()
+                row![
+                    spinner().align(Align::Start, Align::Center),
+                    label(job.description.clone())
+                        .ellipsize()
+                        .align(Align::Start, Align::Center)
+                        .expand_width(),
+                ]
+                .spacing(9.0)
+                .key(("job-line", job.id.0))
+                .into()
+            }
         })
         .collect();
     Some(
-        overlay![column(lines).spacing(4.0).margin(Insets::all(10.0))]
+        overlay![column(lines).spacing(6.0).margin(Insets::all(10.0))]
             .radius(10.0)
             .hover_background(paint::LIST_ROW_HOVER)
+            .color_transition(Spring::QUICK)
             .accessible_name(tr!("show-file-operations"))
             .popover_on_press(Side::Top, jobs_list(jobs), None)
             .margin(Insets::all(8.0))
+            .clip()
+            .animate(Spring::SWIFT)
+            .collapse_transition()
+            .key("jobs-button")
             .into(),
     )
 }

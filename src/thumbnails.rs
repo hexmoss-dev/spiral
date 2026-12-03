@@ -15,7 +15,6 @@ use std::time::Duration;
 use md5::{Digest, Md5};
 use meridian_desktop::exec::uri_of_path;
 use meridian_desktop::keyfile::KeyFile;
-use meridian_files::user;
 
 use crate::file_utils::FileEntry;
 
@@ -248,7 +247,7 @@ pub fn cache_path(uri: &str) -> PathBuf {
 }
 
 fn thumbnail_dir(size: &str) -> PathBuf {
-    user::cache_home().join("thumbnails").join(size)
+    meridian_dirs::cache_home().join("thumbnails").join(size)
 }
 
 fn cache_name(uri: &str) -> String {
@@ -379,12 +378,19 @@ enum Failure {
 /// decoder with the whole session behind it.
 fn commands_for(content_type: &str) -> Vec<Vec<String>> {
     let appimage = crate::appimage::readable(content_type);
+    let mp4_video = matches!(
+        content_type,
+        "video/mp4" | "video/quicktime" | "video/x-m4v"
+    );
     let own = appimage
+        || mp4_video
         || image::ImageFormat::from_mime_type(content_type).is_some_and(|f| f.reading_enabled());
     let helper = own.then(bundled_helper).flatten().map(|helper| {
         let mut argv = vec![helper.to_string_lossy().into_owned()];
         if appimage {
             argv.push("--appimage".into());
+        } else if mp4_video {
+            argv.push("--video".into());
         }
         argv.extend(["%i", "%o", "%s"].map(String::from));
         argv
@@ -543,7 +549,7 @@ fn run_thumbnailer(argv: &[String], input: &Path, output: &Path) -> Result<(), F
     }
     let mut cmd = std::process::Command::new(&sandbox.argv[0]);
     cmd.args(&sandbox.argv[1..]);
-    let font_cache = user::cache_home().join("fontconfig");
+    let font_cache = meridian_dirs::cache_home().join("fontconfig");
     cmd.args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"]);
     cmd.args([
         "--ro-bind-try",
@@ -554,7 +560,7 @@ fn run_thumbnailer(argv: &[String], input: &Path, output: &Path) -> Result<(), F
     // Icons installed for the user alone, for the thumbnailers of launchers that name
     // them; bound where an icon lookup looks with `HOME=/tmp`.
     cmd.arg("--ro-bind-try")
-        .arg(user::data_home().join("icons"))
+        .arg(meridian_dirs::data_home().join("icons"))
         .arg("/tmp/.local/share/icons");
     cmd.arg("--ro-bind").arg(input).arg(&in_path);
     cmd.arg("--bind").arg(&work).arg("/tmp/out");
@@ -615,7 +621,7 @@ fn expand(arg: &str, codes: &[(char, &str)]) -> String {
 /// way into the thumbnail folders made before: a thumbnail shows what the file it was
 /// made from holds, and the spec has the cache 0700 and its files 0600.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    private_dir_in(&user::cache_home().join("thumbnails"), dir)
+    private_dir_in(&meridian_dirs::cache_home().join("thumbnails"), dir)
 }
 
 fn private_dir_in(root: &Path, dir: &Path) -> std::io::Result<()> {
@@ -675,7 +681,7 @@ fn thumbnailer_dirs() -> Vec<PathBuf> {
         .ok()
         .filter(|dirs| !dirs.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    std::iter::once(user::data_home())
+    std::iter::once(meridian_dirs::data_home())
         .chain(std::env::split_paths(&system))
         .map(|dir| dir.join("thumbnailers"))
         .collect()
@@ -727,6 +733,30 @@ pub fn render_image_thumbnail(input: &Path, output: &Path, size: u32) -> Result<
     let oriented = apply_orientation(img, orientation);
     let scaled = oriented.thumbnail(size, size);
     scaled
+        .save_with_format(output, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())
+}
+
+/// Helper-side MP4 video poster thumbnailing with `tkhd` rotation applied.
+pub fn render_video_thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
+    use meridian_toolkit::Transform;
+    let size = size.clamp(16, 1024);
+    let poster = meridian_toolkit::extract_poster(input).map_err(|e| e.to_string())?;
+    let rgba = image::RgbaImage::from_raw(poster.width, poster.height, poster.rgba)
+        .ok_or_else(|| "invalid video poster frame dimensions".to_owned())?;
+    let img = image::DynamicImage::ImageRgba8(rgba);
+    let oriented = match poster.transform {
+        Transform::Normal => img,
+        Transform::_90 => img.rotate90(),
+        Transform::_180 => img.rotate180(),
+        Transform::_270 => img.rotate270(),
+        Transform::Flipped => img.fliph(),
+        Transform::Flipped90 => img.fliph().rotate90(),
+        Transform::Flipped180 => img.flipv(),
+        Transform::Flipped270 => img.fliph().rotate270(),
+    };
+    oriented
+        .thumbnail(size, size)
         .save_with_format(output, image::ImageFormat::Png)
         .map_err(|e| e.to_string())
 }

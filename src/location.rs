@@ -21,7 +21,7 @@ pub enum Location {
 
 impl Location {
     pub fn home() -> Self {
-        Self::Path(user::home())
+        Self::Path(meridian_dirs::home())
     }
 
     pub fn from_uri(uri: &str) -> Option<Self> {
@@ -53,7 +53,7 @@ impl Location {
             return Some(Self::Path(PathBuf::from(trimmed)));
         }
         if let Some(rest) = trimmed.strip_prefix("~/") {
-            return Some(Self::Path(user::home().join(rest)));
+            return Some(Self::Path(meridian_dirs::home().join(rest)));
         }
         if trimmed == "~" {
             return Some(Self::home());
@@ -73,7 +73,9 @@ impl Location {
         if let Some(rest) = trimmed.strip_prefix('~')
             && (rest.is_empty() || rest.starts_with('/'))
         {
-            return Some(Self::Path(user::home().join(rest.trim_start_matches('/'))));
+            return Some(Self::Path(
+                meridian_dirs::home().join(rest.trim_start_matches('/')),
+            ));
         }
         if let Self::Path(base) = current {
             let joined = base.join(trimmed);
@@ -114,7 +116,7 @@ impl Location {
     pub fn display_name(&self) -> String {
         match self {
             Self::Path(p) => {
-                if *p == user::home() {
+                if *p == meridian_dirs::home() {
                     tr!("home")
                 } else if *p == Path::new("/") {
                     tr!("file-system")
@@ -160,7 +162,7 @@ impl Location {
     pub fn crumbs(&self) -> Vec<(Option<String>, String, Self)> {
         match self {
             Self::Path(p) => {
-                let home = user::home();
+                let home = meridian_dirs::home();
                 if let Ok(rel) = p.strip_prefix(&home) {
                     let mut out = vec![(
                         Some("user-home-symbolic".to_owned()),
@@ -285,7 +287,7 @@ mod tests {
 
     #[test]
     fn crumbs_root_under_home_when_inside_home() {
-        let home = user::home();
+        let home = meridian_dirs::home();
         let sub = Location::Path(home.join("Documents/Reports"));
         let crumbs = sub.crumbs();
         assert_eq!(crumbs.len(), 3);
@@ -333,7 +335,7 @@ mod tests {
         let here = Location::Path(PathBuf::from("/tmp"));
         assert_eq!(
             Location::from_user_input("~/Music", &here),
-            Some(Location::Path(user::home().join("Music")))
+            Some(Location::Path(meridian_dirs::home().join("Music")))
         );
         assert_eq!(
             Location::from_user_input("~", &here),

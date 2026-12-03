@@ -27,6 +27,7 @@ md-5 = "0.10"
 meridian-canvas = "0.1"
 meridian-config = "0.1"
 meridian-desktop = "0.1"
+meridian-dirs = "0.1"
 meridian-files = "0.1"
 meridian-i18n = "0.1"
 meridian-icons = "0.1"
@@ -35,7 +36,7 @@ meridian-motion = "0.1"
 meridian-picture = "0.1"
 meridian-style = "0.1"
 meridian-text = "0.1"
-meridian-toolkit = "0.1"
+meridian-toolkit = { version = "0.1", features = ["video"] }
 miniz_oxide = "0.9"
 percent-encoding = "2.3"
 resvg = { version = "0.48", default-features = false }
@@ -80,6 +81,7 @@ md-5.workspace = true
 meridian-canvas.workspace = true
 meridian-config.workspace = true
 meridian-desktop.workspace = true
+meridian-dirs.workspace = true
 meridian-files.workspace = true
 meridian-i18n.workspace = true
 meridian-icons.workspace = true

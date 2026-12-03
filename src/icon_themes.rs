@@ -3,15 +3,16 @@
 
 use std::path::{Path, PathBuf};
 
-use meridian_files::user;
-
 /// The folders icon themes are looked for in, in the order they are looked in.
 pub(crate) fn bases() -> Vec<PathBuf> {
     let data_dirs = std::env::var("XDG_DATA_DIRS")
         .ok()
         .filter(|dirs| !dirs.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
-    let mut bases = vec![user::home().join(".icons"), user::data_home().join("icons")];
+    let mut bases = vec![
+        meridian_dirs::home().join(".icons"),
+        meridian_dirs::data_home().join("icons"),
+    ];
     bases.extend(
         data_dirs
             .split(':')
