@@ -19,7 +19,7 @@ autostartdir := if prefix == "/usr" { destdir + "/etc/xdg/autostart" } else if p
 release := "target/release"
 check_dir := "target/check"
 # The English is built in; each other language is read from the data folder.
-translations := `ls locale/*/spiral.ftl | grep -v /en-US/ || true`
+translations := `(ls locale/*/spiral.ftl | grep -v /en-US/ || true) | paste -sd' ' -`
 # Icons the interface draws that icon themes need not have.
 action_icons := "view-columns-symbolic tag-symbolic"
 version := `sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml`
