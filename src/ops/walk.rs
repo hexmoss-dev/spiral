@@ -622,9 +622,11 @@ impl Run {
             return Ok(None);
         };
         self.transfer_at(
-            src_parent.as_fd(),
-            &src_name,
-            src,
+            Anchored {
+                parent: src_parent.as_fd(),
+                name: &src_name,
+                path: src,
+            },
             dest_parent.as_fd(),
             dest_dir,
             OsStr::new(dest_name),
@@ -632,49 +634,35 @@ impl Run {
         )
     }
 
-    /// Copies or moves `src_name` in `src_parent` into `dest_parent` as `dest_name`.
-    /// Every step operates relative to open directory descriptors with `NOFOLLOW` so
-    /// a symlink swapped in mid-transfer cannot escape either tree.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "anchored source and destination handles with display paths"
-    )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "handles conflict, rename, directory, symlink and file transfer with retry"
-    )]
+    /// Copies or moves `src` into `dest_parent` as `dest_name`. Every step operates
+    /// relative to open directory descriptors with `NOFOLLOW` so a symlink swapped in
+    /// mid-transfer cannot escape either tree.
     fn transfer_at(
         &mut self,
-        src_parent: BorrowedFd<'_>,
-        src_name: &OsStr,
-        src: &Path,
+        src: Anchored<'_>,
         dest_parent: BorrowedFd<'_>,
         dest_dir: &Path,
         dest_name: &OsStr,
         is_move: bool,
     ) -> Res<Option<PathBuf>> {
         let mut dest_name_os = dest_name.to_owned();
-        let mut dest = dest_dir.join(&dest_name_os);
+        let mut dest_path = dest_dir.join(&dest_name_os);
         let mut overwrite = false;
         let verb = if is_move { Verb::Moving } else { Verb::Copying };
         let before = (self.files_done, self.bytes_done);
         loop {
             self.check()?;
-            let stat = match rustix::fs::statat(src_parent, src_name, AtFlags::SYMLINK_NOFOLLOW) {
+            let stat = match rustix::fs::statat(src.parent, src.name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => stat,
-                Err(e) => match self.ask_about(verb, src, &io::Error::from(e)) {
-                    ErrorChoice::Skip => {
-                        self.settle(before, (1, 0));
-                        return Ok(None);
-                    }
-                    ErrorChoice::Retry => continue,
-                    ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                Err(e) => match self.ask_or_settle(verb, src.path, &e.into(), before, (1, 0))? {
+                    Attempt::Done(res) => return Ok(res),
+                    Attempt::Retry { .. } | Attempt::Fallthrough => continue,
                 },
             };
             let file_type = FileType::from_raw_mode(stat.st_mode);
             let is_dir = file_type == FileType::Directory;
             let mut weight = if is_dir {
-                self.weights.get(src).copied().unwrap_or((1, 0))
+                self.weights.get(src.path).copied().unwrap_or((1, 0))
             } else {
                 (1, u64::try_from(stat.st_size).unwrap_or(0))
             };
@@ -684,7 +672,7 @@ impl Run {
                 .as_ref()
                 .is_some_and(|t| FileType::from_raw_mode(t.st_mode) == FileType::Directory);
             if taken.is_some() && !overwrite {
-                match self.resolve_conflict(src, &dest, is_dir && taken_is_dir)? {
+                match self.resolve_conflict(src.path, &dest_path, is_dir && taken_is_dir)? {
                     Step::Skip => {
                         self.settle(before, weight);
                         return Ok(None);
@@ -692,177 +680,239 @@ impl Run {
                     Step::Overwrite => overwrite = true,
                     Step::Rename(new_name) => {
                         dest_name_os = OsString::from(new_name);
-                        dest = dest_dir.join(&dest_name_os);
+                        dest_path = dest_dir.join(&dest_name_os);
                     }
                 }
                 continue;
             }
+            let dest = Anchored {
+                parent: dest_parent,
+                name: &dest_name_os,
+                path: &dest_path,
+            };
             let merging = is_dir && taken_is_dir;
-
             if is_move && !merging {
-                if taken.is_some()
-                    && !self.remove_tree_at(verb, dest_parent, &dest_name_os, &dest)?
-                {
-                    self.settle(before, weight);
-                    return Ok(None);
-                }
-                match rename_noreplace_at(src_parent, src_name, dest_parent, &dest_name_os) {
-                    Ok(()) => {
-                        self.settle(before, weight);
-                        return Ok(Some(dest));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                        if is_dir && !self.counted && !self.weights.contains_key(src) {
-                            let (mut items, mut bytes) = (0, 0);
-                            self.count_at(src_parent, src_name, src, &mut items, &mut bytes);
-                            self.files_total += items.saturating_sub(1);
-                            weight = (items, 0);
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        overwrite = false;
+                match self.try_rename_move_at(
+                    &src,
+                    &dest,
+                    taken.is_some(),
+                    is_dir,
+                    before,
+                    &mut weight,
+                )? {
+                    Attempt::Done(res) => return Ok(res),
+                    Attempt::Retry { reset_overwrite } => {
+                        overwrite &= !reset_overwrite;
                         continue;
                     }
-                    Err(e) => match self.ask_about(verb, src, &e) {
-                        ErrorChoice::Skip => {
-                            self.settle(before, weight);
-                            return Ok(None);
-                        }
-                        ErrorChoice::Retry => continue,
-                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
-                    },
+                    Attempt::Fallthrough => {}
                 }
             }
-
-            if is_dir {
-                let src_dir = match rustix::fs::openat(
-                    src_parent,
-                    src_name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                ) {
-                    Ok(dir) => dir,
-                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => continue,
-                    Err(e) => match self.ask_about(verb, src, &io::Error::from(e)) {
-                        ErrorChoice::Skip => {
-                            self.settle(before, weight);
-                            return Ok(None);
-                        }
-                        ErrorChoice::Retry => continue,
-                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
-                    },
-                };
-                if !merging {
-                    if taken.is_some()
-                        && !self.remove_tree_at(verb, dest_parent, &dest_name_os, &dest)?
-                    {
-                        self.settle(before, weight);
-                        return Ok(None);
-                    }
-                    match rustix::fs::mkdirat(
-                        dest_parent,
-                        &dest_name_os,
-                        Mode::from_raw_mode(0o700),
-                    ) {
-                        Ok(()) => {}
-                        Err(rustix::io::Errno::EXIST) => {
-                            overwrite = false;
-                            continue;
-                        }
-                        Err(e) => match self.ask_about(verb, src, &io::Error::from(e)) {
-                            ErrorChoice::Skip => {
-                                self.settle(before, weight);
-                                return Ok(None);
-                            }
-                            ErrorChoice::Retry => continue,
-                            ErrorChoice::Cancel => return Err(Fail::Cancelled),
-                        },
-                    }
-                }
-                let dest_dir_fd = match rustix::fs::openat(
-                    dest_parent,
-                    &dest_name_os,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                ) {
-                    Ok(dir) => dir,
-                    Err(e) => match self.ask_about(verb, &dest, &io::Error::from(e)) {
-                        ErrorChoice::Skip => {
-                            self.settle(before, weight);
-                            return Ok(None);
-                        }
-                        ErrorChoice::Retry => continue,
-                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
-                    },
-                };
-                self.files_done += 1;
-                self.report(false);
-                let mut all_moved = true;
-                for child in names_in(&src_dir) {
-                    let went = self.transfer_at(
-                        src_dir.as_fd(),
-                        &child,
-                        &src.join(&child),
-                        dest_dir_fd.as_fd(),
-                        &dest,
-                        &child,
-                        is_move,
-                    )?;
-                    all_moved &= went.is_some();
-                }
-                keep_metadata_fd(&stat, dest_dir_fd.as_fd());
-                if is_move && all_moved {
-                    self.remove_at_or_ask(verb, src_parent, src_name, src)?;
-                }
-                return Ok(Some(dest));
-            }
-
-            if taken_is_dir && !self.remove_tree_at(verb, dest_parent, &dest_name_os, &dest)? {
-                self.settle(before, weight);
-                return Ok(None);
-            }
-            let replaces = taken.is_some() && !taken_is_dir;
-            let copied = if file_type == FileType::Symlink {
-                copy_symlink_at(src_parent, src_name, dest_parent, &dest_name_os, replaces)
-            } else if file_type == FileType::RegularFile {
-                self.copy_file_at(
-                    src_parent,
-                    src_name,
-                    dest_parent,
-                    &dest_name_os,
-                    &stat,
-                    replaces,
-                    before.1,
-                )
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    tr!("only-files-folders-and-links-can"),
-                ))
+            let ctx = TransferContext {
+                stat: &stat,
+                taken: taken.is_some(),
+                taken_is_dir,
+                is_move,
+                before,
+                weight,
             };
-            match copied {
-                Ok(()) => {
-                    self.settle(before, weight);
-                    if is_move && !self.remove_at_or_ask(verb, src_parent, src_name, src)? {
-                        return Ok(None);
-                    }
-                    return Ok(Some(dest));
+            let outcome = if is_dir {
+                self.transfer_dir_at(&src, &dest, &ctx)?
+            } else {
+                self.transfer_non_dir_at(&src, &dest, file_type, &ctx)?
+            };
+            match outcome {
+                Attempt::Done(res) => return Ok(res),
+                Attempt::Retry { reset_overwrite } => overwrite &= !reset_overwrite,
+                Attempt::Fallthrough => {}
+            }
+        }
+    }
+
+    fn ask_or_settle(
+        &mut self,
+        verb: Verb,
+        path: &Path,
+        err: &io::Error,
+        before: (u64, u64),
+        weight: (u64, u64),
+    ) -> Res<Attempt> {
+        match self.ask_about(verb, path, err) {
+            ErrorChoice::Skip => {
+                self.settle(before, weight);
+                Ok(Attempt::Done(None))
+            }
+            ErrorChoice::Retry => Ok(Attempt::Retry {
+                reset_overwrite: false,
+            }),
+            ErrorChoice::Cancel => Err(Fail::Cancelled),
+        }
+    }
+
+    fn try_rename_move_at(
+        &mut self,
+        src: &Anchored<'_>,
+        dest: &Anchored<'_>,
+        taken: bool,
+        is_dir: bool,
+        before: (u64, u64),
+        weight: &mut (u64, u64),
+    ) -> Res<Attempt> {
+        if taken && !self.remove_tree_at(Verb::Moving, dest.parent, dest.name, dest.path)? {
+            self.settle(before, *weight);
+            return Ok(Attempt::Done(None));
+        }
+        match rename_noreplace_at(src.parent, src.name, dest.parent, dest.name) {
+            Ok(()) => {
+                self.settle(before, *weight);
+                Ok(Attempt::Done(Some(dest.path.to_path_buf())))
+            }
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                if is_dir && !self.counted && !self.weights.contains_key(src.path) {
+                    let (mut items, mut bytes) = (0, 0);
+                    self.count_at(src.parent, src.name, src.path, &mut items, &mut bytes);
+                    self.files_total += items.saturating_sub(1);
+                    *weight = (items, 0);
                 }
-                Err(_) if self.is_cancelled() => return Err(Fail::Cancelled),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    overwrite = false;
+                Ok(Attempt::Fallthrough)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Attempt::Retry {
+                reset_overwrite: true,
+            }),
+            Err(e) => self.ask_or_settle(Verb::Moving, src.path, &e, before, *weight),
+        }
+    }
+
+    fn transfer_dir_at(
+        &mut self,
+        src: &Anchored<'_>,
+        dest: &Anchored<'_>,
+        ctx: &TransferContext<'_>,
+    ) -> Res<Attempt> {
+        let verb = if ctx.is_move {
+            Verb::Moving
+        } else {
+            Verb::Copying
+        };
+        let src_dir = match rustix::fs::openat(
+            src.parent,
+            src.name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => dir,
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Ok(Attempt::Retry {
+                    reset_overwrite: false,
+                });
+            }
+            Err(e) => {
+                return self.ask_or_settle(verb, src.path, &e.into(), ctx.before, ctx.weight);
+            }
+        };
+        if !ctx.taken_is_dir {
+            if ctx.taken && !self.remove_tree_at(verb, dest.parent, dest.name, dest.path)? {
+                self.settle(ctx.before, ctx.weight);
+                return Ok(Attempt::Done(None));
+            }
+            match rustix::fs::mkdirat(dest.parent, dest.name, Mode::from_raw_mode(0o700)) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => {
+                    return Ok(Attempt::Retry {
+                        reset_overwrite: true,
+                    });
                 }
                 Err(e) => {
-                    self.credit(before.1);
-                    match self.ask_about(verb, src, &e) {
-                        ErrorChoice::Skip => {
-                            self.settle(before, weight);
-                            return Ok(None);
-                        }
-                        ErrorChoice::Retry => {}
-                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
-                    }
+                    return self.ask_or_settle(verb, src.path, &e.into(), ctx.before, ctx.weight);
                 }
+            }
+        }
+        let dest_dir_fd = match rustix::fs::openat(
+            dest.parent,
+            dest.name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => dir,
+            Err(e) => {
+                return self.ask_or_settle(verb, dest.path, &e.into(), ctx.before, ctx.weight);
+            }
+        };
+        self.files_done += 1;
+        self.report(false);
+        let mut all_moved = true;
+        for child in names_in(&src_dir) {
+            let child_src = src.path.join(&child);
+            let went = self.transfer_at(
+                Anchored {
+                    parent: src_dir.as_fd(),
+                    name: &child,
+                    path: &child_src,
+                },
+                dest_dir_fd.as_fd(),
+                dest.path,
+                &child,
+                ctx.is_move,
+            )?;
+            all_moved &= went.is_some();
+        }
+        keep_metadata_fd(ctx.stat, dest_dir_fd.as_fd());
+        if ctx.is_move && all_moved {
+            self.remove_at_or_ask(verb, src.parent, src.name, src.path)?;
+        }
+        Ok(Attempt::Done(Some(dest.path.to_path_buf())))
+    }
+
+    fn transfer_non_dir_at(
+        &mut self,
+        src: &Anchored<'_>,
+        dest: &Anchored<'_>,
+        file_type: FileType,
+        ctx: &TransferContext<'_>,
+    ) -> Res<Attempt> {
+        let verb = if ctx.is_move {
+            Verb::Moving
+        } else {
+            Verb::Copying
+        };
+        if ctx.taken_is_dir && !self.remove_tree_at(verb, dest.parent, dest.name, dest.path)? {
+            self.settle(ctx.before, ctx.weight);
+            return Ok(Attempt::Done(None));
+        }
+        let replaces = ctx.taken && !ctx.taken_is_dir;
+        let copied = if file_type == FileType::Symlink {
+            copy_symlink_at(src.parent, src.name, dest.parent, dest.name, replaces)
+        } else if file_type == FileType::RegularFile {
+            self.copy_file_at(
+                src.parent,
+                src.name,
+                dest.parent,
+                dest.name,
+                ctx.stat,
+                replaces,
+                ctx.before.1,
+            )
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                tr!("only-files-folders-and-links-can"),
+            ))
+        };
+        match copied {
+            Ok(()) => {
+                self.settle(ctx.before, ctx.weight);
+                if ctx.is_move && !self.remove_at_or_ask(verb, src.parent, src.name, src.path)? {
+                    return Ok(Attempt::Done(None));
+                }
+                Ok(Attempt::Done(Some(dest.path.to_path_buf())))
+            }
+            Err(_) if self.is_cancelled() => Err(Fail::Cancelled),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Attempt::Retry {
+                reset_overwrite: true,
+            }),
+            Err(e) => {
+                self.credit(ctx.before.1);
+                self.ask_or_settle(verb, src.path, &e, ctx.before, ctx.weight)
             }
         }
     }
@@ -1289,6 +1339,27 @@ impl Run {
     }
 }
 
+struct Anchored<'a> {
+    parent: BorrowedFd<'a>,
+    name: &'a OsStr,
+    path: &'a Path,
+}
+
+struct TransferContext<'a> {
+    stat: &'a Stat,
+    taken: bool,
+    taken_is_dir: bool,
+    is_move: bool,
+    before: (u64, u64),
+    weight: (u64, u64),
+}
+
+enum Attempt {
+    Done(Option<PathBuf>),
+    Retry { reset_overwrite: bool },
+    Fallthrough,
+}
+
 enum Step {
     Skip,
     Overwrite,
@@ -1386,7 +1457,7 @@ fn chmod_opened(node: &OwnedFd, mode: u32) -> io::Result<()> {
 
 /// Renames `from` to `to` where nothing is at `to`; one that is there is an error, never
 /// replaced. A filesystem that cannot say so in the rename itself is asked first.
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     rename_noreplace_at(
         rustix::fs::CWD,
         from.as_os_str(),

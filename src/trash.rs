@@ -159,7 +159,7 @@ fn move_into_trash_dir(trash: &Path, path: &Path, info: &str) -> io::Result<Path
         }
         drop(file);
         let dest = trash.join("files").join(&name);
-        match rename_no_replace(path, &dest) {
+        match crate::ops::walk::rename_noreplace(path, &dest) {
             Ok(()) => return Ok(dest),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&info_file);
@@ -171,20 +171,6 @@ fn move_into_trash_dir(trash: &Path, path: &Path, info: &str) -> io::Result<Path
         }
     }
     unreachable!("unique trash filename found before u32 overflow")
-}
-
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
-            if to.symlink_metadata().is_ok() {
-                Err(io::Error::from(io::ErrorKind::AlreadyExists))
-            } else {
-                fs::rename(from, to)
-            }
-        }
-        res => res.map_err(io::Error::from),
-    }
 }
 
 fn escape_trash_path(path: &Path) -> String {
@@ -382,5 +368,37 @@ mod tests {
         let (orig, deleted) = parse_trashinfo(&info_path, Some(top.path()));
         assert_eq!(orig, Some(src));
         assert!(deleted.is_some());
+    }
+
+    #[test]
+    fn put_on_top_numbers_colliding_trashed_names() {
+        let top = tempfile::tempdir().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let src = top.path().join("dup.txt");
+        fs::write(&src, "first").unwrap();
+        let first = put_on_top(&src, top.path(), uid).unwrap();
+        assert_eq!(first.file_name().unwrap(), "dup.txt");
+
+        fs::write(&src, "second").unwrap();
+        let second = put_on_top(&src, top.path(), uid).unwrap();
+        assert_eq!(second.file_name().unwrap(), "dup.2.txt");
+    }
+
+    #[test]
+    fn absolute_keeping_name_rejects_root_without_file_name() {
+        let err = absolute_keeping_name(Path::new("/")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn mount_trash_dir_rejects_symlink_at_trash_path() {
+        let top = tempfile::tempdir().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let outside = top.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, top.path().join(format!(".Trash-{uid}"))).unwrap();
+
+        let err = mount_trash_dir(top.path(), uid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
