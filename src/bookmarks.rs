@@ -3,8 +3,16 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::location::Location;
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic revision counter bumped whenever bookmarks are saved.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 pub type Entry = (Location, Option<String>);
 
@@ -71,6 +79,7 @@ fn save(entries: &[Entry]) {
         tracing::warn!("cannot save bookmarks: {e}");
     }
     CACHE.with(|c| c.replace(Some(entries.to_vec())));
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 pub fn contains(location: &Location) -> bool {

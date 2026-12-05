@@ -37,12 +37,12 @@ const WAITING_LIMIT: usize = 512;
 /// again): enough for several screens of a large folder, oldest forgotten first.
 const ANSWERS_KEPT: usize = 4096;
 
-/// Thumbnailers to run at once. One core is left to the interface, which is drawing the
-/// rows they are for.
+/// Thumbnailers to run at once. Leaves headroom for the UI, compositor, and
+/// picture loader while scrolling through uncached media folders.
 fn max_parallel() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).clamp(2, 8))
-        .unwrap_or(4)
+        .map(|n| (n.get() / 2).clamp(2, 4))
+        .unwrap_or(2)
 }
 
 /// Path, modification time and size. The size belongs in the key because a file being
@@ -60,9 +60,9 @@ struct Job {
     round: u64,
 }
 
-/// Tells the program the thumbnail found or made for a file, by its path and the time it
-/// was last written.
-pub(crate) type Told = Box<dyn Fn(PathBuf, u64, PathBuf)>;
+/// Tells the program a batch of thumbnails found or made for files, each as
+/// `(path, modified_seconds, thumbnail_path)`.
+pub(crate) type Told = Box<dyn Fn(Vec<(PathBuf, u64, PathBuf)>)>;
 
 #[derive(Default)]
 struct Queue {
@@ -76,6 +76,8 @@ struct Queue {
     running: usize,
     round: u64,
     served_soon: bool,
+    ready: Vec<(PathBuf, u64, PathBuf)>,
+    flush_scheduled: bool,
 }
 
 thread_local! {
@@ -91,6 +93,39 @@ pub(crate) fn serve(told: Told) {
     QUEUE.with(|q| q.borrow_mut().told = Some(told));
 }
 
+fn queue_ready(q: &mut Queue, item: (PathBuf, u64, PathBuf), immediate: bool) {
+    if q.told.is_none() {
+        return;
+    }
+    q.ready.push(item);
+    if !q.flush_scheduled {
+        q.flush_scheduled = true;
+        if immediate {
+            meridian_loop::Task::start(async { flush_ready() }).detach();
+        } else {
+            meridian_loop::Task::start(async {
+                meridian_loop::sleep(Duration::from_millis(16)).await;
+                flush_ready();
+            })
+            .detach();
+        }
+    }
+}
+
+fn flush_ready() {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.flush_scheduled = false;
+        if q.ready.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut q.ready);
+        if let Some(told) = &q.told {
+            told(batch);
+        }
+    });
+}
+
 /// Asks for the thumbnail of `entry`, shown in row `at`, as its row is built. What is
 /// already in the cache comes as soon as it is found; what has to be made waits for a
 /// thumbnailer, the rows built last first and, among them, the one nearest the top.
@@ -101,9 +136,9 @@ pub(crate) fn want(entry: &FileEntry, at: usize) {
     let key = (entry.path.clone(), mtime_of(entry), entry.size);
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
-        if let Some(answer) = q.answers.get(&key) {
-            if let (Some(thumb), Some(told)) = (answer, &q.told) {
-                told(key.0, key.1, thumb.clone());
+        if let Some(answer) = q.answers.get(&key).cloned() {
+            if let Some(thumb) = answer {
+                queue_ready(&mut q, (key.0, key.1, thumb), true);
             }
             return;
         }
@@ -160,8 +195,8 @@ fn serve_waiting() {
                 let mut q = q.borrow_mut();
                 q.running -= 1;
                 q.asked.remove(&key);
-                if let (Some(thumb), Some(told)) = (&made, &q.told) {
-                    told(key.0.clone(), key.1, thumb.clone());
+                if let Some(thumb) = &made {
+                    queue_ready(&mut q, (key.0.clone(), key.1, thumb.clone()), false);
                 }
                 q.answered.push_back(key.clone());
                 q.answers.insert(key, made);
@@ -496,21 +531,40 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Locate our bundled `spiral-thumbnailer` executable beside the running binary or in `LIBEXECDIR`.
+/// Locate our bundled `spiral-thumbnailer` executable beside the running binary,
+/// in `<prefix>/libexec` relative to the binary, or in `LIBEXECDIR` / standard paths.
 pub fn bundled_helper() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("spiral-thumbnailer");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    let installed = PathBuf::from(crate::config::LIBEXECDIR).join("spiral-thumbnailer");
-    if installed.is_file() {
-        return Some(installed);
-    }
-    crate::file_utils::find_program_in_path("spiral-thumbnailer")
+    static HELPER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let sibling = dir.join("spiral-thumbnailer");
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+                if let Some(prefix) = dir.parent() {
+                    let libexec = prefix.join("libexec").join("spiral-thumbnailer");
+                    if libexec.is_file() {
+                        return Some(libexec);
+                    }
+                }
+            }
+            for dir in [
+                crate::config::LIBEXECDIR,
+                "/usr/libexec",
+                "/usr/lib/spiral",
+                "/usr/local/libexec",
+            ] {
+                let candidate = Path::new(dir).join("spiral-thumbnailer");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            crate::file_utils::find_program_in_path("spiral-thumbnailer")
+        })
+        .clone()
 }
 
 fn run_thumbnailer(argv: &[String], input: &Path, output: &Path) -> Result<(), Failure> {

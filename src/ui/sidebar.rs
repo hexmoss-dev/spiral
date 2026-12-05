@@ -4,12 +4,13 @@ use std::rc::Rc;
 
 use crate::tr;
 use meridian_desktop::exec::path_of_uri;
-use meridian_files::user::{self, Folder};
+use meridian_files::user::Folder;
 use meridian_style::DISABLED;
 use meridian_toolkit::{
     Align, DragData, DropData, DropEvent, DropPhase, Insets, Spring, View, Widget, WidgetAccess,
-    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, density_sized, icon, icon_button,
-    label, overlay, paint, row, sidebar, sidebar_item, sidebar_title, swatch,
+    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, density_sized, empty, icon,
+    icon_button, label, memo, overlay, paint, row, sidebar, sidebar_item, sidebar_title, swatch,
+    touch_density,
 };
 
 use crate::bookmarks;
@@ -22,10 +23,11 @@ use crate::ui::views::{dropped_files, menu_left, takes_files};
 
 /// The Places rows as the settings show them: each one's icon, name and
 /// where it goes.
-pub(crate) fn places() -> Vec<(&'static str, String, Location)> {
-    let prefs = crate::prefs::views();
+pub(crate) fn places(trash_full: bool) -> Vec<(&'static str, String, Location)> {
+    let (show_computer, show_root, show_favorites) =
+        crate::prefs::with_views(|v| (v.show_computer, v.show_root, v.show_favorites));
     let mut rows = Vec::new();
-    if prefs.show_computer {
+    if show_computer {
         rows.push(("computer-symbolic", tr!("computer"), Location::Computer));
     }
     let home = meridian_dirs::home();
@@ -34,9 +36,8 @@ pub(crate) fn places() -> Vec<(&'static str, String, Location)> {
         tr!("home"),
         Location::Path(home.clone()),
     ));
-    if let Some(desktop) = user::folder(Folder::Desktop)
+    if let Some(desktop) = crate::file_utils::existing_user_folder(Folder::Desktop)
         && desktop != home
-        && desktop.is_dir()
     {
         rows.push((
             "user-desktop-symbolic",
@@ -44,17 +45,17 @@ pub(crate) fn places() -> Vec<(&'static str, String, Location)> {
             Location::Path(desktop),
         ));
     }
-    if prefs.show_root {
+    if show_root {
         rows.push((
             "drive-harddisk-symbolic",
             tr!("root"),
             Location::Path(std::path::PathBuf::from("/")),
         ));
     }
-    if prefs.show_favorites {
+    if show_favorites {
         rows.push(("starred-symbolic", tr!("favorites"), Location::Favorites));
     }
-    let trash_icon = if crate::trash::is_full() {
+    let trash_icon = if trash_full {
         "user-trash-full-symbolic"
     } else {
         "user-trash-symbolic"
@@ -76,10 +77,10 @@ pub(crate) fn bookmarked() -> Vec<(&'static str, String, Location, bool)> {
         (Folder::Pictures, "folder-pictures-symbolic"),
         (Folder::Videos, "folder-videos-symbolic"),
     ] {
-        let Some(path) = user::folder(folder) else {
+        let Some(path) = crate::file_utils::existing_user_folder(folder) else {
             continue;
         };
-        if path == home || !path.is_dir() {
+        if path == home {
             continue;
         }
         let name = path
@@ -144,12 +145,73 @@ pub(crate) fn tag_content<M: 'static>(tag: &tags::Tag) -> View<M> {
     .into()
 }
 
-pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> View<Message> {
-    let win_id = win.id;
-    let active_loc = &win.pane().location;
-    let hidden = crate::prefs::hidden_places();
-    let show_hidden = win.sidebar_show_hidden;
-    let prefs = crate::prefs::views();
+struct SidebarKey {
+    win_id: crate::ui::state::WindowId,
+    active_pane: usize,
+    active_loc: Location,
+    show_hidden: bool,
+    trash_full: bool,
+    prefs_gen: u64,
+    bookmarks_gen: u64,
+    user_dirs_gen: u64,
+    touch: bool,
+    devices: Rc<Vec<DiskDevice>>,
+}
+
+impl PartialEq for SidebarKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.win_id == other.win_id
+            && self.active_pane == other.active_pane
+            && self.active_loc == other.active_loc
+            && self.show_hidden == other.show_hidden
+            && self.trash_full == other.trash_full
+            && self.prefs_gen == other.prefs_gen
+            && self.bookmarks_gen == other.bookmarks_gen
+            && self.user_dirs_gen == other.user_dirs_gen
+            && self.touch == other.touch
+            && Rc::ptr_eq(&self.devices, &other.devices)
+    }
+}
+
+pub fn build(
+    win: &WindowState,
+    devices: &Rc<Vec<DiskDevice>>,
+    jobs: &JobManager,
+    trash_full: bool,
+) -> View<Message> {
+    let key = SidebarKey {
+        win_id: win.id,
+        active_pane: win.tab().active_pane,
+        active_loc: win.pane().location.clone(),
+        show_hidden: win.sidebar_show_hidden,
+        trash_full,
+        prefs_gen: crate::prefs::generation(),
+        bookmarks_gen: bookmarks::generation(),
+        user_dirs_gen: crate::file_utils::user_dirs_generation(),
+        touch: touch_density(),
+        devices: Rc::clone(devices),
+    };
+    let places = memo(key, build_places).expand();
+    let jobs_footer = crate::ui::jobs::jobs_button(jobs).map(|btn| {
+        column![
+            empty()
+                .min_size(0.0, 1.0)
+                .background(meridian_toolkit::Paint::Foreground(meridian_style::LINE))
+                .expand_width(),
+            btn,
+        ]
+    });
+    column![places, ..jobs_footer].into()
+}
+
+fn build_places(key: &SidebarKey) -> View<Message> {
+    let win_id = key.win_id;
+    let active_pane = key.active_pane;
+    let active_loc = &key.active_loc;
+    let devices = key.devices.as_slice();
+    let trash_full = key.trash_full;
+    let (hidden, use_tags) = crate::prefs::with_views(|v| (v.hidden_places.clone(), v.use_tags));
+    let show_hidden = key.show_hidden;
 
     let is_hidden = |key: &str| hidden.iter().any(|k| k == key);
 
@@ -170,7 +232,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 icon_name,
                 title,
                 chosen,
-                Message::Navigate(win_id, win.tab().active_pane, loc.clone()),
+                Message::Navigate(win_id, active_pane, loc.clone()),
             )
             .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
             .on_secondary_press({
@@ -190,7 +252,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 }
             });
             if drop_target {
-                let opens = Message::Navigate(win_id, win.tab().active_pane, loc.clone());
+                let opens = Message::Navigate(win_id, active_pane, loc.clone());
                 item = takes_files(item, win_id, loc.clone(), Some(opens));
             }
             if row_hidden {
@@ -199,7 +261,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
             items.push(item.key(key));
         };
 
-        for (icon_name, title, loc) in places() {
+        for (icon_name, title, loc) in places(trash_full) {
             add_place(icon_name, title, loc);
         }
         if !items.is_empty() {
@@ -228,7 +290,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 icon_name,
                 title.clone(),
                 chosen,
-                Message::Navigate(win_id, win.tab().active_pane, loc.clone()),
+                Message::Navigate(win_id, active_pane, loc.clone()),
             )
             .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
             .on_secondary_press({
@@ -248,7 +310,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                 }
             });
             if drop_target {
-                let opens = Message::Navigate(win_id, win.tab().active_pane, loc.clone());
+                let opens = Message::Navigate(win_id, active_pane, loc.clone());
                 item = takes_files(item, win_id, loc.clone(), Some(opens));
             }
             if is_bookmark {
@@ -348,7 +410,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
             if dev.is_mounted
                 && let Some(dest) = loc
             {
-                let opens = Message::Navigate(win_id, win.tab().active_pane, dest.clone());
+                let opens = Message::Navigate(win_id, active_pane, dest.clone());
                 item = takes_files(item, win_id, dest, Some(opens));
             }
             if chosen {
@@ -364,7 +426,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
         }
     }
 
-    if prefs.use_tags {
+    if use_tags {
         let tag_sec_hidden = is_hidden("section:tags");
         if !tag_sec_hidden || show_hidden {
             let mut items = Vec::new();
@@ -394,11 +456,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
                     .hover_background(paint::LIST_ROW_HOVER)
                     .pressed_background(paint::LIST_ROW_PRESSED)
                     .color_transition(Spring::QUICK)
-                    .on_press(Message::Navigate(
-                        win_id,
-                        win.tab().active_pane,
-                        loc.clone(),
-                    ))
+                    .on_press(Message::Navigate(win_id, active_pane, loc.clone()))
                     .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
                     .on_secondary_press({
                         let key = key.clone();
@@ -461,7 +519,7 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
         }
     }
 
-    let places = sidebar(sections)
+    sidebar(sections)
         .on_secondary_press(move |x, y| Message::OpenSidebarEmptyMenu(win_id, (x, y)))
         .on_drop(move |ev| match ev.phase {
             DropPhase::Over if ev.carried == DragData::Files => Some(Message::Noop),
@@ -471,6 +529,6 @@ pub fn build(win: &WindowState, devices: &[DiskDevice], jobs: &JobManager) -> Vi
             )),
             _ => None,
         })
-        .expand();
-    column![places, ..crate::ui::jobs::jobs_button(jobs)].into()
+        .expand()
+        .into()
 }

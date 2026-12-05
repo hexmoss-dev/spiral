@@ -11,8 +11,8 @@ use meridian_toolkit::{
     Insets, IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
     WidgetMotion, banner, button, check, column, density_sized, empty, empty_state, fitted_picture,
-    icon, icon_button, label, lazy_grid, level_bar, overlay, paint, popover_card, row, scroll,
-    spinner, table, themed_icon,
+    icon, icon_button, label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row,
+    scroll, spinner, table, themed_icon, touch_density,
 };
 
 use crate::disks::{DeviceGroup, DiskDevice};
@@ -70,7 +70,7 @@ pub fn build_content(
     win: &WindowState,
     devices: &[DiskDevice],
     narrow: bool,
-    cut: &HashSet<String>,
+    cut: &Rc<HashSet<String>>,
     taking_tab: bool,
 ) -> View<Message> {
     let tab = win.tab();
@@ -136,7 +136,7 @@ fn build_pane(
     pane_idx: usize,
     pane: &PaneState,
     devices: &[DiskDevice],
-    cut: &HashSet<String>,
+    cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     #[expect(
         clippy::cast_possible_truncation,
@@ -151,7 +151,7 @@ fn pane_files(
     pane_idx: usize,
     pane: &PaneState,
     devices: &[DiskDevice],
-    cut: &HashSet<String>,
+    cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     if pane.location == Location::Computer {
         let actions = ComputerActions {
@@ -172,7 +172,7 @@ fn pane_files(
                 let mp = dev.mount_point.as_ref()?;
                 dropped_files(win_id, &Location::Path(mp.clone()), ev)
             })),
-            ask_drop: crate::prefs::general().ask_on_drop,
+            ask_drop: crate::prefs::ask_on_drop(),
         };
         return computer_page(devices, pane.computer_list_mode, actions);
     }
@@ -740,14 +740,15 @@ pub(crate) fn grid_cell(zoom: f32, captions: f32) -> (f32, f32) {
 pub(crate) struct GridTiles {
     pub(crate) win_id: WindowId,
     pub(crate) pane_idx: usize,
-    pub(crate) entries: Rc<[FileEntry]>,
+    pub(crate) entries: Rc<Vec<FileEntry>>,
     pub(crate) selection: Selection,
+    pub(crate) selected_uris: Rc<[String]>,
     pub(crate) sel_mode: bool,
     pub(crate) show_tags: bool,
     pub(crate) zoom: f32,
     pub(crate) captions: Rc<[String]>,
     pub(crate) cell: (f32, f32),
-    pub(crate) cut: HashSet<String>,
+    pub(crate) cut: Rc<HashSet<String>>,
     /// Names light, over the wallpaper, as the desktop shows them.
     pub(crate) on_wallpaper: bool,
     /// The tile chosen alone, which shows its whole name, drawn over the
@@ -883,16 +884,10 @@ impl GridTiles {
             .spacing(4.0)
             .margin(Insets::all(8.0));
 
-        let uri = entry.uri();
-        let drag_paths: Vec<String> = if chosen {
-            self.entries
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| self.selection.is_chosen(*i))
-                .map(|(_, e)| e.uri())
-                .collect()
+        let drag_paths: Vec<String> = if chosen && !self.selected_uris.is_empty() {
+            self.selected_uris.to_vec()
         } else {
-            vec![uri]
+            vec![entry.uri()]
         };
 
         let gathered = drag_paths.len();
@@ -976,41 +971,110 @@ pub(crate) fn chosen_tile(
     }
 }
 
+fn selected_uris_of(entries: &[FileEntry], selection: &Selection) -> Rc<[String]> {
+    if selection.is_empty() {
+        return Rc::from([]);
+    }
+    selection
+        .chosen()
+        .filter_map(|i| entries.get(i))
+        .map(FileEntry::uri)
+        .collect()
+}
+
+struct GridKey {
+    win_id: WindowId,
+    pane_idx: usize,
+    location: Location,
+    entries: Rc<Vec<FileEntry>>,
+    selection: Selection,
+    sel_mode: bool,
+    grid_zoom: u32,
+    cursor: Option<PathBuf>,
+    stepped: u64,
+    cut: Rc<HashSet<String>>,
+    prefs_gen: u64,
+    touch: bool,
+}
+
+impl PartialEq for GridKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.win_id == other.win_id
+            && self.pane_idx == other.pane_idx
+            && self.location == other.location
+            && Rc::ptr_eq(&self.entries, &other.entries)
+            && self.selection == other.selection
+            && self.sel_mode == other.sel_mode
+            && self.grid_zoom == other.grid_zoom
+            && self.cursor == other.cursor
+            && self.stepped == other.stepped
+            && Rc::ptr_eq(&self.cut, &other.cut)
+            && self.prefs_gen == other.prefs_gen
+            && self.touch == other.touch
+    }
+}
+
 fn build_grid(
     win_id: WindowId,
     pane_idx: usize,
     pane: &PaneState,
-    cut: &HashSet<String>,
+    cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
-    let entries: Rc<[FileEntry]> = pane.visible_entries().into();
+    let key = GridKey {
+        win_id,
+        pane_idx,
+        location: pane.location.clone(),
+        entries: pane.visible_entries_rc(),
+        selection: pane.selection.clone(),
+        sel_mode: pane.selection_mode,
+        grid_zoom: pane.grid_zoom,
+        cursor: pane.cursor.clone(),
+        stepped: pane.stepped,
+        cut: Rc::clone(cut),
+        prefs_gen: crate::prefs::generation(),
+        touch: touch_density(),
+    };
+    memo(key, render_grid).expand()
+}
+
+fn render_grid(key: &GridKey) -> View<Message> {
+    let win_id = key.win_id;
+    let pane_idx = key.pane_idx;
+    let entries = Rc::clone(&key.entries);
     let count = entries.len();
-    let zoom = pane.grid_zoom.clamp(48, 256) as f32;
-    let captions: Rc<[String]> = crate::prefs::views()
-        .captions
-        .into_iter()
-        .filter(|c| c != "none" && !c.is_empty())
-        .take(3)
-        .collect();
+    let zoom = key.grid_zoom.clamp(48, 256) as f32;
+    let (captions, show_tags): (Rc<[String]>, bool) = crate::prefs::with_views(|v| {
+        let caps = v
+            .captions
+            .iter()
+            .filter(|c| c.as_str() != "none" && !c.is_empty())
+            .take(3)
+            .cloned()
+            .collect();
+        (caps, v.use_tags)
+    });
     let (cell_w, cell_h) = grid_cell(zoom, captions.len() as f32);
-    let cursor = pane
+    let cursor = key
         .cursor
         .as_ref()
         .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
+    let selected_uris = selected_uris_of(&entries, &key.selection);
 
     let tiles = GridTiles {
         win_id,
         pane_idx,
         entries,
-        selection: pane.selection.clone(),
-        sel_mode: pane.selection_mode,
-        show_tags: crate::prefs::use_tags(),
+        selection: key.selection.clone(),
+        selected_uris,
+        sel_mode: key.sel_mode,
+        show_tags,
         zoom,
         captions,
         cell: (cell_w, cell_h),
-        cut: cut.clone(),
+        cut: Rc::clone(&key.cut),
         on_wallpaper: false,
-        alone: (pane.selection.chosen().next()).filter(|_| pane.selection.len() == 1),
-        thumbnails: crate::prefs::thumbnails_for(&pane.location),
+        alone: (key.selection.chosen().next()).filter(|_| key.selection.len() == 1),
+        thumbnails: crate::prefs::thumbnails_for(&key.location),
     };
     let alone = tiles.alone;
     let grid_view = lazy_grid(4, count, (cell_w, cell_h), move |idx| tiles.tile(idx))
@@ -1024,7 +1088,7 @@ fn build_grid(
         .on_key(move |keystroke| files_key(win_id, keystroke))
         .autofocus();
     let grid_view = match cursor {
-        Some(at) => grid_view.scroll_into_view(at, at, pane.stepped),
+        Some(at) => grid_view.scroll_into_view(at, at, key.stepped),
         None => grid_view,
     };
 
@@ -1034,23 +1098,112 @@ fn build_grid(
         .into()
 }
 
+struct ListKey {
+    win_id: WindowId,
+    pane_idx: usize,
+    location: Location,
+    entries: Rc<Vec<FileEntry>>,
+    depths: Option<Rc<Vec<usize>>>,
+    has_search_results: bool,
+    search_open: bool,
+    unfolds: bool,
+    selection: Selection,
+    sel_mode: bool,
+    sort_key: SortKey,
+    sort_reversed: bool,
+    list_zoom: u32,
+    expanded_dirs: HashSet<PathBuf>,
+    column_widths: Vec<(&'static str, f32)>,
+    cursor: Option<PathBuf>,
+    stepped: u64,
+    cut: Rc<HashSet<String>>,
+    prefs_gen: u64,
+    touch: bool,
+}
+
+impl PartialEq for ListKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.win_id == other.win_id
+            && self.pane_idx == other.pane_idx
+            && self.location == other.location
+            && Rc::ptr_eq(&self.entries, &other.entries)
+            && match (&self.depths, &other.depths) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            }
+            && self.has_search_results == other.has_search_results
+            && self.search_open == other.search_open
+            && self.unfolds == other.unfolds
+            && self.selection == other.selection
+            && self.sel_mode == other.sel_mode
+            && self.sort_key == other.sort_key
+            && self.sort_reversed == other.sort_reversed
+            && self.list_zoom == other.list_zoom
+            && self.expanded_dirs == other.expanded_dirs
+            && self.column_widths.len() == other.column_widths.len()
+            && self
+                .column_widths
+                .iter()
+                .zip(&other.column_widths)
+                .all(|((ak, av), (bk, bv))| ak == bk && av.to_bits() == bv.to_bits())
+            && self.cursor == other.cursor
+            && self.stepped == other.stepped
+            && Rc::ptr_eq(&self.cut, &other.cut)
+            && self.prefs_gen == other.prefs_gen
+            && self.touch == other.touch
+    }
+}
+
 fn build_list(
     win_id: WindowId,
     pane_idx: usize,
     pane: &PaneState,
-    cut: &HashSet<String>,
+    cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
-    let entries: Rc<[FileEntry]> = pane.visible_entries().into();
-    let depths: Rc<[usize]> = if pane.search_results.is_some() {
-        Rc::from([])
-    } else {
-        pane.tree_depths.as_slice().into()
+    let mut column_widths: Vec<(&'static str, f32)> =
+        pane.column_widths.iter().map(|(&k, &v)| (k, v)).collect();
+    column_widths.sort_unstable_by_key(|(k, _)| *k);
+    let key = ListKey {
+        win_id,
+        pane_idx,
+        location: pane.location.clone(),
+        entries: pane.visible_entries_rc(),
+        depths: if pane.search_results.is_some() {
+            None
+        } else {
+            Some(Rc::clone(&pane.tree_depths))
+        },
+        has_search_results: pane.search_results.is_some(),
+        search_open: pane.search_open,
+        unfolds: pane.unfolds(),
+        selection: pane.selection.clone(),
+        sel_mode: pane.selection_mode,
+        sort_key: pane.sort_key,
+        sort_reversed: pane.sort_reversed,
+        list_zoom: pane.list_zoom,
+        expanded_dirs: pane.expanded_dirs.clone(),
+        column_widths,
+        cursor: pane.cursor.clone(),
+        stepped: pane.stepped,
+        cut: Rc::clone(cut),
+        prefs_gen: crate::prefs::generation(),
+        touch: touch_density(),
     };
-    let unfolds = pane.unfolds() && !pane.search_open;
+    memo(key, render_list).expand()
+}
 
-    let visible_cols = crate::prefs::views().visible_columns;
-    let shown = |key: &str| visible_cols.iter().any(|c| c == key);
-    let is_trash = pane.location == Location::Trash;
+fn render_list(key: &ListKey) -> View<Message> {
+    let win_id = key.win_id;
+    let pane_idx = key.pane_idx;
+    let entries = Rc::clone(&key.entries);
+    let depths = key.depths.as_ref().map(Rc::clone);
+    let unfolds = key.unfolds && !key.search_open;
+
+    let (visible_cols, show_tags) =
+        crate::prefs::with_views(|v| (v.visible_columns.clone(), v.use_tags));
+    let shown = |id: &str| visible_cols.iter().any(|c| c == id);
+    let is_trash = key.location == Location::Trash;
     // Beside the name: each column's key, title, width (none shares what
     // the others leave with the name), the order it sorts by and whether
     // it shows.
@@ -1060,7 +1213,7 @@ fn build_list(
             tr!("location"),
             None,
             None,
-            pane.search_results.is_some(),
+            key.has_search_results,
         ),
         (
             "trashed-from",
@@ -1079,8 +1232,8 @@ fn build_list(
     ];
     let optional = crate::file_utils::optional_columns()
         .into_iter()
-        .map(|(key, title)| {
-            let (width, sort) = match key {
+        .map(|(id, title)| {
+            let (width, sort) = match id {
                 "size" => (88.0, Some(SortKey::Size)),
                 "type" => (92.0, Some(SortKey::Type)),
                 "modified" => (148.0, Some(SortKey::Modified)),
@@ -1088,7 +1241,7 @@ fn build_list(
                 "permissions" => (112.0, None),
                 _ => (148.0, None),
             };
-            (key, title, Some(width), sort, shown(key))
+            (id, title, Some(width), sort, shown(id))
         });
     let star = ("star", String::new(), Some(STAR), None, shown("star"));
     let beside = beside.into_iter().chain(optional).chain([star]);
@@ -1096,9 +1249,14 @@ fn build_list(
     let mut widths_vec = vec![0.0f32];
     let mut col_keys: Vec<Option<SortKey>> = vec![Some(SortKey::Name)];
     let mut col_ids: Vec<&'static str> = vec!["name"];
-    for (id, title, width, key, shows) in beside {
+    for (id, title, width, sort, shows) in beside {
         if shows {
-            let width = width.map(|width| pane.column_widths.get(id).copied().unwrap_or(width));
+            let width = width.map(|width| {
+                key.column_widths
+                    .iter()
+                    .find_map(|&(k, w)| (k == id).then_some(w))
+                    .unwrap_or(width)
+            });
             let align = if id == "size" {
                 Align::End
             } else {
@@ -1120,44 +1278,47 @@ fn build_list(
             }
             columns.push(col);
             widths_vec.push(width.unwrap_or_default());
-            col_keys.push(key);
+            col_keys.push(sort);
             col_ids.push(id);
         }
     }
 
     let sorted = col_keys
         .iter()
-        .position(|k| *k == Some(pane.sort_key))
+        .position(|k| *k == Some(key.sort_key))
         .map(|column| Sorted {
             column,
-            ascending: !pane.sort_reversed,
+            ascending: !key.sort_reversed,
         });
 
     let col_keys_sort = col_keys.clone();
     let col_ids_rc: Rc<[&'static str]> = col_ids.into();
     let resized_ids = Rc::clone(&col_ids_rc);
     let widths: Rc<[f32]> = widths_vec.into();
-    let selection = pane.selection.clone();
-    let sel_mode = pane.selection_mode;
-    let icon_size = list_icon_size(pane);
-    let expanded = pane.expanded_dirs.clone();
-    let show_tags = crate::prefs::use_tags();
-    let thumbnails = crate::prefs::thumbnails_for(&pane.location);
-    let cursor = pane
+    let selection = key.selection.clone();
+    let sel_mode = key.sel_mode;
+    let icon_size = key.list_zoom.clamp(16, 64) as f32;
+    let expanded = key.expanded_dirs.clone();
+    let thumbnails = crate::prefs::thumbnails_for(&key.location);
+    let cursor = key
         .cursor
         .as_ref()
         .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
+    let selected_uris = selected_uris_of(&entries, &selection);
 
     let (row_entries, row_selection) = (Rc::clone(&entries), selection.clone());
     let chosen = selection.clone();
-    let cut = cut.clone();
+    let cut = Rc::clone(&key.cut);
     let expander_w = density_sized(EXPANDER, 40.0);
     let tbl = table(columns, entries.len(), move |at, col_idx| {
         let entry = &entries[at];
         let col_id = col_ids_rc.get(col_idx).copied().unwrap_or("name");
         match col_id {
             "name" => {
-                let depth = depths.get(at).copied().unwrap_or(0);
+                let depth = depths
+                    .as_deref()
+                    .and_then(|d| d.get(at).copied())
+                    .unwrap_or(0);
                 let indent = (depth > 0).then(|| empty().min_size(depth as f32 * expander_w, 1.0));
                 let expander = unfolds.then(|| -> View<Message> {
                     if !entry.is_dir {
@@ -1272,12 +1433,8 @@ fn build_list(
         let Some(entry) = row_entries.get(at) else {
             return row;
         };
-        let drag_paths: Vec<String> = if row_selection.is_chosen(at) {
-            row_selection
-                .chosen()
-                .filter_map(|i| row_entries.get(i))
-                .map(FileEntry::uri)
-                .collect()
+        let drag_paths: Vec<String> = if row_selection.is_chosen(at) && !selected_uris.is_empty() {
+            selected_uris.to_vec()
         } else {
             vec![entry.uri()]
         };
@@ -1330,11 +1487,11 @@ fn build_list(
     })
     .autofocus();
     let tbl = match cursor {
-        Some(at) => tbl.scroll_into_view(at, at, pane.stepped),
+        Some(at) => tbl.scroll_into_view(at, at, key.stepped),
         None => tbl,
     };
 
-    let unfolds = pane.unfolds();
+    let unfolds = key.unfolds;
     overlay![
         View::from(tbl)
             .on_key(move |keystroke| {
@@ -1384,7 +1541,7 @@ fn build_strip(
     win_id: WindowId,
     pane_idx: usize,
     pane: &PaneState,
-    cut: &HashSet<String>,
+    cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     let icon_size = list_icon_size(pane);
     let here = pane.location.as_path().map(PathBuf::from);
@@ -1548,7 +1705,11 @@ fn strip_column(
     mark: Option<&Path>,
     icon_size: f32,
 ) -> View<Message> {
-    let entries: Rc<[FileEntry]> = column.entries.as_deref().unwrap_or_default().into();
+    let entries: Rc<Vec<FileEntry>> = column
+        .entries
+        .as_ref()
+        .map(Rc::clone)
+        .unwrap_or_else(|| Rc::new(Vec::new()));
     let marked = mark.and_then(|mark| entries.iter().position(|entry| entry.path == mark));
     let dir = column.dir.clone();
     let thumbnails = crate::prefs::thumbnails_for(&Location::Path(dir.clone()));
@@ -1649,16 +1810,17 @@ fn here_column(
     win_id: WindowId,
     pane_idx: usize,
     pane: &PaneState,
-    cut: &HashSet<String>,
+    cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
-    let entries: Rc<[FileEntry]> = pane.visible_entries().into();
+    let entries = pane.visible_entries_rc();
     let selection = pane.selection.clone();
+    let selected_uris = selected_uris_of(&entries, &selection);
     let sel_mode = pane.selection_mode;
     let cursor = pane
         .cursor
         .as_ref()
         .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
-    let cut = cut.clone();
+    let cut = Rc::clone(cut);
     let out = pane.location.as_path().and_then(|here| {
         let parent = here.parent()?;
         Some((Location::Path(parent.to_path_buf()), here.to_path_buf()))
@@ -1677,12 +1839,8 @@ fn here_column(
                 return empty();
             };
             let chosen = selection.is_chosen(at);
-            let drag_paths: Vec<String> = if chosen {
-                selection
-                    .chosen()
-                    .filter_map(|i| row_entries.get(i))
-                    .map(FileEntry::uri)
-                    .collect()
+            let drag_paths: Vec<String> = if chosen && !selected_uris.is_empty() {
+                selected_uris.to_vec()
             } else {
                 vec![entry.uri()]
             };
@@ -1807,7 +1965,7 @@ pub(crate) fn computer_page<M: Clone + 'static>(
 
     let mut sections_views: Vec<View<M>> = Vec::new();
 
-    if crate::prefs::views().show_computer_summary {
+    if crate::prefs::with_views(|v| v.show_computer_summary) {
         let info = crate::disks::os_summary();
         let (total_free, total_size) = total_local_storage(devices);
         let storage_summary: Option<View<M>> = (total_size > 0).then(|| {
@@ -2087,7 +2245,7 @@ pub(crate) fn takes_files<V: WidgetInput<Message = Message>>(
     dest: Location,
     opens: Option<Message>,
 ) -> V {
-    let view = if crate::prefs::general().ask_on_drop {
+    let view = if crate::prefs::ask_on_drop() {
         view.drop_action(DropAction::Ask)
     } else {
         view

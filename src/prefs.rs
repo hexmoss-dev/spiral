@@ -1,7 +1,9 @@
 //! User preferences stored in typed TOML groups via `meridian_toolkit::settings`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use meridian_toolkit::settings::{Group, Keys, Settings};
 use serde::{Deserialize, Serialize};
@@ -280,8 +282,44 @@ impl Group for WindowPrefs {
     const STATE: bool = true;
 }
 
+static PREFS_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    general: Option<General>,
+    views: Option<Views>,
+    desktop: Option<DesktopPrefs>,
+    window: Option<WindowPrefs>,
+}
+
+impl Cache {
+    fn sync(&mut self) {
+        let current = PREFS_GEN.load(Ordering::Acquire);
+        if self.generation != current {
+            self.generation = current;
+            self.general = None;
+            self.views = None;
+            self.desktop = None;
+            self.window = None;
+        }
+    }
+}
+
 thread_local! {
     static SETTINGS: Settings = new_settings();
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+}
+
+/// Drops cached preference snapshots across all threads so the next read
+/// reloads from disk.
+pub fn invalidate() {
+    PREFS_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Monotonic revision counter bumped whenever preferences are changed or reloaded.
+pub fn generation() -> u64 {
+    PREFS_GEN.load(Ordering::Acquire)
 }
 
 #[cfg(not(test))]
@@ -305,79 +343,117 @@ pub fn settings() -> Settings {
     SETTINGS.with(Clone::clone)
 }
 
+macro_rules! cached_group {
+    ($fn_name:ident, $field:ident, $ty:ty) => {
+        pub fn $fn_name<R>(f: impl FnOnce(&$ty) -> R) -> R {
+            CACHE.with(|cache| {
+                let current = PREFS_GEN.load(Ordering::Acquire);
+                let ready = {
+                    let c = cache.borrow();
+                    c.generation == current && c.$field.is_some()
+                };
+                if !ready {
+                    let mut c = cache.borrow_mut();
+                    c.sync();
+                    if c.$field.is_none() {
+                        c.$field = Some(SETTINGS.with(Settings::get));
+                    }
+                }
+                let c = cache.borrow();
+                f(c.$field
+                    .as_ref()
+                    .expect("cached preference group populated"))
+            })
+        }
+    };
+}
+
+cached_group!(with_general, general, General);
+cached_group!(with_views, views, Views);
+cached_group!(with_desktop, desktop, DesktopPrefs);
+cached_group!(with_window, window, WindowPrefs);
+
 pub fn general() -> General {
-    SETTINGS.with(Settings::get)
+    with_general(Clone::clone)
 }
 
 pub fn views() -> Views {
-    SETTINGS.with(Settings::get)
+    with_views(Clone::clone)
 }
 
 pub fn desktop() -> DesktopPrefs {
-    SETTINGS.with(Settings::get)
+    with_desktop(Clone::clone)
 }
 
 pub fn window() -> WindowPrefs {
-    SETTINGS.with(Settings::get)
+    with_window(Clone::clone)
 }
 
 pub fn change_general(f: impl FnOnce(&mut General)) {
     SETTINGS.with(|s| s.change(f));
+    invalidate();
 }
 
 pub fn change_views(f: impl FnOnce(&mut Views)) {
     SETTINGS.with(|s| s.change(f));
+    invalidate();
 }
 
 pub fn change_desktop(f: impl FnOnce(&mut DesktopPrefs)) {
     SETTINGS.with(|s| s.change(f));
+    invalidate();
 }
 
 pub fn change_window(f: impl FnOnce(&mut WindowPrefs)) {
     SETTINGS.with(|s| s.change(f));
+    invalidate();
 }
 
 /// Human size in the unit system the user chose.
 pub fn size(bytes: u64) -> String {
-    crate::file_utils::format_size(bytes, general().size_units)
+    let units = with_general(|g| g.size_units);
+    crate::file_utils::format_size(bytes, units)
 }
 
 /// A timestamp formatted in the user's preferred style.
 pub fn date(timestamp: &jiff::Timestamp) -> String {
-    match general().date_format {
+    match with_general(|g| g.date_format) {
         DateFormat::Full => crate::file_utils::full_date(timestamp),
         DateFormat::Relative => crate::file_utils::relative_date(timestamp),
     }
 }
 
+pub fn ask_on_drop() -> bool {
+    with_general(|g| g.ask_on_drop)
+}
+
 pub fn folders_first() -> bool {
-    general().folders_first
+    with_general(|g| g.folders_first)
 }
 
 pub fn tree_view() -> bool {
-    views().use_tree_view
+    with_views(|v| v.use_tree_view)
 }
 
 pub fn show_root() -> bool {
-    views().show_root
+    with_views(|v| v.show_root)
 }
 
 pub fn show_favorites() -> bool {
-    views().show_favorites
+    with_views(|v| v.show_favorites)
 }
 
 pub fn show_computer() -> bool {
-    views().show_computer
+    with_views(|v| v.show_computer)
 }
 
 /// Whether windows opened without a location start at the Computer page.
 pub fn start_at_computer() -> bool {
-    let v = views();
-    v.show_computer && v.start_location == StartLocation::Computer
+    with_views(|v| v.show_computer && v.start_location == StartLocation::Computer)
 }
 
 pub fn hidden_places() -> Vec<String> {
-    views().hidden_places
+    with_views(|v| v.hidden_places.clone())
 }
 
 pub fn set_place_hidden(key: &str, hidden: bool) {
@@ -390,7 +466,7 @@ pub fn set_place_hidden(key: &str, hidden: bool) {
 }
 
 pub fn hidden_on_computer() -> Vec<String> {
-    views().computer_hidden_places
+    with_views(|v| v.computer_hidden_places.clone())
 }
 
 pub fn set_hidden_on_computer(key: &str, hidden: bool) {
@@ -432,27 +508,27 @@ pub fn relocate_hidden_places(from: &Path, to: &Path) {
 }
 
 pub fn use_tags() -> bool {
-    views().use_tags
+    with_views(|v| v.use_tags)
 }
 
 pub fn column_view() -> bool {
-    views().use_column_view
+    with_views(|v| v.use_column_view)
 }
 
 pub fn remember_view() -> bool {
-    views().remember_view
+    with_views(|v| v.remember_view)
 }
 
 pub fn guess_view() -> bool {
-    views().guess_view
+    with_views(|v| v.guess_view)
 }
 
 pub fn single_click() -> bool {
-    general().click_policy == ClickPolicy::Single
+    with_general(|g| g.click_policy == ClickPolicy::Single)
 }
 
 pub fn thumbnail_limit() -> u64 {
-    u64::from(general().thumbnail_limit) * 1_000_000
+    u64::from(with_general(|g| g.thumbnail_limit)) * 1_000_000
 }
 
 pub fn scope_allows(scope: Scope, is_local: bool) -> bool {
@@ -464,25 +540,27 @@ pub fn scope_allows(scope: Scope, is_local: bool) -> bool {
 }
 
 pub fn thumbnails_for(location: &Location) -> bool {
-    scope_allows(general().thumbnails, location.is_local())
+    scope_allows(with_general(|g| g.thumbnails), location.is_local())
 }
 
 pub fn counts_for(location: &Location) -> bool {
-    scope_allows(general().item_counts, location.is_local())
+    scope_allows(with_general(|g| g.item_counts), location.is_local())
 }
 
 pub fn recursive_search_for(location: &Location) -> bool {
-    scope_allows(general().recursive_search, location.is_local())
+    scope_allows(with_general(|g| g.recursive_search), location.is_local())
 }
 
 /// Remembered view and sort for a location URI.
 pub fn remembered_view(uri: &str) -> Option<(ViewMode, SortKey, bool)> {
-    let raw = views().list_views.get(uri)?.clone();
-    let mut parts = raw.split('|');
-    let mode = ViewMode::from_nick(parts.next()?)?;
-    let sort = SortKey::from_nick(parts.next()?)?;
-    let reversed = parts.next()? == "desc";
-    Some((mode, sort, reversed))
+    with_views(|v| {
+        let raw = v.list_views.get(uri)?;
+        let mut parts = raw.split('|');
+        let mode = ViewMode::from_nick(parts.next()?)?;
+        let sort = SortKey::from_nick(parts.next()?)?;
+        let reversed = parts.next()? == "desc";
+        Some((mode, sort, reversed))
+    })
 }
 
 pub fn set_remembered_view(uri: &str, mode: ViewMode, sort: SortKey, reversed: bool) {

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -243,7 +244,7 @@ pub struct PaneState {
     pub location: Location,
     pub history: Vec<Location>,
     pub history_pos: usize,
-    pub entries: Vec<FileEntry>,
+    pub entries: Rc<Vec<FileEntry>>,
     pub loading: bool,
     pub error: Option<String>,
     pub view_mode: ViewMode,
@@ -254,7 +255,7 @@ pub struct PaneState {
     pub selection_mode: bool,
     pub search_open: bool,
     pub search: SearchQuery,
-    pub search_results: Option<Vec<FileEntry>>,
+    pub search_results: Option<Rc<Vec<FileEntry>>>,
     pub location_editing: bool,
     pub location_input: String,
     /// What completes `location_input`, as it was when it was typed.
@@ -269,9 +270,9 @@ pub struct PaneState {
     pub expanded_children: HashMap<PathBuf, Vec<FileEntry>>,
     /// The list's rows while a folder is unfolded in it: the entries, each
     /// unfolded folder followed by what it holds. Empty while none is.
-    pub tree_rows: Vec<FileEntry>,
+    pub tree_rows: Rc<Vec<FileEntry>>,
     /// How far into unfolded folders each of `tree_rows` is.
-    pub tree_depths: Vec<usize>,
+    pub tree_depths: Rc<Vec<usize>>,
     pub grid_zoom: u32,
     pub list_zoom: u32,
     pub computer_list_mode: bool,
@@ -332,34 +333,37 @@ pub struct Left {
 #[derive(Debug, Clone)]
 pub struct LeftSearch {
     pub query: SearchQuery,
-    pub results: Option<Vec<FileEntry>>,
+    pub results: Option<Rc<Vec<FileEntry>>>,
     /// Whether it had found all there was, or was stopped.
     pub finished: bool,
 }
 
 impl PaneState {
     pub fn new(location: Location) -> Self {
-        let v = crate::prefs::views();
-        let (view_mode, sort_key, sort_reversed) = if crate::prefs::remember_view() {
-            crate::prefs::remembered_view(&location.to_uri()).unwrap_or((
-                v.view_mode,
-                v.sort_key,
-                v.sort_reversed,
-            ))
-        } else {
-            (v.view_mode, v.sort_key, v.sort_reversed)
-        };
+        let (view_mode, sort_key, sort_reversed, show_hidden, grid_zoom, list_zoom) =
+            crate::prefs::with_views(|v| {
+                let (vm, sk, sr) = if v.remember_view {
+                    crate::prefs::remembered_view(&location.to_uri()).unwrap_or((
+                        v.view_mode,
+                        v.sort_key,
+                        v.sort_reversed,
+                    ))
+                } else {
+                    (v.view_mode, v.sort_key, v.sort_reversed)
+                };
+                (vm, sk, sr, v.show_hidden, v.grid_zoom, v.list_zoom)
+            });
         Self {
             history: vec![location.clone()],
             history_pos: 0,
             location,
-            entries: Vec::new(),
+            entries: Rc::new(Vec::new()),
             loading: true,
             error: None,
             view_mode,
             sort_key,
             sort_reversed,
-            show_hidden: v.show_hidden,
+            show_hidden,
             selection: Selection::default(),
             selection_mode: false,
             search_open: false,
@@ -372,10 +376,10 @@ impl PaneState {
             strip_next: None,
             expanded_dirs: HashSet::new(),
             expanded_children: HashMap::new(),
-            tree_rows: Vec::new(),
-            tree_depths: Vec::new(),
-            grid_zoom: v.grid_zoom,
-            list_zoom: v.list_zoom,
+            tree_rows: Rc::new(Vec::new()),
+            tree_depths: Rc::new(Vec::new()),
+            grid_zoom,
+            list_zoom,
             computer_list_mode: false,
             computer_show_hidden: false,
             last_click: None,
@@ -402,9 +406,17 @@ impl PaneState {
 
     pub fn visible_entries(&self) -> &[FileEntry] {
         match &self.search_results {
-            Some(results) => results,
-            None if !self.tree_rows.is_empty() => &self.tree_rows,
-            None => &self.entries,
+            Some(results) => results.as_slice(),
+            None if !self.tree_rows.is_empty() => self.tree_rows.as_slice(),
+            None => self.entries.as_slice(),
+        }
+    }
+
+    pub fn visible_entries_rc(&self) -> Rc<Vec<FileEntry>> {
+        match &self.search_results {
+            Some(results) => Rc::clone(results),
+            None if !self.tree_rows.is_empty() => Rc::clone(&self.tree_rows),
+            None => Rc::clone(&self.entries),
         }
     }
 
@@ -452,12 +464,12 @@ impl PaneState {
     pub fn relist_tree(&mut self) {
         let (mut rows, mut depths) = (Vec::new(), Vec::new());
         if self.unfolds() && !self.expanded_dirs.is_empty() {
-            for entry in &self.entries {
+            for entry in self.entries.iter() {
                 self.unfolded(entry, 0, &mut rows, &mut depths);
             }
         }
-        self.tree_rows = rows;
-        self.tree_depths = depths;
+        self.tree_rows = Rc::new(rows);
+        self.tree_depths = Rc::new(depths);
     }
 
     /// [`Self::relist_tree`], what was chosen staying chosen.
@@ -644,7 +656,7 @@ impl PaneState {
         self.loading = false;
         self.carried.clear();
         if !self.listed && self.listed_at.as_ref() != Some(&self.location) {
-            self.entries.clear();
+            Rc::make_mut(&mut self.entries).clear();
             self.relist_tree();
             self.listed_at = Some(self.location.clone());
         }
@@ -674,8 +686,8 @@ impl PaneState {
         self.location_editing = false;
         self.expanded_dirs.clear();
         self.expanded_children.clear();
-        self.tree_rows.clear();
-        self.tree_depths.clear();
+        self.tree_rows = Rc::new(Vec::new());
+        self.tree_depths = Rc::new(Vec::new());
         self.strip_next = None;
         self.loading = true;
         self.error = None;
@@ -694,7 +706,7 @@ impl PaneState {
 pub struct StripColumn {
     pub dir: PathBuf,
     /// What it holds, once read.
-    pub entries: Option<Vec<FileEntry>>,
+    pub entries: Option<Rc<Vec<FileEntry>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -939,19 +951,15 @@ pub enum Message {
     },
     /// Stop the folder or the search coming in, keeping what has.
     Stop(WindowId),
-    /// The thumbnail of the file at `path` as it was when last written at
-    /// `modified`, in seconds.
-    ThumbnailReady {
-        path: PathBuf,
-        modified: u64,
-        thumb: PathBuf,
-    },
+    /// Thumbnails ready since the last batch: `(path, modified_seconds, thumb)`.
+    ThumbnailsReady(Vec<(PathBuf, u64, PathBuf)>),
     DetailsFactsReady {
         win: WindowId,
         path: PathBuf,
         facts: Option<Arc<Facts>>,
     },
     DevicesRefreshed(Vec<DiskDevice>),
+    TrashFullRefreshed(bool),
     DirWatchedChanged(PathBuf),
 
     // View mode, sorting, zoom
@@ -1305,13 +1313,15 @@ mod tests {
             std::fs::write(dir.path().join(name), name).unwrap();
         }
         let mut pane = PaneState::new(Location::Path(dir.path().to_path_buf()));
-        pane.entries = ["a.txt", "b.txt", "c.txt"]
-            .iter()
-            .filter_map(|n| crate::file_utils::inspect_path(&dir.path().join(n), false))
-            .collect();
+        pane.entries = Rc::new(
+            ["a.txt", "b.txt", "c.txt"]
+                .iter()
+                .filter_map(|n| crate::file_utils::inspect_path(&dir.path().join(n), false))
+                .collect(),
+        );
         pane.selection.press(0, Modifiers::default());
         let chosen = pane.selected_paths();
-        pane.entries.reverse();
+        Rc::make_mut(&mut pane.entries).reverse();
         pane.select_paths(&chosen);
         assert_eq!(pane.selected_paths(), vec![dir.path().join("a.txt")]);
         assert!(pane.selection.is_chosen(2));

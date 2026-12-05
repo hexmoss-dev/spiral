@@ -62,29 +62,31 @@ pub fn rgba(color: &str) -> [f32; 4] {
 }
 
 pub fn all() -> Vec<Tag> {
-    let configured = crate::prefs::views().tags;
-    if configured.is_empty() {
-        return COLORS
+    crate::prefs::with_views(|views| {
+        if views.tags.is_empty() {
+            return COLORS
+                .iter()
+                .map(|&c| Tag {
+                    name: color_name(c),
+                    color: c.to_owned(),
+                })
+                .collect();
+        }
+        views
+            .tags
             .iter()
-            .map(|&c| Tag {
-                name: color_name(c),
-                color: c.to_owned(),
+            .filter_map(|entry| {
+                let (name, color) = entry.rsplit_once(':')?;
+                let name = name.trim();
+                let color = color.trim();
+                (!name.is_empty() && !color.is_empty()).then(|| Tag {
+                    name: name.to_owned(),
+                    color: color.to_owned(),
+                })
             })
-            .collect();
-    }
-    configured
-        .into_iter()
-        .filter_map(|entry| {
-            let (name, color) = entry.rsplit_once(':')?;
-            let name = name.trim();
-            let color = color.trim();
-            (!name.is_empty() && !color.is_empty()).then(|| Tag {
-                name: name.to_owned(),
-                color: color.to_owned(),
-            })
-        })
-        .take(MAX)
-        .collect()
+            .take(MAX)
+            .collect()
+    })
 }
 
 pub fn color_of_tag(name: &str) -> Option<[f32; 4]> {

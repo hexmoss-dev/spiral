@@ -1,12 +1,13 @@
 //! File inspection, MIME detection, human formatting, natural sorting, and launching.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::tr;
 use jiff::{Timestamp, tz::TimeZone};
@@ -23,6 +24,114 @@ static MIME_DB: OnceLock<Arc<MimeDb>> = OnceLock::new();
 
 pub fn mime_db() -> Arc<MimeDb> {
     Arc::clone(MIME_DB.get_or_init(|| Arc::new(MimeDb::load())))
+}
+
+#[derive(Default)]
+struct UserDirsCache {
+    paths: Option<(PathBuf, PathBuf)>,
+    mtime: Option<SystemTime>,
+    checked_at: Option<Instant>,
+    folders: [Option<PathBuf>; 8],
+    existing: [bool; 8],
+    icons: HashMap<PathBuf, &'static str>,
+    generation: u64,
+}
+
+const USER_DIRS_TTL: Duration = Duration::from_secs(2);
+
+const USER_FOLDERS: [user::Folder; 8] = [
+    user::Folder::Desktop,
+    user::Folder::Documents,
+    user::Folder::Downloads,
+    user::Folder::Music,
+    user::Folder::Pictures,
+    user::Folder::PublicShare,
+    user::Folder::Templates,
+    user::Folder::Videos,
+];
+
+static USER_DIRS: LazyLock<Mutex<UserDirsCache>> =
+    LazyLock::new(|| Mutex::new(UserDirsCache::default()));
+
+fn folder_slot(folder: user::Folder) -> usize {
+    match folder {
+        user::Folder::Desktop => 0,
+        user::Folder::Documents => 1,
+        user::Folder::Downloads => 2,
+        user::Folder::Music => 3,
+        user::Folder::Pictures => 4,
+        user::Folder::PublicShare => 5,
+        user::Folder::Templates => 6,
+        user::Folder::Videos => 7,
+    }
+}
+
+fn with_user_dirs<R>(f: impl FnOnce(&UserDirsCache) -> R) -> R {
+    let home = meridian_dirs::home();
+    let cfg = meridian_dirs::config_home().join("user-dirs.dirs");
+    let now = Instant::now();
+    let mut cache = USER_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let same_paths = cache
+        .paths
+        .as_ref()
+        .is_some_and(|(h, c)| h == &home && c == &cfg);
+    let fresh = same_paths
+        && cache
+            .checked_at
+            .is_some_and(|t| now.saturating_duration_since(t) < USER_DIRS_TTL);
+    if !fresh {
+        let mut changed = false;
+        let mtime = fs::metadata(&cfg).ok().and_then(|m| m.modified().ok());
+        if !same_paths || cache.mtime != mtime {
+            let mut folders: [Option<PathBuf>; 8] = Default::default();
+            let mut icons = HashMap::with_capacity(9);
+            icons.insert(home.clone(), "user-home");
+            for folder in USER_FOLDERS {
+                let resolved = user::folder(folder);
+                if let Some(ref p) = resolved {
+                    icons.entry(p.clone()).or_insert_with(|| folder.icon());
+                }
+                folders[folder_slot(folder)] = resolved;
+            }
+            if cache.folders != folders {
+                changed = true;
+            }
+            cache.paths = Some((home, cfg));
+            cache.mtime = mtime;
+            cache.folders = folders;
+            cache.icons = icons;
+        }
+        for i in 0..8 {
+            let exists = cache.folders[i].as_deref().is_some_and(Path::is_dir);
+            if cache.existing[i] != exists {
+                cache.existing[i] = exists;
+                changed = true;
+            }
+        }
+        if changed {
+            cache.generation = cache.generation.wrapping_add(1);
+        }
+        cache.checked_at = Some(now);
+    }
+    f(&cache)
+}
+
+/// Revision counter bumped whenever XDG user folders or their existence change.
+pub fn user_dirs_generation() -> u64 {
+    with_user_dirs(|c| c.generation)
+}
+
+/// Cached lookup of an XDG user folder that exists on disk.
+pub fn existing_user_folder(folder: user::Folder) -> Option<PathBuf> {
+    let slot = folder_slot(folder);
+    with_user_dirs(|c| c.existing[slot].then(|| c.folders[slot].clone()).flatten())
+}
+
+/// Cached lookup of the special icon for home or an XDG user folder.
+pub fn user_folder_icon(path: &Path) -> Option<&'static str> {
+    with_user_dirs(|c| c.icons.get(path).copied())
 }
 
 /// All installed desktop applications and MIME associations.
@@ -286,7 +395,7 @@ pub fn icon_for(
         return "dialog-warning".to_owned();
     }
     if is_dir {
-        if let Some(special) = user::icon_of(path) {
+        if let Some(special) = user_folder_icon(path) {
             return special.to_owned();
         }
         return "folder".to_owned();
@@ -426,17 +535,46 @@ pub fn full_date(ts: &Timestamp) -> String {
 }
 
 pub fn relative_date(ts: &Timestamp) -> String {
-    let tz = TimeZone::system();
-    let now = Timestamp::now().to_zoned_datetime(tz.clone());
+    use std::cell::RefCell;
+
+    struct TodayCache {
+        at: Instant,
+        tz: TimeZone,
+        today: jiff::civil::Date,
+        yesterday: Option<jiff::civil::Date>,
+    }
+
+    thread_local! {
+        static TODAY: RefCell<Option<TodayCache>> = const { RefCell::new(None) };
+    }
+
+    let (tz, today, yesterday) = TODAY.with(|cell| {
+        let now_inst = Instant::now();
+        let mut slot = cell.borrow_mut();
+        let fresh = slot
+            .as_ref()
+            .is_some_and(|c| now_inst.saturating_duration_since(c.at) < Duration::from_secs(1));
+        if !fresh {
+            let tz = TimeZone::system();
+            let today = Timestamp::now().to_zoned_datetime(tz.clone()).date();
+            let yesterday = today.yesterday().ok();
+            *slot = Some(TodayCache {
+                at: now_inst,
+                tz,
+                today,
+                yesterday,
+            });
+        }
+        let c = slot.as_ref().expect("today populated");
+        (c.tz.clone(), c.today, c.yesterday)
+    });
+
     let then = ts.to_zoned_datetime(tz);
-    let today = now.date();
     let date = then.date();
     if date == today {
         return then.strftime("%H:%M").to_string();
     }
-    if let Ok(yesterday) = today.yesterday()
-        && date == yesterday
-    {
+    if yesterday == Some(date) {
         return tr!("yesterday");
     }
     if date.year() == today.year() {
@@ -508,9 +646,21 @@ pub fn with_access_level(mode: u32, shift: u32, level: usize, is_dir: bool) -> u
     (mode & !(7 << shift)) | (bits << shift)
 }
 
+static USER_NAMES: LazyLock<Mutex<HashMap<u32, Option<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static GROUP_NAMES: LazyLock<Mutex<HashMap<u32, Option<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub fn username(uid: u32) -> Option<String> {
+    if let Some(cached) = USER_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&uid)
+    {
+        return cached.clone();
+    }
     // SAFETY: libc::getpwuid_r writes into our stack-allocated passwd and buffer.
-    unsafe {
+    let found = unsafe {
         let mut pwd = std::mem::zeroed::<libc::passwd>();
         let mut buf = vec![0u8; 1024];
         let mut result = std::ptr::null_mut();
@@ -522,15 +672,28 @@ pub fn username(uid: u32) -> Option<String> {
             &mut result,
         );
         if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
-            return None;
+            None
+        } else {
+            Some(CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned())
         }
-        Some(CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned())
-    }
+    };
+    USER_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(uid, found.clone());
+    found
 }
 
 pub fn groupname(gid: u32) -> Option<String> {
+    if let Some(cached) = GROUP_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&gid)
+    {
+        return cached.clone();
+    }
     // SAFETY: libc::getgrgid_r writes into our stack-allocated group and buffer.
-    unsafe {
+    let found = unsafe {
         let mut grp = std::mem::zeroed::<libc::group>();
         let mut buf = vec![0u8; 1024];
         let mut result = std::ptr::null_mut();
@@ -542,10 +705,16 @@ pub fn groupname(gid: u32) -> Option<String> {
             &mut result,
         );
         if rc != 0 || result.is_null() || grp.gr_name.is_null() {
-            return None;
+            None
+        } else {
+            Some(CStr::from_ptr(grp.gr_name).to_string_lossy().into_owned())
         }
-        Some(CStr::from_ptr(grp.gr_name).to_string_lossy().into_owned())
-    }
+    };
+    GROUP_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(gid, found.clone());
+    found
 }
 
 /// Natural case-insensitive comparison so `file2` comes before `file10`.

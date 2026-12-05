@@ -6,5 +6,8 @@ pub const VERSION: &str = match option_env!("SPIRAL_VERSION") {
 };
 pub const LIBEXECDIR: &str = match option_env!("SPIRAL_LIBEXECDIR") {
     Some(v) => v,
-    None => "/usr/local/libexec",
+    None => match option_env!("LIBEXECDIR") {
+        Some(v) => v,
+        None => "/usr/local/libexec",
+    },
 };

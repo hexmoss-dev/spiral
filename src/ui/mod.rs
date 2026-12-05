@@ -15,6 +15,7 @@ use std::fs;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,7 +63,8 @@ pub struct SpiralApp {
     display: Option<Display>,
     next_win_id: u64,
     windows: Vec<WindowState>,
-    devices: Vec<DiskDevice>,
+    devices: Rc<Vec<DiskDevice>>,
+    trash_full: bool,
     jobs: JobManager,
     /// The questions file operations wait on, the first one on screen.
     asking: VecDeque<jobs::Asking>,
@@ -71,7 +73,7 @@ pub struct SpiralApp {
     /// Takes finished jobs out of the list once they have been seen done.
     job_timer: Option<meridian_toolkit::Timer>,
     /// The URIs of the files cut to the clipboard, until they leave it.
-    cut: HashSet<String>,
+    cut: Rc<HashSet<String>>,
     /// The desktop's displays and places, when this runs the desktop.
     desktop: Option<desktop::Desktop>,
     /// Counts the files previewed, in any window, so that what was loaded for one passed
@@ -158,15 +160,11 @@ impl SpiralApp {
     fn started(sender: Sender<Message>, display: Option<Display>, file_manager: bool) -> Self {
         crate::sandbox::check();
         let thumbnails = sender.clone();
-        crate::thumbnails::serve(Box::new(move |path, modified, thumb| {
-            thumbnails.send(Message::ThumbnailReady {
-                path,
-                modified,
-                thumb,
-            });
+        crate::thumbnails::serve(Box::new(move |batch| {
+            thumbnails.send(Message::ThumbnailsReady(batch));
         }));
         let jobs = JobManager::new();
-        let devices = disks::list_devices();
+        let devices = Rc::new(Vec::new());
 
         let jobs_rx = jobs.receiver();
         let jobs_sender = sender.clone();
@@ -201,11 +199,12 @@ impl SpiralApp {
             next_win_id: 1,
             windows: Vec::new(),
             devices,
+            trash_full: false,
             jobs,
             asking: VecDeque::new(),
             job_windows: HashMap::new(),
             job_timer: None,
-            cut: HashSet::new(),
+            cut: Rc::new(HashSet::new()),
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
@@ -216,6 +215,7 @@ impl SpiralApp {
             _jobs_rx_task: Some(jobs_rx_task),
         };
         app.refresh_devices_async();
+        app.refresh_trash_async();
         app
     }
 
@@ -227,12 +227,13 @@ impl SpiralApp {
             display: None,
             next_win_id: 1,
             windows: Vec::new(),
-            devices: Vec::new(),
+            devices: Rc::new(Vec::new()),
+            trash_full: false,
             jobs: JobManager::new(),
             asking: VecDeque::new(),
             job_windows: HashMap::new(),
             job_timer: None,
-            cut: HashSet::new(),
+            cut: Rc::new(HashSet::new()),
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
@@ -947,7 +948,7 @@ impl SpiralApp {
                     .and_then(|t| t.panes.get_mut(pane_idx))
             {
                 pane.loading = false;
-                pane.entries.clear();
+                Rc::make_mut(&mut pane.entries).clear();
                 pane.listed_at = Some(Location::Computer);
             }
             return;
@@ -1032,6 +1033,15 @@ impl SpiralApp {
         .detach();
     }
 
+    fn refresh_trash_async(&self) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let full = blocking::unblock(crate::trash::is_full).await;
+            sender.send(Message::TrashFullRefreshed(full));
+        })
+        .detach();
+    }
+
     fn refresh_details_metadata(&mut self, win_id: WindowId) {
         let target = {
             let Some(win) = self.win(win_id) else {
@@ -1103,7 +1113,7 @@ impl SpiralApp {
                     p.pending_select = p.selected_paths();
                 }
                 // Files read again as they were keep the thumbnails they showed.
-                p.carried = (p.entries.drain(..))
+                p.carried = (Rc::make_mut(&mut p.entries).drain(..))
                     .filter(|e| !e.is_dir)
                     .filter_map(|e| {
                         let made = (crate::thumbnails::mtime_of(&e), e.size);
@@ -1119,15 +1129,11 @@ impl SpiralApp {
                     e.thumbnail = Some(thumb.clone());
                 }
             }
-            p.entries.extend(entries);
+            let pane_entries = Rc::make_mut(&mut p.entries);
+            pane_entries.extend(entries);
             if p.location.as_path().is_some() {
                 let folders_first = crate::prefs::folders_first();
-                file_utils::sort_entries(
-                    &mut p.entries,
-                    p.sort_key,
-                    p.sort_reversed,
-                    folders_first,
-                );
+                file_utils::sort_entries(pane_entries, p.sort_key, p.sort_reversed, folders_first);
             }
             if !finished {
                 p.relist_tree();
@@ -1172,7 +1178,7 @@ impl SpiralApp {
             && p.search_gen == generation
         {
             let kept = p.selected_paths();
-            let results = p.search_results.get_or_insert_with(Vec::new);
+            let results = Rc::make_mut(p.search_results.get_or_insert_with(|| Rc::new(Vec::new())));
             // A search going on from results brought back adds only what
             // they do not hold.
             let held: HashSet<PathBuf> = results.iter().map(|e| e.path.clone()).collect();
@@ -1241,7 +1247,7 @@ impl SpiralApp {
             return;
         }
         if !keep {
-            pane.search_results = Some(Vec::new());
+            pane.search_results = Some(Rc::new(Vec::new()));
         }
         let generation = pane.search_gen;
         let Some(root) = pane.location.as_path().map(Path::to_path_buf) else {
@@ -1270,6 +1276,7 @@ impl SpiralApp {
     }
 
     fn reload_panes_in(&mut self, dirs: &[PathBuf]) {
+        self.refresh_trash_async();
         let mut to_reload = Vec::new();
         for win in &self.windows {
             for (ti, tab) in win.tabs.iter().enumerate() {
@@ -1503,13 +1510,18 @@ impl SpiralApp {
             let pane = w.pane_mut();
             let selected = pane.selected_paths();
             file_utils::sort_entries(
-                &mut pane.entries,
+                Rc::make_mut(&mut pane.entries).as_mut_slice(),
                 pane.sort_key,
                 pane.sort_reversed,
                 folders_first,
             );
             if let Some(res) = &mut pane.search_results {
-                file_utils::sort_entries(res, pane.sort_key, pane.sort_reversed, folders_first);
+                file_utils::sort_entries(
+                    Rc::make_mut(res).as_mut_slice(),
+                    pane.sort_key,
+                    pane.sort_reversed,
+                    folders_first,
+                );
             }
             for children in pane.expanded_children.values_mut() {
                 file_utils::sort_entries(
@@ -1537,9 +1549,7 @@ impl SpiralApp {
         for win in &self.windows {
             for tab in &win.tabs {
                 for pane in &tab.panes {
-                    if let Some(p) = pane.location.as_path()
-                        && p.is_dir()
-                    {
+                    if let Some(p) = pane.location.as_path() {
                         dirs.insert(p.to_path_buf());
                     }
                     let columns = pane.strip.iter().chain(&pane.strip_next);
@@ -2056,7 +2066,7 @@ impl SpiralApp {
                     let pane = w.pane_mut();
                     pane.search_again = pane.search_open && !pane.search.is_empty();
                     if pane.search_again {
-                        pane.search_results = Some(Vec::new());
+                        pane.search_results = Some(Rc::new(Vec::new()));
                     }
                 }
                 if let Some((ti, pi)) = self.win(wid).map(|w| (w.active_tab, w.tab().active_pane)) {
@@ -2210,7 +2220,7 @@ impl SpiralApp {
                         .filter(|e| !gone.contains(&e.path))
                         .cloned()
                         .collect();
-                    p.search_results = Some(left);
+                    p.search_results = Some(Rc::new(left));
                     p.select_paths(&kept);
                 }
             }
@@ -2224,36 +2234,46 @@ impl SpiralApp {
                     }
                 }
             }
-            Message::ThumbnailReady {
-                path,
-                modified,
-                thumb,
-            } => {
-                let of_it = |e: &FileEntry| {
-                    e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
+            Message::ThumbnailsReady(batch) => {
+                if batch.is_empty() {
+                    return;
+                }
+                let by_path: HashMap<&Path, (u64, &PathBuf)> = batch
+                    .iter()
+                    .map(|(path, modified, thumb)| (path.as_path(), (*modified, thumb)))
+                    .collect();
+                let matches = |e: &FileEntry| -> Option<&PathBuf> {
+                    if e.is_dir {
+                        return None;
+                    }
+                    let &(modified, thumb) = by_path.get(e.path.as_path())?;
+                    (crate::thumbnails::mtime_of(e) == modified).then_some(thumb)
+                };
+                let apply_rc = |rc: &mut Rc<Vec<FileEntry>>| {
+                    if rc.iter().any(|e| matches(e).is_some()) {
+                        for e in Rc::make_mut(rc) {
+                            if let Some(thumb) = matches(e) {
+                                e.thumbnail = Some(thumb.clone());
+                            }
+                        }
+                    }
                 };
                 for w in &mut self.windows {
                     for tab in &mut w.tabs {
                         for pane in &mut tab.panes {
-                            for e in &mut pane.entries {
-                                if of_it(e) {
+                            apply_rc(&mut pane.entries);
+                            if let Some(results) = &mut pane.search_results {
+                                apply_rc(results);
+                            }
+                            apply_rc(&mut pane.tree_rows);
+                            for e in pane.expanded_children.values_mut().flatten() {
+                                if let Some(thumb) = matches(e) {
                                     e.thumbnail = Some(thumb.clone());
                                 }
                             }
-                            let unfolded = pane.expanded_children.values_mut().flatten();
-                            let columns = (pane.strip.iter_mut().chain(&mut pane.strip_next))
-                                .filter_map(|column| column.entries.as_mut())
-                                .flatten();
-                            for e in pane
-                                .search_results
-                                .iter_mut()
-                                .flatten()
-                                .chain(&mut pane.tree_rows)
-                                .chain(unfolded)
-                                .chain(columns)
-                            {
-                                if of_it(e) {
-                                    e.thumbnail = Some(thumb.clone());
+                            for column in pane.strip.iter_mut().chain(&mut pane.strip_next) {
+                                if let Some(entries) = &mut column.entries {
+                                    apply_rc(entries);
                                 }
                             }
                         }
@@ -2275,7 +2295,11 @@ impl SpiralApp {
                 }
             }
             Message::DevicesRefreshed(devs) => {
-                self.devices = devs;
+                self.devices = Rc::new(devs);
+                self.refresh_trash_async();
+            }
+            Message::TrashFullRefreshed(full) => {
+                self.trash_full = full;
             }
             Message::DirWatchedChanged(dir) => {
                 self.reload_panes_in(&[dir]);
@@ -2460,10 +2484,11 @@ impl SpiralApp {
             }
             Message::StripLoaded { win, dir, entries } => {
                 if let Some(w) = self.win_mut(win) {
+                    let shared = Rc::new(entries);
                     let panes = w.tabs.iter_mut().flat_map(|t| &mut t.panes);
                     let columns = panes.flat_map(|p| p.strip.iter_mut().chain(&mut p.strip_next));
                     for column in columns.filter(|c| c.dir == dir) {
-                        column.entries = Some(entries.clone());
+                        column.entries = Some(Rc::clone(&shared));
                     }
                 }
             }
@@ -2792,11 +2817,11 @@ impl SpiralApp {
                     if let Some(display) = &self.display {
                         display.copy_files(uris.clone(), cut);
                     }
-                    self.cut = if cut {
+                    self.cut = Rc::new(if cut {
                         uris.iter().cloned().collect()
                     } else {
                         HashSet::new()
-                    };
+                    });
                     let n = uris.len();
                     let msg = if cut {
                         tr!("cut-count-item", count = n)
@@ -2867,7 +2892,11 @@ impl SpiralApp {
                 }
                 None => self.toast(wid, tr!("could-not-paste-image"), None),
             },
-            Message::ClipboardFilesLost => self.cut.clear(),
+            Message::ClipboardFilesLost => {
+                if !self.cut.is_empty() {
+                    self.cut = Rc::new(HashSet::new());
+                }
+            }
             Message::TransferToOtherPane(wid, is_move) => {
                 let Some((dest, sources)) = self.win_mut(wid).and_then(|w| {
                     w.context_menu = None;
@@ -2938,7 +2967,21 @@ impl SpiralApp {
                     w.context_menu = None;
                     for tab in &mut w.tabs {
                         for pane in &mut tab.panes {
-                            for e in &mut pane.entries {
+                            let mark = |rc: &mut Rc<Vec<FileEntry>>| {
+                                if rc.iter().any(|e| paths.contains(&e.path)) {
+                                    for e in Rc::make_mut(rc) {
+                                        if paths.contains(&e.path) {
+                                            e.is_starred = starred;
+                                        }
+                                    }
+                                }
+                            };
+                            mark(&mut pane.entries);
+                            mark(&mut pane.tree_rows);
+                            if let Some(results) = &mut pane.search_results {
+                                mark(results);
+                            }
+                            for e in pane.expanded_children.values_mut().flatten() {
                                 if paths.contains(&e.path) {
                                     e.is_starred = starred;
                                 }
@@ -3083,7 +3126,21 @@ impl SpiralApp {
                     w.context_menu = None;
                     for tab in &mut w.tabs {
                         for pane in &mut tab.panes {
-                            for e in &mut pane.entries {
+                            let mark = |rc: &mut Rc<Vec<FileEntry>>| {
+                                if rc.iter().any(|e| e.path == path) {
+                                    for e in Rc::make_mut(rc) {
+                                        if e.path == path {
+                                            e.is_starred = now_starred;
+                                        }
+                                    }
+                                }
+                            };
+                            mark(&mut pane.entries);
+                            mark(&mut pane.tree_rows);
+                            if let Some(results) = &mut pane.search_results {
+                                mark(results);
+                            }
+                            for e in pane.expanded_children.values_mut().flatten() {
                                 if e.path == path {
                                     e.is_starred = now_starred;
                                 }
@@ -4679,6 +4736,7 @@ impl SpiralApp {
                 crate::prefs::change_desktop(|d| d.show_captions = !d.show_captions);
             }
             Message::SettingsReloaded => {
+                crate::prefs::invalidate();
                 if let Some(id) = self.desktop.as_ref().map(|desktop| desktop.win) {
                     self.read_specials();
                     let prefs = crate::prefs::desktop();
@@ -5018,7 +5076,8 @@ impl Component for SpiralApp {
     }
 
     fn view(&self, cx: &Context) -> Vec<Surface<Message>> {
-        let wp = crate::prefs::window();
+        let (wp_width, wp_height, wp_maximized) =
+            crate::prefs::with_window(|wp| (wp.width, wp.height, wp.maximized));
         let corner_scale = cx.style().corner_scale;
 
         self.windows
@@ -5077,9 +5136,12 @@ impl Component for SpiralApp {
                     .filter(|_| self.asking_window() == Some(wid));
                 let overlays = dialogs::overlays(win, asking, &self.devices);
 
-                let mut body = Body::sidebar(sidebar::build(win, &self.devices, &self.jobs), page)
-                    .info(details::build(win))
-                    .menu(app_menu);
+                let mut body = Body::sidebar(
+                    sidebar::build(win, &self.devices, &self.jobs, self.trash_full),
+                    page,
+                )
+                .info(details::build(win))
+                .menu(app_menu);
                 body = window_shortcuts(body, win);
 
                 body = body.over(overlays);
@@ -5087,9 +5149,9 @@ impl Component for SpiralApp {
                 let options = WindowOptions {
                     title: format!("{} — Spiral", pane.location.display_name()),
                     app_id: APP_ID.to_owned(),
-                    size: (wp.width, wp.height),
+                    size: (wp_width, wp_height),
                     min_size: (360, 348),
-                    maximized: wp.maximized,
+                    maximized: wp_maximized,
                     ..WindowOptions::default()
                 };
 
@@ -5579,7 +5641,7 @@ mod tests {
             let pane = app.windows[0].pane();
             assert!(!pane.searching);
             assert!(pane.search_open, "the search stays");
-            assert_eq!(pane.search_results.as_ref().map(Vec::len), Some(0));
+            assert_eq!(pane.search_results.as_deref().map(Vec::len), Some(0));
         });
     }
 
@@ -5619,7 +5681,7 @@ mod tests {
         let names = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
             driver.with(|app| {
                 let pane = app.windows[0].pane();
-                (pane.search_results.iter().flatten())
+                (pane.search_results.as_deref().into_iter().flatten())
                     .map(|e| e.name.clone())
                     .collect::<Vec<_>>()
             })
@@ -5661,7 +5723,7 @@ mod tests {
                 (
                     pane.location.clone(),
                     pane.search_open.then(|| pane.search.text.clone()),
-                    pane.search_results.as_ref().map(Vec::len),
+                    pane.search_results.as_deref().map(Vec::len),
                 )
             })
         };
@@ -6127,7 +6189,9 @@ mod tests {
         driver.send(Message::DirWatchedChanged(parent.clone()));
         let kept = driver.with(|app| {
             let pane = app.windows[0].pane();
-            pane.strip.last().and_then(|c| c.entries.clone())
+            pane.strip
+                .last()
+                .and_then(|c| c.entries.as_deref().cloned())
         });
         assert_eq!(kept, Some(Vec::new()), "kept while it is read again");
 
@@ -6994,5 +7058,57 @@ mod tests {
         assert_eq!(dp.sort_key, SortKey::Modified);
         assert!(dp.sort_reversed);
         assert_eq!(dp.main_display, "DP-2");
+    }
+
+    #[test]
+    fn details_panel_shows_content_immediately_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["note.txt"]);
+        driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::Chrome(wid, AppWindowMessage::Info));
+        assert!(
+            driver.shows(&tr!("properties")),
+            "details panel must render content on the frame it opens: {:?}",
+            driver.texts()
+        );
+    }
+
+    #[test]
+    fn starring_updates_search_results_and_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["alpha.txt", "beta.txt"]);
+        let target = dir.path().join("alpha.txt");
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::SearchInput(wid, "alpha".into()));
+        driver.run_until("search result listed", |d| {
+            d.with(|app| {
+                app.windows[0]
+                    .pane()
+                    .search_results
+                    .as_deref()
+                    .is_some_and(|r| r.len() == 1)
+            })
+        });
+        driver.send(Message::ToggleStar(wid, target.clone()));
+        let (in_entries, in_search) = driver.with(|app| {
+            let pane = app.windows[0].pane();
+            let e = pane
+                .entries
+                .iter()
+                .find(|e| e.path == target)
+                .is_some_and(|e| e.is_starred);
+            let s = pane
+                .search_results
+                .as_deref()
+                .and_then(|r| r.iter().find(|e| e.path == target))
+                .is_some_and(|e| e.is_starred);
+            (e, s)
+        });
+        assert!(
+            in_entries && in_search,
+            "star must update both entries and search results"
+        );
+        // Restore starred state so test leaves no side effect.
+        driver.send(Message::ToggleStar(wid, target));
     }
 }

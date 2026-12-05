@@ -259,11 +259,11 @@ impl Desktop {
         &self,
         win: &WindowState,
         overlays: Vec<View<Message>>,
-        cut: &HashSet<String>,
+        cut: &Rc<HashSet<String>>,
     ) -> Vec<Surface<Message>> {
         let prefs = crate::prefs::desktop();
         let pane = win.pane();
-        let entries: Rc<[FileEntry]> = pane.visible_entries().into();
+        let entries = pane.visible_entries_rc();
         let by_output = self.items_by_output(&entries);
         let zoom = icon_size(&prefs);
         let captions = captions(&prefs);
@@ -273,17 +273,27 @@ impl Desktop {
         let alone_file =
             (pane.selection.chosen().next()).filter(|_| chosen_alone(pane.selection.len()));
         let alone_special = (self.chosen.iter().next()).filter(|_| chosen_alone(self.chosen.len()));
+        let selected_uris: Rc<[String]> = if pane.selection.is_empty() {
+            Rc::from([])
+        } else {
+            pane.selection
+                .chosen()
+                .filter_map(|i| entries.get(i))
+                .map(FileEntry::uri)
+                .collect()
+        };
         let tiles = GridTiles {
             win_id: win.id,
             pane_idx: 0,
             entries: Rc::clone(&entries),
             selection: pane.selection.clone(),
+            selected_uris,
             sel_mode: false,
             show_tags: crate::prefs::use_tags(),
             zoom,
             captions: Rc::clone(&captions),
             cell,
-            cut: cut.clone(),
+            cut: Rc::clone(cut),
             on_wallpaper: true,
             alone: alone_file,
             thumbnails: crate::prefs::thumbnails_for(&pane.location),
@@ -914,7 +924,7 @@ struct DesktopPile {
     gathered: usize,
     zoom: f32,
     cell: (f32, f32),
-    entries: Rc<[FileEntry]>,
+    entries: Rc<Vec<FileEntry>>,
     items: Vec<(Place, Point, DesktopPileIcon)>,
 }
 

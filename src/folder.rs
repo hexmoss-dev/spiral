@@ -131,7 +131,7 @@ fn entry_of(
     {
         let count = sub
             .flatten()
-            .filter(|e| show_hidden || !e.file_name().to_string_lossy().starts_with('.'))
+            .filter(|e| show_hidden || e.file_name().as_encoded_bytes().first() != Some(&b'.'))
             .count();
         entry.item_count = Some(count);
     }

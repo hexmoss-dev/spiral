@@ -171,7 +171,7 @@ enum Message {
     ActivateDevice(u64, Box<DiskDevice>),
     DeviceMounted(u64, Result<PathBuf, String>),
     /// The thumbnail of the file at the path, as it was when last written at the time.
-    ThumbnailReady(PathBuf, u64, PathBuf),
+    ThumbnailsReady(Vec<(PathBuf, u64, PathBuf)>),
 }
 
 struct PortalApp {
@@ -202,8 +202,8 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
     let shown_on = display.clone();
     let _running = Running::new(&display, move |sender| {
         let thumbnails = sender.clone();
-        crate::thumbnails::serve(Box::new(move |path, modified, thumb| {
-            thumbnails.send(Message::ThumbnailReady(path, modified, thumb));
+        crate::thumbnails::serve(Box::new(move |batch| {
+            thumbnails.send(Message::ThumbnailsReady(batch));
         }));
         let s = sender.clone();
         let rx_task = meridian_loop::Task::start(async move {
@@ -336,6 +336,7 @@ impl Component for PortalApp {
                 let Some(req) = slot.lock().ok().and_then(|mut g| g.take()) else {
                     return;
                 };
+                crate::prefs::invalidate();
                 let id = self.next_id;
                 self.next_id += 1;
                 let chrome = AppWindow::new(
@@ -354,12 +355,14 @@ impl Component for PortalApp {
                 self.read_devices();
             }
             Message::Devices(devices) => self.devices = devices,
-            Message::ThumbnailReady(path, modified, thumb) => {
-                let files = self.sessions.iter_mut().flat_map(|s| &mut s.entries);
-                for e in files.filter(|e| {
-                    e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
-                }) {
-                    e.thumbnail = Some(thumb.clone());
+            Message::ThumbnailsReady(batch) => {
+                for (path, modified, thumb) in batch {
+                    let files = self.sessions.iter_mut().flat_map(|s| &mut s.entries);
+                    for e in files.filter(|e| {
+                        e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
+                    }) {
+                        e.thumbnail = Some(thumb.clone());
+                    }
                 }
             }
             Message::ActivateDevice(id, dev) => {
@@ -1445,7 +1448,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         )
     };
     // The window's places but the trash, which holds nothing to choose.
-    let places: Vec<View<Message>> = crate::ui::sidebar::places()
+    let places: Vec<View<Message>> = crate::ui::sidebar::places(false)
         .into_iter()
         .filter(|(_, _, location)| *location != Location::Trash)
         .map(|(icon, name, location)| place_row(icon, name, location))
