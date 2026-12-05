@@ -103,6 +103,11 @@ pub(crate) fn may_truncate(name: &str, text_width: f32) -> bool {
     chars > per_line * 1.55
 }
 
+/// Width of the draggable divider between split panes.
+pub(crate) fn split_divider_width() -> f32 {
+    density_sized(7.0, 22.0)
+}
+
 /// Build the main content area of a window (optional tab strip + single or split panes),
 /// the tab strip shown when `taking_tab`, for a tab dragged to be let go of there.
 pub fn build_content(
@@ -119,7 +124,7 @@ pub fn build_content(
         .flatten();
 
     let body: View<Message> = if tab.panes.len() > 1 && !narrow {
-        let divider_w = density_sized(7.0, 22.0);
+        let divider_w = split_divider_width();
         let available = (tab.split_width - divider_w).max(0.0);
         let left_w = (available > 0.0).then(|| {
             let max_left = (available - 160.0).max(160.0);

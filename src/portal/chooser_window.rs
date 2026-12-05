@@ -240,6 +240,51 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
 }
 
 impl PortalApp {
+    fn step_history(&mut self, id: u64, forward: bool) {
+        let params = self.session_mut(id).and_then(|s| {
+            if forward {
+                if s.history_pos + 1 >= s.history.len() {
+                    return None;
+                }
+                s.history_pos += 1;
+            } else {
+                if s.history_pos == 0 {
+                    return None;
+                }
+                s.history_pos -= 1;
+            }
+            s.location = s.history[s.history_pos].clone();
+            s.reset_for_navigation();
+            Some((
+                s.location.clone(),
+                s.show_hidden,
+                s.sort_key,
+                s.sort_reversed,
+            ))
+        });
+        if let Some((loc, h, k, r)) = params {
+            self.load_session(id, loc, h, k, r);
+        }
+    }
+
+    fn zoom_session(&mut self, id: u64, steps: i32) {
+        if let Some(s) = self.session_mut(id) {
+            if s.view_mode == ViewMode::Grid {
+                let next = crate::ui::zoom_steps(&crate::ui::GRID_ZOOM_SIZES, s.grid_zoom, steps);
+                if next != s.grid_zoom {
+                    s.grid_zoom = next;
+                    crate::prefs::change_views(|v| v.chooser_grid_zoom = next);
+                }
+            } else {
+                let next = crate::ui::zoom_steps(&crate::ui::LIST_ZOOM_SIZES, s.list_zoom, steps);
+                if next != s.list_zoom {
+                    s.list_zoom = next;
+                    crate::prefs::change_views(|v| v.chooser_list_zoom = next);
+                }
+            }
+        }
+    }
+
     fn session_mut(&mut self, id: u64) -> Option<&mut ChooserSession> {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
@@ -420,44 +465,8 @@ impl Component for PortalApp {
                     self.load_session(id, loc, h, k, r);
                 }
             }
-            Message::GoBack(id) => {
-                let params = self.session_mut(id).and_then(|s| {
-                    if s.history_pos == 0 {
-                        return None;
-                    }
-                    s.history_pos -= 1;
-                    s.location = s.history[s.history_pos].clone();
-                    s.reset_for_navigation();
-                    Some((
-                        s.location.clone(),
-                        s.show_hidden,
-                        s.sort_key,
-                        s.sort_reversed,
-                    ))
-                });
-                if let Some((loc, h, k, r)) = params {
-                    self.load_session(id, loc, h, k, r);
-                }
-            }
-            Message::GoForward(id) => {
-                let params = self.session_mut(id).and_then(|s| {
-                    if s.history_pos + 1 >= s.history.len() {
-                        return None;
-                    }
-                    s.history_pos += 1;
-                    s.location = s.history[s.history_pos].clone();
-                    s.reset_for_navigation();
-                    Some((
-                        s.location.clone(),
-                        s.show_hidden,
-                        s.sort_key,
-                        s.sort_reversed,
-                    ))
-                });
-                if let Some((loc, h, k, r)) = params {
-                    self.load_session(id, loc, h, k, r);
-                }
-            }
+            Message::GoBack(id) => self.step_history(id, false),
+            Message::GoForward(id) => self.step_history(id, true),
             Message::ToggleView(id) => {
                 if let Some(s) = self.session_mut(id) {
                     s.view_mode = match s.view_mode {
@@ -957,26 +966,8 @@ impl Component for PortalApp {
                     s.location_completion = None;
                 }
             }
-            Message::Zoom(id, inward) => {
-                if let Some(s) = self.session_mut(id) {
-                    if s.view_mode == ViewMode::Grid {
-                        s.grid_zoom =
-                            crate::ui::zoomed(&crate::ui::GRID_ZOOM_SIZES, s.grid_zoom, inward);
-                        let size = s.grid_zoom;
-                        crate::prefs::change_views(|v| v.chooser_grid_zoom = size);
-                    } else {
-                        s.list_zoom =
-                            crate::ui::zoomed(&crate::ui::LIST_ZOOM_SIZES, s.list_zoom, inward);
-                        let size = s.list_zoom;
-                        crate::prefs::change_views(|v| v.chooser_list_zoom = size);
-                    }
-                }
-            }
-            Message::ZoomSteps(id, steps) => {
-                for _ in 0..steps.unsigned_abs() {
-                    self.update(Message::Zoom(id, steps > 0));
-                }
-            }
+            Message::Zoom(id, inward) => self.zoom_session(id, if inward { 1 } else { -1 }),
+            Message::ZoomSteps(id, steps) => self.zoom_session(id, steps),
             Message::ZoomReset(id) => {
                 if let Some(s) = self.session_mut(id) {
                     if s.view_mode == ViewMode::Grid {
@@ -2025,9 +2016,7 @@ fn new_folder_dialog(s: &ChooserSession, name: &str) -> View<Message> {
 
 #[cfg(test)]
 mod tests {
-    use ashpd::desktop::file_chooser::FileFilter;
-
-    use super::{filter_matches, taken};
+    use super::*;
 
     #[test]
     fn saving_replaces_files_there_already_and_never_a_folder() {
@@ -2070,30 +2059,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn headless_chooser_supports_modifiers_step_band_zoom_preview_and_escape_chain() {
-        use std::sync::{Arc, Mutex};
-
+    fn spawn_open_chooser(
+        dir: &Path,
+        expected: usize,
+    ) -> (
+        meridian_toolkit::testing::Driver<PortalApp>,
+        u64,
+        oneshot::Receiver<Result<SelectedFiles, ashpd::PortalError>>,
+    ) {
         use ashpd::desktop::file_chooser::OpenFileOptions;
-        use futures_channel::oneshot;
-        use meridian_toolkit::{Band, Modifiers};
 
-        use super::*;
-
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("sub");
-        std::fs::create_dir(&sub).unwrap();
-        std::fs::write(dir.path().join("alpha.txt"), "hello world").unwrap();
-        std::fs::write(dir.path().join("beta.txt"), "second file").unwrap();
-
-        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
         let req = Request {
             kind: Kind::Open(OpenFileOptions::default().set_multiple(true)),
             title: "Open".into(),
             parent: None,
             reply: reply_tx,
         };
-
         let mut driver = meridian_toolkit::testing::Driver::new(|sender| PortalApp {
             display: None,
             sender,
@@ -2105,16 +2087,25 @@ mod tests {
         });
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
         let id = driver.with(|app| app.sessions[0].id);
-        driver.send(Message::Navigate(
-            id,
-            Location::Path(dir.path().to_path_buf()),
-        ));
+        driver.send(Message::Navigate(id, Location::Path(dir.to_path_buf())));
         driver.run_until("chooser entries loaded", |d| {
             d.with(|app| {
-                app.sessions[0].location == Location::Path(dir.path().to_path_buf())
-                    && app.sessions[0].entries.len() == 3
+                app.sessions[0].location == Location::Path(dir.to_path_buf())
+                    && app.sessions[0].entries.len() == expected
             })
         });
+        (driver, id, reply_rx)
+    }
+
+    #[test]
+    fn headless_chooser_supports_modifiers_step_band_zoom_preview_and_escape_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "hello world").unwrap();
+        std::fs::write(dir.path().join("beta.txt"), "second file").unwrap();
+
+        let (mut driver, id, mut reply_rx) = spawn_open_chooser(dir.path(), 3);
 
         // Plain click selects one; Ctrl+click adds a second.
         driver.send(Message::ItemClick(id, 1, Modifiers::default()));
@@ -2183,45 +2174,13 @@ mod tests {
 
     #[test]
     fn touch_tap_opens_folders_and_long_press_enters_multi_selection_mode() {
-        use std::sync::{Arc, Mutex};
-
-        use ashpd::desktop::file_chooser::OpenFileOptions;
-        use futures_channel::oneshot;
-
-        use super::*;
-
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(dir.path().join("alpha.txt"), "one").unwrap();
         std::fs::write(dir.path().join("beta.txt"), "two").unwrap();
 
-        let (reply_tx, mut reply_rx) = oneshot::channel();
-        let req = Request {
-            kind: Kind::Open(OpenFileOptions::default().set_multiple(true)),
-            title: "Open".into(),
-            parent: None,
-            reply: reply_tx,
-        };
-
-        let mut driver = meridian_toolkit::testing::Driver::new(|sender| PortalApp {
-            display: None,
-            sender,
-            next_id: 1,
-            sessions: Vec::new(),
-            devices: Vec::new(),
-            _rx_task: None,
-            _theme_watch: None,
-        });
-        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
-        let id = driver.with(|app| app.sessions[0].id);
-        driver.send(Message::Navigate(
-            id,
-            Location::Path(dir.path().to_path_buf()),
-        ));
-        driver.run_until("chooser entries loaded", |d| {
-            d.with(|app| app.sessions[0].entries.len() == 3)
-        });
+        let (mut driver, id, mut reply_rx) = spawn_open_chooser(dir.path(), 3);
 
         // Long press enters touch selection mode with that file chosen; further taps toggle.
         driver.send(Message::EnterSelectionMode(id, 1));

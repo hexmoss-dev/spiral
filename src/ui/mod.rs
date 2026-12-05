@@ -493,18 +493,8 @@ impl SpiralApp {
                     })
                     .map(|(_, _, loc, _)| loc)
                     .collect();
-                let Some(from) = visible.iter().position(|loc| loc == &moved) else {
-                    return;
-                };
-                let others: Vec<&Location> = visible.iter().filter(|loc| *loc != &moved).collect();
-                let to = drag.at.min(others.len());
-                if to == from {
-                    return;
-                }
-                if let Some(before) = others.get(to) {
-                    crate::bookmarks::move_to(&moved, Some((before, false)));
-                } else if let Some(last) = others.last() {
-                    crate::bookmarks::move_to(&moved, Some((last, true)));
+                if let Some((anchor, after)) = reorder_target(&visible, &moved, drag.at) {
+                    crate::bookmarks::move_to(&moved, Some((anchor, after)));
                 }
             }
             SidebarSection::Tags => {
@@ -517,22 +507,8 @@ impl SpiralApp {
                     })
                     .map(|tag| tag.name)
                     .collect();
-                let Some(from) = visible.iter().position(|name| name == &drag.item) else {
-                    return;
-                };
-                let others: Vec<&str> = visible
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|&name| name != drag.item)
-                    .collect();
-                let to = drag.at.min(others.len());
-                if to == from {
-                    return;
-                }
-                if let Some(&before) = others.get(to) {
-                    crate::tags::move_to(&drag.item, Some((before, false)));
-                } else if let Some(&last) = others.last() {
-                    crate::tags::move_to(&drag.item, Some((last, true)));
+                if let Some((anchor, after)) = reorder_target(&visible, &drag.item, drag.at) {
+                    crate::tags::move_to(&drag.item, Some((anchor.as_str(), after)));
                 }
             }
         }
@@ -2073,7 +2049,7 @@ impl SpiralApp {
                 match drag.phase {
                     DragPhase::Began => tab.split_drag_from = Some(tab.split_ratio),
                     DragPhase::Moved => {
-                        let available = tab.split_width - 7.0;
+                        let available = tab.split_width - views::split_divider_width();
                         if available > 0.0 {
                             let base = *tab.split_drag_from.get_or_insert(tab.split_ratio);
                             let min_ratio = (160.0 / available).clamp(0.15, 0.5);
@@ -2492,9 +2468,7 @@ impl SpiralApp {
                     .win_mut(wid)
                     .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
                 {
-                    for _ in 0..steps.unsigned_abs() {
-                        zoom_pane(pane, steps > 0);
-                    }
+                    zoom_pane_steps(pane, steps);
                 }
             }
             Message::ZoomReset(wid) => {
@@ -3040,25 +3014,7 @@ impl SpiralApp {
                     w.context_menu = None;
                     for tab in &mut w.tabs {
                         for pane in &mut tab.panes {
-                            let mark = |rc: &mut Rc<Vec<FileEntry>>| {
-                                if rc.iter().any(|e| paths.contains(&e.path)) {
-                                    for e in Rc::make_mut(rc) {
-                                        if paths.contains(&e.path) {
-                                            e.is_starred = starred;
-                                        }
-                                    }
-                                }
-                            };
-                            mark(&mut pane.entries);
-                            mark(&mut pane.tree_rows);
-                            if let Some(results) = &mut pane.search_results {
-                                mark(results);
-                            }
-                            for e in pane.expanded_children.values_mut().flatten() {
-                                if paths.contains(&e.path) {
-                                    e.is_starred = starred;
-                                }
-                            }
+                            mark_starred(pane, |p| paths.iter().any(|x| x == p), starred);
                         }
                     }
                 }
@@ -3199,25 +3155,7 @@ impl SpiralApp {
                     w.context_menu = None;
                     for tab in &mut w.tabs {
                         for pane in &mut tab.panes {
-                            let mark = |rc: &mut Rc<Vec<FileEntry>>| {
-                                if rc.iter().any(|e| e.path == path) {
-                                    for e in Rc::make_mut(rc) {
-                                        if e.path == path {
-                                            e.is_starred = now_starred;
-                                        }
-                                    }
-                                }
-                            };
-                            mark(&mut pane.entries);
-                            mark(&mut pane.tree_rows);
-                            if let Some(results) = &mut pane.search_results {
-                                mark(results);
-                            }
-                            for e in pane.expanded_children.values_mut().flatten() {
-                                if e.path == path {
-                                    e.is_starred = now_starred;
-                                }
-                            }
+                            mark_starred(pane, |p| p == path.as_path(), now_starred);
                         }
                     }
                 }
@@ -5478,18 +5416,76 @@ fn ctrl_held() -> Modifiers {
     }
 }
 
+fn reorder_target<'a, T: PartialEq>(
+    visible: &'a [T],
+    moved: &T,
+    at: usize,
+) -> Option<(&'a T, bool)> {
+    let from = visible.iter().position(|item| item == moved)?;
+    let others: Vec<&T> = visible.iter().filter(|item| *item != moved).collect();
+    let to = at.min(others.len());
+    if to == from {
+        return None;
+    }
+    if let Some(&before) = others.get(to) {
+        Some((before, false))
+    } else {
+        others.last().map(|&last| (last, true))
+    }
+}
+
+fn mark_starred(pane: &mut PaneState, matches: impl Fn(&Path) -> bool, starred: bool) {
+    let apply = |rc: &mut Rc<Vec<FileEntry>>| {
+        if rc.iter().any(|e| matches(&e.path)) {
+            for e in Rc::make_mut(rc) {
+                if matches(&e.path) {
+                    e.is_starred = starred;
+                }
+            }
+        }
+    };
+    apply(&mut pane.entries);
+    apply(&mut pane.tree_rows);
+    if let Some(results) = &mut pane.search_results {
+        apply(results);
+    }
+    for e in pane.expanded_children.values_mut().flatten() {
+        if matches(&e.path) {
+            e.is_starred = starred;
+        }
+    }
+}
+
 /// Zooms the icons `pane` shows a step, `inward` larger, and starts new
 /// views of its kind at that size.
 fn zoom_pane(pane: &mut PaneState, inward: bool) {
+    zoom_pane_steps(pane, if inward { 1 } else { -1 });
+}
+
+fn zoom_pane_steps(pane: &mut PaneState, steps: i32) {
     if pane.view_mode == ViewMode::Grid {
-        pane.grid_zoom = zoomed(&GRID_ZOOM_SIZES, pane.grid_zoom, inward);
-        let size = pane.grid_zoom;
-        crate::prefs::change_views(|v| v.grid_zoom = size);
+        let next = zoom_steps(&GRID_ZOOM_SIZES, pane.grid_zoom, steps);
+        if next != pane.grid_zoom {
+            pane.grid_zoom = next;
+            crate::prefs::change_views(|v| v.grid_zoom = next);
+        }
     } else {
-        pane.list_zoom = zoomed(&LIST_ZOOM_SIZES, pane.list_zoom, inward);
-        let size = pane.list_zoom;
-        crate::prefs::change_views(|v| v.list_zoom = size);
+        let next = zoom_steps(&LIST_ZOOM_SIZES, pane.list_zoom, steps);
+        if next != pane.list_zoom {
+            pane.list_zoom = next;
+            crate::prefs::change_views(|v| v.list_zoom = next);
+        }
     }
+}
+
+/// Applies `steps` zoom increments along `sizes` (positive larger, negative smaller),
+/// bounded to the length of `sizes`.
+pub(crate) fn zoom_steps(sizes: &[u32], now: u32, steps: i32) -> u32 {
+    let count = usize::try_from(steps.unsigned_abs())
+        .unwrap_or(sizes.len())
+        .min(sizes.len());
+    let inward = steps > 0;
+    (0..count).fold(now, |cur, _| zoomed(sizes, cur, inward))
 }
 
 /// The size of `sizes` next after `now`, larger `inward`, else smaller; `now`
@@ -7637,5 +7633,24 @@ mod tests {
 
         driver.send(Message::DismissDialog(wid));
         assert!(driver.with(|app| app.desktop.as_ref().and_then(|d| d.preview_size).is_none()));
+    }
+
+    #[test]
+    fn zoom_steps_clamps_extreme_counts_and_keeps_zero_unchanged() {
+        assert_eq!(zoom_steps(&GRID_ZOOM_SIZES, 96, 0), 96);
+        assert_eq!(zoom_steps(&GRID_ZOOM_SIZES, 96, 2), 256);
+        assert_eq!(zoom_steps(&GRID_ZOOM_SIZES, 96, i32::MAX), 256);
+        assert_eq!(zoom_steps(&GRID_ZOOM_SIZES, 96, i32::MIN), 48);
+        assert_eq!(zoom_steps(&LIST_ZOOM_SIZES, 32, -2), 16);
+    }
+
+    #[test]
+    fn reorder_target_handles_noop_missing_and_end_of_list() {
+        let items = ["a", "b", "c"];
+        assert_eq!(reorder_target(&items, &"missing", 0), None);
+        assert_eq!(reorder_target(&items, &"a", 0), None);
+        assert_eq!(reorder_target(&items, &"a", 1), Some((&"c", false)));
+        assert_eq!(reorder_target(&items, &"a", 2), Some((&"c", true)));
+        assert_eq!(reorder_target(&items, &"c", 0), Some((&"a", false)));
     }
 }
