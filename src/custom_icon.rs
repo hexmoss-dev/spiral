@@ -112,11 +112,18 @@ fn invalidate_resolved() {
 }
 
 fn insert_raster_cache(picture: PathBuf, state: RasterState) {
-    let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.len() >= CACHE_LIMIT {
-        cache.clear();
+    let evicted = {
+        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let evicted = cache.len() >= CACHE_LIMIT;
+        if evicted {
+            cache.clear();
+        }
+        cache.insert(picture, state);
+        evicted
+    };
+    if evicted {
+        invalidate_resolved();
     }
-    cache.insert(picture, state);
 }
 
 /// Watches the desktop `Themes` config group and invalidates cached theme
@@ -157,18 +164,20 @@ fn warm_raster_cache(picture: &Path) {
     } else {
         RasterState::NeedsThumb { mtime, size }
     };
-    let changed = {
+    let should_invalidate = {
         let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(cache.get(picture), Some(RasterState::Pending)) {
             return;
         }
-        if cache.len() >= CACHE_LIMIT {
+        let old = cache.get(picture).cloned();
+        let evicted = cache.len() >= CACHE_LIMIT;
+        if evicted {
             cache.clear();
         }
-        let previous = cache.insert(picture.to_path_buf(), state.clone());
-        previous.is_some_and(|old| old != state)
+        cache.insert(picture.to_path_buf(), state.clone());
+        evicted || old.is_some_and(|prev| prev != state)
     };
-    if changed {
+    if should_invalidate {
         invalidate_resolved();
     }
 }
@@ -772,10 +781,15 @@ mod tests {
         }
     }
 
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn finish_raster_updates_cache_bumps_generation_and_notifies_redraw() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
 
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("large.png");
@@ -805,6 +819,9 @@ mod tests {
 
     #[test]
     fn warm_raster_cache_invalidates_resolved_cache_when_file_changes() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("changed.png");
         let stale_png = dir.path().join("stale-256.png");
@@ -824,7 +841,41 @@ mod tests {
     }
 
     #[test]
+    fn warm_raster_cache_invalidates_resolved_cache_when_raster_cache_evicts() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("evict-changed.png");
+        let stale_png = dir.path().join("evict-stale-256.png");
+        std::fs::write(&original, vec![0u8; (SMALL_RASTER_BYTES + 1) as usize]).unwrap();
+        std::fs::write(&stale_png, b"png").unwrap();
+
+        finish_raster(original.clone(), Some(stale_png.clone()));
+        assert_eq!(resolve(&original, 64.0), Resolved::Picture(stale_png));
+
+        {
+            let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            for i in 0..CACHE_LIMIT {
+                cache.insert(
+                    dir.path().join(format!("filler-{i}.png")),
+                    RasterState::Original,
+                );
+            }
+        }
+
+        std::fs::write(&original, b"small").unwrap();
+        let before = generation();
+        warm_raster_cache(&original);
+        assert!(generation() > before);
+        assert_eq!(resolve(&original, 64.0), Resolved::Picture(original));
+    }
+
+    #[test]
     fn resolve_with_falls_back_to_original_without_thumbnail_observer() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let large = dir.path().join("large-no-observer.png");
         std::fs::write(&large, vec![0u8; (SMALL_RASTER_BYTES + 1) as usize]).unwrap();
