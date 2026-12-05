@@ -28,7 +28,7 @@ and its Open opens the places as well; a place alone has its own menu. The arrow
 between icons by where they stand on the screen, Shift with them adds to the selection,
 Enter opens, F2 renames, Escape clears the selection, and typing a name jumps to it. The
 keyboard goes to the desktop once it is clicked. While tags are on, the menu of files has
-the tags' colours to put on them, and a tagged file's name stands on its tag's colour.
+the tags' colours to put on them, and a tagged file shows its tag's colour dot beside its icon.
 
 Space previews the selected file, as in a Spiral window. Over the desktop the preview is a
 window of its own, one that can be made larger by hand; where it opens, and whether it
@@ -44,8 +44,8 @@ trash first, as the sidebar does. A drive the system mounted is only opened from
 They are not files of the folder, so nothing done to the files reaches them.
 
 The desktop asks for the name of a new folder or document on a card in a window of its
-own, with Cancel beside Create. Its menus, and the tooltips that show a shortened name in
-full, look as they do in a Spiral window.
+own, with Cancel beside Create. Its menus, toasts and the tooltips that show a shortened name in
+full follow the desktop shell's glass and tint settings.
 
 ## Arranging
 

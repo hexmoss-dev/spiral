@@ -663,6 +663,45 @@ pub(crate) fn build(
     window: Option<(f32, f32)>,
 ) -> View<Message> {
     let shape = preview.shape(room(window));
+    build_card(win_id, preview, shape)
+}
+
+/// Standalone resizable preview card for `spiral-desktop`, returning the view,
+/// initial window size, and minimum window size.
+pub(crate) fn build_standalone(
+    win_id: WindowId,
+    preview: &Preview,
+    sized: Option<(f32, f32)>,
+) -> (View<Message>, (u32, u32), (u32, u32)) {
+    let initial = preview.shape(room(None));
+    let body_shape = sized.map_or(initial, |(w, h)| {
+        (w.max(MIN_SIDE), (h - DIALOG_HEADER).max(MIN_SIDE))
+    });
+    let view = build_card(win_id, preview, body_shape)
+        .min_size(MIN_SIDE, MIN_SIDE + DIALOG_HEADER)
+        .max_width(f32::INFINITY)
+        .align(Align::Fill, Align::Fill)
+        .expand()
+        .on_sized(move |w, h| Message::DesktopPreviewSized(win_id, (w, h)));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "positive logical preview dimensions"
+    )]
+    let initial_size = (
+        initial.0.round() as u32,
+        (initial.1 + DIALOG_HEADER).round() as u32,
+    );
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "positive constant minimum preview dimensions"
+    )]
+    let min_size = (MIN_SIDE as u32, (MIN_SIDE + DIALOG_HEADER) as u32);
+    (view, initial_size, min_size)
+}
+
+fn build_card(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<Message> {
     let body: View<Message> = if let Some(video) = &preview.video {
         video_page(win_id, video, shape)
     } else {

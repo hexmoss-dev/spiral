@@ -1381,18 +1381,26 @@ impl SpiralApp {
 
     /// Opens each folder of the selection in a tab of its own, or a window.
     fn open_selected_folders(&mut self, wid: WindowId, windows: bool) {
-        let folders: Vec<PathBuf> = self
+        let (is_desktop, folders): (bool, Vec<PathBuf>) = self
             .win_mut(wid)
             .map(|w| {
                 w.context_menu = None;
-                w.pane()
+                let folders = w
+                    .pane()
                     .selected_entries()
                     .iter()
                     .filter(|e| e.is_dir)
                     .map(|e| e.path.clone())
-                    .collect()
+                    .collect();
+                (w.kind == WindowKind::Desktop, folders)
             })
             .unwrap_or_default();
+        if is_desktop {
+            for folder in folders {
+                desktop::open_in_files(&Location::Path(folder));
+            }
+            return;
+        }
         for folder in folders {
             let location = Some(Location::Path(folder));
             self.sender.send(if windows {
@@ -1708,7 +1716,11 @@ impl SpiralApp {
             }
             Message::NewWindow(loc) => {
                 let target = loc.unwrap_or_else(Self::default_start_location);
-                self.open_window(target);
+                if self.desktop.is_some() {
+                    desktop::open_in_files(&target);
+                } else {
+                    self.open_window(target);
+                }
             }
             Message::OpenArguments(args) => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| meridian_dirs::home());
@@ -1745,6 +1757,10 @@ impl SpiralApp {
                         .map(|w| w.pane().location.clone())
                         .unwrap_or_else(Self::default_start_location)
                 });
+                if self.win(wid).is_some_and(|w| w.kind == WindowKind::Desktop) {
+                    desktop::open_in_files(&target);
+                    return;
+                }
                 let Some(tab_idx) = self.win_mut(wid).map(|w| {
                     if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
                         w.dialog = None;
@@ -2627,27 +2643,6 @@ impl SpiralApp {
                 self.sender.focus_typing("search-bar");
                 self.trigger_search(wid, false);
             }
-            Message::ItemTouchOpen(wid, pane_idx, idx) => {
-                let mut activate = None;
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    if pane.selection_mode {
-                        pane.selection.press(
-                            idx,
-                            Modifiers {
-                                control: true,
-                                ..Modifiers::default()
-                            },
-                        );
-                    } else {
-                        pane.selection.press(idx, Modifiers::default());
-                        activate = pane.visible_entries().get(idx).cloned();
-                    }
-                }
-                if let Some(entry) = activate {
-                    self.activate_entry(wid, pane_idx, entry);
-                }
-            }
             Message::ItemActivate(wid, pane_idx, idx) => {
                 let entry = self
                     .win(wid)
@@ -3314,6 +3309,8 @@ impl SpiralApp {
                     .as_ref()
                     .is_some_and(|desktop| desktop.win == wid)
                     && let Location::Path(dir) = &dest
+                    && self.win(wid).and_then(|w| w.pane().location.as_path())
+                        == Some(dir.as_path())
                 {
                     let own: Vec<String> = uris
                         .iter()
@@ -3776,12 +3773,18 @@ impl SpiralApp {
                 }
             }
             Message::OpenPreview(wid) => {
+                self.close_menu(wid);
                 if self
                     .win(wid)
                     .is_some_and(|w| matches!(w.dialog, Some(WindowDialog::Preview(_))))
                 {
                     if let Some(w) = self.win_mut(wid) {
                         w.dialog = None;
+                    }
+                    if let Some(desktop) = &mut self.desktop
+                        && desktop.win == wid
+                    {
+                        desktop.preview_size = None;
                     }
                     return;
                 }
@@ -3918,6 +3921,11 @@ impl SpiralApp {
                     return;
                 };
                 let pane_idx = w.tab().active_pane;
+                if let Some(desktop) = &mut self.desktop
+                    && desktop.win == wid
+                {
+                    desktop.preview_size = None;
+                }
                 self.activate_entry(wid, pane_idx, preview.entry);
             }
             Message::PreviewPage(wid, delta) => {
@@ -4617,6 +4625,11 @@ impl SpiralApp {
                 if let Some(w) = self.win_mut(wid) {
                     w.dialog = None;
                 }
+                if let Some(desktop) = &mut self.desktop
+                    && desktop.win == wid
+                {
+                    desktop.preview_size = None;
+                }
             }
             Message::DismissToast(wid) => {
                 if let Some(w) = self.win_mut(wid) {
@@ -4786,12 +4799,6 @@ impl SpiralApp {
                             desktop.chosen.clear();
                         }
                     }
-                    Message::ItemTouchOpen(_, _, idx) => {
-                        desktop.cursor = entries
-                            .get(*idx)
-                            .map(|entry| Place::File(entry.name.clone()));
-                        desktop.chosen.clear();
-                    }
                     Message::ClearSelection(_) => desktop.chosen.clear(),
                     Message::OpenItemMenu(..) if pressed_unchosen => desktop.chosen.clear(),
                     Message::DragBegan(_, at) => desktop.grabbed = Some((output.clone(), *at)),
@@ -4905,25 +4912,6 @@ impl SpiralApp {
                     desktop::open_in_files(&location);
                 }
             }
-            Message::DesktopSpecialTouchOpen(wid, id) => {
-                self.close_menu(wid);
-                let open = self.desktop.as_mut().and_then(|desktop| {
-                    desktop.cursor = Some(Place::Special(id.clone()));
-                    desktop.last_click = None;
-                    desktop.chosen = HashSet::from([id.clone()]);
-                    desktop
-                        .specials
-                        .iter()
-                        .find(|special| special.id == id)
-                        .map(|special| special.location.clone())
-                });
-                if let Some(w) = self.win_mut(wid) {
-                    w.pane_mut().selection.clear();
-                }
-                if let Some(location) = open {
-                    desktop::open_in_files(&location);
-                }
-            }
             Message::DesktopSpecialMenu(wid, id, at) => {
                 let Some(desktop) = &mut self.desktop else {
                     return;
@@ -4981,6 +4969,79 @@ impl SpiralApp {
                     .unwrap_or_default();
                 if let Some(desktop) = &mut self.desktop {
                     desktop.sort_now(&entries);
+                }
+            }
+            Message::DesktopPreviewSized(wid, size) => {
+                if let Some(desktop) = &mut self.desktop
+                    && desktop.win == wid
+                    && size.0 > 0.0
+                    && size.1 > 0.0
+                {
+                    let changed = desktop.preview_size.is_none_or(|prev| {
+                        (prev.0 - size.0).abs() >= 1.0 || (prev.1 - size.1).abs() >= 1.0
+                    });
+                    if changed {
+                        desktop.preview_size = Some(size);
+                    }
+                }
+            }
+            Message::DesktopContextMenuKey(wid) => {
+                let Some((entries, paths, dir)) = self.win(wid).map(|w| {
+                    let pane = w.pane();
+                    (
+                        pane.visible_entries().to_vec(),
+                        pane.selected_paths(),
+                        pane.location.as_path().map(Path::to_path_buf),
+                    )
+                }) else {
+                    return;
+                };
+                let Some(desktop) = &self.desktop else {
+                    return;
+                };
+                let has_selection = !paths.is_empty() || !desktop.chosen.is_empty();
+                let Some(at) = desktop.menu_anchor(&entries, has_selection) else {
+                    return;
+                };
+                let menu = if !paths.is_empty() {
+                    ContextMenu::Item {
+                        at,
+                        paths,
+                        by_finger: false,
+                    }
+                } else if !desktop.chosen.is_empty() {
+                    let picked = desktop
+                        .cursor
+                        .as_ref()
+                        .and_then(|place| match place {
+                            Place::Special(id) if desktop.chosen.contains(id) => Some(id.as_str()),
+                            _ => None,
+                        })
+                        .or_else(|| desktop.chosen.iter().next().map(String::as_str));
+                    if let Some(special) = picked.and_then(|id| {
+                        desktop
+                            .specials
+                            .iter()
+                            .find(|special| special.id == id)
+                            .cloned()
+                    }) {
+                        ContextMenu::DesktopPlace {
+                            at,
+                            special: Box::new(special),
+                        }
+                    } else {
+                        ContextMenu::Background { at, dir }
+                    }
+                } else {
+                    ContextMenu::Background { at, dir }
+                };
+                if let Some(w) = self.win_mut(wid) {
+                    w.context_menu = Some(menu);
+                }
+            }
+            Message::DesktopBehind(output, light) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.set_behind(output, light);
                 }
             }
 
@@ -5048,9 +5109,13 @@ impl Component for SpiralApp {
         &self,
         session: meridian_toolkit::style::Choices,
     ) -> meridian_toolkit::style::Choices {
-        meridian_toolkit::style::Choices {
-            app: true,
-            ..session
+        if self.desktop.is_some() {
+            session.for_shell()
+        } else {
+            meridian_toolkit::style::Choices {
+                app: true,
+                ..session
+            }
         }
     }
 
@@ -5089,12 +5154,20 @@ impl Component for SpiralApp {
                         .asking
                         .front()
                         .filter(|_| self.asking_window() == Some(wid));
-                    let (over, cards) = dialogs::desktop_parts(win, asking, &self.devices);
+                    let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
+                    let (over, toast, cards) =
+                        dialogs::desktop_parts(win, asking, &self.devices, preview_size);
                     let mut surfaces = self
                         .desktop
                         .as_ref()
                         .map(|desktop| desktop.surfaces(win, over, &self.cut))
                         .unwrap_or_default();
+                    if let Some(toast) = toast
+                        && let Some(desktop) = &self.desktop
+                        && let Some(surface) = desktop.toast_surface(toast)
+                    {
+                        surfaces.push(surface);
+                    }
                     surfaces.extend(
                         cards
                             .into_iter()
@@ -5577,7 +5650,7 @@ mod tests {
                 (names, pane.loading)
             })
         };
-        // Queued together, so the read itself has handed nothing over yet.
+        // Queued together with Stop so the fast local read cannot finish before Stop cancels it.
         let next = driver.with(|app| app.windows[0].pane().load_gen) + 1;
         let first = crate::file_utils::inspect_path(&sub.join("a.txt"), false).unwrap();
         let sender = driver.sender();
@@ -5591,9 +5664,9 @@ mod tests {
             error: None,
             finished: false,
         });
+        sender.send(Message::Stop(wid));
         driver.settle();
-        assert_eq!(shown(&driver), (vec!["a.txt".to_owned()], true));
-        driver.send(Message::Stop(wid));
+        assert_eq!(shown(&driver), (vec!["a.txt".to_owned()], false));
         std::thread::sleep(LIST_HANDOVER * 3);
         driver.settle();
         assert_eq!(shown(&driver), (vec!["a.txt".to_owned()], false));
@@ -6020,6 +6093,8 @@ mod tests {
                     phase,
                     dx: 10.0,
                     dy: 10.0,
+                    vx: 0.0,
+                    vy: 0.0,
                     x: 12.0,
                     y: 12.0,
                     keys,
@@ -6056,6 +6131,8 @@ mod tests {
                     phase,
                     dx: x - 1200.0,
                     dy: y - 200.0,
+                    vx: 0.0,
+                    vy: 0.0,
                     x,
                     y,
                     keys: Modifiers::default(),
@@ -6953,6 +7030,8 @@ mod tests {
             finger: meridian_toolkit::Finger::Pointer,
             dx,
             dy: 0.0,
+            vx: 0.0,
+            vy: 0.0,
             x: 400.0 + dx,
             y: 100.0,
             keys: Modifiers::default(),
@@ -7110,5 +7189,216 @@ mod tests {
         );
         // Restore starred state so test leaves no side effect.
         driver.send(Message::ToggleStar(wid, target));
+    }
+
+    #[test]
+    fn desktop_choices_use_shell_glass_and_window_uses_app_opaque() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = meridian_toolkit::style::Choices {
+            scheme: meridian_toolkit::style::Scheme::Light,
+            glass: true,
+            glass_tint: 1.0,
+            shell_dark: true,
+            ..meridian_toolkit::style::Choices::default()
+        };
+        let (window_driver, _) = driven(dir.path(), &[]);
+        let window_choices = window_driver.with(|app| app.choices(session));
+        assert!(window_choices.app);
+        assert_eq!(
+            window_choices.scheme,
+            meridian_toolkit::style::Scheme::Light
+        );
+
+        let state = tempfile::tempdir().unwrap();
+        let state_dir = state.path().to_path_buf();
+        let (desktop_driver, _wid) = driven_as(dir.path(), &[], move |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+            app.desktop = Some(desktop::Desktop::new(
+                app.windows[0].id,
+                Vec::new(),
+                crate::desktop::displays::Displays::open(&state_dir.join("displays")),
+                crate::desktop::positions::Positions::open(&state_dir.join("positions")),
+            ));
+        });
+        let desktop_choices = desktop_driver.with(|app| app.choices(session));
+        assert!(!desktop_choices.app);
+        assert!(desktop_choices.glass);
+        assert!((desktop_choices.glass_tint - 1.0).abs() < f32::EPSILON);
+        assert_eq!(
+            desktop_choices.scheme,
+            meridian_toolkit::style::Scheme::Dark
+        );
+    }
+
+    #[test]
+    fn desktop_item_menu_hides_preview_on_folders_and_open_in_new_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, "hello").unwrap();
+
+        let (mut driver, wid) = driven_as(dir.path(), &[], |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+        });
+
+        let folder_labels: Vec<String> = driver.with(|app| {
+            dialogs::item_menu(
+                &app.windows[0],
+                std::slice::from_ref(&folder),
+                &app.devices,
+                false,
+            )
+            .into_iter()
+            .flatten()
+            .map(|item| item.label().to_owned())
+            .collect()
+        });
+        assert!(!folder_labels.contains(&tr!("preview")));
+        assert!(!folder_labels.contains(&tr!("open-in-new-tab")));
+
+        let file_labels: Vec<String> = driver.with(|app| {
+            dialogs::item_menu(
+                &app.windows[0],
+                std::slice::from_ref(&file),
+                &app.devices,
+                false,
+            )
+            .into_iter()
+            .flatten()
+            .map(|item| item.label().to_owned())
+            .collect()
+        });
+        assert!(file_labels.contains(&tr!("preview")));
+
+        let file_idx = driver.with(|app| {
+            app.windows[0]
+                .pane()
+                .visible_entries()
+                .iter()
+                .position(|e| e.path == file)
+                .unwrap()
+        });
+        driver.send(Message::OpenItemMenu(wid, 0, file_idx, (10.0, 10.0), false));
+        assert!(driver.with(|app| app.windows[0].context_menu.is_some()));
+        driver.send(Message::OpenPreview(wid));
+        assert!(driver.with(|app| {
+            app.windows[0].context_menu.is_none()
+                && matches!(app.windows[0].dialog, Some(WindowDialog::Preview(_)))
+        }));
+    }
+
+    #[test]
+    fn desktop_context_menu_key_opens_item_place_or_background_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let output = meridian_toolkit::Output {
+            name: "HEADLESS-1".to_owned(),
+            description: String::new(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            transform: meridian_toolkit::Transform::Normal,
+            mode: None,
+        };
+        let state_dir = state.path().to_path_buf();
+        let home_dir = dir.path().to_path_buf();
+        let (mut driver, wid) = driven_as(dir.path(), &["note.txt"], move |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+            let mut desk = desktop::Desktop::new(
+                app.windows[0].id,
+                vec![output.clone()],
+                crate::desktop::displays::Displays::open(&state_dir.join("displays")),
+                crate::desktop::positions::Positions::open(&state_dir.join("positions")),
+            );
+            desk.specials.push(crate::desktop::specials::SpecialItem {
+                id: "home".to_owned(),
+                label: "Home".to_owned(),
+                icon_name: "user-home".to_owned(),
+                location: Location::Path(home_dir),
+                can_eject: false,
+                device_id: None,
+            });
+            app.desktop = Some(desk);
+        });
+
+        driver.send(Message::DesktopContextMenuKey(wid));
+        assert!(driver.with(|app| matches!(
+            app.windows[0].context_menu,
+            Some(ContextMenu::Background { .. })
+        )));
+
+        driver.send(Message::DesktopSpecialClick(
+            wid,
+            "home".to_owned(),
+            Modifiers::default(),
+        ));
+        driver.send(Message::DesktopContextMenuKey(wid));
+        assert!(driver.with(|app| matches!(
+            app.windows[0].context_menu,
+            Some(ContextMenu::DesktopPlace { .. })
+        )));
+
+        driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::DesktopContextMenuKey(wid));
+        assert!(
+            driver
+                .with(|app| matches!(app.windows[0].context_menu, Some(ContextMenu::Item { .. })))
+        );
+    }
+
+    #[test]
+    fn desktop_parts_returns_titled_cards_and_overlay_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state_dir = state.path().to_path_buf();
+        let (mut driver, wid) = driven_as(dir.path(), &["report.txt"], move |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+            app.windows[0].toast = Some(ToastNotice {
+                message: "Done".to_owned(),
+                action: None,
+            });
+            app.desktop = Some(desktop::Desktop::new(
+                app.windows[0].id,
+                Vec::new(),
+                crate::desktop::displays::Displays::open(&state_dir.join("displays")),
+                crate::desktop::positions::Positions::open(&state_dir.join("positions")),
+            ));
+        });
+
+        driver.send(Message::OpenNewFolder(wid));
+        driver.with(|app| {
+            let win = &app.windows[0];
+            let (over, toast, cards) = dialogs::desktop_parts(win, None, &app.devices, None);
+            assert!(over.is_empty());
+            assert!(toast.is_some());
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].title, tr!("new-folder"));
+        });
+
+        driver.send(Message::DismissDialog(wid));
+        driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::OpenPreview(wid));
+        driver.run_until("preview card shown", |d| {
+            d.with(|app| {
+                !dialogs::desktop_parts(&app.windows[0], None, &app.devices, None)
+                    .2
+                    .is_empty()
+            })
+        });
+        driver.send(Message::DesktopPreviewSized(wid, (900.0, 680.0)));
+        driver.with(|app| {
+            let size = app.desktop.as_ref().and_then(|d| d.preview_size);
+            assert!(size.is_some());
+            let (_, _, cards) =
+                dialogs::desktop_parts(&app.windows[0], None, &app.devices, Some((900.0, 680.0)));
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].title, "report.txt");
+            assert!(cards[0].min_size.0 > 0 && cards[0].min_size.1 > 0);
+        });
+
+        driver.send(Message::DismissDialog(wid));
+        assert!(driver.with(|app| app.desktop.as_ref().and_then(|d| d.preview_size).is_none()));
     }
 }

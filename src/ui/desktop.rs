@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use meridian_desktop::exec::uri_of_path;
 use meridian_style::DIM;
+use meridian_toolkit::meridian::LayerEvents;
 use meridian_toolkit::{
     Align, Anchor, DIALOG_RADIUS, DragData, DragPreview, DropData, DropPhase, Font, Insets,
-    KeyboardInteractivity, Keystroke, Keysym, Layer, LayerOptions, Modifiers, Output, Spring,
-    Surface, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
-    WidgetMotion, WindowOptions, accelerator, column, empty, label, layer, overlay, paint, row,
-    themed_icon, window,
+    KeyboardInteractivity, Keystroke, Keysym, Layer, LayerOptions, Output, Spring, Surface, View,
+    Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, WidgetMotion,
+    WindowOptions, accelerator, column, empty, label, layer, overlay, paint, row, themed_icon,
+    window,
 };
 
 use crate::config::DESKTOP_APP_ID;
@@ -27,10 +28,11 @@ use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::prefs::DesktopPrefs;
 use crate::tr;
+use crate::ui::dialogs::DesktopCard;
 use crate::ui::state::{Message, WindowId, WindowState};
 use crate::ui::views::{
-    DragPreviewFn, EMBLEM, GridTiles, PileFellow, WALLPAPER_TEXT, build_pile, chosen_tile,
-    dropped_files, file_icon, grid_cell,
+    DragPreviewFn, EMBLEM, GridTiles, PileFellow, build_pile, chosen_tile, dropped_files,
+    file_icon, grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
 };
 
 /// How long files dropped from elsewhere are waited for to put them where
@@ -73,6 +75,10 @@ pub(crate) struct Desktop {
     pub(crate) band: Option<Band>,
     /// What the captions under each place say, by its id, while they show.
     pub(crate) facts: HashMap<String, PlaceFacts>,
+    /// Current size of the desktop's standalone Space Preview window, if resized.
+    pub(crate) preview_size: Option<(f32, f32)>,
+    /// Whether the wallpaper behind each output is light (true => dark ink).
+    shades: HashMap<String, bool>,
 }
 
 /// What the captions under a place are made of: its folder as a file's,
@@ -185,9 +191,70 @@ impl Desktop {
             expected: Vec::new(),
             band: None,
             facts: HashMap::new(),
+            preview_size: None,
+            shades: HashMap::new(),
         };
         desktop.set_outputs(outputs);
         desktop
+    }
+
+    /// Updates the wallpaper brightness tracked behind `output`, using a
+    /// hysteresis band (0.45..0.55) to avoid flicker.
+    pub(crate) fn set_behind(&mut self, output: String, light: f32) {
+        let current = self.shades.get(&output).copied().unwrap_or(false);
+        let next = if light >= 0.55 {
+            true
+        } else if light <= 0.45 {
+            false
+        } else {
+            current
+        };
+        self.shades.insert(output, next);
+    }
+
+    /// Anchor point for a keyboard-invoked context menu (`Menu` / `Shift+F10`):
+    /// the focused icon's center when something is selected, or the display's center.
+    pub(crate) fn menu_anchor(
+        &self,
+        entries: &[FileEntry],
+        has_selection: bool,
+    ) -> Option<(f32, f32)> {
+        let output = self
+            .on
+            .as_deref()
+            .or_else(|| self.outputs.first().map(|o| o.name.as_str()))?;
+        if has_selection
+            && let Some(cursor) = &self.cursor
+            && let Some((grid, tiles)) = self.tiles_on(entries, output)
+            && let Some((_, at)) = tiles.iter().find(|(place, _)| place == cursor)
+        {
+            let size = grid.cell_size();
+            return Some(((at.x + size.x / 2.0) as f32, (at.y + size.y / 2.0) as f32));
+        }
+        let shown = self.outputs.iter().find(|o| o.name == output)?;
+        Some((shown.width as f32 / 2.0, shown.height as f32 / 2.0))
+    }
+
+    /// An overlay layer surface for a desktop toast so it stays visible above
+    /// open windows.
+    pub(crate) fn toast_surface(&self, toast: View<Message>) -> Option<Surface<Message>> {
+        let output = self
+            .on
+            .clone()
+            .filter(|name| self.outputs.iter().any(|o| o.name == *name))
+            .or_else(|| self.outputs.first().map(|o| o.name.clone()))?;
+        let options = LayerOptions {
+            layer: Layer::Overlay,
+            anchor: Anchor::Bottom,
+            size: (0, 0),
+            exclusive_zone: 0,
+            margins: [0, 0, 12, 0],
+            keyboard: KeyboardInteractivity::None,
+            output: Some(output.clone()),
+            namespace: "spiral-desktop-toast".to_owned(),
+            passive: false,
+        };
+        Some(layer(("desktop-toast", output), options, toast))
     }
 
     pub(crate) fn set_outputs(&mut self, outputs: Vec<Output>) {
@@ -282,7 +349,7 @@ impl Desktop {
                 .map(FileEntry::uri)
                 .collect()
         };
-        let tiles = GridTiles {
+        let mut tiles = GridTiles {
             win_id: win.id,
             pane_idx: 0,
             entries: Rc::clone(&entries),
@@ -295,6 +362,7 @@ impl Desktop {
             cell,
             cut: Rc::clone(cut),
             on_wallpaper: true,
+            wallpaper_light: false,
             alone: alone_file,
             thumbnails: crate::prefs::thumbnails_for(&pane.location),
         };
@@ -309,6 +377,8 @@ impl Desktop {
             let Some(items) = by_output.get(&output.name) else {
                 continue;
             };
+            let wallpaper_light = self.shades.get(&output.name).copied().unwrap_or(false);
+            tiles.wallpaper_light = wallpaper_light;
             let (_, _, placed) = self.arranged(output, items, cell, &prefs);
             let total_chosen = pane.selection.len() + self.chosen.len();
             let desktop_pile = (total_chosen > 1).then(|| {
@@ -381,6 +451,7 @@ impl Desktop {
                             self.chosen.contains(&special.id),
                             alone_special == Some(&special.id),
                         ),
+                        wallpaper_light,
                         zoom,
                         cell,
                         (&captions, self.facts.get(&special.id)),
@@ -442,7 +513,11 @@ impl Desktop {
                 namespace: "spiral-desktop".to_owned(),
                 passive: false,
             };
-            surfaces.push(layer(("desktop", output.name.clone()), options, root));
+            let behind_name = output.name.clone();
+            surfaces.push(
+                layer(("desktop", output.name.clone()), options, root)
+                    .on_behind(move |light| Message::DesktopBehind(behind_name.clone(), light)),
+            );
         }
         surfaces
     }
@@ -862,6 +937,7 @@ fn band_view(from: (f32, f32), to: (f32, f32)) -> View<Message> {
         .max_height(height)
         .background(paint::ACCENT.opacity(0.2))
         .border(1.0, paint::ACCENT)
+        .radius(6.0)
         .align(Align::Start, Align::Start)
         .margin(Insets {
             left,
@@ -890,7 +966,7 @@ fn desktop_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
     if let Some(step) = step.filter(|_| plain) {
         return Some(Message::DesktopStep(win_id, step, keys.shift));
     }
-    if keystroke.keysym == Keysym::space && keys == Modifiers::default() {
+    if keystroke.keysym == Keysym::space && plain && !keys.shift {
         return (!keystroke.repeat).then_some(Message::OpenPreview(win_id));
     }
     let struck = accelerator::of(keystroke)?;
@@ -907,6 +983,8 @@ fn desktop_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
         ("<Control>z", Message::Undo(win_id)),
         ("<Control><Shift>z", Message::Redo(win_id)),
         ("<Alt>Return", Message::OpenProperties(win_id, None)),
+        ("Menu", Message::DesktopContextMenuKey(win_id)),
+        ("<Shift>F10", Message::DesktopContextMenuKey(win_id)),
         ("Delete", Message::TrashSelected(win_id)),
         ("<Shift>Delete", Message::AskDeleteSelected(win_id)),
     ]
@@ -985,35 +1063,46 @@ impl DesktopPile {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "desktop special tile presentation inputs"
+)]
 fn special_tile(
     win_id: WindowId,
     special: &SpecialItem,
     (chosen, alone): (bool, bool),
+    wallpaper_light: bool,
     zoom: f32,
     (width, height): (f32, f32),
     (captions, facts): (&[String], Option<&PlaceFacts>),
     pile: Option<&Rc<DesktopPile>>,
 ) -> View<Message> {
+    let (wp_ink, wp_shadow) = wallpaper_ink(wallpaper_light);
+    let truncates = may_truncate(&special.label, width - 16.0);
+    let overflowing = alone && truncates;
     let caption_views: Vec<View<Message>> = facts
         .map(|facts| {
             (captions.iter())
                 .filter_map(|kind| facts.caption(kind))
                 .map(|text| {
-                    label(text)
+                    let caption = label(text)
                         .font(Font::SMALL)
                         .opacity(DIM)
                         .ellipsize()
-                        .max_text_width(width - 16.0)
-                        .color(WALLPAPER_TEXT)
-                        .align(Align::Center, Align::Start)
-                        .into()
+                        .max_text_width(width - 16.0);
+                    let caption = if overflowing {
+                        caption
+                    } else {
+                        caption.color(wp_ink).drop_shadow(wp_shadow)
+                    };
+                    caption.align(Align::Center, Align::Start).into()
                 })
                 .collect()
         })
         .unwrap_or_default();
     let id = special.id.clone();
-    let touch_id = special.id.clone();
     let menu_id = special.id.clone();
+    let finger_menu_id = special.id.clone();
     let drag_id = special.id.clone();
     let names = vec![special.icon_name.clone(), "folder".to_owned()];
     let drag_names = names.clone();
@@ -1033,44 +1122,80 @@ fn special_tile(
         name.wrap()
     } else {
         name.ellipsize_in_middle().max_lines(2)
-    };
-    let tile = overlay![
-        column![
-            icon,
-            name.centered()
-                .max_text_width(width - 16.0)
-                .color(WALLPAPER_TEXT)
-                .align(Align::Center, Align::Start),
-            ..caption_views
-        ]
-        .spacing(4.0)
-        .margin(Insets::all(8.0))
+    }
+    .centered()
+    .max_text_width(width - 16.0);
+    let name = if overflowing {
+        name
+    } else {
+        name.color(wp_ink).drop_shadow(wp_shadow)
+    }
+    .align(Align::Center, Align::Start);
+    let mut tile = overlay![
+        column![icon, name, ..caption_views]
+            .spacing(4.0)
+            .margin(Insets::all(8.0))
     ]
     .min_size(width, height)
     .radius(12.0)
-    .hover_background(paint::LIST_ROW_HOVER)
-    .pressed_background(paint::LIST_ROW_PRESSED)
     .selected(chosen)
-    .washed_item(chosen)
-    .on_press_with(move |keys| Message::DesktopSpecialClick(win_id, id.clone(), keys))
-    .on_touch_press(Message::DesktopSpecialTouchOpen(win_id, touch_id))
-    .on_secondary_press(move |x, y| Message::DesktopSpecialMenu(win_id, menu_id.clone(), (x, y)))
-    .on_drag(move |drag| Message::DesktopPlaceDrag(win_id, drag_id.clone(), drag))
-    .draggable_internal(PLACES_CARRIED, move |preview| {
-        if let Some(pile) = &drag_pile {
-            pile.view(
-                &lead_place,
-                &lead_label,
-                DesktopPileIcon::Special(drag_names.clone()),
-                preview,
-            )
-        } else {
-            themed_icon(drag_names.clone(), 40.0).into()
-        }
-    })
-    .accessible_name(special.label.clone());
+    .washed_item(chosen);
+    if !chosen {
+        let (hover, pressed) = wallpaper_hover(wallpaper_light);
+        tile = tile.hover_background(hover).pressed_background(pressed);
+    }
+    if truncates {
+        tile = tile.tooltip(special.label.clone());
+    }
+    let tile = takes_files(
+        tile.on_press_with(move |keys| Message::DesktopSpecialClick(win_id, id.clone(), keys))
+            .on_secondary_press(move |x, y| {
+                Message::DesktopSpecialMenu(win_id, menu_id.clone(), (x, y))
+            })
+            .on_finger_menu(move |x, y| {
+                Message::DesktopSpecialMenu(win_id, finger_menu_id.clone(), (x, y))
+            })
+            .on_drag(move |drag| Message::DesktopPlaceDrag(win_id, drag_id.clone(), drag))
+            .draggable_internal(PLACES_CARRIED, move |preview| {
+                if let Some(pile) = &drag_pile {
+                    pile.view(
+                        &lead_place,
+                        &lead_label,
+                        DesktopPileIcon::Special(drag_names.clone()),
+                        preview,
+                    )
+                } else {
+                    let size = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
+                        preview.size
+                    } else {
+                        (width, height)
+                    };
+                    build_pile(
+                        (
+                            themed_icon(drag_names.clone(), zoom).into(),
+                            lead_label.clone(),
+                        ),
+                        Vec::new(),
+                        size,
+                        preview.from,
+                        preview.by_touch,
+                        1,
+                    )
+                }
+            })
+            .accessible_name(special.label.clone()),
+        win_id,
+        special.location.clone(),
+        None,
+    );
     let tile = if chosen {
-        chosen_tile(tile.into(), alone.then_some(height), true)
+        chosen_tile(
+            tile.into(),
+            alone.then_some(height),
+            true,
+            wallpaper_light,
+            overflowing,
+        )
     } else {
         tile.into()
     };
@@ -1082,18 +1207,22 @@ fn special_tile(
 const PLACES_CARRIED: &str = "spiral-desktop-places";
 
 /// A dialog or question of the desktop's, the card as a window of its own.
-pub(crate) fn card_window(win: WindowId, at: usize, card: View<Message>) -> Surface<Message> {
+pub(crate) fn card_window(win: WindowId, at: usize, card: DesktopCard) -> Surface<Message> {
+    let resizable = card.min_size != (0, 0);
     let options = WindowOptions {
-        title: tr!("desktop"),
+        title: card.title,
         app_id: DESKTOP_APP_ID.to_owned(),
-        modal: true,
+        size: card.size,
+        min_size: card.min_size,
+        modal: !resizable,
         corners: DIALOG_RADIUS as u32,
         ..WindowOptions::default()
     };
     window(
-        ("desktop-card", at),
+        ("desktop-card", resizable, at),
         options,
-        card.margin(Insets::default())
+        card.view
+            .margin(Insets::default())
             .window_handle()
             .whole_window(),
     )
@@ -1363,5 +1492,53 @@ mod tests {
             facts["home"].caption("type").is_some(),
             "the folder's own captions"
         );
+    }
+
+    #[test]
+    fn wallpaper_brightness_uses_hysteresis_band() {
+        let state = tempfile::tempdir().unwrap();
+        let output = test_output("HEADLESS-1", 0);
+        let mut desktop = Desktop::new(
+            WindowId(1),
+            vec![output.clone()],
+            Displays::open(&state.path().join("displays")),
+            Positions::open(&state.path().join("positions")),
+        );
+        desktop.set_behind(output.name.clone(), 0.60);
+        assert_eq!(desktop.shades.get(&output.name), Some(&true));
+        desktop.set_behind(output.name.clone(), 0.50);
+        assert_eq!(desktop.shades.get(&output.name), Some(&true));
+        desktop.set_behind(output.name.clone(), 0.40);
+        assert_eq!(desktop.shades.get(&output.name), Some(&false));
+        desktop.set_behind(output.name.clone(), 0.50);
+        assert_eq!(desktop.shades.get(&output.name), Some(&false));
+    }
+
+    #[test]
+    fn menu_anchor_uses_focused_icon_or_display_center() {
+        let state = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let output = test_output("HEADLESS-1", 0);
+        let mut desktop = Desktop::new(
+            WindowId(1),
+            vec![output.clone()],
+            Displays::open(&state.path().join("displays")),
+            Positions::open(&state.path().join("positions")),
+        );
+        let path = files.path().join("note.txt");
+        std::fs::write(&path, "hi").unwrap();
+        let entry = crate::file_utils::inspect_path(&path, false).unwrap();
+        desktop.keep_places(std::slice::from_ref(&entry));
+        desktop.cursor = Some(Place::File("note.txt".to_owned()));
+
+        let center = (output.width as f32 / 2.0, output.height as f32 / 2.0);
+        assert_eq!(
+            desktop.menu_anchor(std::slice::from_ref(&entry), false),
+            Some(center)
+        );
+        let on_icon = desktop
+            .menu_anchor(std::slice::from_ref(&entry), true)
+            .unwrap();
+        assert_ne!(on_icon, center);
     }
 }

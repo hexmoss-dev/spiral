@@ -135,7 +135,6 @@ enum Message {
     SelectFilter(u64, usize),
     SetChoice(u64, String, String),
     ItemClick(u64, usize, Modifiers),
-    ItemTouchOpen(u64, usize),
     EnterSelectionMode(u64, usize),
     ExitSelectionMode(u64),
     Step(u64, usize, Modifiers),
@@ -572,40 +571,6 @@ impl Component for PortalApp {
                             } else {
                                 accept_now = true;
                             }
-                        }
-                    }
-                }
-                if let Some(loc) = open_dir {
-                    self.update(Message::Navigate(id, loc));
-                } else if accept_now {
-                    self.update(Message::Accept(id));
-                }
-            }
-            Message::ItemTouchOpen(id, idx) => {
-                let mut open_dir = None;
-                let mut accept_now = false;
-                if let Some(s) = self.session_mut(id) {
-                    let visible = s.visible_entries();
-                    if let Some(entry) = visible.get(idx).cloned() {
-                        s.cursor = Some(entry.path.clone());
-                        let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
-                        if multiple && s.selection_mode {
-                            s.selection.press(
-                                idx,
-                                Modifiers {
-                                    control: true,
-                                    ..Modifiers::default()
-                                },
-                            );
-                        } else if entry.is_dir {
-                            s.selection.press(idx, Modifiers::default());
-                            open_dir = Some(Location::Path(entry.path));
-                        } else if matches!(s.mode, Mode::Save) {
-                            s.selection.press(idx, Modifiers::default());
-                            s.save_name = entry.display_name;
-                        } else {
-                            s.selection.press(idx, Modifiers::default());
-                            accept_now = true;
                         }
                     }
                 }
@@ -1600,8 +1565,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             .radius(10.0)
             .selected(chosen)
             .washed_item(chosen)
-            .on_press_with(move |keys| Message::ItemClick(id, idx, keys))
-            .on_touch_press(Message::ItemTouchOpen(id, idx));
+            .on_press_with(move |keys| Message::ItemClick(id, idx, keys));
             let tile = if multiple {
                 tile.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
             } else {
@@ -1720,7 +1684,6 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .on_press(move |idx, keys| Message::ItemClick(id, idx, keys))
         .selected(move |idx| sel.is_chosen(idx))
         .each_row(move |idx, row| {
-            let row = row.on_touch_press(Message::ItemTouchOpen(id, idx));
             if multiple {
                 row.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
             } else {
@@ -2248,7 +2211,7 @@ mod tests {
 
         // Long press enters touch selection mode with that file chosen; further taps toggle.
         driver.send(Message::EnterSelectionMode(id, 1));
-        driver.send(Message::ItemTouchOpen(id, 2));
+        driver.send(Message::ItemClick(id, 2, Modifiers::default()));
         assert!(driver.with(|app| {
             let s = &app.sessions[0];
             s.selection_mode && s.selection.chosen().collect::<Vec<_>>() == [1, 2]
@@ -2276,15 +2239,20 @@ mod tests {
         assert!(driver.with(zoom_of) > before_zoom);
         driver.send(Message::ZoomReset(id));
 
-        // Plain touch tap on a folder opens it immediately.
-        driver.send(Message::ItemTouchOpen(id, 0));
+        // Single tap selects a folder; double tap opens it.
+        driver.send(Message::ItemClick(id, 0, Modifiers::default()));
+        assert_eq!(
+            driver.with(|app| app.sessions[0].location.clone()),
+            Location::Path(dir.path().to_path_buf())
+        );
+        driver.send(Message::ItemClick(id, 0, Modifiers::default()));
         assert_eq!(
             driver.with(|app| app.sessions[0].location.clone()),
             Location::Path(sub)
         );
         assert!(reply_rx.try_recv().unwrap().is_none());
 
-        // Plain touch tap on a file opens it and finishes the open chooser.
+        // Single tap selects a file; double tap accepts it and finishes the open chooser.
         driver.send(Message::Navigate(
             id,
             Location::Path(dir.path().to_path_buf()),
@@ -2295,7 +2263,9 @@ mod tests {
                     && app.sessions[0].entries.len() == 3
             })
         });
-        driver.send(Message::ItemTouchOpen(id, 1));
+        driver.send(Message::ItemClick(id, 1, Modifiers::default()));
+        assert_eq!(driver.with(|app| app.sessions.len()), 1);
+        driver.send(Message::ItemClick(id, 1, Modifiers::default()));
         assert!(driver.with(|app| app.sessions.is_empty()));
         assert!(reply_rx.try_recv().unwrap().is_some());
     }

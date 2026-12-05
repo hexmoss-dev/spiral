@@ -1010,7 +1010,6 @@ pub enum Message {
     TypeToSearch(WindowId, String),
     /// Another program's copy took the place of the files cut.
     ClipboardFilesLost,
-    ItemTouchOpen(WindowId, usize, usize),
     ItemActivate(WindowId, usize, usize),
     SelectAll(WindowId),
     InvertSelection(WindowId),
@@ -1107,8 +1106,6 @@ pub enum Message {
     DesktopOpenSpecial(Location),
     /// Home, the trash or a drive on the desktop pressed, by its id.
     DesktopSpecialClick(WindowId, String, Modifiers),
-    /// Home, the trash or a drive on the desktop tapped on a touchscreen.
-    DesktopSpecialTouchOpen(WindowId, String),
     DesktopSpecialMenu(WindowId, String, (f32, f32)),
     /// Files' icons taken up by a drag, from where it came down on the
     /// surface; the menu goes.
@@ -1123,6 +1120,12 @@ pub enum Message {
     /// An arrow struck on the desktop, as a step on the screen, Shift held
     /// to add the icon it comes to.
     DesktopStep(WindowId, (f64, f64), bool),
+    /// The desktop's standalone Space Preview window was resized.
+    DesktopPreviewSized(WindowId, (f32, f32)),
+    /// Menu or Shift+F10 struck on the desktop.
+    DesktopContextMenuKey(WindowId),
+    /// Luminance of the wallpaper behind a desktop layer surface, 0..=1.
+    DesktopBehind(String, f32),
     /// Letters typed on the desktop, to jump to the name they start.
     DesktopType(WindowId, String),
     SetDesktopArrangement(WindowId, crate::enums::Arrangement),

@@ -47,6 +47,19 @@ fn chosen(all: &[DesktopEntry]) -> Option<DesktopEntry> {
     .cloned()
 }
 
+/// Whether at least one terminal emulator can be launched.
+pub fn available() -> bool {
+    let pref = crate::prefs::general().terminal;
+    if !pref.is_empty()
+        && !pref.ends_with(".desktop")
+        && crate::file_utils::find_program_in_path(&pref).is_some()
+    {
+        return true;
+    }
+    let all = apps::all();
+    chosen(&all).is_some()
+}
+
 /// Open a terminal emulator with its working directory set to `dir`.
 pub fn open_in(dir: &Path) -> Result<(), String> {
     let pref = crate::prefs::general().terminal;

@@ -306,10 +306,10 @@ folder holding the item and selects it there.
 
 ## Touch
 
-On a touchscreen a tap opens a file or a folder, whatever Preferences says a mouse takes,
-and a finger dragged over the files scrolls them. In a file dialog a tap on a file only
-picks it out, and the dialog's own button takes it, so saving over a file is never a
-single touch. Holding a finger on something stands
+On a touchscreen a tap follows the click policy in Preferences (double-tap to open by
+default, or single-tap when Single Click is chosen), and a finger dragged over the files
+scrolls them. In a file dialog a single tap selects a file and a double-tap opens a folder
+or accepts a file, while saving over a file uses the dialog's Save button. Holding a finger on something stands
 in for the right click: the file, sidebar entry, breadcrumb or desktop icon held is
 selected and its menu opens while the finger is still down. Lifting the finger leaves the
 menu open; moving it on instead closes the menu and picks the files up to drag them, or a

@@ -285,6 +285,40 @@ fn follow_indexes(ended: &Ended) {
     }
 }
 
+/// Window title for `asking` when shown as a standalone desktop window.
+pub fn question_title(asking: &Asking) -> String {
+    match &asking.question {
+        Question::Conflict {
+            destination, merge, ..
+        } => {
+            let dest_name = name(destination);
+            if *merge {
+                tr!("merge-folder-name", name = &dest_name)
+            } else {
+                tr!("replace-file-name", name = &dest_name)
+            }
+        }
+        Question::Error { verb, file, .. } => match verb {
+            Verb::Trashing => tr!("error-while-trashing-name", name = name(file)),
+            Verb::Moving => tr!("error-while-moving-name", name = name(file)),
+            Verb::Copying => tr!("error-while-copying-name", name = name(file)),
+            Verb::Deleting => tr!("error-while-deleting-name", name = name(file)),
+            Verb::Renaming => tr!("error-while-renaming-name", name = name(file)),
+        },
+        Question::PermanentDelete { file, .. } => {
+            tr!("cannot-move-name-to-trash", name = name(file))
+        }
+        Question::IntoItself { is_move, .. } => {
+            if *is_move {
+                tr!("you-cannot-move-a-folder-into")
+            } else {
+                tr!("you-cannot-copy-a-folder-into")
+            }
+        }
+        Question::Password { .. } => tr!("enter-password"),
+    }
+}
+
 /// The question on screen, as an alert over the window.
 pub fn question_view(asking: &Asking) -> View<Message> {
     let reply = |reply: Reply| Message::Answer(reply);

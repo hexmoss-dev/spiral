@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::tr;
-use meridian_style::{DIM, DISABLED};
+use meridian_style::{DIM, DISABLED, Tier};
 use meridian_toolkit::{
     Align, Axis, Cursor, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font,
     Insets, IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
@@ -56,13 +56,52 @@ const PILE_STEPS: [(f32, f32, f32); 6] = [
 /// How far in from the lead tile's top and end the count sits, as the
 /// tile's content does.
 const PILE_COUNT_INSET: f32 = 8.0;
-/// Room around the pile for the icons under it and the count.
-const PILE_ROOM: f32 = 12.0;
+/// Room around the pile for the icons under it, the count, and the card shadow.
+const PILE_ROOM: f32 = 20.0;
 /// How tall a line of a file's name is under its icon in the grid, which
 /// keeps room for two.
 const NAME_LINE: f32 = 20.0;
-/// A name's colour over the wallpaper, as the desktop draws it.
-pub(crate) const WALLPAPER_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 0.96];
+/// Text colour and soft drop shadow over the desktop wallpaper: white ink over
+/// dark wallpapers, near-black ink over light wallpapers.
+pub(crate) fn wallpaper_ink(light: bool) -> ([f32; 4], meridian_canvas::DropShadow) {
+    if light {
+        (
+            [0.11, 0.11, 0.13, 0.96],
+            meridian_canvas::DropShadow {
+                offset: meridian_canvas::Point { x: 0.0, y: 1.0 },
+                blur: 3.0,
+                color: [1.0, 1.0, 1.0, 0.65],
+            },
+        )
+    } else {
+        (
+            [1.0, 1.0, 1.0, 0.96],
+            meridian_canvas::DropShadow {
+                offset: meridian_canvas::Point { x: 0.0, y: 1.0 },
+                blur: 3.0,
+                color: [0.0, 0.0, 0.0, 0.6],
+            },
+        )
+    }
+}
+
+/// Hover and pressed fills for a desktop tile over a light or dark wallpaper.
+pub(crate) fn wallpaper_hover(light: bool) -> ([f32; 4], [f32; 4]) {
+    if light {
+        ([0.0, 0.0, 0.0, 0.08], [0.0, 0.0, 0.0, 0.14])
+    } else {
+        ([1.0, 1.0, 1.0, 0.14], [1.0, 1.0, 1.0, 0.22])
+    }
+}
+
+/// Whether `name` is long enough to risk middle-truncation across two lines
+/// inside `text_width` logical pixels.
+pub(crate) fn may_truncate(name: &str, text_width: f32) -> bool {
+    #[expect(clippy::cast_precision_loss, reason = "short filename character count")]
+    let chars = name.chars().count() as f32;
+    let per_line = (text_width / 6.8).max(4.0);
+    chars > per_line * 1.55
+}
 
 /// Build the main content area of a window (optional tab strip + single or split panes),
 /// the tab strip shown when `taking_tab`, for a tab dragged to be let go of there.
@@ -487,7 +526,13 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
 /// and text goes on to search.
 pub(crate) fn files_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
     let keys = keystroke.modifiers;
-    if keystroke.keysym == Keysym::space && keystroke.pressed && keys == Modifiers::default() {
+    if keystroke.keysym == Keysym::space
+        && keystroke.pressed
+        && !keys.control
+        && !keys.alt
+        && !keys.logo
+        && !keys.shift
+    {
         return (!keystroke.repeat).then_some(Message::OpenPreview(win_id));
     }
     let typed = keystroke.pressed
@@ -590,22 +635,24 @@ pub(crate) fn build_pile(
     .min_size(cell.0, 0.0)
     .max_width(cell.0)
     .radius(12.0)
-    .washed_item(true);
+    .part(Tier::Menu);
     layers.push(placed(tile.into(), origin));
-    let count = overlay![
-        label(gathered.to_string())
-            .font(Font::SMALL.bold())
-            .align(Align::Center, Align::Center)
-            .margin(Insets::x(7.0))
-    ]
-    .min_size(20.0, 18.0)
-    .radius(9.0)
-    .background(paint::ACCENT)
-    .foreground(paint::ON_ACCENT)
-    .align(Align::End, Align::Start)
-    .margin(Insets::all(PILE_COUNT_INSET));
-    let corner = overlay![count].min_size(cell.0, 0.0).max_width(cell.0);
-    layers.push(placed(corner.into(), origin));
+    if gathered > 1 {
+        let count = overlay![
+            label(gathered.to_string())
+                .font(Font::SMALL.bold())
+                .align(Align::Center, Align::Center)
+                .margin(Insets::x(7.0))
+        ]
+        .min_size(20.0, 18.0)
+        .radius(9.0)
+        .background(paint::ACCENT)
+        .foreground(paint::ON_ACCENT)
+        .align(Align::End, Align::Start)
+        .margin(Insets::all(PILE_COUNT_INSET));
+        let corner = overlay![count].min_size(cell.0, 0.0).max_width(cell.0);
+        layers.push(placed(corner.into(), origin));
+    }
     let size = (
         right - left + 2.0 * PILE_ROOM,
         bottom - top + 2.0 * PILE_ROOM,
@@ -749,8 +796,10 @@ pub(crate) struct GridTiles {
     pub(crate) captions: Rc<[String]>,
     pub(crate) cell: (f32, f32),
     pub(crate) cut: Rc<HashSet<String>>,
-    /// Names light, over the wallpaper, as the desktop shows them.
+    /// Names over the wallpaper, as the desktop shows them.
     pub(crate) on_wallpaper: bool,
+    /// Whether the wallpaper behind the desktop is light (uses dark ink).
+    pub(crate) wallpaper_light: bool,
     /// The tile chosen alone, which shows its whole name, drawn over the
     /// tiles under it.
     pub(crate) alone: Option<usize>,
@@ -846,6 +895,9 @@ impl GridTiles {
         .align(Align::Center, Align::Start);
 
         let alone = self.alone == Some(idx);
+        let truncates = may_truncate(&entry.display_name, cell_w - 16.0);
+        let overflowing = self.on_wallpaper && alone && truncates;
+        let (wp_ink, wp_shadow) = wallpaper_ink(self.wallpaper_light);
         let name_lbl = label(entry.display_name.clone());
         let name_lbl = if alone {
             name_lbl.wrap()
@@ -853,13 +905,13 @@ impl GridTiles {
             name_lbl.ellipsize_in_middle().max_lines(2)
         }
         .centered()
-        .max_text_width(cell_w - 16.0)
-        .align(Align::Center, Align::Start);
-        let name_lbl = if self.on_wallpaper {
-            name_lbl.color(WALLPAPER_TEXT)
+        .max_text_width(cell_w - 16.0);
+        let name_lbl = if self.on_wallpaper && !overflowing {
+            name_lbl.color(wp_ink).drop_shadow(wp_shadow)
         } else {
             name_lbl
-        };
+        }
+        .align(Align::Center, Align::Start);
 
         let cap_views: Vec<View<Message>> = self
             .captions
@@ -871,8 +923,8 @@ impl GridTiles {
                     .opacity(DIM)
                     .ellipsize()
                     .max_text_width(cell_w - 16.0);
-                let caption = if self.on_wallpaper {
-                    caption.color(WALLPAPER_TEXT)
+                let caption = if self.on_wallpaper && !overflowing {
+                    caption.color(wp_ink).drop_shadow(wp_shadow)
                 } else {
                     caption
                 };
@@ -892,12 +944,32 @@ impl GridTiles {
 
         let gathered = drag_paths.len();
         let drag_icon_names = entry.icon_names();
+        let drag_name = entry.display_name.clone();
+        let on_wallpaper = self.on_wallpaper;
         let (entries, cell) = (Rc::clone(&self.entries), self.cell);
         let drag_icon = move |preview: &DragPreview| -> View<Message> {
             if chosen && let Some(custom) = &custom_pile {
                 custom(preview)
             } else if gathered > 1 {
                 pile(&entries, idx, preview, zoom, cell, gathered)
+            } else if on_wallpaper {
+                let icon = entries
+                    .get(idx)
+                    .map(|e| file_icon(e, zoom, 8.0))
+                    .unwrap_or_else(|| themed_icon(drag_icon_names.clone(), zoom).into());
+                let size = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
+                    preview.size
+                } else {
+                    cell
+                };
+                build_pile(
+                    (icon, drag_name.clone()),
+                    Vec::new(),
+                    size,
+                    preview.from,
+                    preview.by_touch,
+                    1,
+                )
             } else {
                 single_drag_icon(drag_icon_names.clone())
             }
@@ -905,12 +977,23 @@ impl GridTiles {
         let mut tile = overlay![inner]
             .min_size(cell_w, cell_h)
             .radius(12.0)
-            .hover_background(paint::LIST_ROW_HOVER)
-            .pressed_background(paint::LIST_ROW_PRESSED)
             .selected(chosen)
-            .washed_item(chosen)
+            .washed_item(chosen);
+        if self.on_wallpaper {
+            if !chosen {
+                let (hover, pressed) = wallpaper_hover(self.wallpaper_light);
+                tile = tile.hover_background(hover).pressed_background(pressed);
+            }
+        } else {
+            tile = tile
+                .hover_background(paint::LIST_ROW_HOVER)
+                .pressed_background(paint::LIST_ROW_PRESSED);
+        }
+        if truncates {
+            tile = tile.tooltip(entry.display_name.clone());
+        }
+        let mut tile = tile
             .on_press_with(move |mods| Message::ItemClick(win_id, pane_idx, idx, mods))
-            .on_touch_press(Message::ItemTouchOpen(win_id, pane_idx, idx))
             .on_secondary_press(move |x, y| {
                 Message::OpenItemMenu(win_id, pane_idx, idx, (x, y), false)
             })
@@ -921,10 +1004,12 @@ impl GridTiles {
 
         if entry.is_dir {
             let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
-            tile = tile.on_middle_press(Message::NewTab(
-                win_id,
-                Some(Location::Path(entry.path.clone())),
-            ));
+            if !self.on_wallpaper {
+                tile = tile.on_middle_press(Message::NewTab(
+                    win_id,
+                    Some(Location::Path(entry.path.clone())),
+                ));
+            }
             tile = takes_files(
                 tile,
                 win_id,
@@ -938,7 +1023,13 @@ impl GridTiles {
             tile = tile.opacity(HIDDEN);
         }
         let tile = if alone || (chosen && self.on_wallpaper) {
-            chosen_tile(tile.into(), alone.then_some(cell_h), self.on_wallpaper)
+            chosen_tile(
+                tile.into(),
+                alone.then_some(cell_h),
+                self.on_wallpaper,
+                self.wallpaper_light,
+                overflowing,
+            )
         } else {
             tile.into()
         };
@@ -946,25 +1037,30 @@ impl GridTiles {
     }
 }
 
-/// A chosen tile on an opaque base, so that what is under it does not
-/// show through: the window's colour under its wash, or the accent over
-/// the wallpaper, where the wash is too faint to tell it by. Grown past its
-/// cell, `cell_height` tall, by its whole name, it is drawn over the tiles
-/// below it and takes presses there.
+/// A chosen tile's backing under its soft accent wash: opaque `paint::WINDOW`
+/// in a file manager window so an expanded name covers tiles below; over the
+/// wallpaper, a frosted floating card (`Tier::Menu`) when an expanded name
+/// overflows onto lower tiles, or a soft translucent lift otherwise.
 pub(crate) fn chosen_tile(
     tile: View<Message>,
     cell_height: Option<f32>,
     on_wallpaper: bool,
+    wallpaper_light: bool,
+    overflowing: bool,
 ) -> View<Message> {
-    let base = if on_wallpaper {
-        paint::ACCENT
+    let backing = if on_wallpaper && overflowing {
+        empty().radius(12.0).part(Tier::Menu)
+    } else if on_wallpaper {
+        let lift = if wallpaper_light {
+            [0.0, 0.0, 0.0, 0.06]
+        } else {
+            [1.0, 1.0, 1.0, 0.12]
+        };
+        empty().background(lift).radius(12.0)
     } else {
-        paint::WINDOW
+        empty().background(paint::WINDOW).radius(12.0)
     };
-    let tile = overlay![
-        empty().background(base).radius(12.0),
-        tile.align(Align::Fill, Align::Start)
-    ];
+    let tile = overlay![backing, tile.align(Align::Fill, Align::Start)];
     match cell_height {
         Some(height) => tile.visible_height(height).input_overflow().into(),
         None => tile.into(),
@@ -1073,6 +1169,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
         cell: (cell_w, cell_h),
         cut: Rc::clone(&key.cut),
         on_wallpaper: false,
+        wallpaper_light: false,
         alone: (key.selection.chosen().next()).filter(|_| key.selection.len() == 1),
         thumbnails: crate::prefs::thumbnails_for(&key.location),
     };
@@ -1447,7 +1544,6 @@ fn render_list(key: &ListKey) -> View<Message> {
             })
             .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
             .on_drag(move |drag| menu_left(win_id, &drag))
-            .on_touch_press(Message::ItemTouchOpen(win_id, pane_idx, at))
             .draggable_files(drag_paths, move |preview| {
                 row_drag_preview(
                     &drag_entries,
@@ -1858,7 +1954,6 @@ fn here_column(
             })
             .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
             .on_drag(move |drag| menu_left(win_id, &drag))
-            .on_touch_press(Message::ItemTouchOpen(win_id, pane_idx, at))
             .draggable_files(drag_paths, move |preview| {
                 row_drag_preview(
                     &drag_entries,

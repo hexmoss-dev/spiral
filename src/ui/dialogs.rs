@@ -108,40 +108,106 @@ pub fn overlays(
     out
 }
 
-/// The desktop's views over its icons, and its dialogs and questions, each
-/// a card shown in a window of its own: on the desktop's layer every other
-/// window would cover them.
+/// A standalone dialog or alert window opened from the desktop.
+pub struct DesktopCard {
+    pub title: String,
+    pub view: View<Message>,
+    pub size: (u32, u32),
+    pub min_size: (u32, u32),
+}
+
+fn dialog_title(dlg: &WindowDialog) -> String {
+    match dlg {
+        WindowDialog::TabOverview => tr!("all-tabs"),
+        WindowDialog::Preferences { .. } => tr!("preferences"),
+        WindowDialog::Properties { .. } | WindowDialog::MultiProperties { .. } => tr!("properties"),
+        WindowDialog::Preview(preview) => preview.entry.display_name.clone(),
+        WindowDialog::NewFolder { .. } => tr!("new-folder"),
+        WindowDialog::NewFile { .. } => tr!("new-file"),
+        WindowDialog::Rename { .. } | WindowDialog::RenamePlace { .. } => tr!("rename"),
+        WindowDialog::BatchRename { .. } => tr!("batch-rename"),
+        WindowDialog::Compress { .. } => tr!("compress"),
+        WindowDialog::FolderChooser { purpose, .. } => match purpose {
+            Choosing::CopyTo => tr!("copy-to-folder"),
+            Choosing::MoveTo => tr!("move-to-folder"),
+            Choosing::ExtractTo => tr!("extract-to-folder"),
+        },
+        WindowDialog::ConfirmDelete { .. } => tr!("delete-permanently-2"),
+        WindowDialog::ConfirmEmptyTrash => tr!("empty-trash-2"),
+        WindowDialog::TrustExecutable { .. } => tr!("run-program"),
+        WindowDialog::OpenWith { .. } => tr!("open-with"),
+        WindowDialog::UnlockDevice { .. } => tr!("unlock-drive"),
+        WindowDialog::VisibleColumns => tr!("visible-columns"),
+        WindowDialog::Captions => tr!("captions"),
+        WindowDialog::SelectPattern { .. } => tr!("select-items-matching"),
+        WindowDialog::NewTag {
+            custom: Some(_), ..
+        }
+        | WindowDialog::TagColour { .. } => tr!("tag-colour"),
+        WindowDialog::NewTag { custom: None, .. } => tr!("new-tag"),
+        WindowDialog::RemoveTag { name, .. } => tr!("remove-tag-name", name = name.as_str()),
+    }
+}
+
+/// The desktop's context menu over its icons, its toast (shown on an overlay
+/// layer above windows), and its dialogs and questions, each a card shown in a
+/// window of its own.
 pub fn desktop_parts(
     win: &WindowState,
     asking: Option<&Asking>,
     devices: &[DiskDevice],
-) -> (Vec<View<Message>>, Vec<View<Message>>) {
+    preview_size: Option<(f32, f32)>,
+) -> (Vec<View<Message>>, Option<View<Message>>, Vec<DesktopCard>) {
     let win_id = win.id;
     let mut over = Vec::new();
     if let Some(menu_state) = &win.context_menu {
         over.push(build_context_menu(win, menu_state, devices));
     }
-    if let Some(notice) = &win.toast {
-        over.push(toast_view(win_id, notice));
-    }
+    let toast = win.toast.as_ref().map(|notice| toast_view(win_id, notice));
     let mut cards = Vec::new();
     let waiting = matches!(&win.dialog, Some(WindowDialog::Preview(p)) if !p.revealed);
     if let Some(dlg) = win.dialog.as_ref().filter(|_| !waiting) {
-        // A card in a window of its own has the room the screen gives it.
-        cards.push(build_dialog(win, dlg, None).key("dlg-sheet"));
+        let title = dialog_title(dlg);
+        if let WindowDialog::Preview(preview) = dlg {
+            let (view, size, min_size) =
+                crate::ui::preview::build_standalone(win_id, preview, preview_size);
+            cards.push(DesktopCard {
+                title,
+                view: view.key("dlg-sheet"),
+                size,
+                min_size,
+            });
+        } else {
+            cards.push(DesktopCard {
+                title,
+                view: build_dialog(win, dlg, None).key("dlg-sheet"),
+                size: (0, 0),
+                min_size: (0, 0),
+            });
+        }
         if let WindowDialog::Properties {
             entry,
             enclosed: Some(picked),
             ..
         } = dlg
         {
-            cards.push(enclosed_access(win_id, entry, *picked).key("enclosed-sheet"));
+            cards.push(DesktopCard {
+                title: tr!("change-permissions-for-enclosed-files-2"),
+                view: enclosed_access(win_id, entry, *picked).key("enclosed-sheet"),
+                size: (0, 0),
+                min_size: (0, 0),
+            });
         }
     }
     if let Some(asking) = asking {
-        cards.push(jobs::question_view(asking).key(("question", asking.id.0)));
+        cards.push(DesktopCard {
+            title: jobs::question_title(asking),
+            view: jobs::question_view(asking).key(("question", asking.id.0)),
+            size: (0, 0),
+            min_size: (0, 0),
+        });
     }
-    (over, cards)
+    (over, toast, cards)
 }
 
 /// How big a tile of the tab overview is, how narrow it may get, and how
@@ -1930,10 +1996,10 @@ pub(super) fn item_menu(
         );
 
     let mut open = vec![MenuItem::new(tr!("open"), Message::OpenSelected(win_id))];
-    if n == 1 {
+    if n == 1 && !any_folder {
         open.push(MenuItem::new(tr!("preview"), Message::OpenPreview(win_id)));
     }
-    if all_folders && general.show_open_new_tab {
+    if all_folders && general.show_open_new_tab && win.kind != WindowKind::Desktop {
         open.push(MenuItem::new(
             tr!("open-in-new-tab"),
             Message::OpenInNewTabs(win_id),
@@ -1945,7 +2011,7 @@ pub(super) fn item_menu(
             Message::OpenInNewWindows(win_id),
         ));
     }
-    if single_folder {
+    if single_folder && crate::terminal::available() {
         open.push(MenuItem::new(
             tr!("open-in-terminal"),
             Message::OpenTerminal(win_id, first.cloned()),
@@ -2232,6 +2298,19 @@ fn desktop_background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<Men
         tr!("desktop-settings"),
         Message::OpenPreferencesAt(win_id, DESKTOP_PREFERENCES),
     )]);
+    let drop_ins: Vec<MenuItem<Message>> =
+        crate::drop_ins::menu_entries(crate::drop_ins::DESKTOP_MENU)
+            .into_iter()
+            .map(|act| {
+                MenuItem::new(
+                    act.name(),
+                    Message::RunDropIn(win_id, Box::new(act), Vec::new()),
+                )
+            })
+            .collect();
+    if !drop_ins.is_empty() {
+        groups.push(drop_ins);
+    }
     groups
 }
 
@@ -2274,7 +2353,9 @@ fn background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Me
     }
     edit.push(MenuItem::new(tr!("select-all"), Message::SelectAll(win_id)));
     let mut folder = Vec::new();
-    if let Some(dir) = dir {
+    if let Some(dir) = dir
+        && crate::terminal::available()
+    {
         folder.push(MenuItem::new(
             tr!("open-in-terminal"),
             Message::OpenTerminal(win_id, Some(dir.to_path_buf())),

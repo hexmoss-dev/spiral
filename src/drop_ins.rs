@@ -8,6 +8,7 @@ use meridian_desktop::entry::DesktopEntry;
 use meridian_desktop::mime::Database;
 use meridian_dirs::data_folders;
 
+pub const DESKTOP_MENU: &str = "desktop-menu";
 pub const ITEM_MENU: &str = "item-menu";
 
 pub fn menu_entries(menu: &str) -> Vec<DesktopEntry> {
