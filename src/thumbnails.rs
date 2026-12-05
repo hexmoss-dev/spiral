@@ -244,8 +244,8 @@ pub(crate) fn want(entry: &FileEntry, at: usize) {
     });
 }
 
-fn serve_waiting() {
-    let (evicted, started): (Vec<PictureDone>, Vec<Job>) = QUEUE.with(|q| {
+fn take_waiting_batch() -> (Vec<PictureDone>, Vec<Job>) {
+    QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.served_soon = false;
         q.round += 1;
@@ -271,37 +271,45 @@ fn serve_waiting() {
             started.push(q.waiting.swap_remove(next));
         }
         (evicted, started)
-    });
+    })
+}
+
+fn spawn_thumbnail_job(job: Job) {
+    meridian_loop::Task::start(async move {
+        let key = job.key.clone();
+        let made = blocking::unblock(move || thumbnail_of(&job)).await;
+        let callbacks = QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.running -= 1;
+            q.asked.remove(&key);
+            if let Some(thumb) = &made {
+                queue_ready(&mut q, (key.0.clone(), key.1, thumb.clone()), false);
+            }
+            let callbacks = q.picture_done.remove(&key).unwrap_or_default();
+            q.answered.push_back(key.clone());
+            q.answers.insert(key, made.clone());
+            while q.answered.len() > ANSWERS_KEPT {
+                if let Some(gone) = q.answered.pop_front() {
+                    q.answers.remove(&gone);
+                }
+            }
+            callbacks
+        });
+        for done in callbacks {
+            done(made.clone());
+        }
+        serve_waiting();
+    })
+    .detach();
+}
+
+fn serve_waiting() {
+    let (evicted, started) = take_waiting_batch();
     for done in evicted {
         done(None);
     }
     for job in started {
-        meridian_loop::Task::start(async move {
-            let key = job.key.clone();
-            let made = blocking::unblock(move || thumbnail_of(&job)).await;
-            let callbacks = QUEUE.with(|q| {
-                let mut q = q.borrow_mut();
-                q.running -= 1;
-                q.asked.remove(&key);
-                if let Some(thumb) = &made {
-                    queue_ready(&mut q, (key.0.clone(), key.1, thumb.clone()), false);
-                }
-                let callbacks = q.picture_done.remove(&key).unwrap_or_default();
-                q.answered.push_back(key.clone());
-                q.answers.insert(key, made.clone());
-                while q.answered.len() > ANSWERS_KEPT {
-                    if let Some(gone) = q.answered.pop_front() {
-                        q.answers.remove(&gone);
-                    }
-                }
-                callbacks
-            });
-            for done in callbacks {
-                done(made.clone());
-            }
-            serve_waiting();
-        })
-        .detach();
+        spawn_thumbnail_job(job);
     }
 }
 

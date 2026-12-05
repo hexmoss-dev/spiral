@@ -341,11 +341,10 @@ fn places_section(
     (!items.is_empty()).then(|| (sidebar_title(tr!("places")).key("sec-places"), items))
 }
 
-fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message>>)> {
-    let sec_hidden = ctx.is_hidden("section:bookmarks");
-    if sec_hidden && !ctx.show_hidden {
-        return None;
-    }
+fn split_bookmark_specs(
+    ctx: &SidebarCtx<'_>,
+    sec_hidden: bool,
+) -> (Vec<PlaceRowSpec>, Vec<PlaceRowSpec>) {
     let mut pinned = Vec::new();
     let mut movable = Vec::new();
     for (icon_name, title, loc, is_bookmark) in bookmarked() {
@@ -369,6 +368,15 @@ fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Me
             pinned.push(spec);
         }
     }
+    (pinned, movable)
+}
+
+fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message>>)> {
+    let sec_hidden = ctx.is_hidden("section:bookmarks");
+    if sec_hidden && !ctx.show_hidden {
+        return None;
+    }
+    let (pinned, mut movable) = split_bookmark_specs(ctx, sec_hidden);
     let bookmarks: Rc<[String]> = movable.iter().map(|spec| spec.row_key.clone()).collect();
     let lifted_bm = preview_reorder(
         &mut movable,
@@ -386,48 +394,51 @@ fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Me
         .collect();
     let row_h = density_sized(40.0, 48.0);
     for (at, spec) in movable.into_iter().enumerate() {
-        items.push(bookmark_movable_row(
-            ctx,
-            &spec,
-            at,
-            lifted_bm == Some(at),
-            Rc::clone(&bookmarks),
-            row_h,
-        ));
+        let row = if lifted_bm == Some(at) {
+            lifted_bookmark_slot(ctx.win_id, spec.row_key, at, Rc::clone(&bookmarks), row_h)
+        } else {
+            bookmark_movable_row(ctx, &spec, at, Rc::clone(&bookmarks))
+        };
+        items.push(row);
     }
     (!items.is_empty()).then(|| (sidebar_title(tr!("bookmarks")).key("sec-bookmarks"), items))
+}
+
+fn lifted_bookmark_slot(
+    win_id: WindowId,
+    row_key: String,
+    at: usize,
+    bookmarks: Rc<[String]>,
+    row_h: f32,
+) -> View<Message> {
+    overlay![empty().min_size(0.0, row_h)]
+        .min_size(0.0, row_h)
+        .radius(8.0)
+        .background(meridian_toolkit::Paint::Foreground(0.04))
+        .on_drop(move |ev| {
+            reordering(
+                &ev,
+                &bookmarks,
+                win_id,
+                SidebarSection::Bookmarks,
+                at,
+                true,
+                |_, _| None,
+            )
+        })
+        .animate(Spring::SWIFT)
+        .key(("bm", row_key))
+        .into()
 }
 
 fn bookmark_movable_row(
     ctx: &SidebarCtx<'_>,
     spec: &PlaceRowSpec,
     at: usize,
-    lifted: bool,
     bookmarks: Rc<[String]>,
-    row_h: f32,
 ) -> View<Message> {
     let win_id = ctx.win_id;
     let row_key = spec.row_key.clone();
-    if lifted {
-        return overlay![empty().min_size(0.0, row_h)]
-            .min_size(0.0, row_h)
-            .radius(8.0)
-            .background(meridian_toolkit::Paint::Foreground(0.04))
-            .on_drop(move |ev| {
-                reordering(
-                    &ev,
-                    &bookmarks,
-                    win_id,
-                    SidebarSection::Bookmarks,
-                    at,
-                    true,
-                    |_, _| None,
-                )
-            })
-            .animate(Spring::SWIFT)
-            .key(("bm", row_key))
-            .into();
-    }
     let anchor = spec.loc.clone();
     let drag_key = row_key.clone();
     let icon_name = spec.icon_name;
@@ -488,15 +499,7 @@ fn devices_section(
     (!items.is_empty()).then(|| (sidebar_title(tr!("devices")).key("sec-devices"), items))
 }
 
-fn device_row(
-    ctx: &SidebarCtx<'_>,
-    dev: &DiskDevice,
-    row_hidden: bool,
-    row_h: f32,
-) -> View<Message> {
-    let win_id = ctx.win_id;
-    let loc = dev.mount_point.clone().map(Location::Path);
-    let chosen = loc.as_ref().is_some_and(|l| l == ctx.active_loc);
+fn device_row_content(win_id: WindowId, dev: &DiskDevice, chosen: bool) -> View<Message> {
     let sym = if dev.is_encrypted && !dev.is_mounted {
         "changes-prevent-symbolic"
     } else if dev.can_eject {
@@ -520,12 +523,23 @@ fn device_row(
     ]
     .spacing(12.0)
     .margin(Insets::x(14.0));
-    let row_content = if chosen {
-        row_content.foreground(paint::ACCENT_TEXT)
+    if chosen {
+        row_content.foreground(paint::ACCENT_TEXT).into()
     } else {
-        row_content
-    };
-    let mut item = overlay![row_content]
+        row_content.into()
+    }
+}
+
+fn device_row(
+    ctx: &SidebarCtx<'_>,
+    dev: &DiskDevice,
+    row_hidden: bool,
+    row_h: f32,
+) -> View<Message> {
+    let win_id = ctx.win_id;
+    let loc = dev.mount_point.clone().map(Location::Path);
+    let chosen = loc.as_ref().is_some_and(|l| l == ctx.active_loc);
+    let mut item = overlay![device_row_content(win_id, dev, chosen)]
         .min_size(0.0, row_h)
         .radius(8.0)
         .hover_background(paint::LIST_ROW_HOVER)
@@ -565,6 +579,16 @@ fn device_row(
     item.key(("dev", dev.id.clone())).into()
 }
 
+struct TagRowSpec {
+    tag: tags::Tag,
+    loc: Location,
+    uri: String,
+    row_hidden: bool,
+    at: usize,
+    lifted: bool,
+    row_h: f32,
+}
+
 fn tags_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message>>)> {
     let sec_hidden = ctx.is_hidden("section:tags");
     if sec_hidden && !ctx.show_hidden {
@@ -597,80 +621,110 @@ fn tags_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message
         .into_iter()
         .enumerate()
         .map(|(at, (tag, loc, uri, row_hidden))| {
-            tag_row(
-                ctx,
+            let spec = TagRowSpec {
                 tag,
                 loc,
                 uri,
                 row_hidden,
                 at,
-                lifted_tag == Some(at),
-                Rc::clone(&tag_keys),
+                lifted: lifted_tag == Some(at),
                 row_h,
-            )
+            };
+            tag_row(ctx, spec, Rc::clone(&tag_keys))
         })
         .collect();
     (!items.is_empty()).then(|| (sidebar_title(tr!("tags")).key("sec-tags"), items))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sidebar tag row presentation and drag reorder state"
-)]
-fn tag_row(
-    ctx: &SidebarCtx<'_>,
-    tag: tags::Tag,
-    loc: Location,
-    uri: String,
-    row_hidden: bool,
-    at: usize,
-    lifted: bool,
-    tag_keys: Rc<[String]>,
-    row_h: f32,
-) -> View<Message> {
+fn tag_row_base(ctx: &SidebarCtx<'_>, spec: &TagRowSpec, chosen: bool) -> View<Message> {
     let win_id = ctx.win_id;
-    let chosen = *ctx.active_loc == loc;
-    let content = tag_content(&tag);
+    let content = tag_content(&spec.tag);
     let content = if chosen {
         content.foreground(paint::ACCENT_TEXT)
     } else {
         content
     };
-    let content = if lifted {
+    let content = if spec.lifted {
         content.opacity(0.0)
     } else {
         content
     };
-    let item = overlay![content]
-        .min_size(0.0, row_h)
+    let uri = spec.uri.clone();
+    let loc = spec.loc.clone();
+    let row_hidden = spec.row_hidden;
+    overlay![content]
+        .min_size(0.0, spec.row_h)
         .radius(8.0)
         .hover_background(paint::LIST_ROW_HOVER)
         .pressed_background(paint::LIST_ROW_PRESSED)
         .color_transition(Spring::QUICK)
-        .on_press(Message::Navigate(win_id, ctx.active_pane, loc.clone()))
-        .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
-        .on_secondary_press({
-            let uri = uri.clone();
-            let loc = loc.clone();
-            move |x, y| {
-                Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
-                    win: win_id,
-                    at: (x, y),
-                    key: uri.clone(),
-                    location: Some(loc.clone()),
-                    section: "tags",
-                    is_bookmark: false,
-                    device_id: None,
-                    is_hidden: row_hidden,
-                }))
-            }
+        .on_press(Message::Navigate(win_id, ctx.active_pane, spec.loc.clone()))
+        .on_middle_press(Message::NewTab(win_id, Some(spec.loc.clone())))
+        .on_secondary_press(move |x, y| {
+            Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
+                win: win_id,
+                at: (x, y),
+                key: uri.clone(),
+                location: Some(loc.clone()),
+                section: "tags",
+                is_bookmark: false,
+                device_id: None,
+                is_hidden: row_hidden,
+            }))
         })
-        .accessible_name(tag.name.clone());
-    let name = tag.name.clone();
-    let drag_name = tag.name.clone();
-    let dragged = tag.clone();
-    let mut item = item
-        .draggable(uri, move |_| {
+        .accessible_name(spec.tag.name.clone())
+        .into()
+}
+
+fn tag_drop_message(
+    ev: &DropEvent,
+    tag_keys: &[String],
+    win_id: WindowId,
+    name: &str,
+    at: usize,
+    lifted: bool,
+) -> Option<Message> {
+    let direct = |key: &str, after| match Location::from_uri(key)? {
+        Location::Tag(moved) => Some(Message::MoveTag(moved, name.to_owned(), after)),
+        _ => None,
+    };
+    reordering(
+        ev,
+        tag_keys,
+        win_id,
+        SidebarSection::Tags,
+        at,
+        lifted,
+        direct,
+    )
+    .or_else(|| {
+        if lifted {
+            return None;
+        }
+        match &ev.phase {
+            DropPhase::Over if ev.carried == DragData::Files => Some(Message::Noop),
+            DropPhase::Dropped(DropData::Files(uris)) => Some(Message::TagFiles(
+                win_id,
+                uris.iter().filter_map(|uri| path_of_uri(uri)).collect(),
+                name.to_owned(),
+                true,
+            )),
+            _ => None,
+        }
+    })
+}
+
+fn tag_row(ctx: &SidebarCtx<'_>, spec: TagRowSpec, tag_keys: Rc<[String]>) -> View<Message> {
+    let win_id = ctx.win_id;
+    let chosen = *ctx.active_loc == spec.loc;
+    let name = spec.tag.name.clone();
+    let drag_name = spec.tag.name.clone();
+    let dragged = spec.tag.clone();
+    let row_h = spec.row_h;
+    let at = spec.at;
+    let lifted = spec.lifted;
+    let mut item = tag_row_base(ctx, &spec, chosen)
+        .draggable(spec.uri, move |_| {
             overlay![tag_content(&dragged)]
                 .min_size(0.0, row_h)
                 .radius(8.0)
@@ -686,44 +740,16 @@ fn tag_row(
                 drag.phase,
             )
         })
-        .on_drop(move |ev| {
-            let direct = |key: &str, after| match Location::from_uri(key)? {
-                Location::Tag(moved) => Some(Message::MoveTag(moved, name.clone(), after)),
-                _ => None,
-            };
-            reordering(
-                &ev,
-                &tag_keys,
-                win_id,
-                SidebarSection::Tags,
-                at,
-                lifted,
-                direct,
-            )
-            .or_else(|| {
-                (!lifted)
-                    .then(|| match ev.phase {
-                        DropPhase::Over if ev.carried == DragData::Files => Some(Message::Noop),
-                        DropPhase::Dropped(DropData::Files(uris)) => Some(Message::TagFiles(
-                            win_id,
-                            uris.iter().filter_map(|uri| path_of_uri(uri)).collect(),
-                            name.clone(),
-                            true,
-                        )),
-                        _ => None,
-                    })
-                    .flatten()
-            })
-        });
+        .on_drop(move |ev| tag_drop_message(&ev, &tag_keys, win_id, &name, at, lifted));
     if lifted {
         item = item.background(meridian_toolkit::Paint::Foreground(0.04));
     } else if chosen {
         item = item.background(meridian_toolkit::Paint::Foreground(0.1));
     }
-    if row_hidden && !lifted {
+    if spec.row_hidden && !lifted {
         item = item.opacity(DISABLED);
     }
-    item.animate(Spring::SWIFT).key(("tag", tag.name)).into()
+    item.animate(Spring::SWIFT).key(("tag", spec.tag.name))
 }
 
 fn build_places(key: &SidebarKey) -> View<Message> {

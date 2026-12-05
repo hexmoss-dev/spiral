@@ -1318,83 +1318,120 @@ struct ListColumns {
     ids: Rc<[&'static str]>,
 }
 
+fn optional_column_spec(id: &str) -> (f32, Option<SortKey>) {
+    match id {
+        "size" => (88.0, Some(SortKey::Size)),
+        "type" => (92.0, Some(SortKey::Type)),
+        "modified" => (148.0, Some(SortKey::Modified)),
+        "owner" | "group" => (104.0, None),
+        "permissions" => (112.0, None),
+        _ => (148.0, None),
+    }
+}
+
+fn build_table_column(
+    id: &str,
+    title: String,
+    width: Option<f32>,
+    saved_widths: &[(&'static str, f32)],
+) -> (TableColumn<Message>, f32) {
+    let width = width.map(|w| {
+        saved_widths
+            .iter()
+            .find_map(|&(k, saved)| (k == id).then_some(saved))
+            .unwrap_or(w)
+    });
+    let align = if id == "size" {
+        Align::End
+    } else {
+        Align::Start
+    };
+    let mut col = TableColumn::new(title).align(align);
+    if matches!(
+        id,
+        "size" | "modified" | "accessed" | "created" | "trashed-on"
+    ) {
+        col = col.sort_desc_first();
+    }
+    col = match width {
+        Some(w) => col.width(w),
+        None => col.fill(),
+    };
+    if id != "star" {
+        col = col.resizable();
+    }
+    (col, width.unwrap_or_default())
+}
+
+struct ListColumnSpec {
+    id: &'static str,
+    title: String,
+    width: Option<f32>,
+    sort: Option<SortKey>,
+    shows: bool,
+}
+
+fn fixed_list_columns(has_search_results: bool, is_trash: bool) -> [ListColumnSpec; 3] {
+    [
+        ListColumnSpec {
+            id: "location",
+            title: tr!("location"),
+            width: None,
+            sort: None,
+            shows: has_search_results,
+        },
+        ListColumnSpec {
+            id: "trashed-from",
+            title: tr!("original-location"),
+            width: Some(200.0),
+            sort: None,
+            shows: is_trash,
+        },
+        ListColumnSpec {
+            id: "trashed-on",
+            title: tr!("trashed-on"),
+            width: Some(148.0),
+            sort: Some(SortKey::Trashed),
+            shows: is_trash,
+        },
+    ]
+}
+
 fn list_columns(key: &ListKey, visible_cols: &[String]) -> ListColumns {
     let shown = |id: &str| visible_cols.iter().any(|c| c == id);
-    let is_trash = key.location == Location::Trash;
-    let beside = [
-        (
-            "location",
-            tr!("location"),
-            None,
-            None,
-            key.has_search_results,
-        ),
-        (
-            "trashed-from",
-            tr!("original-location"),
-            Some(200.0),
-            None,
-            is_trash,
-        ),
-        (
-            "trashed-on",
-            tr!("trashed-on"),
-            Some(148.0),
-            Some(SortKey::Trashed),
-            is_trash,
-        ),
-    ];
+    let fixed = fixed_list_columns(key.has_search_results, key.location == Location::Trash);
     let optional = crate::file_utils::optional_columns()
         .into_iter()
         .map(|(id, title)| {
-            let (width, sort) = match id {
-                "size" => (88.0, Some(SortKey::Size)),
-                "type" => (92.0, Some(SortKey::Type)),
-                "modified" => (148.0, Some(SortKey::Modified)),
-                "owner" | "group" => (104.0, None),
-                "permissions" => (112.0, None),
-                _ => (148.0, None),
-            };
-            (id, title, Some(width), sort, shown(id))
+            let (width, sort) = optional_column_spec(id);
+            ListColumnSpec {
+                id,
+                title,
+                width: Some(width),
+                sort,
+                shows: shown(id),
+            }
         });
-    let star = ("star", String::new(), Some(STAR), None, shown("star"));
+    let star = ListColumnSpec {
+        id: "star",
+        title: String::new(),
+        width: Some(STAR),
+        sort: None,
+        shows: shown("star"),
+    };
     let mut columns = vec![TableColumn::new(tr!("name")).fill()];
     let mut widths_vec = vec![0.0f32];
     let mut sort_keys: Vec<Option<SortKey>> = vec![Some(SortKey::Name)];
     let mut col_ids: Vec<&'static str> = vec!["name"];
-    for (id, title, width, sort, shows) in beside.into_iter().chain(optional).chain([star]) {
-        if !shows {
-            continue;
+    for spec in fixed.into_iter().chain(optional).chain([star]) {
+        if spec.shows {
+            let (col, resolved_w) =
+                build_table_column(spec.id, spec.title, spec.width, &key.column_widths);
+            columns.push(col);
+            widths_vec.push(resolved_w);
+            sort_keys.push(spec.sort);
+            col_ids.push(spec.id);
         }
-        let width = width.map(|width| {
-            key.column_widths
-                .iter()
-                .find_map(|&(k, w)| (k == id).then_some(w))
-                .unwrap_or(width)
-        });
-        let align = if id == "size" {
-            Align::End
-        } else {
-            Align::Start
-        };
-        let mut col = TableColumn::new(title).align(align);
-        if matches!(
-            id,
-            "size" | "modified" | "accessed" | "created" | "trashed-on"
-        ) {
-            col = col.sort_desc_first();
-        }
-        col = match width {
-            Some(w) => col.width(w),
-            None => col.fill(),
-        };
-        if id != "star" {
-            col = col.resizable();
-        }
-        columns.push(col);
-        widths_vec.push(width.unwrap_or_default());
-        sort_keys.push(sort);
-        col_ids.push(id);
     }
     ListColumns {
         columns,
@@ -1421,6 +1458,37 @@ struct ListCellCtx {
 }
 
 impl ListCellCtx {
+    fn tree_expander(&self, entry: &FileEntry) -> View<Message> {
+        if !entry.is_dir {
+            return empty().min_size(self.expander_w, 1.0);
+        }
+        let open = self.expanded.contains(&entry.path);
+        let tip = if open { tr!("collapse") } else { tr!("expand") };
+        overlay![
+            icon("go-next-symbolic", 12.0)
+                .align(Align::Center, Align::Center)
+                .turn(if open { 90.0 } else { 0.0 })
+                .animate(Spring::QUICK)
+                .key("chevron")
+        ]
+        .min_size(self.expander_w, self.expander_w)
+        .radius(6.0)
+        .hover_background(paint::LIST_ROW_HOVER)
+        .pressed_background(paint::LIST_ROW_PRESSED)
+        .color_transition(Spring::QUICK)
+        .press_scale()
+        .align(Align::Center, Align::Center)
+        .tooltip(tip.clone())
+        .accessible_name(tip)
+        .role(Role::Button)
+        .on_press(Message::ToggleTreeDir(
+            self.win_id,
+            self.pane_idx,
+            entry.path.clone(),
+        ))
+        .into()
+    }
+
     fn name_cell(&self, entry: &FileEntry, at: usize) -> View<Message> {
         let depth = self
             .depths
@@ -1428,36 +1496,7 @@ impl ListCellCtx {
             .and_then(|d| d.get(at).copied())
             .unwrap_or(0);
         let indent = (depth > 0).then(|| empty().min_size(depth as f32 * self.expander_w, 1.0));
-        let expander = self.unfolds.then(|| -> View<Message> {
-            if !entry.is_dir {
-                return empty().min_size(self.expander_w, 1.0);
-            }
-            let open = self.expanded.contains(&entry.path);
-            let tip = if open { tr!("collapse") } else { tr!("expand") };
-            overlay![
-                icon("go-next-symbolic", 12.0)
-                    .align(Align::Center, Align::Center)
-                    .turn(if open { 90.0 } else { 0.0 })
-                    .animate(Spring::QUICK)
-                    .key("chevron")
-            ]
-            .min_size(self.expander_w, self.expander_w)
-            .radius(6.0)
-            .hover_background(paint::LIST_ROW_HOVER)
-            .pressed_background(paint::LIST_ROW_PRESSED)
-            .color_transition(Spring::QUICK)
-            .press_scale()
-            .align(Align::Center, Align::Center)
-            .tooltip(tip.clone())
-            .accessible_name(tip)
-            .role(Role::Button)
-            .on_press(Message::ToggleTreeDir(
-                self.win_id,
-                self.pane_idx,
-                entry.path.clone(),
-            ))
-            .into()
-        });
+        let expander = self.unfolds.then(|| self.tree_expander(entry));
         let check_box = self.sel_mode.then(|| check(self.selection.is_chosen(at)));
         if self.thumbnails {
             crate::thumbnails::want(entry, at);
@@ -1482,6 +1521,20 @@ impl ListCellCtx {
         .spacing(8.0)
         .align(Align::Fill, Align::Center)
         .into()
+    }
+
+    fn star_cell(&self, entry: &FileEntry) -> View<Message> {
+        let name = if entry.is_starred {
+            "starred-symbolic"
+        } else {
+            "non-starred-symbolic"
+        };
+        icon_button(name, tr!("favorite"))
+            .flat()
+            .small()
+            .opacity(if entry.is_starred { 1.0 } else { 0.35 })
+            .on_press(Message::ToggleStar(self.win_id, entry.path.clone()))
+            .into()
     }
 
     fn cell(&self, at: usize, col_idx: usize) -> View<Message> {
@@ -1519,22 +1572,7 @@ impl ListCellCtx {
             "owner" => dim(entry.owner_name()).into(),
             "group" => dim(entry.group_name()).into(),
             "permissions" => dim(entry.permissions_string()).into(),
-            "star" => {
-                let path = entry.path.clone();
-                icon_button(
-                    if entry.is_starred {
-                        "starred-symbolic"
-                    } else {
-                        "non-starred-symbolic"
-                    },
-                    tr!("favorite"),
-                )
-                .flat()
-                .small()
-                .opacity(if entry.is_starred { 1.0 } else { 0.35 })
-                .on_press(Message::ToggleStar(self.win_id, path))
-                .into()
-            }
+            "star" => self.star_cell(entry),
             _ => empty(),
         }
     }
@@ -1595,71 +1633,63 @@ fn decorate_file_row(
     row.key(entry.path.clone())
 }
 
-fn render_list(key: &ListKey) -> View<Message> {
-    let win_id = key.win_id;
-    let pane_idx = key.pane_idx;
-    let entries = Rc::clone(&key.entries);
-    let (visible_cols, show_tags) =
-        crate::prefs::with_views(|v| (v.visible_columns.clone(), v.use_tags));
-    let cols = list_columns(key, &visible_cols);
-    let sorted = cols
-        .sort_keys
+fn list_key_message(
+    win_id: WindowId,
+    pane_idx: usize,
+    unfolds: bool,
+    keystroke: &Keystroke,
+) -> Option<Message> {
+    let keys = keystroke.modifiers;
+    let bare = keystroke.pressed && !keys.control && !keys.alt && !keys.logo;
+    match keystroke.keysym {
+        Keysym::Right | Keysym::plus | Keysym::KP_Add if bare && unfolds => {
+            Some(Message::UnfoldAtCursor(win_id, pane_idx, true))
+        }
+        Keysym::Left | Keysym::minus | Keysym::KP_Subtract if bare && unfolds => {
+            Some(Message::UnfoldAtCursor(win_id, pane_idx, false))
+        }
+        _ => files_key(win_id, keystroke),
+    }
+}
+
+fn active_sort(sort_keys: &[Option<SortKey>], key: &ListKey) -> Option<Sorted> {
+    sort_keys
         .iter()
         .position(|k| *k == Some(key.sort_key))
         .map(|column| Sorted {
             column,
             ascending: !key.sort_reversed,
-        });
-    let col_keys_sort = cols.sort_keys;
-    let resized_ids = Rc::clone(&cols.ids);
-    let widths = cols.widths;
+        })
+}
+
+fn build_list_table(
+    key: &ListKey,
+    cols: ListColumns,
+    cell_ctx: ListCellCtx,
+    row_ctx: RowInteractionCtx,
+    cursor: Option<usize>,
+) -> View<Message> {
+    let (win_id, pane_idx) = (key.win_id, key.pane_idx);
+    let sorted = active_sort(&cols.sort_keys, key);
+    let (sort_keys, resized_ids, widths) = (cols.sort_keys, cols.ids, cols.widths);
     let icon_size = key.list_zoom.clamp(16, 64) as f32;
-    let cursor = key
-        .cursor
-        .as_ref()
-        .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
-    let selected_uris = selected_uris_of(&entries, &key.selection);
-    let cell_ctx = ListCellCtx {
-        win_id,
-        pane_idx,
-        entries: Rc::clone(&entries),
-        depths: key.depths.as_ref().map(Rc::clone),
-        unfolds: key.unfolds && !key.search_open,
-        expanded: key.expanded_dirs.clone(),
-        selection: key.selection.clone(),
-        sel_mode: key.sel_mode,
-        thumbnails: crate::prefs::thumbnails_for(&key.location),
-        show_tags,
-        icon_size,
-        expander_w: density_sized(EXPANDER, 40.0),
-        col_ids: cols.ids,
-    };
-    let row_ctx = RowInteractionCtx {
-        win_id,
-        pane_idx,
-        entries: Rc::clone(&entries),
-        selection: key.selection.clone(),
-        selected_uris,
-        cut: Rc::clone(&key.cut),
-    };
     let chosen = key.selection.clone();
-    let tbl = table(cols.columns, entries.len(), move |at, col_idx| {
+    let tbl = table(cols.columns, key.entries.len(), move |at, col_idx| {
         cell_ctx.cell(at, col_idx)
     })
     .sorted(sorted, move |s| {
-        if let Some(Some(key)) = col_keys_sort.get(s.column) {
-            Message::SetSort(win_id, *key, !s.ascending)
-        } else {
-            Message::Noop
-        }
+        sort_keys
+            .get(s.column)
+            .and_then(|k| *k)
+            .map_or(Message::Noop, |sort| {
+                Message::SetSort(win_id, sort, !s.ascending)
+            })
     })
     .on_press(move |at, keys| Message::ItemClick(win_id, pane_idx, at, keys))
     .selected(move |at| chosen.is_chosen(at))
-    .each_row(move |at, row| {
-        let Some(entry) = row_ctx.entries.get(at) else {
-            return row;
-        };
-        decorate_file_row(row, &row_ctx, at, entry)
+    .each_row(move |at, row| match row_ctx.entries.get(at) {
+        Some(entry) => decorate_file_row(row, &row_ctx, at, entry),
+        None => row,
     })
     .row_height((icon_size + 12.0).max(density_sized(0.0, 48.0)))
     .row_spacing(8.0)
@@ -1674,37 +1704,59 @@ fn render_list(key: &ListKey) -> View<Message> {
         Message::Step(win_id, pane_idx, to, keys)
     })
     .autofocus();
-    let tbl = match cursor {
-        Some(at) => tbl.scroll_into_view(at, at, key.stepped),
-        None => tbl,
-    };
+    match cursor {
+        Some(at) => tbl.scroll_into_view(at, at, key.stepped).into(),
+        None => tbl.into(),
+    }
+}
 
+fn render_list(key: &ListKey) -> View<Message> {
+    let win_id = key.win_id;
+    let pane_idx = key.pane_idx;
+    let entries = Rc::clone(&key.entries);
+    let (visible_cols, show_tags) =
+        crate::prefs::with_views(|v| (v.visible_columns.clone(), v.use_tags));
+    let cols = list_columns(key, &visible_cols);
+    let cursor = key
+        .cursor
+        .as_ref()
+        .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
+    let cell_ctx = ListCellCtx {
+        win_id,
+        pane_idx,
+        entries: Rc::clone(&entries),
+        depths: key.depths.as_ref().map(Rc::clone),
+        unfolds: key.unfolds && !key.search_open,
+        expanded: key.expanded_dirs.clone(),
+        selection: key.selection.clone(),
+        sel_mode: key.sel_mode,
+        thumbnails: crate::prefs::thumbnails_for(&key.location),
+        show_tags,
+        icon_size: key.list_zoom.clamp(16, 64) as f32,
+        expander_w: density_sized(EXPANDER, 40.0),
+        col_ids: Rc::clone(&cols.ids),
+    };
+    let row_ctx = RowInteractionCtx {
+        win_id,
+        pane_idx,
+        entries: Rc::clone(&entries),
+        selection: key.selection.clone(),
+        selected_uris: selected_uris_of(&entries, &key.selection),
+        cut: Rc::clone(&key.cut),
+    };
     let unfolds = key.unfolds;
-    overlay![
-        View::from(tbl)
-            .on_key(move |keystroke| {
-                let keys = keystroke.modifiers;
-                let bare = keystroke.pressed && !keys.control && !keys.alt && !keys.logo;
-                match keystroke.keysym {
-                    Keysym::Right | Keysym::plus | Keysym::KP_Add if bare && unfolds => {
-                        Some(Message::UnfoldAtCursor(win_id, pane_idx, true))
-                    }
-                    Keysym::Left | Keysym::minus | Keysym::KP_Subtract if bare && unfolds => {
-                        Some(Message::UnfoldAtCursor(win_id, pane_idx, false))
-                    }
-                    _ => files_key(win_id, keystroke),
-                }
-            })
-            .margin(Insets {
-                top: 0.0,
-                right: 12.0,
-                bottom: 8.0,
-                left: 12.0,
-            })
-    ]
-    .expand()
-    .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-    .into()
+    let tbl = build_list_table(key, cols, cell_ctx, row_ctx, cursor)
+        .on_key(move |keystroke| list_key_message(win_id, pane_idx, unfolds, keystroke))
+        .margin(Insets {
+            top: 0.0,
+            right: 12.0,
+            bottom: 8.0,
+            left: 12.0,
+        });
+    overlay![tbl]
+        .expand()
+        .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+        .into()
 }
 
 /// Text in a list's column beside the name, dimmed.
@@ -1991,6 +2043,52 @@ fn strip_column(
     .key(("strip", column.dir.clone()))
 }
 
+fn here_column_key(
+    win_id: WindowId,
+    pane_idx: usize,
+    out: Option<&(Location, PathBuf)>,
+    into: Option<&PathBuf>,
+    keystroke: &Keystroke,
+) -> Option<Message> {
+    let plain = keystroke.pressed && keystroke.modifiers == Modifiers::default();
+    match keystroke.keysym {
+        Keysym::Left if plain => out.map(|(parent, here)| {
+            Message::NavigateChoosing(win_id, pane_idx, parent.clone(), here.clone())
+        }),
+        Keysym::Right if plain => {
+            into.map(|dir| Message::Navigate(win_id, pane_idx, Location::Path(dir.clone())))
+        }
+        _ => files_key(win_id, keystroke),
+    }
+}
+
+fn here_column_rows(
+    row_ctx: RowInteractionCtx,
+    icon_size: f32,
+    thumbnails: bool,
+    show_tags: bool,
+    sel_mode: bool,
+) -> meridian_toolkit::LazyGrid<Message> {
+    let win_id = row_ctx.win_id;
+    let pane_idx = row_ctx.pane_idx;
+    let count = row_ctx.entries.len();
+    lazy_grid(1, count, (0.0, strip_row_height(icon_size)), move |at| {
+        let Some(entry) = row_ctx.entries.get(at) else {
+            return empty();
+        };
+        let chosen = row_ctx.selection.is_chosen(at);
+        let row: View<Message> = strip_row(
+            entry, icon_size, at, thumbnails, show_tags, sel_mode, chosen,
+        )
+        .selected(chosen)
+        .washed_item(chosen)
+        .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
+        decorate_file_row(row, &row_ctx, at, entry)
+    })
+    .spacing(2.0)
+    .fit_columns(1, 1)
+}
+
 /// The folder being viewed, in the Columns view: chosen from, opened and
 /// dragged from as the grid and the list are. Left goes to the folder it
 /// is in and Right into the one folder chosen.
@@ -2001,65 +2099,36 @@ fn here_column(
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     let entries = pane.visible_entries_rc();
-    let selection = pane.selection.clone();
-    let selected_uris = selected_uris_of(&entries, &selection);
-    let sel_mode = pane.selection_mode;
     let cursor = pane
         .cursor
         .as_ref()
         .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
-    let cut = Rc::clone(cut);
     let out = pane.location.as_path().and_then(|here| {
         let parent = here.parent()?;
         Some((Location::Path(parent.to_path_buf()), here.to_path_buf()))
     });
     let into = pane.strip_next.as_ref().map(|column| column.dir.clone());
-    let thumbnails = crate::prefs::thumbnails_for(&pane.location);
-    let show_tags = crate::prefs::use_tags();
     let row_ctx = RowInteractionCtx {
         win_id,
         pane_idx,
         entries: Rc::clone(&entries),
-        selection,
-        selected_uris,
-        cut,
+        selection: pane.selection.clone(),
+        selected_uris: selected_uris_of(&entries, &pane.selection),
+        cut: Rc::clone(cut),
     };
-    let icon_size = list_icon_size(pane);
-    let rows = lazy_grid(
-        1,
-        entries.len(),
-        (0.0, strip_row_height(icon_size)),
-        move |at| {
-            let Some(entry) = row_ctx.entries.get(at) else {
-                return empty();
-            };
-            let chosen = row_ctx.selection.is_chosen(at);
-            let row: View<Message> = strip_row(
-                entry, icon_size, at, thumbnails, show_tags, sel_mode, chosen,
-            )
-            .selected(chosen)
-            .washed_item(chosen)
-            .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
-            decorate_file_row(row, &row_ctx, at, entry)
-        },
+    let rows = here_column_rows(
+        row_ctx,
+        list_icon_size(pane),
+        crate::prefs::thumbnails_for(&pane.location),
+        crate::prefs::use_tags(),
+        pane.selection_mode,
     )
-    .spacing(2.0)
-    .fit_columns(1, 1)
     .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
     .on_step(cursor, move |to, keys| {
         Message::Step(win_id, pane_idx, to, keys)
     })
     .on_key(move |keystroke| {
-        let plain = keystroke.pressed && keystroke.modifiers == Modifiers::default();
-        match keystroke.keysym {
-            Keysym::Left if plain => out
-                .clone()
-                .map(|(parent, here)| Message::NavigateChoosing(win_id, pane_idx, parent, here)),
-            Keysym::Right if plain => into
-                .clone()
-                .map(|dir| Message::Navigate(win_id, pane_idx, Location::Path(dir))),
-            _ => files_key(win_id, keystroke),
-        }
+        here_column_key(win_id, pane_idx, out.as_ref(), into.as_ref(), keystroke)
     })
     .autofocus();
     let rows = match cursor {
