@@ -648,85 +648,102 @@ impl Run {
         let mut dest_name_os = dest_name.to_owned();
         let mut dest_path = dest_dir.join(&dest_name_os);
         let mut overwrite = false;
-        let verb = if is_move { Verb::Moving } else { Verb::Copying };
         let before = (self.files_done, self.bytes_done);
         loop {
             self.check()?;
-            let stat = match rustix::fs::statat(src.parent, src.name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(stat) => stat,
-                Err(e) => match self.ask_or_settle(verb, src.path, &e.into(), before, (1, 0))? {
-                    Attempt::Done(res) => return Ok(res),
-                    Attempt::Retry { .. } | Attempt::Fallthrough => continue,
-                },
-            };
-            let file_type = FileType::from_raw_mode(stat.st_mode);
-            let is_dir = file_type == FileType::Directory;
-            let mut weight = if is_dir {
-                self.weights.get(src.path).copied().unwrap_or((1, 0))
-            } else {
-                (1, u64::try_from(stat.st_size).unwrap_or(0))
-            };
-            let taken =
-                rustix::fs::statat(dest_parent, &dest_name_os, AtFlags::SYMLINK_NOFOLLOW).ok();
-            let taken_is_dir = taken
-                .as_ref()
-                .is_some_and(|t| FileType::from_raw_mode(t.st_mode) == FileType::Directory);
-            if taken.is_some() && !overwrite {
-                match self.resolve_conflict(src.path, &dest_path, is_dir && taken_is_dir)? {
-                    Step::Skip => {
-                        self.settle(before, weight);
-                        return Ok(None);
-                    }
-                    Step::Overwrite => overwrite = true,
-                    Step::Rename(new_name) => {
-                        dest_name_os = OsString::from(new_name);
-                        dest_path = dest_dir.join(&dest_name_os);
-                    }
-                }
-                continue;
-            }
             let dest = Anchored {
                 parent: dest_parent,
                 name: &dest_name_os,
                 path: &dest_path,
             };
-            let merging = is_dir && taken_is_dir;
-            if is_move && !merging {
-                match self.try_rename_move_at(
-                    &src,
-                    &dest,
-                    taken.is_some(),
-                    is_dir,
-                    before,
-                    &mut weight,
-                )? {
-                    Attempt::Done(res) => return Ok(res),
-                    Attempt::Retry { reset_overwrite } => {
-                        overwrite &= !reset_overwrite;
-                        continue;
-                    }
-                    Attempt::Fallthrough => {}
+            match self.transfer_step(&src, &dest, is_move, overwrite, before)? {
+                StepOutcome::Done(res) => return Ok(res),
+                StepOutcome::Retry { reset_overwrite } => overwrite &= !reset_overwrite,
+                StepOutcome::Overwrite => overwrite = true,
+                StepOutcome::Rename(new_name) => {
+                    dest_name_os = OsString::from(new_name);
+                    dest_path = dest_dir.join(&dest_name_os);
                 }
             }
-            let ctx = TransferContext {
-                stat: &stat,
-                taken: taken.is_some(),
-                taken_is_dir,
-                is_move,
+        }
+    }
+
+    fn conflict_outcome(
+        &mut self,
+        src: &Path,
+        dest: &Path,
+        merge: bool,
+        before: (u64, u64),
+        weight: (u64, u64),
+    ) -> Res<StepOutcome> {
+        Ok(match self.resolve_conflict(src, dest, merge)? {
+            Step::Skip => {
+                self.settle(before, weight);
+                StepOutcome::Done(None)
+            }
+            Step::Overwrite => StepOutcome::Overwrite,
+            Step::Rename(new_name) => StepOutcome::Rename(new_name),
+        })
+    }
+
+    fn transfer_step(
+        &mut self,
+        src: &Anchored<'_>,
+        dest: &Anchored<'_>,
+        is_move: bool,
+        overwrite: bool,
+        before: (u64, u64),
+    ) -> Res<StepOutcome> {
+        let verb = if is_move { Verb::Moving } else { Verb::Copying };
+        let stat = match rustix::fs::statat(src.parent, src.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(e) => {
+                return Ok(self
+                    .ask_or_settle(verb, src.path, &e.into(), before, (1, 0))?
+                    .into());
+            }
+        };
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        let is_dir = file_type == FileType::Directory;
+        let mut weight = if is_dir {
+            self.weights.get(src.path).copied().unwrap_or((1, 0))
+        } else {
+            (1, u64::try_from(stat.st_size).unwrap_or(0))
+        };
+        let taken = rustix::fs::statat(dest.parent, dest.name, AtFlags::SYMLINK_NOFOLLOW).ok();
+        let taken_is_dir = taken
+            .as_ref()
+            .is_some_and(|t| FileType::from_raw_mode(t.st_mode) == FileType::Directory);
+        if taken.is_some() && !overwrite {
+            return self.conflict_outcome(
+                src.path,
+                dest.path,
+                is_dir && taken_is_dir,
                 before,
                 weight,
-            };
-            let outcome = if is_dir {
-                self.transfer_dir_at(&src, &dest, &ctx)?
-            } else {
-                self.transfer_non_dir_at(&src, &dest, file_type, &ctx)?
-            };
-            match outcome {
-                Attempt::Done(res) => return Ok(res),
-                Attempt::Retry { reset_overwrite } => overwrite &= !reset_overwrite,
-                Attempt::Fallthrough => {}
+            );
+        }
+        if is_move && !(is_dir && taken_is_dir) {
+            let renamed =
+                self.try_rename_move_at(src, dest, taken.is_some(), is_dir, before, &mut weight)?;
+            if !matches!(renamed, Attempt::Fallthrough) {
+                return Ok(renamed.into());
             }
         }
+        let ctx = TransferContext {
+            stat: &stat,
+            taken: taken.is_some(),
+            taken_is_dir,
+            is_move,
+            before,
+            weight,
+        };
+        let outcome = if is_dir {
+            self.transfer_dir_at(src, dest, &ctx)?
+        } else {
+            self.transfer_non_dir_at(src, dest, file_type, &ctx)?
+        };
+        Ok(outcome.into())
     }
 
     fn ask_or_settle(
@@ -783,6 +800,53 @@ impl Run {
         }
     }
 
+    fn open_dest_dir_at(
+        &mut self,
+        src: &Anchored<'_>,
+        dest: &Anchored<'_>,
+        verb: Verb,
+        ctx: &TransferContext<'_>,
+    ) -> Res<Result<OwnedFd, Attempt>> {
+        if !ctx.taken_is_dir {
+            if ctx.taken && !self.remove_tree_at(verb, dest.parent, dest.name, dest.path)? {
+                self.settle(ctx.before, ctx.weight);
+                return Ok(Err(Attempt::Done(None)));
+            }
+            match rustix::fs::mkdirat(dest.parent, dest.name, Mode::from_raw_mode(0o700)) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => {
+                    return Ok(Err(Attempt::Retry {
+                        reset_overwrite: true,
+                    }));
+                }
+                Err(e) => {
+                    return Ok(Err(self.ask_or_settle(
+                        verb,
+                        src.path,
+                        &e.into(),
+                        ctx.before,
+                        ctx.weight,
+                    )?));
+                }
+            }
+        }
+        match rustix::fs::openat(
+            dest.parent,
+            dest.name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => Ok(Ok(dir)),
+            Err(e) => Ok(Err(self.ask_or_settle(
+                verb,
+                dest.path,
+                &e.into(),
+                ctx.before,
+                ctx.weight,
+            )?)),
+        }
+    }
+
     fn transfer_dir_at(
         &mut self,
         src: &Anchored<'_>,
@@ -810,33 +874,9 @@ impl Run {
                 return self.ask_or_settle(verb, src.path, &e.into(), ctx.before, ctx.weight);
             }
         };
-        if !ctx.taken_is_dir {
-            if ctx.taken && !self.remove_tree_at(verb, dest.parent, dest.name, dest.path)? {
-                self.settle(ctx.before, ctx.weight);
-                return Ok(Attempt::Done(None));
-            }
-            match rustix::fs::mkdirat(dest.parent, dest.name, Mode::from_raw_mode(0o700)) {
-                Ok(()) => {}
-                Err(rustix::io::Errno::EXIST) => {
-                    return Ok(Attempt::Retry {
-                        reset_overwrite: true,
-                    });
-                }
-                Err(e) => {
-                    return self.ask_or_settle(verb, src.path, &e.into(), ctx.before, ctx.weight);
-                }
-            }
-        }
-        let dest_dir_fd = match rustix::fs::openat(
-            dest.parent,
-            dest.name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+        let dest_dir_fd = match self.open_dest_dir_at(src, dest, verb, ctx)? {
             Ok(dir) => dir,
-            Err(e) => {
-                return self.ask_or_settle(verb, dest.path, &e.into(), ctx.before, ctx.weight);
-            }
+            Err(attempt) => return Ok(attempt),
         };
         self.files_done += 1;
         self.report(false);
@@ -1358,6 +1398,25 @@ enum Attempt {
     Done(Option<PathBuf>),
     Retry { reset_overwrite: bool },
     Fallthrough,
+}
+
+enum StepOutcome {
+    Done(Option<PathBuf>),
+    Retry { reset_overwrite: bool },
+    Overwrite,
+    Rename(String),
+}
+
+impl From<Attempt> for StepOutcome {
+    fn from(attempt: Attempt) -> Self {
+        match attempt {
+            Attempt::Done(res) => Self::Done(res),
+            Attempt::Retry { reset_overwrite } => Self::Retry { reset_overwrite },
+            Attempt::Fallthrough => Self::Retry {
+                reset_overwrite: false,
+            },
+        }
+    }
 }
 
 enum Step {
