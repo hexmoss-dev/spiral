@@ -111,10 +111,11 @@ pub fn build_content(
     narrow: bool,
     cut: &Rc<HashSet<String>>,
     taking_tab: bool,
+    dragged_tab: Option<usize>,
 ) -> View<Message> {
     let tab = win.tab();
     let tabs_strip = (!narrow || taking_tab)
-        .then(|| crate::ui::toolbar::tabs_strip(win, taking_tab))
+        .then(|| crate::ui::toolbar::tabs_strip(win, taking_tab, dragged_tab))
         .flatten();
 
     let body: View<Message> = if tab.panes.len() > 1 && !narrow {

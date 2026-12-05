@@ -328,7 +328,11 @@ pub fn decorate(
 
 /// Horizontal tab bar shown below the toolbar when a window has more than one tab, or
 /// is `taking_tab` dragged from another window.
-pub fn tabs_strip(win: &WindowState, taking_tab: bool) -> Option<View<Message>> {
+pub fn tabs_strip(
+    win: &WindowState,
+    taking_tab: bool,
+    dragged: Option<usize>,
+) -> Option<View<Message>> {
     if win.tabs.len() <= 1 && !taking_tab {
         return None;
     }
@@ -345,6 +349,7 @@ pub fn tabs_strip(win: &WindowState, taking_tab: bool) -> Option<View<Message>> 
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| loc.display_name());
             TabItem::new(tab.title())
+                .key(tab.id)
                 .leading(icon(loc.symbolic_icon_name(), 14.0).align(Align::Center, Align::Center))
                 .tooltip(tip)
         })
@@ -374,6 +379,7 @@ pub fn tabs_strip(win: &WindowState, taking_tab: bool) -> Option<View<Message>> 
         move |idx, phase| Message::DragTab(win_id, idx, phase),
         move |idx| Message::TabOver(win_id, idx),
     )
+    .dragged(dragged)
     .detach(|_| Message::DetachTab);
     Some(View::from(bar.margin(Insets {
         top: 0.0,

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use meridian_desktop::DesktopEntry;
@@ -709,8 +709,11 @@ pub struct StripColumn {
     pub entries: Option<Rc<Vec<FileEntry>>>,
 }
 
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone)]
 pub struct TabState {
+    pub id: u64,
     pub active_pane: usize,
     pub panes: Vec<PaneState>,
     pub split_ratio: f32,
@@ -721,6 +724,7 @@ pub struct TabState {
 impl TabState {
     pub fn new(location: Location) -> Self {
         Self {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             active_pane: 0,
             panes: vec![PaneState::new(location)],
             split_ratio: 0.5,
@@ -741,6 +745,24 @@ impl TabState {
     pub fn title(&self) -> String {
         self.pane().location.display_name()
     }
+}
+
+/// A sidebar section whose rows can be reordered by drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSection {
+    Bookmarks,
+    Tags,
+}
+
+/// Live drag state while a sidebar bookmark or tag row is being reordered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarDrag {
+    pub win: WindowId,
+    pub section: SidebarSection,
+    /// Stable key of the dragged row: bookmark URI or tag name.
+    pub item: String,
+    /// Current preview index within the section's visible movable rows.
+    pub at: usize,
 }
 
 /// A tab dragged, from where its drag began to where it is now.
@@ -1083,6 +1105,18 @@ pub enum Message {
     MoveBookmark(Location, Location, bool),
     /// A tag dragged before or after another.
     MoveTag(String, String, bool),
+    /// A sidebar bookmark or tag row lifted, moved, dropped, or refused during drag.
+    DragSidebarItem(WindowId, SidebarSection, String, usize, DragPhase),
+    /// A dragged sidebar row carried over a slot index in its section.
+    SidebarItemOver(WindowId, SidebarSection, usize),
+    /// A dragged sidebar row dropped onto a slot (or onto its own recessed slot for `None`),
+    /// with an optional direct-move fallback when no live drag session was active.
+    DropSidebarItem(
+        WindowId,
+        SidebarSection,
+        Option<usize>,
+        Option<Box<Message>>,
+    ),
     /// Files dropped on the sidebar's room beside its rows: its folders
     /// are bookmarked.
     BookmarkFolders(WindowId, Vec<PathBuf>),

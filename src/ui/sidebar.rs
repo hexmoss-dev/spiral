@@ -18,8 +18,10 @@ use crate::disks::DiskDevice;
 use crate::location::Location;
 use crate::ops::JobManager;
 use crate::tags;
-use crate::ui::state::{Message, SidebarMenuTarget, WindowState};
-use crate::ui::views::{dropped_files, menu_left, takes_files};
+use crate::ui::state::{
+    Message, SidebarDrag, SidebarMenuTarget, SidebarSection, WindowId, WindowState,
+};
+use crate::ui::views::{dropped_files, takes_files};
 
 /// The Places rows as the settings show them: each one's icon, name and
 /// where it goes.
@@ -104,22 +106,59 @@ pub(crate) fn bookmarked() -> Vec<(&'static str, String, Location, bool)> {
     rows
 }
 
-/// What a drag of one of the rows of a section, each dragged as its key in
-/// `keys`, makes of being carried over another row of it: taken while it
-/// moves over it, and let go of, `moved` of its key and whether it goes
-/// after that row, on its lower half, or before it.
+/// Applies the active live-reorder preview permutation to `items`, returning
+/// the visual index of the dragged item's recessed slot when active.
+fn preview_reorder<T>(
+    items: &mut Vec<T>,
+    key_of: impl Fn(&T) -> &str,
+    drag: Option<&SidebarDrag>,
+    section: SidebarSection,
+) -> Option<usize> {
+    let drag = drag.filter(|d| d.section == section)?;
+    let from = items.iter().position(|item| key_of(item) == drag.item)?;
+    let moved = items.remove(from);
+    let to = drag.at.min(items.len());
+    items.insert(to, moved);
+    Some(to)
+}
+
+/// Handles drag-over and drop for a reorderable sidebar row in `section`:
+/// hovering a neighbour live-shuffles the recessed slot via `SidebarItemOver`,
+/// and dropping commits via `DropSidebarItem` (falling back to `direct` when a
+/// drop arrives without an active live drag).
 fn reordering(
     ev: &DropEvent,
     keys: &[String],
-    moved: impl Fn(&str, bool) -> Option<Message>,
+    win_id: WindowId,
+    section: SidebarSection,
+    at: usize,
+    lifted: bool,
+    direct: impl Fn(&str, bool) -> Option<Message>,
 ) -> Option<Message> {
+    let after = ev.y > ev.place.y + ev.place.height / 2.0;
+    let slot = at + usize::from(after);
     match &ev.phase {
         DropPhase::Over => match &ev.carried {
-            DragData::Text(Some(key)) if keys.contains(key) => Some(Message::Noop),
+            DragData::Text(Some(key)) if keys.contains(key) => {
+                if lifted {
+                    Some(Message::Noop)
+                } else {
+                    Some(Message::SidebarItemOver(win_id, section, slot))
+                }
+            }
             _ => None,
         },
         DropPhase::Dropped(DropData::Text(key)) if keys.contains(key) => {
-            moved(key, ev.y > ev.place.y + ev.place.height / 2.0)
+            let fallback = (!lifted)
+                .then(|| direct(key, after))
+                .flatten()
+                .map(Box::new);
+            Some(Message::DropSidebarItem(
+                win_id,
+                section,
+                (!lifted).then_some(slot),
+                fallback,
+            ))
         }
         _ => None,
     }
@@ -146,7 +185,7 @@ pub(crate) fn tag_content<M: 'static>(tag: &tags::Tag) -> View<M> {
 }
 
 struct SidebarKey {
-    win_id: crate::ui::state::WindowId,
+    win_id: WindowId,
     active_pane: usize,
     active_loc: Location,
     show_hidden: bool,
@@ -155,6 +194,7 @@ struct SidebarKey {
     bookmarks_gen: u64,
     user_dirs_gen: u64,
     touch: bool,
+    drag: Option<SidebarDrag>,
     devices: Rc<Vec<DiskDevice>>,
 }
 
@@ -169,6 +209,7 @@ impl PartialEq for SidebarKey {
             && self.bookmarks_gen == other.bookmarks_gen
             && self.user_dirs_gen == other.user_dirs_gen
             && self.touch == other.touch
+            && self.drag == other.drag
             && Rc::ptr_eq(&self.devices, &other.devices)
     }
 }
@@ -178,6 +219,7 @@ pub fn build(
     devices: &Rc<Vec<DiskDevice>>,
     jobs: &JobManager,
     trash_full: bool,
+    drag: Option<&SidebarDrag>,
 ) -> View<Message> {
     let key = SidebarKey {
         win_id: win.id,
@@ -189,6 +231,7 @@ pub fn build(
         bookmarks_gen: bookmarks::generation(),
         user_dirs_gen: crate::file_utils::user_dirs_generation(),
         touch: touch_density(),
+        drag: drag.cloned(),
         devices: Rc::clone(devices),
     };
     let places = memo(key, build_places).expand();
@@ -272,29 +315,42 @@ fn build_places(key: &SidebarKey) -> View<Message> {
     let bm_sec_hidden = is_hidden("section:bookmarks");
     if !bm_sec_hidden || show_hidden {
         let mut items = Vec::new();
-        let rows = bookmarked();
-        let bookmarks: Rc<[String]> = rows
-            .iter()
-            .filter(|row| row.3)
-            .map(|row| row.2.to_uri())
-            .collect();
-        for (icon_name, title, loc, is_bookmark) in rows {
-            let key = loc.to_uri();
-            let row_hidden = bm_sec_hidden || is_hidden(&key);
+        let mut pinned = Vec::new();
+        let mut movable = Vec::new();
+        for (icon_name, title, loc, is_bookmark) in bookmarked() {
+            let row_key = loc.to_uri();
+            let row_hidden = bm_sec_hidden || is_hidden(&row_key);
             if row_hidden && !show_hidden {
                 continue;
             }
+            if is_bookmark {
+                movable.push((icon_name, title, loc, row_key, row_hidden));
+            } else {
+                pinned.push((icon_name, title, loc, row_key, row_hidden));
+            }
+        }
+        let bookmarks: Rc<[String]> = movable
+            .iter()
+            .map(|(_, _, _, row_key, _)| row_key.clone())
+            .collect();
+        let lifted_bm = preview_reorder(
+            &mut movable,
+            |(_, _, _, row_key, _)| row_key.as_str(),
+            key.drag.as_ref(),
+            SidebarSection::Bookmarks,
+        );
+        for (icon_name, title, loc, row_key, row_hidden) in pinned {
             let chosen = *active_loc == loc;
             let drop_target = loc.as_path().is_some() || loc == Location::Trash;
             let mut item = sidebar_item(
                 icon_name,
-                title.clone(),
+                title,
                 chosen,
                 Message::Navigate(win_id, active_pane, loc.clone()),
             )
             .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
             .on_secondary_press({
-                let key = key.clone();
+                let key = row_key.clone();
                 let loc = loc.clone();
                 move |x, y| {
                     Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
@@ -303,7 +359,7 @@ fn build_places(key: &SidebarKey) -> View<Message> {
                         key: key.clone(),
                         location: Some(loc.clone()),
                         section: "bookmarks",
-                        is_bookmark,
+                        is_bookmark: false,
                         device_id: None,
                         is_hidden: row_hidden,
                     }))
@@ -311,29 +367,103 @@ fn build_places(key: &SidebarKey) -> View<Message> {
             });
             if drop_target {
                 let opens = Message::Navigate(win_id, active_pane, loc.clone());
-                item = takes_files(item, win_id, loc.clone(), Some(opens));
-            }
-            if is_bookmark {
-                let bookmarks = Rc::clone(&bookmarks);
-                let anchor = loc.clone();
-                item = item
-                    .draggable(key.clone(), move |_| {
-                        sidebar_item(icon_name, title.clone(), true, Message::Noop)
-                    })
-                    .on_drag(move |drag| menu_left(win_id, &drag))
-                    .on_drop(move |ev| {
-                        let moved = |key: &str, after| {
-                            let moved = Location::from_uri(key)?;
-                            Some(Message::MoveBookmark(moved, anchor.clone(), after))
-                        };
-                        reordering(&ev, &bookmarks, moved)
-                            .or_else(|| dropped_files(win_id, &anchor, ev))
-                    });
+                item = takes_files(item, win_id, loc, Some(opens));
             }
             if row_hidden {
                 item = item.opacity(DISABLED);
             }
-            items.push(item.key(("bm", key)));
+            items.push(item.animate(Spring::SWIFT).key(("bm", row_key)));
+        }
+        let row_h = density_sized(40.0, 48.0);
+        for (at, (icon_name, title, loc, row_key, row_hidden)) in movable.into_iter().enumerate() {
+            let lifted = lifted_bm == Some(at);
+            let bookmarks = Rc::clone(&bookmarks);
+            let anchor = loc.clone();
+            let row: View<Message> = if lifted {
+                overlay![empty().min_size(0.0, row_h)]
+                    .min_size(0.0, row_h)
+                    .radius(8.0)
+                    .background(meridian_toolkit::Paint::Foreground(0.04))
+                    .on_drop(move |ev| {
+                        reordering(
+                            &ev,
+                            &bookmarks,
+                            win_id,
+                            SidebarSection::Bookmarks,
+                            at,
+                            true,
+                            |_, _| None,
+                        )
+                    })
+                    .animate(Spring::SWIFT)
+                    .key(("bm", row_key))
+                    .into()
+            } else {
+                let chosen = *active_loc == loc;
+                let drop_target = loc.as_path().is_some() || loc == Location::Trash;
+                let mut item = sidebar_item(
+                    icon_name,
+                    title.clone(),
+                    chosen,
+                    Message::Navigate(win_id, active_pane, loc.clone()),
+                )
+                .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
+                .on_secondary_press({
+                    let key = row_key.clone();
+                    let loc = loc.clone();
+                    move |x, y| {
+                        Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
+                            win: win_id,
+                            at: (x, y),
+                            key: key.clone(),
+                            location: Some(loc.clone()),
+                            section: "bookmarks",
+                            is_bookmark: true,
+                            device_id: None,
+                            is_hidden: row_hidden,
+                        }))
+                    }
+                });
+                if drop_target {
+                    let opens = Message::Navigate(win_id, active_pane, loc.clone());
+                    item = takes_files(item, win_id, loc, Some(opens));
+                }
+                let drag_key = row_key.clone();
+                item = item
+                    .draggable(row_key.clone(), move |_| {
+                        sidebar_item(icon_name, title.clone(), true, Message::Noop)
+                    })
+                    .on_drag(move |drag| {
+                        Message::DragSidebarItem(
+                            win_id,
+                            SidebarSection::Bookmarks,
+                            drag_key.clone(),
+                            at,
+                            drag.phase,
+                        )
+                    })
+                    .on_drop(move |ev| {
+                        let direct = |key: &str, after| {
+                            let moved = Location::from_uri(key)?;
+                            Some(Message::MoveBookmark(moved, anchor.clone(), after))
+                        };
+                        reordering(
+                            &ev,
+                            &bookmarks,
+                            win_id,
+                            SidebarSection::Bookmarks,
+                            at,
+                            false,
+                            direct,
+                        )
+                        .or_else(|| dropped_files(win_id, &anchor, ev))
+                    });
+                if row_hidden {
+                    item = item.opacity(DISABLED);
+                }
+                item.animate(Spring::SWIFT).key(("bm", row_key))
+            };
+            items.push(row);
         }
         if !items.is_empty() {
             sections.push((sidebar_title(tr!("bookmarks")).key("sec-bookmarks"), items));
@@ -430,18 +560,31 @@ fn build_places(key: &SidebarKey) -> View<Message> {
         let tag_sec_hidden = is_hidden("section:tags");
         if !tag_sec_hidden || show_hidden {
             let mut items = Vec::new();
-            let all = tags::all();
-            let tag_keys: Rc<[String]> = all
-                .iter()
-                .map(|tag| Location::Tag(tag.name.clone()).to_uri())
+            let mut visible_tags: Vec<(tags::Tag, Location, String, bool)> = tags::all()
+                .into_iter()
+                .filter_map(|tag| {
+                    let loc = Location::Tag(tag.name.clone());
+                    let uri = loc.to_uri();
+                    let row_hidden = tag_sec_hidden || is_hidden(&uri);
+                    if row_hidden && !show_hidden {
+                        return None;
+                    }
+                    Some((tag, loc, uri, row_hidden))
+                })
                 .collect();
-            for tag in all {
-                let loc = Location::Tag(tag.name.clone());
-                let key = loc.to_uri();
-                let row_hidden = tag_sec_hidden || is_hidden(&key);
-                if row_hidden && !show_hidden {
-                    continue;
-                }
+            let tag_keys: Rc<[String]> = visible_tags
+                .iter()
+                .map(|(_, _, uri, _)| uri.clone())
+                .collect();
+            let lifted_tag = preview_reorder(
+                &mut visible_tags,
+                |(tag, _, _, _)| tag.name.as_str(),
+                key.drag.as_ref(),
+                SidebarSection::Tags,
+            );
+            let row_h = density_sized(40.0, 48.0);
+            for (at, (tag, loc, uri, row_hidden)) in visible_tags.into_iter().enumerate() {
+                let lifted = lifted_tag == Some(at);
                 let chosen = *active_loc == loc;
                 let content = tag_content(&tag);
                 let content = if chosen {
@@ -449,7 +592,11 @@ fn build_places(key: &SidebarKey) -> View<Message> {
                 } else {
                     content
                 };
-                let row_h = density_sized(40.0, 48.0);
+                let content = if lifted {
+                    content.opacity(0.0)
+                } else {
+                    content
+                };
                 let item = overlay![content]
                     .min_size(0.0, row_h)
                     .radius(8.0)
@@ -459,13 +606,13 @@ fn build_places(key: &SidebarKey) -> View<Message> {
                     .on_press(Message::Navigate(win_id, active_pane, loc.clone()))
                     .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
                     .on_secondary_press({
-                        let key = key.clone();
+                        let uri = uri.clone();
                         let loc = loc.clone();
                         move |x, y| {
                             Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
                                 win: win_id,
                                 at: (x, y),
-                                key: key.clone(),
+                                key: uri.clone(),
                                 location: Some(loc.clone()),
                                 section: "tags",
                                 is_bookmark: false,
@@ -476,42 +623,72 @@ fn build_places(key: &SidebarKey) -> View<Message> {
                     })
                     .accessible_name(tag.name.clone());
                 let name = tag.name.clone();
+                let drag_name = tag.name.clone();
                 let tag_keys = Rc::clone(&tag_keys);
                 let dragged = tag.clone();
                 let mut item = item
-                    .draggable(key.clone(), move |_| {
+                    .draggable(uri, move |_| {
                         overlay![tag_content(&dragged)]
                             .min_size(0.0, row_h)
                             .radius(8.0)
                             .background(meridian_toolkit::Paint::Foreground(0.1))
                             .into()
                     })
-                    .on_drag(move |drag| menu_left(win_id, &drag))
+                    .on_drag(move |drag| {
+                        Message::DragSidebarItem(
+                            win_id,
+                            SidebarSection::Tags,
+                            drag_name.clone(),
+                            at,
+                            drag.phase,
+                        )
+                    })
                     .on_drop(move |ev| {
-                        let moved = |key: &str, after| match Location::from_uri(key)? {
+                        let direct = |key: &str, after| match Location::from_uri(key)? {
                             Location::Tag(moved) => {
                                 Some(Message::MoveTag(moved, name.clone(), after))
                             }
                             _ => None,
                         };
-                        reordering(&ev, &tag_keys, moved).or_else(|| match ev.phase {
-                            DropPhase::Over if ev.carried == DragData::Files => Some(Message::Noop),
-                            DropPhase::Dropped(DropData::Files(uris)) => Some(Message::TagFiles(
-                                win_id,
-                                uris.iter().filter_map(|uri| path_of_uri(uri)).collect(),
-                                name.clone(),
-                                true,
-                            )),
-                            _ => None,
+                        reordering(
+                            &ev,
+                            &tag_keys,
+                            win_id,
+                            SidebarSection::Tags,
+                            at,
+                            lifted,
+                            direct,
+                        )
+                        .or_else(|| {
+                            (!lifted)
+                                .then(|| match ev.phase {
+                                    DropPhase::Over if ev.carried == DragData::Files => {
+                                        Some(Message::Noop)
+                                    }
+                                    DropPhase::Dropped(DropData::Files(uris)) => {
+                                        Some(Message::TagFiles(
+                                            win_id,
+                                            uris.iter()
+                                                .filter_map(|uri| path_of_uri(uri))
+                                                .collect(),
+                                            name.clone(),
+                                            true,
+                                        ))
+                                    }
+                                    _ => None,
+                                })
+                                .flatten()
                         })
                     });
-                if chosen {
+                if lifted {
+                    item = item.background(meridian_toolkit::Paint::Foreground(0.04));
+                } else if chosen {
                     item = item.background(meridian_toolkit::Paint::Foreground(0.1));
                 }
-                if row_hidden {
+                if row_hidden && !lifted {
                     item = item.opacity(DISABLED);
                 }
-                items.push(item.key(("tag", tag.name)).into());
+                items.push(item.animate(Spring::SWIFT).key(("tag", tag.name)).into());
             }
             if !items.is_empty() {
                 sections.push((sidebar_title(tr!("tags")).key("sec-tags"), items));

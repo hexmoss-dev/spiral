@@ -40,8 +40,8 @@ use crate::ops::{JobId, JobKind};
 use crate::prefs::{DesktopPrefs, General, Views};
 use crate::ui::state::{
     Choosing, ContextMenu, DiskPage, DropChoice, Dropped, Message, NamedPlace, PaneState, Pasting,
-    StripColumn, StripMenuTarget, TabDrag, TabState, ToastAction, ToastNotice, WindowDialog,
-    WindowId, WindowKind, WindowState,
+    SidebarDrag, SidebarSection, StripColumn, StripMenuTarget, TabDrag, TabState, ToastAction,
+    ToastNotice, WindowDialog, WindowId, WindowKind, WindowState,
 };
 
 const DOUBLE_CLICK_MS: u128 = 450;
@@ -85,6 +85,8 @@ pub struct SpiralApp {
     folder_reads: u64,
     /// The tab dragged, while it is.
     tab_drag: Option<TabDrag>,
+    /// The sidebar bookmark or tag row dragged, while it is.
+    sidebar_drag: Option<SidebarDrag>,
     _fm1_task: Option<meridian_loop::Task>,
     _fm1_rx_task: Option<meridian_loop::Task>,
     _jobs_rx_task: Option<meridian_loop::Task>,
@@ -219,6 +221,7 @@ impl SpiralApp {
             props_generation: 0,
             folder_reads: 0,
             tab_drag: None,
+            sidebar_drag: None,
             _fm1_task: fm1_task,
             _fm1_rx_task: fm1_rx_task,
             _jobs_rx_task: Some(jobs_rx_task),
@@ -249,6 +252,7 @@ impl SpiralApp {
             props_generation: 0,
             folder_reads: 0,
             tab_drag: None,
+            sidebar_drag: None,
             _fm1_task: None,
             _fm1_rx_task: None,
             _jobs_rx_task: None,
@@ -469,6 +473,69 @@ impl SpiralApp {
         self.read_again_where_moved(to_win);
         self.refresh_details_metadata(to_win);
         true
+    }
+
+    /// Commits a finished sidebar row drag to the bookmarks or tags list at
+    /// `drag.at` among the section's currently visible movable rows.
+    fn commit_sidebar_drop(drag: &SidebarDrag, show_hidden: bool) {
+        let hidden = crate::prefs::with_views(|v| v.hidden_places.clone());
+        let is_hidden = |k: &str| hidden.iter().any(|h| h == k);
+        match drag.section {
+            SidebarSection::Bookmarks => {
+                let Some(moved) = Location::from_uri(&drag.item) else {
+                    return;
+                };
+                let sec_hidden = is_hidden("section:bookmarks");
+                let visible: Vec<Location> = sidebar::bookmarked()
+                    .into_iter()
+                    .filter(|(_, _, loc, is_bookmark)| {
+                        *is_bookmark && (show_hidden || !(sec_hidden || is_hidden(&loc.to_uri())))
+                    })
+                    .map(|(_, _, loc, _)| loc)
+                    .collect();
+                let Some(from) = visible.iter().position(|loc| loc == &moved) else {
+                    return;
+                };
+                let others: Vec<&Location> = visible.iter().filter(|loc| *loc != &moved).collect();
+                let to = drag.at.min(others.len());
+                if to == from {
+                    return;
+                }
+                if let Some(before) = others.get(to) {
+                    crate::bookmarks::move_to(&moved, Some((before, false)));
+                } else if let Some(last) = others.last() {
+                    crate::bookmarks::move_to(&moved, Some((last, true)));
+                }
+            }
+            SidebarSection::Tags => {
+                let sec_hidden = is_hidden("section:tags");
+                let visible: Vec<String> = crate::tags::all()
+                    .into_iter()
+                    .filter(|tag| {
+                        let uri = Location::Tag(tag.name.clone()).to_uri();
+                        show_hidden || !(sec_hidden || is_hidden(&uri))
+                    })
+                    .map(|tag| tag.name)
+                    .collect();
+                let Some(from) = visible.iter().position(|name| name == &drag.item) else {
+                    return;
+                };
+                let others: Vec<&str> = visible
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|&name| name != drag.item)
+                    .collect();
+                let to = drag.at.min(others.len());
+                if to == from {
+                    return;
+                }
+                if let Some(&before) = others.get(to) {
+                    crate::tags::move_to(&drag.item, Some((before, false)));
+                } else if let Some(&last) = others.last() {
+                    crate::tags::move_to(&drag.item, Some((last, true)));
+                }
+            }
+        }
     }
 
     /// Reads again the folders still read for the panes of `wid`, whose
@@ -3242,6 +3309,50 @@ impl SpiralApp {
             Message::MoveTag(moved, anchor, after) => {
                 crate::tags::move_to(&moved, Some((&anchor, after)));
             }
+            Message::DragSidebarItem(wid, section, item, index, phase) => match phase {
+                DragPhase::Began => {
+                    self.close_menu(wid);
+                    self.sidebar_drag = Some(SidebarDrag {
+                        win: wid,
+                        section,
+                        item,
+                        at: index,
+                    });
+                }
+                DragPhase::Moved => {}
+                DragPhase::Ended | DragPhase::Refused => {
+                    self.sidebar_drag = None;
+                }
+            },
+            Message::SidebarItemOver(wid, section, before) => {
+                if let Some(drag) = self
+                    .sidebar_drag
+                    .as_mut()
+                    .filter(|d| d.win == wid && d.section == section)
+                {
+                    let to = if before > drag.at { before - 1 } else { before };
+                    if to != drag.at {
+                        drag.at = to;
+                    }
+                }
+            }
+            Message::DropSidebarItem(wid, section, slot, fallback) => {
+                let Some(mut drag) = self
+                    .sidebar_drag
+                    .take()
+                    .filter(|d| d.win == wid && d.section == section)
+                else {
+                    if let Some(msg) = fallback {
+                        self.handle(*msg);
+                    }
+                    return;
+                };
+                if let Some(before) = slot {
+                    drag.at = if before > drag.at { before - 1 } else { before };
+                }
+                let show_hidden = self.win(wid).is_some_and(|w| w.sidebar_show_hidden);
+                Self::commit_sidebar_drop(&drag, show_hidden);
+            }
             Message::BookmarkFolders(wid, paths) => {
                 let sender = self.sender.clone();
                 meridian_loop::Task::start(async move {
@@ -5190,8 +5301,18 @@ impl Component for SpiralApp {
                 let narrow = win.chrome.narrow();
                 let pane = win.pane();
                 let taking_tab = (self.tab_drag).is_some_and(|drag| drag.detached != Some(wid));
-                let content =
-                    views::build_content(win, &self.devices, narrow, &self.cut, taking_tab);
+                let dragged_tab = self
+                    .tab_drag
+                    .filter(|drag| drag.at.0 == wid && drag.detached != Some(wid))
+                    .map(|drag| drag.at.1);
+                let content = views::build_content(
+                    win,
+                    &self.devices,
+                    narrow,
+                    &self.cut,
+                    taking_tab,
+                    dragged_tab,
+                );
                 let page = toolbar::decorate(Page::new(content), win, &self.jobs, narrow);
 
                 let app_menu = vec![
@@ -5220,8 +5341,15 @@ impl Component for SpiralApp {
                     .filter(|_| self.asking_window() == Some(wid));
                 let overlays = dialogs::overlays(win, asking, &self.devices);
 
+                let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
                 let mut body = Body::sidebar(
-                    sidebar::build(win, &self.devices, &self.jobs, self.trash_full),
+                    sidebar::build(
+                        win,
+                        &self.devices,
+                        &self.jobs,
+                        self.trash_full,
+                        sidebar_drag,
+                    ),
                     page,
                 )
                 .info(details::build(win))
@@ -5520,6 +5648,93 @@ mod tests {
         driver.send(Message::DragTab(wid, 1, DragPhase::Ended));
         assert_eq!(tabs_of(&driver).len(), 3, "left in its window");
         driver.with(|app| assert!(app.tab_drag.is_none()));
+    }
+
+    #[test]
+    fn reordered_tabs_keep_unique_stable_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid, _) = tabbed(dir.path());
+        let ids_before: Vec<u64> =
+            driver.with(|app| app.win(wid).unwrap().tabs.iter().map(|t| t.id).collect());
+        assert_eq!(ids_before.len(), 2);
+        assert_ne!(ids_before[0], ids_before[1]);
+
+        driver.send(Message::DragTab(wid, 0, DragPhase::Began));
+        driver.send(Message::TabOver(wid, 2));
+        driver.send(Message::DragTab(wid, 0, DragPhase::Ended));
+        let ids_after: Vec<u64> =
+            driver.with(|app| app.win(wid).unwrap().tabs.iter().map(|t| t.id).collect());
+        assert_eq!(ids_after, vec![ids_before[1], ids_before[0]]);
+    }
+
+    #[test]
+    fn sidebar_tag_live_shuffle_commits_on_slot_drop_and_reverts_on_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let initial: Vec<String> = crate::tags::all().into_iter().map(|t| t.name).collect();
+        assert!(initial.len() >= 3);
+        let first = initial[0].clone();
+
+        // Live drag updates preview slot without mutating stored tag order.
+        driver.send(Message::DragSidebarItem(
+            wid,
+            SidebarSection::Tags,
+            first.clone(),
+            0,
+            DragPhase::Began,
+        ));
+        driver.send(Message::SidebarItemOver(wid, SidebarSection::Tags, 3));
+        driver.with(|app| {
+            let drag = app.sidebar_drag.as_ref().expect("active sidebar drag");
+            assert_eq!(drag.item, first);
+            assert_eq!(drag.at, 2);
+        });
+        assert_eq!(
+            crate::tags::all()
+                .into_iter()
+                .map(|t| t.name)
+                .collect::<Vec<_>>(),
+            initial,
+            "live preview must not persist before drop"
+        );
+
+        // Refusal clears drag state without persisting.
+        driver.send(Message::DragSidebarItem(
+            wid,
+            SidebarSection::Tags,
+            first.clone(),
+            0,
+            DragPhase::Refused,
+        ));
+        driver.with(|app| assert!(app.sidebar_drag.is_none()));
+        assert_eq!(
+            crate::tags::all()
+                .into_iter()
+                .map(|t| t.name)
+                .collect::<Vec<_>>(),
+            initial
+        );
+
+        // Dragging again and dropping onto the recessed slot commits the preview position.
+        driver.send(Message::DragSidebarItem(
+            wid,
+            SidebarSection::Tags,
+            first.clone(),
+            0,
+            DragPhase::Began,
+        ));
+        driver.send(Message::SidebarItemOver(wid, SidebarSection::Tags, 3));
+        driver.send(Message::DropSidebarItem(
+            wid,
+            SidebarSection::Tags,
+            None,
+            None,
+        ));
+        driver.with(|app| assert!(app.sidebar_drag.is_none()));
+        let after: Vec<String> = crate::tags::all().into_iter().map(|t| t.name).collect();
+        assert_eq!(after[0], initial[1]);
+        assert_eq!(after[1], initial[2]);
+        assert_eq!(after[2], first);
     }
 
     /// A driver over a folder holding `names`, its files read.
