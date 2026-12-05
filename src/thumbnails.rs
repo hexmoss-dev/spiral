@@ -45,10 +45,15 @@ fn max_parallel() -> usize {
         .unwrap_or(2)
 }
 
+/// Largest explicit custom-icon picture accepted for pre-scaling.
+const CUSTOM_ICON_LIMIT: u64 = 64 << 20;
+
 /// Path, modification time and size. The size belongs in the key because a file being
 /// written is seen empty first, and a verdict of "no thumbnail" taken from that snapshot
 /// would otherwise outlive the write whenever both land in the same second.
 type Key = (PathBuf, u64, u64);
+
+type PictureDone = Box<dyn FnOnce(Option<PathBuf>)>;
 
 struct Job {
     key: Key,
@@ -58,6 +63,9 @@ struct Job {
     /// The round of asking it was last asked in: rows built since the queue was last served
     /// are what is on screen now.
     round: u64,
+    /// Explicit custom folder icons bypass the general folder thumbnail size limit
+    /// (up to `CUSTOM_ICON_LIMIT`).
+    custom_icon: bool,
 }
 
 /// Tells the program a batch of thumbnails found or made for files, each as
@@ -78,6 +86,8 @@ struct Queue {
     served_soon: bool,
     ready: Vec<(PathBuf, u64, PathBuf)>,
     flush_scheduled: bool,
+    /// Callbacks waiting on explicit picture pre-scale jobs (for custom folder icons).
+    picture_done: HashMap<Key, Vec<PictureDone>>,
 }
 
 thread_local! {
@@ -91,6 +101,70 @@ static THUMBNAILERS: OnceLock<Vec<Thumbnailer>> = OnceLock::new();
 /// Has thumbnails found or made from here on told through `told`.
 pub(crate) fn serve(told: Told) {
     QUEUE.with(|q| q.borrow_mut().told = Some(told));
+}
+
+/// Whether the active thread has a thumbnail observer wired on its event loop.
+pub(crate) fn has_observer() -> bool {
+    QUEUE.with(|q| q.borrow().told.is_some())
+}
+
+/// Inspects `path`'s current `(mtime, size)` and any valid cached freedesktop
+/// thumbnail PNG already on disk, without spawning a thumbnailer.
+pub(crate) fn cached_for_file(path: &Path) -> Option<(u64, u64, Option<PathBuf>)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.mtime().max(0) as u64;
+    let size = meta.len();
+    let uri = uri_of_path(path);
+    let cached = match cached_thumbnail(&uri, mtime) {
+        Cached::Png(png) => Some(png),
+        Cached::Failed | Cached::Missing => None,
+    };
+    Some((mtime, size, cached))
+}
+
+/// Queues sandboxed 256 px thumbnail generation for a custom folder icon image
+/// and invokes `done` on the UI thread with the resulting cached PNG (or `None`
+/// if it could not be generated).
+pub(crate) fn want_picture(
+    path: PathBuf,
+    mtime: u64,
+    size: u64,
+    content_type: String,
+    done: PictureDone,
+) {
+    let key = (path, mtime, size);
+    let immediate = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if let Some(answer) = q.answers.get(&key).cloned() {
+            return Some((done, answer));
+        }
+        q.picture_done.entry(key.clone()).or_default().push(done);
+        let round = q.round;
+        if !q.asked.insert(key.clone()) {
+            if let Some(job) = q.waiting.iter_mut().find(|job| job.key == key) {
+                job.round = round;
+                job.at = 0;
+                job.custom_icon = true;
+            }
+            return None;
+        }
+        q.waiting.push(Job {
+            key,
+            content_type,
+            at: 0,
+            round,
+            custom_icon: true,
+        });
+        if !q.served_soon {
+            q.served_soon = true;
+            meridian_loop::Task::start(async { serve_waiting() }).detach();
+        }
+        None
+    });
+    if let Some((done, answer)) = immediate {
+        done(answer);
+    }
 }
 
 fn queue_ready(q: &mut Queue, item: (PathBuf, u64, PathBuf), immediate: bool) {
@@ -155,6 +229,7 @@ pub(crate) fn want(entry: &FileEntry, at: usize) {
             content_type: entry.mime_type.clone(),
             at,
             round,
+            custom_icon: false,
         });
         if !q.served_soon {
             q.served_soon = true;
@@ -172,6 +247,7 @@ fn serve_waiting() {
             q.waiting.sort_by_key(|job| std::cmp::Reverse(job.round));
             for gone in q.waiting.split_off(WAITING_LIMIT) {
                 q.asked.remove(&gone.key);
+                q.picture_done.remove(&gone.key);
             }
         }
         let mut started = Vec::new();
@@ -191,21 +267,26 @@ fn serve_waiting() {
         meridian_loop::Task::start(async move {
             let key = job.key.clone();
             let made = blocking::unblock(move || thumbnail_of(&job)).await;
-            QUEUE.with(|q| {
+            let callbacks = QUEUE.with(|q| {
                 let mut q = q.borrow_mut();
                 q.running -= 1;
                 q.asked.remove(&key);
                 if let Some(thumb) = &made {
                     queue_ready(&mut q, (key.0.clone(), key.1, thumb.clone()), false);
                 }
+                let callbacks = q.picture_done.remove(&key).unwrap_or_default();
                 q.answered.push_back(key.clone());
-                q.answers.insert(key, made);
+                q.answers.insert(key, made.clone());
                 while q.answered.len() > ANSWERS_KEPT {
                     if let Some(gone) = q.answered.pop_front() {
                         q.answers.remove(&gone);
                     }
                 }
+                callbacks
             });
+            for done in callbacks {
+                done(made.clone());
+            }
             serve_waiting();
         })
         .detach();
@@ -231,7 +312,12 @@ fn thumbnail_of(job: &Job) -> Option<PathBuf> {
     }
     // Only pictures are weighed: a video thumbnailer reads a frame, not the file, so the
     // size of the file says nothing about what it will cost.
-    if job.content_type.starts_with("image/") && size > crate::prefs::thumbnail_limit() {
+    let limit = if job.custom_icon {
+        CUSTOM_ICON_LIMIT
+    } else {
+        crate::prefs::thumbnail_limit()
+    };
+    if job.content_type.starts_with("image/") && size > limit {
         return None;
     }
     let commands = commands_for(&job.content_type);

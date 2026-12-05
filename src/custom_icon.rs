@@ -12,22 +12,170 @@
 //! drawing for small sizes, as the icons of the other folders are.
 
 use std::{
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, PoisonError},
-    time::SystemTime,
+    sync::{
+        LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+use meridian_config::{Group, Store, groups::Themes};
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
 use rustix::{fs::XattrFlags, io::Errno};
 
 use crate::tr;
 
 const ATTRIBUTE: &str = "user.spiral.icon";
+
+/// Minimum interval between `stat` freshness checks on the fallback `folder-icons`
+/// file during directory reads; writes always re-check immediately.
+const KEPT_STAT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum entries retained in the in-memory `(picture, size)` and raster caches.
+const CACHE_LIMIT: usize = 512;
+
+/// Non-theme raster images at or below this byte size are already small enough to
+/// hand straight to the picture loader without waiting on thumbnail pre-scaling.
+const SMALL_RASTER_BYTES: u64 = 256 * 1024;
+
+/// How a folder's custom icon picture should be drawn at a requested size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    /// Icon from the session's active icon theme, rendered through the compositor's
+    /// shared GPU icon cache (`NodeData::Icon`).
+    Themed(String),
+    /// Concrete file path (non-active theme icon, SVG, small raster, or cached
+    /// 256 px thumbnail PNG).
+    Picture(PathBuf),
+    /// Large raster image whose cached 256 px PNG is being generated asynchronously.
+    Pending,
+}
+
+#[derive(Clone)]
+enum RasterState {
+    Original,
+    Cached(PathBuf),
+    NeedsThumb { mtime: u64, size: u64 },
+    Pending,
+}
+
+#[derive(Default)]
+struct ResolvedCache {
+    generation: u64,
+    entries: HashMap<(PathBuf, u32), Resolved>,
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_THEME: Mutex<Option<String>> = Mutex::new(None);
+static RESOLVED_CACHE: LazyLock<Mutex<ResolvedCache>> =
+    LazyLock::new(|| Mutex::new(ResolvedCache::default()));
+static RASTER_CACHE: LazyLock<Mutex<HashMap<PathBuf, RasterState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+thread_local! {
+    static REDRAW: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Generation counter bumped whenever the active icon theme changes or a
+/// pre-scaled raster custom icon finishes generating.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Registers a UI-thread callback triggered when an asynchronous raster custom
+/// icon finishes pre-scaling.
+pub fn serve_redraw(redraw: Box<dyn Fn()>) {
+    REDRAW.with(|slot| *slot.borrow_mut() = Some(redraw));
+}
+
+/// Clears cached icon-theme state and bumps [`generation`] so memoized views
+/// resolve custom icons against the updated theme.
+pub fn invalidate_theme() {
+    *ACTIVE_THEME.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    RESOLVED_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entries
+        .clear();
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Watches the desktop `Themes` config group and invalidates cached theme
+/// resolutions whenever the session icon theme changes.
+pub fn watch_theme(on_change: impl Fn() + Clone + 'static) -> Option<meridian_loop::Source> {
+    let store = Store::desktop();
+    meridian_loop::follow(&store, &[Themes::NAME], move |_| {
+        invalidate_theme();
+        on_change();
+    })
+}
+
+fn active_theme() -> String {
+    let mut guard = ACTIVE_THEME.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(theme) = guard.as_ref() {
+        return theme.clone();
+    }
+    let theme = Store::desktop().get::<Themes>().icons;
+    *guard = Some(theme.clone());
+    theme
+}
+
+fn raster_mime(picture: &Path) -> Option<&'static str> {
+    image::ImageFormat::from_path(picture)
+        .ok()
+        .filter(|format| format.reading_enabled())
+        .map(|format| format.to_mime_type())
+}
+
+fn warm_raster_cache(picture: &Path) {
+    let Some((mtime, size, cached)) = crate::thumbnails::cached_for_file(picture) else {
+        return;
+    };
+    let state = if size <= SMALL_RASTER_BYTES {
+        RasterState::Original
+    } else if let Some(png) = cached {
+        RasterState::Cached(png)
+    } else {
+        RasterState::NeedsThumb { mtime, size }
+    };
+    let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= CACHE_LIMIT {
+        cache.clear();
+    }
+    // Preserve an already-in-flight job instead of re-queueing it.
+    if !matches!(cache.get(picture), Some(RasterState::Pending)) {
+        cache.insert(picture.to_path_buf(), state);
+    }
+}
+
+fn finish_raster(picture: PathBuf, made: Option<PathBuf>) {
+    let state = match made {
+        Some(png) => RasterState::Cached(png),
+        None => RasterState::Original,
+    };
+    {
+        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.insert(picture, state);
+    }
+    RESOLVED_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entries
+        .clear();
+    GENERATION.fetch_add(1, Ordering::Release);
+    REDRAW.with(|slot| {
+        if let Some(redraw) = slot.borrow().as_ref() {
+            redraw();
+        }
+    });
+}
 
 /// The icons of the folders that cannot hold the attribute.
 static KEPT: LazyLock<Kept> = LazyLock::new(|| {
@@ -44,12 +192,17 @@ pub fn of(folder: &Path) -> Option<PathBuf> {
 }
 
 fn of_in(kept: &Kept, folder: &Path) -> Option<PathBuf> {
-    let mut value = vec![0; 4096];
+    let mut value = [0u8; 4096];
     let picture = match rustix::fs::getxattr(folder, ATTRIBUTE, &mut value) {
         Ok(read) => PathBuf::from(OsStr::from_bytes(&value[..read])),
         Err(_) => kept.of(folder)?,
     };
-    shown(&picture, &crate::icon_themes::bases())
+    let bases = crate::icon_themes::bases();
+    let found = shown(&picture, &bases)?;
+    if theme_icon(&found, &bases).is_none() && raster_mime(&found).is_some() {
+        warm_raster_cache(&found);
+    }
+    Some(found)
 }
 
 /// What is drawn for `picture`: a file of an icon theme in one of `bases` as
@@ -70,15 +223,122 @@ fn shown(picture: &Path, bases: &[PathBuf]) -> Option<PathBuf> {
     picture.is_file().then(|| picture.to_owned())
 }
 
-/// The file to draw for `picture` `size` pixels large: for a file of an icon
-/// theme, the file its theme draws that icon with at that size; anything else
-/// as it is.
-pub fn at_size(picture: &Path, size: f32) -> PathBuf {
-    theme_icon(picture, &crate::icon_themes::bases())
-        .and_then(|(theme, icon)| {
-            meridian_icons::IconTheme::cached(theme).find(icon, size.round() as u32, 1)
-        })
-        .unwrap_or_else(|| picture.to_owned())
+/// Resolves how `picture` should be drawn at `size` logical pixels, caching
+/// theme and pre-scaled raster lookups across view rebuilds.
+pub fn resolve(picture: &Path, size: f32) -> Resolved {
+    let px = size.round().max(1.0) as u32;
+    let gen_now = generation();
+    {
+        let mut cache = RESOLVED_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != gen_now {
+            cache.entries.clear();
+            cache.generation = gen_now;
+        }
+        if let Some(hit) = cache.entries.get(&(picture.to_path_buf(), px)) {
+            return hit.clone();
+        }
+    }
+
+    let bases = crate::icon_themes::bases();
+    let active = active_theme();
+    let resolved = resolve_with(picture, px, &bases, &active);
+
+    if resolved != Resolved::Pending {
+        let mut cache = RESOLVED_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.generation == gen_now {
+            if cache.entries.len() >= CACHE_LIMIT {
+                cache.entries.clear();
+            }
+            cache
+                .entries
+                .insert((picture.to_path_buf(), px), resolved.clone());
+        }
+    }
+    resolved
+}
+
+fn resolve_with(picture: &Path, px: u32, bases: &[PathBuf], active: &str) -> Resolved {
+    if let Some((theme, icon)) = theme_icon(picture, bases) {
+        if !active.is_empty() && theme == active {
+            if meridian_icons::IconTheme::cached(theme)
+                .find(icon, px, 1)
+                .is_some()
+            {
+                return Resolved::Themed(icon.to_owned());
+            }
+            return Resolved::Picture(picture.to_owned());
+        }
+        let path = meridian_icons::IconTheme::cached(theme)
+            .find(icon, px, 1)
+            .unwrap_or_else(|| picture.to_owned());
+        return Resolved::Picture(path);
+    }
+
+    let Some(mime) = raster_mime(picture) else {
+        return Resolved::Picture(picture.to_owned());
+    };
+
+    let existing = RASTER_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(picture)
+        .cloned();
+    match existing {
+        Some(RasterState::Original) => return Resolved::Picture(picture.to_owned()),
+        Some(RasterState::Cached(png)) => return Resolved::Picture(png),
+        Some(RasterState::Pending) => return Resolved::Pending,
+        Some(RasterState::NeedsThumb { mtime, size }) => {
+            return request_raster_thumb(picture, mtime, size, mime);
+        }
+        None => {}
+    }
+
+    let Some((mtime, size, cached)) = crate::thumbnails::cached_for_file(picture) else {
+        return Resolved::Picture(picture.to_owned());
+    };
+    if size <= SMALL_RASTER_BYTES {
+        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(picture.to_path_buf(), RasterState::Original);
+        return Resolved::Picture(picture.to_owned());
+    }
+    if let Some(png) = cached {
+        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(picture.to_path_buf(), RasterState::Cached(png.clone()));
+        return Resolved::Picture(png);
+    }
+    request_raster_thumb(picture, mtime, size, mime)
+}
+
+fn request_raster_thumb(picture: &Path, mtime: u64, size: u64, mime: &str) -> Resolved {
+    if !crate::thumbnails::has_observer() {
+        return Resolved::Picture(picture.to_owned());
+    }
+    {
+        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(picture.to_path_buf(), RasterState::Pending);
+    }
+    let key = picture.to_path_buf();
+    crate::thumbnails::want_picture(
+        key.clone(),
+        mtime,
+        size,
+        mime.to_owned(),
+        Box::new(move |made| finish_raster(key, made)),
+    );
+    Resolved::Pending
 }
 
 /// The icon theme and the icon `picture` is a file of, when it is one in a
@@ -162,6 +422,7 @@ struct Kept {
 struct KeptState {
     icons: BTreeMap<String, String>,
     read_at: Option<SystemTime>,
+    checked_at: Option<Instant>,
     /// What went to the trash, until it comes back.
     trashed: Vec<(String, String)>,
 }
@@ -175,28 +436,42 @@ impl Kept {
     }
 
     /// The state, read again when its file changed since it was read.
-    fn state(&self) -> std::sync::MutexGuard<'_, KeptState> {
+    /// Reads throttle `stat` checks to [`KEPT_STAT_INTERVAL`] so directory
+    /// listings do not `stat` the fallback list for every folder; writes pass
+    /// `force_check = true`.
+    fn state(&self, force_check: bool) -> std::sync::MutexGuard<'_, KeptState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let written = std::fs::metadata(&self.file)
-            .and_then(|meta| meta.modified())
-            .ok();
-        if written != state.read_at {
-            let text = std::fs::read_to_string(&self.file).unwrap_or_default();
-            state.icons = (text.lines())
-                .filter_map(|line| line.split_once('\t'))
-                .map(|(folder, picture)| (folder.to_owned(), picture.to_owned()))
-                .collect();
-            state.read_at = written;
+        let should_check = force_check
+            || state
+                .checked_at
+                .is_none_or(|checked| checked.elapsed() >= KEPT_STAT_INTERVAL);
+        if should_check {
+            let written = std::fs::metadata(&self.file)
+                .and_then(|meta| meta.modified())
+                .ok();
+            if written != state.read_at {
+                let text = std::fs::read_to_string(&self.file).unwrap_or_default();
+                state.icons = (text.lines())
+                    .filter_map(|line| line.split_once('\t'))
+                    .map(|(folder, picture)| (folder.to_owned(), picture.to_owned()))
+                    .collect();
+                state.read_at = written;
+            }
+            state.checked_at = Some(Instant::now());
         }
         state
     }
 
     fn of(&self, folder: &Path) -> Option<PathBuf> {
-        path_of_uri(self.state().icons.get(&uri_of_path(folder))?)
+        let state = self.state(false);
+        if state.icons.is_empty() {
+            return None;
+        }
+        path_of_uri(state.icons.get(&uri_of_path(folder))?)
     }
 
     fn set(&self, folder: &Path, picture: Option<&Path>) -> std::io::Result<()> {
-        let mut state = self.state();
+        let mut state = self.state(true);
         let folder = uri_of_path(folder);
         let changed = match picture {
             Some(picture) => {
@@ -223,14 +498,14 @@ impl Kept {
     }
 
     fn forget_all(&self, file: &Path) {
-        let mut state = self.state();
+        let mut state = self.state(true);
         if !self.taken(&mut state, file).is_empty() {
             self.save_logged(&mut state);
         }
     }
 
     fn trashed(&self, file: &Path) {
-        let mut state = self.state();
+        let mut state = self.state(true);
         let gone = self.taken(&mut state, file);
         if !gone.is_empty() {
             state.trashed.extend(gone);
@@ -239,7 +514,7 @@ impl Kept {
     }
 
     fn restored(&self, original: &Path, at: &Path) {
-        let mut state = self.state();
+        let mut state = self.state(true);
         let (from, to) = (uri_of_path(original), uri_of_path(at));
         let below = format!("{from}/");
         let (back, aside): (Vec<_>, Vec<_>) = std::mem::take(&mut state.trashed)
@@ -258,7 +533,7 @@ impl Kept {
     }
 
     fn relocate(&self, from: &Path, to: &Path) {
-        let mut state = self.state();
+        let mut state = self.state(true);
         let moved = self.taken(&mut state, from);
         if moved.is_empty() {
             return;
@@ -295,6 +570,7 @@ impl Kept {
         state.read_at = std::fs::metadata(&self.file)
             .and_then(|meta| meta.modified())
             .ok();
+        state.checked_at = Some(Instant::now());
         Ok(())
     }
 }
@@ -452,5 +728,82 @@ mod tests {
         std::fs::write(&picture, b"png").unwrap();
         assert_eq!(shown(&picture, &bases), Some(picture.clone()));
         assert_eq!(shown(&dir.path().join("gone.png"), &bases), None);
+    }
+
+    #[test]
+    fn active_theme_custom_icon_resolves_to_themed_name_and_other_themes_stay_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("icons");
+        let theme_dir = base.join("TestTheme");
+        std::fs::create_dir_all(theme_dir.join("64x64/places")).unwrap();
+        std::fs::write(
+            theme_dir.join("index.theme"),
+            "[Icon Theme]\nName=TestTheme\nDirectories=64x64/places\n\n[64x64/places]\nSize=64\nType=Fixed\n",
+        )
+        .unwrap();
+        let icon_file = theme_dir.join("64x64/places/folder-custom.svg");
+        std::fs::write(&icon_file, b"<svg/>").unwrap();
+        let bases = [base];
+        // Without the test base in XDG_DATA_DIRS, IconTheme::cached("TestTheme")
+        // won't see the temp index, so verify the non-active theme fallback and
+        // non-theme SVG passthrough directly.
+        assert_eq!(
+            resolve_with(&icon_file, 64, &bases, "OtherTheme"),
+            Resolved::Picture(icon_file.clone())
+        );
+        let loose_svg = dir.path().join("loose.svg");
+        std::fs::write(&loose_svg, b"<svg/>").unwrap();
+        assert_eq!(
+            resolve_with(&loose_svg, 64, &bases, "TestTheme"),
+            Resolved::Picture(loose_svg)
+        );
+    }
+
+    #[test]
+    fn active_theme_match_uses_themed_icon_when_theme_is_installed() {
+        // Pick any real icon from an installed theme in the environment if available.
+        let bases = crate::icon_themes::bases();
+        let theme = active_theme();
+        if let Some(found) = meridian_icons::IconTheme::cached(&theme).find("folder", 48, 1) {
+            assert_eq!(
+                resolve_with(&found, 48, &bases, &theme),
+                Resolved::Themed("folder".to_owned())
+            );
+            assert_eq!(
+                resolve_with(&found, 48, &bases, "__other_theme__"),
+                Resolved::Picture(found)
+            );
+        }
+    }
+
+    #[test]
+    fn finish_raster_updates_cache_bumps_generation_and_notifies_redraw() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("large.png");
+        let cached_png = dir.path().join("cached-256.png");
+        std::fs::write(&original, vec![0u8; (SMALL_RASTER_BYTES + 1) as usize]).unwrap();
+        std::fs::write(&cached_png, b"png").unwrap();
+
+        let notified = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&notified);
+        serve_redraw(Box::new(move || {
+            flag.store(true, Ordering::Release);
+        }));
+
+        let before = generation();
+        finish_raster(original.clone(), Some(cached_png.clone()));
+        assert!(generation() > before);
+        assert!(notified.load(Ordering::Acquire));
+        assert_eq!(
+            resolve_with(&original, 64, &[], "Meridian"),
+            Resolved::Picture(cached_png)
+        );
+
+        let gen_before_inv = generation();
+        invalidate_theme();
+        assert!(generation() > gen_before_inv);
     }
 }

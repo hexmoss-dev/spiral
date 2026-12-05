@@ -1,25 +1,55 @@
 //! Where icon themes are found, in the order the icon theme specification
 //! looks in them.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+struct CachedBases {
+    xdg_data_dirs: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+    bases: Arc<[PathBuf]>,
+}
+
+static BASES: Mutex<Option<CachedBases>> = Mutex::new(None);
 
 /// The folders icon themes are looked for in, in the order they are looked in.
-pub(crate) fn bases() -> Vec<PathBuf> {
-    let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .ok()
+pub(crate) fn bases() -> Arc<[PathBuf]> {
+    let xdg_data_dirs = std::env::var_os("XDG_DATA_DIRS");
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    let mut guard = BASES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(cached) = guard.as_ref()
+        && cached.xdg_data_dirs == xdg_data_dirs
+        && cached.xdg_data_home == xdg_data_home
+        && cached.home == home
+    {
+        return Arc::clone(&cached.bases);
+    }
+    let data_dirs = xdg_data_dirs
+        .as_deref()
+        .and_then(|v| v.to_str())
         .filter(|dirs| !dirs.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
-    let mut bases = vec![
+        .unwrap_or("/usr/local/share:/usr/share");
+    let mut list = vec![
         meridian_dirs::home().join(".icons"),
         meridian_dirs::data_home().join("icons"),
     ];
-    bases.extend(
+    list.extend(
         data_dirs
             .split(':')
             .map(Path::new)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join("icons")),
     );
+    let bases: Arc<[PathBuf]> = Arc::from(list);
+    *guard = Some(CachedBases {
+        xdg_data_dirs,
+        xdg_data_home,
+        home,
+        bases: Arc::clone(&bases),
+    });
     bases
 }
 

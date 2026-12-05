@@ -122,11 +122,12 @@ fn single_entry(
     entry: &FileEntry,
     facts: Option<&crate::metadata::Facts>,
 ) -> View<Message> {
-    let pictured = entry.thumbnail.clone().or_else(|| {
+    let preview: View<Message> = if entry.is_dir && entry.thumbnail.is_some() {
+        crate::ui::views::file_icon(entry, ICON, 12.0).align(Align::Center, Align::Start)
+    } else if let Some(pictured) = entry.thumbnail.clone().or_else(|| {
         (entry.mime_type.starts_with("image/") && entry.size <= crate::prefs::thumbnail_limit())
             .then(|| entry.path.clone())
-    });
-    let preview: View<Message> = if let Some(pictured) = pictured {
+    }) {
         fitted_picture(pictured)
             .min_size(ICON, ICON)
             .radius(12.0)

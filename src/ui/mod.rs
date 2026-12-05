@@ -88,6 +88,7 @@ pub struct SpiralApp {
     _fm1_task: Option<meridian_loop::Task>,
     _fm1_rx_task: Option<meridian_loop::Task>,
     _jobs_rx_task: Option<meridian_loop::Task>,
+    _theme_watch: Option<meridian_loop::Source>,
 }
 
 /// Entry point for the `spiral` file manager binary.
@@ -163,6 +164,14 @@ impl SpiralApp {
         crate::thumbnails::serve(Box::new(move |batch| {
             thumbnails.send(Message::ThumbnailsReady(batch));
         }));
+        let redraw_icons = sender.clone();
+        crate::custom_icon::serve_redraw(Box::new(move || {
+            redraw_icons.send(Message::Noop);
+        }));
+        let theme_sender = sender.clone();
+        let theme_watch = crate::custom_icon::watch_theme(move || {
+            theme_sender.send(Message::Noop);
+        });
         let jobs = JobManager::new();
         let devices = Rc::new(Vec::new());
 
@@ -213,6 +222,7 @@ impl SpiralApp {
             _fm1_task: fm1_task,
             _fm1_rx_task: fm1_rx_task,
             _jobs_rx_task: Some(jobs_rx_task),
+            _theme_watch: theme_watch,
         };
         app.refresh_devices_async();
         app.refresh_trash_async();
@@ -242,6 +252,7 @@ impl SpiralApp {
             _fm1_task: None,
             _fm1_rx_task: None,
             _jobs_rx_task: None,
+            _theme_watch: None,
         };
         app.open_window(start);
         app

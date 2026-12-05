@@ -171,6 +171,7 @@ enum Message {
     DeviceMounted(u64, Result<PathBuf, String>),
     /// The thumbnail of the file at the path, as it was when last written at the time.
     ThumbnailsReady(Vec<(PathBuf, u64, PathBuf)>),
+    Redraw,
 }
 
 struct PortalApp {
@@ -181,6 +182,7 @@ struct PortalApp {
     /// The disks the sidebar lists, as last read.
     devices: Vec<DiskDevice>,
     _rx_task: Option<meridian_loop::Task>,
+    _theme_watch: Option<meridian_loop::Source>,
 }
 
 pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
@@ -204,6 +206,14 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
         crate::thumbnails::serve(Box::new(move |batch| {
             thumbnails.send(Message::ThumbnailsReady(batch));
         }));
+        let redraw_icons = sender.clone();
+        crate::custom_icon::serve_redraw(Box::new(move || {
+            redraw_icons.send(Message::Redraw);
+        }));
+        let theme_sender = sender.clone();
+        let theme_watch = crate::custom_icon::watch_theme(move || {
+            theme_sender.send(Message::Redraw);
+        });
         let s = sender.clone();
         let rx_task = meridian_loop::Task::start(async move {
             while let Ok(req) = rx.recv().await {
@@ -218,6 +228,7 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
             sessions: Vec::new(),
             devices: Vec::new(),
             _rx_task: Some(rx_task),
+            _theme_watch: theme_watch,
         }
     });
     let _ = event_loop.run();
@@ -354,6 +365,7 @@ impl Component for PortalApp {
                 self.read_devices();
             }
             Message::Devices(devices) => self.devices = devices,
+            Message::Redraw => {}
             Message::ThumbnailsReady(batch) => {
                 for (path, modified, thumb) in batch {
                     let files = self.sessions.iter_mut().flat_map(|s| &mut s.entries);
@@ -2089,6 +2101,7 @@ mod tests {
             sessions: Vec::new(),
             devices: Vec::new(),
             _rx_task: None,
+            _theme_watch: None,
         });
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
         let id = driver.with(|app| app.sessions[0].id);
@@ -2198,6 +2211,7 @@ mod tests {
             sessions: Vec::new(),
             devices: Vec::new(),
             _rx_task: None,
+            _theme_watch: None,
         });
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
         let id = driver.with(|app| app.sessions[0].id);

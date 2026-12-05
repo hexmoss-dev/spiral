@@ -548,7 +548,16 @@ pub(crate) fn files_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Messa
 /// icon, its corners rounded by `radius`, or else its type's icon.
 pub(crate) fn file_icon<M: 'static>(entry: &FileEntry, size: f32, radius: f32) -> View<M> {
     match &entry.thumbnail {
-        Some(picture) => fitted_picture(crate::custom_icon::at_size(picture, size))
+        Some(picture) if entry.is_dir => match crate::custom_icon::resolve(picture, size) {
+            crate::custom_icon::Resolved::Themed(name) => themed_icon([name], size).into(),
+            crate::custom_icon::Resolved::Picture(path) => fitted_picture(path)
+                .min_size(size, size)
+                .max_width(size)
+                .max_height(size)
+                .radius(radius),
+            crate::custom_icon::Resolved::Pending => themed_icon(entry.icon_names(), size).into(),
+        },
+        Some(picture) => fitted_picture(picture.clone())
             .min_size(size, size)
             .max_width(size)
             .max_height(size)
@@ -1090,6 +1099,7 @@ struct GridKey {
     stepped: u64,
     cut: Rc<HashSet<String>>,
     prefs_gen: u64,
+    icon_gen: u64,
     touch: bool,
 }
 
@@ -1106,6 +1116,7 @@ impl PartialEq for GridKey {
             && self.stepped == other.stepped
             && Rc::ptr_eq(&self.cut, &other.cut)
             && self.prefs_gen == other.prefs_gen
+            && self.icon_gen == other.icon_gen
             && self.touch == other.touch
     }
 }
@@ -1128,6 +1139,7 @@ fn build_grid(
         stepped: pane.stepped,
         cut: Rc::clone(cut),
         prefs_gen: crate::prefs::generation(),
+        icon_gen: crate::custom_icon::generation(),
         touch: touch_density(),
     };
     memo(key, render_grid).expand()
@@ -1215,6 +1227,7 @@ struct ListKey {
     stepped: u64,
     cut: Rc<HashSet<String>>,
     prefs_gen: u64,
+    icon_gen: u64,
     touch: bool,
 }
 
@@ -1248,6 +1261,7 @@ impl PartialEq for ListKey {
             && self.stepped == other.stepped
             && Rc::ptr_eq(&self.cut, &other.cut)
             && self.prefs_gen == other.prefs_gen
+            && self.icon_gen == other.icon_gen
             && self.touch == other.touch
     }
 }
@@ -1285,6 +1299,7 @@ fn build_list(
         stepped: pane.stepped,
         cut: Rc::clone(cut),
         prefs_gen: crate::prefs::generation(),
+        icon_gen: crate::custom_icon::generation(),
         touch: touch_density(),
     };
     memo(key, render_list).expand()
