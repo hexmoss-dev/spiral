@@ -1311,20 +1311,16 @@ fn build_list(
     memo(key, render_list).expand()
 }
 
-fn render_list(key: &ListKey) -> View<Message> {
-    let win_id = key.win_id;
-    let pane_idx = key.pane_idx;
-    let entries = Rc::clone(&key.entries);
-    let depths = key.depths.as_ref().map(Rc::clone);
-    let unfolds = key.unfolds && !key.search_open;
+struct ListColumns {
+    columns: Vec<TableColumn<Message>>,
+    widths: Rc<[f32]>,
+    sort_keys: Vec<Option<SortKey>>,
+    ids: Rc<[&'static str]>,
+}
 
-    let (visible_cols, show_tags) =
-        crate::prefs::with_views(|v| (v.visible_columns.clone(), v.use_tags));
+fn list_columns(key: &ListKey, visible_cols: &[String]) -> ListColumns {
     let shown = |id: &str| visible_cols.iter().any(|c| c == id);
     let is_trash = key.location == Location::Trash;
-    // Beside the name: each column's key, title, width (none shares what
-    // the others leave with the name), the order it sorts by and whether
-    // it shows.
     let beside = [
         (
             "location",
@@ -1362,133 +1358,137 @@ fn render_list(key: &ListKey) -> View<Message> {
             (id, title, Some(width), sort, shown(id))
         });
     let star = ("star", String::new(), Some(STAR), None, shown("star"));
-    let beside = beside.into_iter().chain(optional).chain([star]);
     let mut columns = vec![TableColumn::new(tr!("name")).fill()];
     let mut widths_vec = vec![0.0f32];
-    let mut col_keys: Vec<Option<SortKey>> = vec![Some(SortKey::Name)];
+    let mut sort_keys: Vec<Option<SortKey>> = vec![Some(SortKey::Name)];
     let mut col_ids: Vec<&'static str> = vec!["name"];
-    for (id, title, width, sort, shows) in beside {
-        if shows {
-            let width = width.map(|width| {
-                key.column_widths
-                    .iter()
-                    .find_map(|&(k, w)| (k == id).then_some(w))
-                    .unwrap_or(width)
-            });
-            let align = if id == "size" {
-                Align::End
-            } else {
-                Align::Start
-            };
-            let mut col = TableColumn::new(title).align(align);
-            if matches!(
-                id,
-                "size" | "modified" | "accessed" | "created" | "trashed-on"
-            ) {
-                col = col.sort_desc_first();
-            }
-            col = match width {
-                Some(w) => col.width(w),
-                None => col.fill(),
-            };
-            if id != "star" {
-                col = col.resizable();
-            }
-            columns.push(col);
-            widths_vec.push(width.unwrap_or_default());
-            col_keys.push(sort);
-            col_ids.push(id);
+    for (id, title, width, sort, shows) in beside.into_iter().chain(optional).chain([star]) {
+        if !shows {
+            continue;
         }
+        let width = width.map(|width| {
+            key.column_widths
+                .iter()
+                .find_map(|&(k, w)| (k == id).then_some(w))
+                .unwrap_or(width)
+        });
+        let align = if id == "size" {
+            Align::End
+        } else {
+            Align::Start
+        };
+        let mut col = TableColumn::new(title).align(align);
+        if matches!(
+            id,
+            "size" | "modified" | "accessed" | "created" | "trashed-on"
+        ) {
+            col = col.sort_desc_first();
+        }
+        col = match width {
+            Some(w) => col.width(w),
+            None => col.fill(),
+        };
+        if id != "star" {
+            col = col.resizable();
+        }
+        columns.push(col);
+        widths_vec.push(width.unwrap_or_default());
+        sort_keys.push(sort);
+        col_ids.push(id);
+    }
+    ListColumns {
+        columns,
+        widths: widths_vec.into(),
+        sort_keys,
+        ids: col_ids.into(),
+    }
+}
+
+struct ListCellCtx {
+    win_id: WindowId,
+    pane_idx: usize,
+    entries: Rc<Vec<FileEntry>>,
+    depths: Option<Rc<Vec<usize>>>,
+    unfolds: bool,
+    expanded: HashSet<PathBuf>,
+    selection: Selection,
+    sel_mode: bool,
+    thumbnails: bool,
+    show_tags: bool,
+    icon_size: f32,
+    expander_w: f32,
+    col_ids: Rc<[&'static str]>,
+}
+
+impl ListCellCtx {
+    fn name_cell(&self, entry: &FileEntry, at: usize) -> View<Message> {
+        let depth = self
+            .depths
+            .as_deref()
+            .and_then(|d| d.get(at).copied())
+            .unwrap_or(0);
+        let indent = (depth > 0).then(|| empty().min_size(depth as f32 * self.expander_w, 1.0));
+        let expander = self.unfolds.then(|| -> View<Message> {
+            if !entry.is_dir {
+                return empty().min_size(self.expander_w, 1.0);
+            }
+            let open = self.expanded.contains(&entry.path);
+            let tip = if open { tr!("collapse") } else { tr!("expand") };
+            overlay![
+                icon("go-next-symbolic", 12.0)
+                    .align(Align::Center, Align::Center)
+                    .turn(if open { 90.0 } else { 0.0 })
+                    .animate(Spring::QUICK)
+                    .key("chevron")
+            ]
+            .min_size(self.expander_w, self.expander_w)
+            .radius(6.0)
+            .hover_background(paint::LIST_ROW_HOVER)
+            .pressed_background(paint::LIST_ROW_PRESSED)
+            .color_transition(Spring::QUICK)
+            .press_scale()
+            .align(Align::Center, Align::Center)
+            .tooltip(tip.clone())
+            .accessible_name(tip)
+            .role(Role::Button)
+            .on_press(Message::ToggleTreeDir(
+                self.win_id,
+                self.pane_idx,
+                entry.path.clone(),
+            ))
+            .into()
+        });
+        let check_box = self.sel_mode.then(|| check(self.selection.is_chosen(at)));
+        if self.thumbnails {
+            crate::thumbnails::want(entry, at);
+        }
+        let thumb_or_icon =
+            file_icon(entry, self.icon_size, 4.0).align(Align::Center, Align::Center);
+        let tag_dots = self.show_tags.then(|| tag_dot_row(entry, 3)).flatten();
+        row![
+            ..indent,
+            ..expander,
+            ..check_box,
+            thumb_or_icon,
+            label(entry.display_name.clone())
+                .ellipsize_in_middle()
+                .align(Align::Start, Align::Center),
+            ..emblems(entry)
+                .into_iter()
+                .map(|emblem| emblem.align(Align::Center, Align::Center)),
+            empty().expand_width(),
+            ..tag_dots,
+        ]
+        .spacing(8.0)
+        .align(Align::Fill, Align::Center)
+        .into()
     }
 
-    let sorted = col_keys
-        .iter()
-        .position(|k| *k == Some(key.sort_key))
-        .map(|column| Sorted {
-            column,
-            ascending: !key.sort_reversed,
-        });
-
-    let col_keys_sort = col_keys.clone();
-    let col_ids_rc: Rc<[&'static str]> = col_ids.into();
-    let resized_ids = Rc::clone(&col_ids_rc);
-    let widths: Rc<[f32]> = widths_vec.into();
-    let selection = key.selection.clone();
-    let sel_mode = key.sel_mode;
-    let icon_size = key.list_zoom.clamp(16, 64) as f32;
-    let expanded = key.expanded_dirs.clone();
-    let thumbnails = crate::prefs::thumbnails_for(&key.location);
-    let cursor = key
-        .cursor
-        .as_ref()
-        .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
-    let selected_uris = selected_uris_of(&entries, &selection);
-
-    let (row_entries, row_selection) = (Rc::clone(&entries), selection.clone());
-    let chosen = selection.clone();
-    let cut = Rc::clone(&key.cut);
-    let expander_w = density_sized(EXPANDER, 40.0);
-    let tbl = table(columns, entries.len(), move |at, col_idx| {
-        let entry = &entries[at];
-        let col_id = col_ids_rc.get(col_idx).copied().unwrap_or("name");
+    fn cell(&self, at: usize, col_idx: usize) -> View<Message> {
+        let entry = &self.entries[at];
+        let col_id = self.col_ids.get(col_idx).copied().unwrap_or("name");
         match col_id {
-            "name" => {
-                let depth = depths
-                    .as_deref()
-                    .and_then(|d| d.get(at).copied())
-                    .unwrap_or(0);
-                let indent = (depth > 0).then(|| empty().min_size(depth as f32 * expander_w, 1.0));
-                let expander = unfolds.then(|| -> View<Message> {
-                    if !entry.is_dir {
-                        return empty().min_size(expander_w, 1.0);
-                    }
-                    let open = expanded.contains(&entry.path);
-                    let tip = if open { tr!("collapse") } else { tr!("expand") };
-                    overlay![
-                        icon("go-next-symbolic", 12.0)
-                            .align(Align::Center, Align::Center)
-                            .turn(if open { 90.0 } else { 0.0 })
-                            .animate(Spring::QUICK)
-                            .key("chevron")
-                    ]
-                    .min_size(expander_w, expander_w)
-                    .radius(6.0)
-                    .hover_background(paint::LIST_ROW_HOVER)
-                    .pressed_background(paint::LIST_ROW_PRESSED)
-                    .color_transition(Spring::QUICK)
-                    .press_scale()
-                    .align(Align::Center, Align::Center)
-                    .tooltip(tip.clone())
-                    .accessible_name(tip)
-                    .role(Role::Button)
-                    .on_press(Message::ToggleTreeDir(win_id, pane_idx, entry.path.clone()))
-                    .into()
-                });
-                let check_box = sel_mode.then(|| check(selection.is_chosen(at)));
-                if thumbnails {
-                    crate::thumbnails::want(entry, at);
-                }
-                let thumb_or_icon =
-                    file_icon(entry, icon_size, 4.0).align(Align::Center, Align::Center);
-                let tag_dots = show_tags.then(|| tag_dot_row(entry, 3)).flatten();
-                row![
-                    ..indent,
-                    ..expander,
-                    ..check_box,
-                    thumb_or_icon,
-                    label(entry.display_name.clone())
-                        .ellipsize_in_middle()
-                        .align(Align::Start, Align::Center),
-                    ..emblems(entry)
-                        .into_iter()
-                        .map(|emblem| emblem.align(Align::Center, Align::Center)),
-                    empty().expand_width(),
-                    ..tag_dots,
-                ]
-                .spacing(8.0)
-                .align(Align::Fill, Align::Center)
-                .into()
-            }
+            "name" => self.name_cell(entry, at),
             "location" => dim(entry
                 .path
                 .parent()
@@ -1532,11 +1532,119 @@ fn render_list(key: &ListKey) -> View<Message> {
                 .flat()
                 .small()
                 .opacity(if entry.is_starred { 1.0 } else { 0.35 })
-                .on_press(Message::ToggleStar(win_id, path))
+                .on_press(Message::ToggleStar(self.win_id, path))
                 .into()
             }
             _ => empty(),
         }
+    }
+}
+
+struct RowInteractionCtx {
+    win_id: WindowId,
+    pane_idx: usize,
+    entries: Rc<Vec<FileEntry>>,
+    selection: Selection,
+    selected_uris: Rc<[String]>,
+    cut: Rc<HashSet<String>>,
+}
+
+fn decorate_file_row(
+    row: View<Message>,
+    ctx: &RowInteractionCtx,
+    at: usize,
+    entry: &FileEntry,
+) -> View<Message> {
+    let win_id = ctx.win_id;
+    let pane_idx = ctx.pane_idx;
+    let drag_paths: Vec<String> = if ctx.selection.is_chosen(at) && !ctx.selected_uris.is_empty() {
+        ctx.selected_uris.to_vec()
+    } else {
+        vec![entry.uri()]
+    };
+    let gathered = drag_paths.len();
+    let drag_entries = Rc::clone(&ctx.entries);
+    let drag_selection = ctx.selection.clone();
+    let mut row = row
+        .on_secondary_press(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false))
+        .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
+        .on_drag(move |drag| menu_left(win_id, &drag))
+        .draggable_files(drag_paths, move |preview| {
+            row_drag_preview(
+                &drag_entries,
+                at,
+                &drag_selection,
+                gathered,
+                preview.by_touch,
+            )
+        })
+        .accessible_name(entry.display_name.clone());
+    if entry.is_dir {
+        let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
+        row = row.on_middle_press(Message::NewTab(
+            win_id,
+            Some(Location::Path(entry.path.clone())),
+        ));
+        row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
+    }
+    if ctx.cut.contains(&entry.uri()) {
+        row = row.opacity(CUT);
+    } else if entry.is_hidden {
+        row = row.opacity(HIDDEN);
+    }
+    row.key(entry.path.clone())
+}
+
+fn render_list(key: &ListKey) -> View<Message> {
+    let win_id = key.win_id;
+    let pane_idx = key.pane_idx;
+    let entries = Rc::clone(&key.entries);
+    let (visible_cols, show_tags) =
+        crate::prefs::with_views(|v| (v.visible_columns.clone(), v.use_tags));
+    let cols = list_columns(key, &visible_cols);
+    let sorted = cols
+        .sort_keys
+        .iter()
+        .position(|k| *k == Some(key.sort_key))
+        .map(|column| Sorted {
+            column,
+            ascending: !key.sort_reversed,
+        });
+    let col_keys_sort = cols.sort_keys;
+    let resized_ids = Rc::clone(&cols.ids);
+    let widths = cols.widths;
+    let icon_size = key.list_zoom.clamp(16, 64) as f32;
+    let cursor = key
+        .cursor
+        .as_ref()
+        .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
+    let selected_uris = selected_uris_of(&entries, &key.selection);
+    let cell_ctx = ListCellCtx {
+        win_id,
+        pane_idx,
+        entries: Rc::clone(&entries),
+        depths: key.depths.as_ref().map(Rc::clone),
+        unfolds: key.unfolds && !key.search_open,
+        expanded: key.expanded_dirs.clone(),
+        selection: key.selection.clone(),
+        sel_mode: key.sel_mode,
+        thumbnails: crate::prefs::thumbnails_for(&key.location),
+        show_tags,
+        icon_size,
+        expander_w: density_sized(EXPANDER, 40.0),
+        col_ids: cols.ids,
+    };
+    let row_ctx = RowInteractionCtx {
+        win_id,
+        pane_idx,
+        entries: Rc::clone(&entries),
+        selection: key.selection.clone(),
+        selected_uris,
+        cut: Rc::clone(&key.cut),
+    };
+    let chosen = key.selection.clone();
+    let tbl = table(cols.columns, entries.len(), move |at, col_idx| {
+        cell_ctx.cell(at, col_idx)
     })
     .sorted(sorted, move |s| {
         if let Some(Some(key)) = col_keys_sort.get(s.column) {
@@ -1548,47 +1656,10 @@ fn render_list(key: &ListKey) -> View<Message> {
     .on_press(move |at, keys| Message::ItemClick(win_id, pane_idx, at, keys))
     .selected(move |at| chosen.is_chosen(at))
     .each_row(move |at, row| {
-        let Some(entry) = row_entries.get(at) else {
+        let Some(entry) = row_ctx.entries.get(at) else {
             return row;
         };
-        let drag_paths: Vec<String> = if row_selection.is_chosen(at) && !selected_uris.is_empty() {
-            selected_uris.to_vec()
-        } else {
-            vec![entry.uri()]
-        };
-        let gathered = drag_paths.len();
-        let drag_entries = Rc::clone(&row_entries);
-        let drag_selection = row_selection.clone();
-        let mut row = row
-            .on_secondary_press(move |x, y| {
-                Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false)
-            })
-            .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
-            .on_drag(move |drag| menu_left(win_id, &drag))
-            .draggable_files(drag_paths, move |preview| {
-                row_drag_preview(
-                    &drag_entries,
-                    at,
-                    &drag_selection,
-                    gathered,
-                    preview.by_touch,
-                )
-            })
-            .accessible_name(entry.display_name.clone());
-        if entry.is_dir {
-            let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
-            row = row.on_middle_press(Message::NewTab(
-                win_id,
-                Some(Location::Path(entry.path.clone())),
-            ));
-            row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
-        }
-        if cut.contains(&entry.uri()) {
-            row = row.opacity(CUT);
-        } else if entry.is_hidden {
-            row = row.opacity(HIDDEN);
-        }
-        row.key(entry.path.clone())
+        decorate_file_row(row, &row_ctx, at, entry)
     })
     .row_height((icon_size + 12.0).max(density_sized(0.0, 48.0)))
     .row_spacing(8.0)
@@ -1945,60 +2016,31 @@ fn here_column(
     let into = pane.strip_next.as_ref().map(|column| column.dir.clone());
     let thumbnails = crate::prefs::thumbnails_for(&pane.location);
     let show_tags = crate::prefs::use_tags();
-    let row_entries = Rc::clone(&entries);
+    let row_ctx = RowInteractionCtx {
+        win_id,
+        pane_idx,
+        entries: Rc::clone(&entries),
+        selection,
+        selected_uris,
+        cut,
+    };
     let icon_size = list_icon_size(pane);
     let rows = lazy_grid(
         1,
         entries.len(),
         (0.0, strip_row_height(icon_size)),
         move |at| {
-            let Some(entry) = row_entries.get(at) else {
+            let Some(entry) = row_ctx.entries.get(at) else {
                 return empty();
             };
-            let chosen = selection.is_chosen(at);
-            let drag_paths: Vec<String> = if chosen && !selected_uris.is_empty() {
-                selected_uris.to_vec()
-            } else {
-                vec![entry.uri()]
-            };
-            let gathered = drag_paths.len();
-            let drag_entries = Rc::clone(&row_entries);
-            let drag_selection = selection.clone();
-            let mut row: View<Message> = strip_row(
+            let chosen = row_ctx.selection.is_chosen(at);
+            let row: View<Message> = strip_row(
                 entry, icon_size, at, thumbnails, show_tags, sel_mode, chosen,
             )
             .selected(chosen)
             .washed_item(chosen)
-            .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys))
-            .on_secondary_press(move |x, y| {
-                Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false)
-            })
-            .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
-            .on_drag(move |drag| menu_left(win_id, &drag))
-            .draggable_files(drag_paths, move |preview| {
-                row_drag_preview(
-                    &drag_entries,
-                    at,
-                    &drag_selection,
-                    gathered,
-                    preview.by_touch,
-                )
-            })
-            .accessible_name(entry.display_name.clone());
-            if entry.is_dir {
-                let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
-                row = row.on_middle_press(Message::NewTab(
-                    win_id,
-                    Some(Location::Path(entry.path.clone())),
-                ));
-                row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
-            }
-            if cut.contains(&entry.uri()) {
-                row = row.opacity(CUT);
-            } else if entry.is_hidden {
-                row = row.opacity(HIDDEN);
-            }
-            row.key(entry.path.clone())
+            .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
+            decorate_file_row(row, &row_ctx, at, entry)
         },
     )
     .spacing(2.0)

@@ -701,6 +701,22 @@ pub(crate) fn build_standalone(
     (view, initial_size, min_size)
 }
 
+fn fitted_frame<M: 'static>(path: PathBuf, shape: (f32, f32)) -> View<M> {
+    fitted_picture(path)
+        .min_size(shape.0, shape.1)
+        .max_width(shape.0)
+        .max_height(shape.1)
+}
+
+fn loading_frame<M: 'static>(thumb: Option<&PathBuf>, shape: (f32, f32)) -> View<M> {
+    match thumb {
+        Some(path) => fitted_frame(path.clone(), shape),
+        None => overlay![spinner().align(Align::Center, Align::Center)]
+            .min_size(shape.0, shape.1)
+            .into(),
+    }
+}
+
 fn build_card(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<Message> {
     let body: View<Message> = if let Some(video) = &preview.video {
         video_page(win_id, video, shape)
@@ -709,16 +725,7 @@ fn build_card(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<Me
             (Shown::Text(text), _) => text_page(text, shape),
             (Shown::Picture(..) | Shown::Pages { .. }, _) => picture_page(win_id, preview, shape),
             (Shown::Nothing | Shown::VideoShape(_), true) => {
-                // The thumbnail stands in while the file loads, in the shape a picture takes.
-                match &preview.entry.thumbnail {
-                    Some(thumb) => fitted_picture(thumb.clone())
-                        .min_size(shape.0, shape.1)
-                        .max_width(shape.0)
-                        .max_height(shape.1),
-                    None => overlay![spinner().align(Align::Center, Align::Center)]
-                        .min_size(shape.0, shape.1)
-                        .into(),
-                }
+                loading_frame(preview.entry.thumbnail.as_ref(), shape)
             }
             (Shown::Nothing | Shown::VideoShape(_), false) => info_page(&preview.entry, shape),
         }
@@ -974,28 +981,13 @@ pub(crate) fn quick_card<M: Clone + 'static>(
     };
     let body: View<M> = match (shown, loading) {
         (Shown::Text(text), _) => text_page(text, shape),
-        (Shown::Picture(path, _), _) => fitted_picture(path.clone())
-            .min_size(shape.0, shape.1)
-            .max_width(shape.0)
-            .max_height(shape.1),
-        (Shown::Pages { pages, .. }, _) => match pages.first().and_then(Option::as_ref) {
-            Some(page) => fitted_picture(page.clone())
-                .min_size(shape.0, shape.1)
-                .max_width(shape.0)
-                .max_height(shape.1),
-            None => overlay![spinner().align(Align::Center, Align::Center)]
-                .min_size(shape.0, shape.1)
-                .into(),
-        },
-        (Shown::Nothing | Shown::VideoShape(_), true) => match &entry.thumbnail {
-            Some(thumb) => fitted_picture(thumb.clone())
-                .min_size(shape.0, shape.1)
-                .max_width(shape.0)
-                .max_height(shape.1),
-            None => overlay![spinner().align(Align::Center, Align::Center)]
-                .min_size(shape.0, shape.1)
-                .into(),
-        },
+        (Shown::Picture(path, _), _) => fitted_frame(path.clone(), shape),
+        (Shown::Pages { pages, .. }, _) => {
+            loading_frame(pages.first().and_then(Option::as_ref), shape)
+        }
+        (Shown::Nothing | Shown::VideoShape(_), true) => {
+            loading_frame(entry.thumbnail.as_ref(), shape)
+        }
         (Shown::Nothing | Shown::VideoShape(_), false) => info_page(entry, shape),
     };
     dialog(entry.display_name.clone(), on_close.clone(), body)

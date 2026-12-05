@@ -247,453 +247,508 @@ pub fn build(
     column![places, ..jobs_footer].into()
 }
 
-fn build_places(key: &SidebarKey) -> View<Message> {
-    let win_id = key.win_id;
-    let active_pane = key.active_pane;
-    let active_loc = &key.active_loc;
-    let devices = key.devices.as_slice();
-    let trash_full = key.trash_full;
-    let (hidden, use_tags) = crate::prefs::with_views(|v| (v.hidden_places.clone(), v.use_tags));
-    let show_hidden = key.show_hidden;
+struct SidebarCtx<'a> {
+    win_id: WindowId,
+    active_pane: usize,
+    active_loc: &'a Location,
+    show_hidden: bool,
+    hidden: &'a [String],
+    drag: Option<&'a SidebarDrag>,
+}
 
-    let is_hidden = |key: &str| hidden.iter().any(|k| k == key);
+impl SidebarCtx<'_> {
+    fn is_hidden(&self, key: &str) -> bool {
+        self.hidden.iter().any(|k| k == key)
+    }
+}
 
-    let mut sections: Vec<(View<Message>, Vec<View<Message>>)> = Vec::new();
+struct PlaceRowSpec {
+    icon_name: &'static str,
+    title: String,
+    loc: Location,
+    row_key: String,
+    section: &'static str,
+    is_bookmark: bool,
+    row_hidden: bool,
+}
 
-    let places_sec_hidden = is_hidden("section:places");
-    if !places_sec_hidden || show_hidden {
-        let mut items = Vec::new();
-        let mut add_place = |icon_name: &str, title: String, loc: Location| {
-            let key = loc.to_uri();
-            let row_hidden = places_sec_hidden || is_hidden(&key);
-            if row_hidden && !show_hidden {
-                return;
-            }
-            let chosen = *active_loc == loc;
-            let drop_target = loc.as_path().is_some() || loc == Location::Trash;
-            let mut item = sidebar_item(
-                icon_name,
-                title,
-                chosen,
-                Message::Navigate(win_id, active_pane, loc.clone()),
-            )
-            .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
-            .on_secondary_press({
-                let key = key.clone();
-                let loc = loc.clone();
-                move |x, y| {
-                    Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
-                        win: win_id,
-                        at: (x, y),
-                        key: key.clone(),
-                        location: Some(loc.clone()),
-                        section: "places",
-                        is_bookmark: false,
-                        device_id: None,
-                        is_hidden: row_hidden,
-                    }))
-                }
-            });
-            if drop_target {
-                let opens = Message::Navigate(win_id, active_pane, loc.clone());
-                item = takes_files(item, win_id, loc.clone(), Some(opens));
-            }
-            if row_hidden {
-                item = item.opacity(DISABLED);
-            }
-            items.push(item.key(key));
+fn place_item(ctx: &SidebarCtx<'_>, spec: &PlaceRowSpec) -> View<Message> {
+    let win_id = ctx.win_id;
+    let chosen = *ctx.active_loc == spec.loc;
+    let drop_target = spec.loc.as_path().is_some() || spec.loc == Location::Trash;
+    let mut item = sidebar_item(
+        spec.icon_name,
+        spec.title.clone(),
+        chosen,
+        Message::Navigate(win_id, ctx.active_pane, spec.loc.clone()),
+    )
+    .on_middle_press(Message::NewTab(win_id, Some(spec.loc.clone())))
+    .on_secondary_press({
+        let key = spec.row_key.clone();
+        let loc = spec.loc.clone();
+        let section = spec.section;
+        let is_bookmark = spec.is_bookmark;
+        let is_hidden = spec.row_hidden;
+        move |x, y| {
+            Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
+                win: win_id,
+                at: (x, y),
+                key: key.clone(),
+                location: Some(loc.clone()),
+                section,
+                is_bookmark,
+                device_id: None,
+                is_hidden,
+            }))
+        }
+    });
+    if drop_target {
+        let opens = Message::Navigate(win_id, ctx.active_pane, spec.loc.clone());
+        item = takes_files(item, win_id, spec.loc.clone(), Some(opens));
+    }
+    if spec.row_hidden {
+        item = item.opacity(DISABLED);
+    }
+    item
+}
+
+fn places_section(
+    ctx: &SidebarCtx<'_>,
+    trash_full: bool,
+) -> Option<(View<Message>, Vec<View<Message>>)> {
+    let sec_hidden = ctx.is_hidden("section:places");
+    if sec_hidden && !ctx.show_hidden {
+        return None;
+    }
+    let mut items = Vec::new();
+    for (icon_name, title, loc) in places(trash_full) {
+        let row_key = loc.to_uri();
+        let row_hidden = sec_hidden || ctx.is_hidden(&row_key);
+        if row_hidden && !ctx.show_hidden {
+            continue;
+        }
+        let spec = PlaceRowSpec {
+            icon_name,
+            title,
+            loc,
+            row_key: row_key.clone(),
+            section: "places",
+            is_bookmark: false,
+            row_hidden,
         };
+        items.push(place_item(ctx, &spec).key(row_key));
+    }
+    (!items.is_empty()).then(|| (sidebar_title(tr!("places")).key("sec-places"), items))
+}
 
-        for (icon_name, title, loc) in places(trash_full) {
-            add_place(icon_name, title, loc);
+fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message>>)> {
+    let sec_hidden = ctx.is_hidden("section:bookmarks");
+    if sec_hidden && !ctx.show_hidden {
+        return None;
+    }
+    let mut pinned = Vec::new();
+    let mut movable = Vec::new();
+    for (icon_name, title, loc, is_bookmark) in bookmarked() {
+        let row_key = loc.to_uri();
+        let row_hidden = sec_hidden || ctx.is_hidden(&row_key);
+        if row_hidden && !ctx.show_hidden {
+            continue;
         }
-        if !items.is_empty() {
-            sections.push((sidebar_title(tr!("places")).key("sec-places"), items));
+        let spec = PlaceRowSpec {
+            icon_name,
+            title,
+            loc,
+            row_key,
+            section: "bookmarks",
+            is_bookmark,
+            row_hidden,
+        };
+        if is_bookmark {
+            movable.push(spec);
+        } else {
+            pinned.push(spec);
         }
     }
+    let bookmarks: Rc<[String]> = movable.iter().map(|spec| spec.row_key.clone()).collect();
+    let lifted_bm = preview_reorder(
+        &mut movable,
+        |spec| spec.row_key.as_str(),
+        ctx.drag,
+        SidebarSection::Bookmarks,
+    );
+    let mut items: Vec<View<Message>> = pinned
+        .into_iter()
+        .map(|spec| {
+            place_item(ctx, &spec)
+                .animate(Spring::SWIFT)
+                .key(("bm", spec.row_key))
+        })
+        .collect();
+    let row_h = density_sized(40.0, 48.0);
+    for (at, spec) in movable.into_iter().enumerate() {
+        items.push(bookmark_movable_row(
+            ctx,
+            &spec,
+            at,
+            lifted_bm == Some(at),
+            Rc::clone(&bookmarks),
+            row_h,
+        ));
+    }
+    (!items.is_empty()).then(|| (sidebar_title(tr!("bookmarks")).key("sec-bookmarks"), items))
+}
 
-    let bm_sec_hidden = is_hidden("section:bookmarks");
-    if !bm_sec_hidden || show_hidden {
-        let mut items = Vec::new();
-        let mut pinned = Vec::new();
-        let mut movable = Vec::new();
-        for (icon_name, title, loc, is_bookmark) in bookmarked() {
-            let row_key = loc.to_uri();
-            let row_hidden = bm_sec_hidden || is_hidden(&row_key);
-            if row_hidden && !show_hidden {
-                continue;
-            }
-            if is_bookmark {
-                movable.push((icon_name, title, loc, row_key, row_hidden));
-            } else {
-                pinned.push((icon_name, title, loc, row_key, row_hidden));
-            }
-        }
-        let bookmarks: Rc<[String]> = movable
-            .iter()
-            .map(|(_, _, _, row_key, _)| row_key.clone())
-            .collect();
-        let lifted_bm = preview_reorder(
-            &mut movable,
-            |(_, _, _, row_key, _)| row_key.as_str(),
-            key.drag.as_ref(),
-            SidebarSection::Bookmarks,
-        );
-        for (icon_name, title, loc, row_key, row_hidden) in pinned {
-            let chosen = *active_loc == loc;
-            let drop_target = loc.as_path().is_some() || loc == Location::Trash;
-            let mut item = sidebar_item(
-                icon_name,
-                title,
-                chosen,
-                Message::Navigate(win_id, active_pane, loc.clone()),
-            )
-            .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
-            .on_secondary_press({
-                let key = row_key.clone();
-                let loc = loc.clone();
-                move |x, y| {
-                    Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
-                        win: win_id,
-                        at: (x, y),
-                        key: key.clone(),
-                        location: Some(loc.clone()),
-                        section: "bookmarks",
-                        is_bookmark: false,
-                        device_id: None,
-                        is_hidden: row_hidden,
-                    }))
-                }
-            });
-            if drop_target {
-                let opens = Message::Navigate(win_id, active_pane, loc.clone());
-                item = takes_files(item, win_id, loc, Some(opens));
-            }
-            if row_hidden {
-                item = item.opacity(DISABLED);
-            }
-            items.push(item.animate(Spring::SWIFT).key(("bm", row_key)));
-        }
-        let row_h = density_sized(40.0, 48.0);
-        for (at, (icon_name, title, loc, row_key, row_hidden)) in movable.into_iter().enumerate() {
-            let lifted = lifted_bm == Some(at);
-            let bookmarks = Rc::clone(&bookmarks);
-            let anchor = loc.clone();
-            let row: View<Message> = if lifted {
-                overlay![empty().min_size(0.0, row_h)]
-                    .min_size(0.0, row_h)
-                    .radius(8.0)
-                    .background(meridian_toolkit::Paint::Foreground(0.04))
-                    .on_drop(move |ev| {
-                        reordering(
-                            &ev,
-                            &bookmarks,
-                            win_id,
-                            SidebarSection::Bookmarks,
-                            at,
-                            true,
-                            |_, _| None,
-                        )
-                    })
-                    .animate(Spring::SWIFT)
-                    .key(("bm", row_key))
-                    .into()
-            } else {
-                let chosen = *active_loc == loc;
-                let drop_target = loc.as_path().is_some() || loc == Location::Trash;
-                let mut item = sidebar_item(
-                    icon_name,
-                    title.clone(),
-                    chosen,
-                    Message::Navigate(win_id, active_pane, loc.clone()),
+fn bookmark_movable_row(
+    ctx: &SidebarCtx<'_>,
+    spec: &PlaceRowSpec,
+    at: usize,
+    lifted: bool,
+    bookmarks: Rc<[String]>,
+    row_h: f32,
+) -> View<Message> {
+    let win_id = ctx.win_id;
+    let row_key = spec.row_key.clone();
+    if lifted {
+        return overlay![empty().min_size(0.0, row_h)]
+            .min_size(0.0, row_h)
+            .radius(8.0)
+            .background(meridian_toolkit::Paint::Foreground(0.04))
+            .on_drop(move |ev| {
+                reordering(
+                    &ev,
+                    &bookmarks,
+                    win_id,
+                    SidebarSection::Bookmarks,
+                    at,
+                    true,
+                    |_, _| None,
                 )
-                .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
-                .on_secondary_press({
-                    let key = row_key.clone();
-                    let loc = loc.clone();
-                    move |x, y| {
-                        Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
-                            win: win_id,
-                            at: (x, y),
-                            key: key.clone(),
-                            location: Some(loc.clone()),
-                            section: "bookmarks",
-                            is_bookmark: true,
-                            device_id: None,
-                            is_hidden: row_hidden,
-                        }))
-                    }
-                });
-                if drop_target {
-                    let opens = Message::Navigate(win_id, active_pane, loc.clone());
-                    item = takes_files(item, win_id, loc, Some(opens));
-                }
-                let drag_key = row_key.clone();
-                item = item
-                    .draggable(row_key.clone(), move |_| {
-                        sidebar_item(icon_name, title.clone(), true, Message::Noop)
-                    })
-                    .on_drag(move |drag| {
-                        Message::DragSidebarItem(
-                            win_id,
-                            SidebarSection::Bookmarks,
-                            drag_key.clone(),
-                            at,
-                            drag.phase,
-                        )
-                    })
-                    .on_drop(move |ev| {
-                        let direct = |key: &str, after| {
-                            let moved = Location::from_uri(key)?;
-                            Some(Message::MoveBookmark(moved, anchor.clone(), after))
-                        };
-                        reordering(
-                            &ev,
-                            &bookmarks,
-                            win_id,
-                            SidebarSection::Bookmarks,
-                            at,
-                            false,
-                            direct,
-                        )
-                        .or_else(|| dropped_files(win_id, &anchor, ev))
-                    });
-                if row_hidden {
-                    item = item.opacity(DISABLED);
-                }
-                item.animate(Spring::SWIFT).key(("bm", row_key))
-            };
-            items.push(row);
-        }
-        if !items.is_empty() {
-            sections.push((sidebar_title(tr!("bookmarks")).key("sec-bookmarks"), items));
-        }
+            })
+            .animate(Spring::SWIFT)
+            .key(("bm", row_key))
+            .into();
     }
+    let anchor = spec.loc.clone();
+    let drag_key = row_key.clone();
+    let icon_name = spec.icon_name;
+    let title = spec.title.clone();
+    place_item(ctx, spec)
+        .draggable(row_key.clone(), move |_| {
+            sidebar_item(icon_name, title.clone(), true, Message::Noop)
+        })
+        .on_drag(move |drag| {
+            Message::DragSidebarItem(
+                win_id,
+                SidebarSection::Bookmarks,
+                drag_key.clone(),
+                at,
+                drag.phase,
+            )
+        })
+        .on_drop(move |ev| {
+            let direct = |key: &str, after| {
+                let moved = Location::from_uri(key)?;
+                Some(Message::MoveBookmark(moved, anchor.clone(), after))
+            };
+            reordering(
+                &ev,
+                &bookmarks,
+                win_id,
+                SidebarSection::Bookmarks,
+                at,
+                false,
+                direct,
+            )
+            .or_else(|| dropped_files(win_id, &anchor, ev))
+        })
+        .animate(Spring::SWIFT)
+        .key(("bm", row_key))
+}
 
-    let dev_sec_hidden = is_hidden("section:devices");
-    if !dev_sec_hidden || show_hidden {
-        let mut items = Vec::new();
-        for dev in devices {
-            if dev.is_system {
-                continue;
+fn devices_section(
+    ctx: &SidebarCtx<'_>,
+    devices: &[DiskDevice],
+) -> Option<(View<Message>, Vec<View<Message>>)> {
+    let sec_hidden = ctx.is_hidden("section:devices");
+    if sec_hidden && !ctx.show_hidden {
+        return None;
+    }
+    let row_h = density_sized(40.0, 48.0);
+    let mut items = Vec::new();
+    for dev in devices {
+        if dev.is_system {
+            continue;
+        }
+        let row_hidden = sec_hidden || ctx.is_hidden(&dev.id);
+        if row_hidden && !ctx.show_hidden {
+            continue;
+        }
+        items.push(device_row(ctx, dev, row_hidden, row_h));
+    }
+    (!items.is_empty()).then(|| (sidebar_title(tr!("devices")).key("sec-devices"), items))
+}
+
+fn device_row(
+    ctx: &SidebarCtx<'_>,
+    dev: &DiskDevice,
+    row_hidden: bool,
+    row_h: f32,
+) -> View<Message> {
+    let win_id = ctx.win_id;
+    let loc = dev.mount_point.clone().map(Location::Path);
+    let chosen = loc.as_ref().is_some_and(|l| l == ctx.active_loc);
+    let sym = if dev.is_encrypted && !dev.is_mounted {
+        "changes-prevent-symbolic"
+    } else if dev.can_eject {
+        "drive-removable-media-symbolic"
+    } else {
+        "drive-harddisk-symbolic"
+    };
+    let eject = (dev.is_mounted && dev.can_eject).then(|| {
+        icon_button("media-eject-symbolic", tr!("eject"))
+            .flat()
+            .small()
+            .on_press(Message::EjectDevice(win_id, Box::new(dev.clone())))
+    });
+    let row_content = row![
+        icon(sym, 16.0).align(Align::Center, Align::Center),
+        label(dev.name.clone())
+            .ellipsize()
+            .align(Align::Start, Align::Center)
+            .expand_width(),
+        ..eject,
+    ]
+    .spacing(12.0)
+    .margin(Insets::x(14.0));
+    let row_content = if chosen {
+        row_content.foreground(paint::ACCENT_TEXT)
+    } else {
+        row_content
+    };
+    let mut item = overlay![row_content]
+        .min_size(0.0, row_h)
+        .radius(8.0)
+        .hover_background(paint::LIST_ROW_HOVER)
+        .pressed_background(paint::LIST_ROW_PRESSED)
+        .color_transition(Spring::QUICK)
+        .on_press(Message::ActivateDevice(win_id, Box::new(dev.clone())))
+        .on_secondary_press({
+            let id = dev.id.clone();
+            let loc = loc.clone();
+            move |x, y| {
+                Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
+                    win: win_id,
+                    at: (x, y),
+                    key: id.clone(),
+                    location: loc.clone(),
+                    section: "devices",
+                    is_bookmark: false,
+                    device_id: Some(id.clone()),
+                    is_hidden: row_hidden,
+                }))
             }
-            let row_hidden = dev_sec_hidden || is_hidden(&dev.id);
-            if row_hidden && !show_hidden {
-                continue;
+        })
+        .tooltip(dev.tooltip())
+        .accessible_name(dev.name.clone());
+    if dev.is_mounted
+        && let Some(dest) = loc
+    {
+        let opens = Message::Navigate(win_id, ctx.active_pane, dest.clone());
+        item = takes_files(item, win_id, dest, Some(opens));
+    }
+    if chosen {
+        item = item.background(meridian_toolkit::Paint::Foreground(0.1));
+    }
+    if row_hidden || !dev.is_mounted {
+        item = item.opacity(DISABLED);
+    }
+    item.key(("dev", dev.id.clone())).into()
+}
+
+fn tags_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message>>)> {
+    let sec_hidden = ctx.is_hidden("section:tags");
+    if sec_hidden && !ctx.show_hidden {
+        return None;
+    }
+    let mut visible_tags: Vec<(tags::Tag, Location, String, bool)> = tags::all()
+        .into_iter()
+        .filter_map(|tag| {
+            let loc = Location::Tag(tag.name.clone());
+            let uri = loc.to_uri();
+            let row_hidden = sec_hidden || ctx.is_hidden(&uri);
+            if row_hidden && !ctx.show_hidden {
+                return None;
             }
-            let loc = dev.mount_point.clone().map(Location::Path);
-            let chosen = loc.as_ref().is_some_and(|l| l == active_loc);
-            let sym = if dev.is_encrypted && !dev.is_mounted {
-                "changes-prevent-symbolic"
-            } else if dev.can_eject {
-                "drive-removable-media-symbolic"
-            } else {
-                "drive-harddisk-symbolic"
-            };
-            let eject = (dev.is_mounted && dev.can_eject).then(|| {
-                icon_button("media-eject-symbolic", tr!("eject"))
-                    .flat()
-                    .small()
-                    .on_press(Message::EjectDevice(win_id, Box::new(dev.clone())))
-            });
-            let row_content = row![
-                icon(sym, 16.0).align(Align::Center, Align::Center),
-                label(dev.name.clone())
-                    .ellipsize()
-                    .align(Align::Start, Align::Center)
-                    .expand_width(),
-                ..eject,
-            ]
-            .spacing(12.0)
-            .margin(Insets::x(14.0));
-            let row_content = if chosen {
-                row_content.foreground(paint::ACCENT_TEXT)
-            } else {
-                row_content
-            };
-            let row_h = density_sized(40.0, 48.0);
-            let mut item = overlay![row_content]
+            Some((tag, loc, uri, row_hidden))
+        })
+        .collect();
+    let tag_keys: Rc<[String]> = visible_tags
+        .iter()
+        .map(|(_, _, uri, _)| uri.clone())
+        .collect();
+    let lifted_tag = preview_reorder(
+        &mut visible_tags,
+        |(tag, _, _, _)| tag.name.as_str(),
+        ctx.drag,
+        SidebarSection::Tags,
+    );
+    let row_h = density_sized(40.0, 48.0);
+    let items: Vec<View<Message>> = visible_tags
+        .into_iter()
+        .enumerate()
+        .map(|(at, (tag, loc, uri, row_hidden))| {
+            tag_row(
+                ctx,
+                tag,
+                loc,
+                uri,
+                row_hidden,
+                at,
+                lifted_tag == Some(at),
+                Rc::clone(&tag_keys),
+                row_h,
+            )
+        })
+        .collect();
+    (!items.is_empty()).then(|| (sidebar_title(tr!("tags")).key("sec-tags"), items))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sidebar tag row presentation and drag reorder state"
+)]
+fn tag_row(
+    ctx: &SidebarCtx<'_>,
+    tag: tags::Tag,
+    loc: Location,
+    uri: String,
+    row_hidden: bool,
+    at: usize,
+    lifted: bool,
+    tag_keys: Rc<[String]>,
+    row_h: f32,
+) -> View<Message> {
+    let win_id = ctx.win_id;
+    let chosen = *ctx.active_loc == loc;
+    let content = tag_content(&tag);
+    let content = if chosen {
+        content.foreground(paint::ACCENT_TEXT)
+    } else {
+        content
+    };
+    let content = if lifted {
+        content.opacity(0.0)
+    } else {
+        content
+    };
+    let item = overlay![content]
+        .min_size(0.0, row_h)
+        .radius(8.0)
+        .hover_background(paint::LIST_ROW_HOVER)
+        .pressed_background(paint::LIST_ROW_PRESSED)
+        .color_transition(Spring::QUICK)
+        .on_press(Message::Navigate(win_id, ctx.active_pane, loc.clone()))
+        .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
+        .on_secondary_press({
+            let uri = uri.clone();
+            let loc = loc.clone();
+            move |x, y| {
+                Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
+                    win: win_id,
+                    at: (x, y),
+                    key: uri.clone(),
+                    location: Some(loc.clone()),
+                    section: "tags",
+                    is_bookmark: false,
+                    device_id: None,
+                    is_hidden: row_hidden,
+                }))
+            }
+        })
+        .accessible_name(tag.name.clone());
+    let name = tag.name.clone();
+    let drag_name = tag.name.clone();
+    let dragged = tag.clone();
+    let mut item = item
+        .draggable(uri, move |_| {
+            overlay![tag_content(&dragged)]
                 .min_size(0.0, row_h)
                 .radius(8.0)
-                .hover_background(paint::LIST_ROW_HOVER)
-                .pressed_background(paint::LIST_ROW_PRESSED)
-                .color_transition(Spring::QUICK)
-                .on_press(Message::ActivateDevice(win_id, Box::new(dev.clone())))
-                .on_secondary_press({
-                    let id = dev.id.clone();
-                    let loc = loc.clone();
-                    move |x, y| {
-                        Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
-                            win: win_id,
-                            at: (x, y),
-                            key: id.clone(),
-                            location: loc.clone(),
-                            section: "devices",
-                            is_bookmark: false,
-                            device_id: Some(id.clone()),
-                            is_hidden: row_hidden,
-                        }))
-                    }
-                })
-                .tooltip(dev.tooltip())
-                .accessible_name(dev.name.clone());
-            if dev.is_mounted
-                && let Some(dest) = loc
-            {
-                let opens = Message::Navigate(win_id, active_pane, dest.clone());
-                item = takes_files(item, win_id, dest, Some(opens));
-            }
-            if chosen {
-                item = item.background(meridian_toolkit::Paint::Foreground(0.1));
-            }
-            if row_hidden || !dev.is_mounted {
-                item = item.opacity(DISABLED);
-            }
-            items.push(item.key(("dev", dev.id.clone())).into());
-        }
-        if !items.is_empty() {
-            sections.push((sidebar_title(tr!("devices")).key("sec-devices"), items));
-        }
-    }
-
-    if use_tags {
-        let tag_sec_hidden = is_hidden("section:tags");
-        if !tag_sec_hidden || show_hidden {
-            let mut items = Vec::new();
-            let mut visible_tags: Vec<(tags::Tag, Location, String, bool)> = tags::all()
-                .into_iter()
-                .filter_map(|tag| {
-                    let loc = Location::Tag(tag.name.clone());
-                    let uri = loc.to_uri();
-                    let row_hidden = tag_sec_hidden || is_hidden(&uri);
-                    if row_hidden && !show_hidden {
-                        return None;
-                    }
-                    Some((tag, loc, uri, row_hidden))
-                })
-                .collect();
-            let tag_keys: Rc<[String]> = visible_tags
-                .iter()
-                .map(|(_, _, uri, _)| uri.clone())
-                .collect();
-            let lifted_tag = preview_reorder(
-                &mut visible_tags,
-                |(tag, _, _, _)| tag.name.as_str(),
-                key.drag.as_ref(),
+                .background(meridian_toolkit::Paint::Foreground(0.1))
+                .into()
+        })
+        .on_drag(move |drag| {
+            Message::DragSidebarItem(
+                win_id,
                 SidebarSection::Tags,
-            );
-            let row_h = density_sized(40.0, 48.0);
-            for (at, (tag, loc, uri, row_hidden)) in visible_tags.into_iter().enumerate() {
-                let lifted = lifted_tag == Some(at);
-                let chosen = *active_loc == loc;
-                let content = tag_content(&tag);
-                let content = if chosen {
-                    content.foreground(paint::ACCENT_TEXT)
-                } else {
-                    content
-                };
-                let content = if lifted {
-                    content.opacity(0.0)
-                } else {
-                    content
-                };
-                let item = overlay![content]
-                    .min_size(0.0, row_h)
-                    .radius(8.0)
-                    .hover_background(paint::LIST_ROW_HOVER)
-                    .pressed_background(paint::LIST_ROW_PRESSED)
-                    .color_transition(Spring::QUICK)
-                    .on_press(Message::Navigate(win_id, active_pane, loc.clone()))
-                    .on_middle_press(Message::NewTab(win_id, Some(loc.clone())))
-                    .on_secondary_press({
-                        let uri = uri.clone();
-                        let loc = loc.clone();
-                        move |x, y| {
-                            Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
-                                win: win_id,
-                                at: (x, y),
-                                key: uri.clone(),
-                                location: Some(loc.clone()),
-                                section: "tags",
-                                is_bookmark: false,
-                                device_id: None,
-                                is_hidden: row_hidden,
-                            }))
-                        }
-                    })
-                    .accessible_name(tag.name.clone());
-                let name = tag.name.clone();
-                let drag_name = tag.name.clone();
-                let tag_keys = Rc::clone(&tag_keys);
-                let dragged = tag.clone();
-                let mut item = item
-                    .draggable(uri, move |_| {
-                        overlay![tag_content(&dragged)]
-                            .min_size(0.0, row_h)
-                            .radius(8.0)
-                            .background(meridian_toolkit::Paint::Foreground(0.1))
-                            .into()
-                    })
-                    .on_drag(move |drag| {
-                        Message::DragSidebarItem(
+                drag_name.clone(),
+                at,
+                drag.phase,
+            )
+        })
+        .on_drop(move |ev| {
+            let direct = |key: &str, after| match Location::from_uri(key)? {
+                Location::Tag(moved) => Some(Message::MoveTag(moved, name.clone(), after)),
+                _ => None,
+            };
+            reordering(
+                &ev,
+                &tag_keys,
+                win_id,
+                SidebarSection::Tags,
+                at,
+                lifted,
+                direct,
+            )
+            .or_else(|| {
+                (!lifted)
+                    .then(|| match ev.phase {
+                        DropPhase::Over if ev.carried == DragData::Files => Some(Message::Noop),
+                        DropPhase::Dropped(DropData::Files(uris)) => Some(Message::TagFiles(
                             win_id,
-                            SidebarSection::Tags,
-                            drag_name.clone(),
-                            at,
-                            drag.phase,
-                        )
+                            uris.iter().filter_map(|uri| path_of_uri(uri)).collect(),
+                            name.clone(),
+                            true,
+                        )),
+                        _ => None,
                     })
-                    .on_drop(move |ev| {
-                        let direct = |key: &str, after| match Location::from_uri(key)? {
-                            Location::Tag(moved) => {
-                                Some(Message::MoveTag(moved, name.clone(), after))
-                            }
-                            _ => None,
-                        };
-                        reordering(
-                            &ev,
-                            &tag_keys,
-                            win_id,
-                            SidebarSection::Tags,
-                            at,
-                            lifted,
-                            direct,
-                        )
-                        .or_else(|| {
-                            (!lifted)
-                                .then(|| match ev.phase {
-                                    DropPhase::Over if ev.carried == DragData::Files => {
-                                        Some(Message::Noop)
-                                    }
-                                    DropPhase::Dropped(DropData::Files(uris)) => {
-                                        Some(Message::TagFiles(
-                                            win_id,
-                                            uris.iter()
-                                                .filter_map(|uri| path_of_uri(uri))
-                                                .collect(),
-                                            name.clone(),
-                                            true,
-                                        ))
-                                    }
-                                    _ => None,
-                                })
-                                .flatten()
-                        })
-                    });
-                if lifted {
-                    item = item.background(meridian_toolkit::Paint::Foreground(0.04));
-                } else if chosen {
-                    item = item.background(meridian_toolkit::Paint::Foreground(0.1));
-                }
-                if row_hidden && !lifted {
-                    item = item.opacity(DISABLED);
-                }
-                items.push(item.animate(Spring::SWIFT).key(("tag", tag.name)).into());
-            }
-            if !items.is_empty() {
-                sections.push((sidebar_title(tr!("tags")).key("sec-tags"), items));
-            }
-        }
+                    .flatten()
+            })
+        });
+    if lifted {
+        item = item.background(meridian_toolkit::Paint::Foreground(0.04));
+    } else if chosen {
+        item = item.background(meridian_toolkit::Paint::Foreground(0.1));
+    }
+    if row_hidden && !lifted {
+        item = item.opacity(DISABLED);
+    }
+    item.animate(Spring::SWIFT).key(("tag", tag.name)).into()
+}
+
+fn build_places(key: &SidebarKey) -> View<Message> {
+    let win_id = key.win_id;
+    let (hidden, use_tags) = crate::prefs::with_views(|v| (v.hidden_places.clone(), v.use_tags));
+    let ctx = SidebarCtx {
+        win_id,
+        active_pane: key.active_pane,
+        active_loc: &key.active_loc,
+        show_hidden: key.show_hidden,
+        hidden: &hidden,
+        drag: key.drag.as_ref(),
+    };
+    let mut sections: Vec<(View<Message>, Vec<View<Message>>)> = Vec::new();
+    if let Some(sec) = places_section(&ctx, key.trash_full) {
+        sections.push(sec);
+    }
+    if let Some(sec) = bookmarks_section(&ctx) {
+        sections.push(sec);
+    }
+    if let Some(sec) = devices_section(&ctx, key.devices.as_slice()) {
+        sections.push(sec);
+    }
+    if use_tags && let Some(sec) = tags_section(&ctx) {
+        sections.push(sec);
     }
 
     sidebar(sections)
