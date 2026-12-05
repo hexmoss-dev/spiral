@@ -41,11 +41,20 @@ fn dlg_insets() -> Insets {
 /// How tall the list of apps to open files with is.
 const APP_LIST_HEIGHT: f32 = 300.0;
 
-fn verdict_info(v: Verdict) -> (bool, Option<String>) {
+fn verdict_info(v: Verdict) -> (bool, Option<(String, bool)>) {
     match v {
         Verdict::Ok => (true, None),
-        Verdict::Warning(w) => (true, Some(w)),
-        Verdict::Error(e) => (false, (!e.is_empty()).then_some(e)),
+        Verdict::Warning(w) => (true, Some((w, false))),
+        Verdict::Error(e) => (false, (!e.is_empty()).then_some((e, true))),
+    }
+}
+
+fn verdict_note((text, is_error): (String, bool)) -> View<Message> {
+    let lbl = label(text).font(Font::SMALL);
+    if is_error {
+        lbl.color(paint::ERROR_TEXT).into()
+    } else {
+        lbl.opacity(DIM).into()
     }
 }
 
@@ -160,7 +169,14 @@ fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> 
         let title = location.display_name();
         let chosen = idx == win.active_tab;
         let shown = column![
-            icon(location.icon_name(), 48.0).align(Align::Center, Align::Center),
+            themed_icon(
+                [
+                    location.tile_icon_name().to_owned(),
+                    location.icon_name().to_owned()
+                ],
+                48.0
+            )
+            .align(Align::Center, Align::Center),
             label(title.clone())
                 .ellipsize()
                 .align(Align::Center, Align::Center),
@@ -204,14 +220,10 @@ fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> 
     ]
     .spacing(16.0)
     .margin(dlg_insets());
-    dialog(
-        tr!("show-all-tabs"),
-        Message::DismissDialog(win_id),
-        content,
-    )
-    .width(across as f32 * (TAB_TILE.0 + 12.0) + 28.0)
-    .no_scrim()
-    .into()
+    dialog(tr!("all-tabs"), Message::DismissDialog(win_id), content)
+        .width(across as f32 * (TAB_TILE.0 + 12.0) + 28.0)
+        .no_scrim()
+        .into()
 }
 
 fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
@@ -405,7 +417,7 @@ fn new_folder_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> 
     let (valid, note) = verdict_info(naming::validate(name, None, true, naming::name_max(dir)));
     let exists = valid && dir.join(name.trim()).exists();
     let (valid, note) = if exists {
-        (false, Some(tr!("a-folder-with-this-name-already")))
+        (false, Some((tr!("a-folder-with-this-name-already"), true)))
     } else {
         (valid, note)
     };
@@ -417,12 +429,9 @@ fn new_folder_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> 
     if let Some(m) = confirm.clone() {
         field = field.on_submit(m);
     }
-    let content = column![
-        entry_row(tr!("name"), field),
-        ..note.map(|e| label(e).font(Font::SMALL).color(paint::ERROR_TEXT)),
-    ]
-    .spacing(8.0)
-    .margin(dlg_insets());
+    let content = column![entry_row(tr!("name"), field), ..note.map(verdict_note)]
+        .spacing(8.0)
+        .margin(dlg_insets());
     form_dialog(tr!("new-folder"), content)
         .width(400.0)
         .cancel(tr!("cancel"), Message::DismissDialog(win_id))
@@ -436,7 +445,7 @@ fn new_file_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
     let (valid, note) = verdict_info(naming::validate(name, None, false, naming::name_max(dir)));
     let exists = valid && dir.join(name.trim()).exists();
     let (valid, note) = if exists {
-        (false, Some(tr!("a-file-with-this-name-already")))
+        (false, Some((tr!("a-file-with-this-name-already"), true)))
     } else {
         (valid, note)
     };
@@ -449,12 +458,9 @@ fn new_file_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
     if let Some(m) = confirm.clone() {
         field = field.on_submit(m);
     }
-    let content = column![
-        entry_row(tr!("name"), field),
-        ..note.map(|e| label(e).font(Font::SMALL).color(paint::ERROR_TEXT)),
-    ]
-    .spacing(8.0)
-    .margin(dlg_insets());
+    let content = column![entry_row(tr!("name"), field), ..note.map(verdict_note)]
+        .spacing(8.0)
+        .margin(dlg_insets());
     form_dialog(tr!("new-file"), content)
         .width(400.0)
         .cancel(tr!("cancel"), Message::DismissDialog(win_id))
@@ -478,7 +484,7 @@ fn rename_dialog(win_id: WindowId, file: &FileEntry, name: &str) -> View<Message
     let changed = name.trim() != file.name;
     let exists = valid && changed && parent.join(name.trim()).exists();
     let (valid, note) = if exists {
-        (false, Some(tr!("an-item-with-this-name-already")))
+        (false, Some((tr!("an-item-with-this-name-already"), true)))
     } else {
         (valid, note)
     };
@@ -490,12 +496,9 @@ fn rename_dialog(win_id: WindowId, file: &FileEntry, name: &str) -> View<Message
     if let Some(m) = confirm.clone() {
         field = field.on_submit(m);
     }
-    let content = column![
-        entry_row(tr!("name"), field),
-        ..note.map(|e| label(e).font(Font::SMALL).color(paint::ERROR_TEXT)),
-    ]
-    .spacing(8.0)
-    .margin(dlg_insets());
+    let content = column![entry_row(tr!("name"), field), ..note.map(verdict_note)]
+        .spacing(8.0)
+        .margin(dlg_insets());
     form_dialog(tr!("rename"), content)
         .width(420.0)
         .cancel(tr!("cancel"), Message::DismissDialog(win_id))
@@ -526,7 +529,9 @@ fn batch_rename_dialog(
         0 => column![
             entry_row(
                 tr!("find"),
-                entry(find).on_input(move |t| Message::BatchRenameFind(win_id, t)),
+                entry(find)
+                    .on_input(move |t| Message::BatchRenameFind(win_id, t))
+                    .autofocus(),
             ),
             entry_row(
                 tr!("replace"),
@@ -538,7 +543,9 @@ fn batch_rename_dialog(
         1 => column![
             entry_row(
                 tr!("text"),
-                entry(add_text).on_input(move |t| Message::BatchRenameAdd(win_id, t)),
+                entry(add_text)
+                    .on_input(move |t| Message::BatchRenameAdd(win_id, t))
+                    .autofocus(),
             ),
             switch_row(
                 tr!("append-before-extension"),
@@ -551,7 +558,9 @@ fn batch_rename_dialog(
         _ => column![
             entry_row(
                 tr!("prefix"),
-                entry(prefix).on_input(move |t| Message::BatchRenamePrefix(win_id, t)),
+                entry(prefix)
+                    .on_input(move |t| Message::BatchRenamePrefix(win_id, t))
+                    .autofocus(),
             ),
             spin_row(
                 tr!("start-at"),
@@ -582,12 +591,17 @@ fn batch_rename_dialog(
                 label(old.clone())
                     .font(Font::SMALL)
                     .opacity(DIM)
-                    .ellipsize()
+                    .ellipsize_in_middle()
+                    .align(Align::End, Align::Center)
                     .expand_width(),
-                label("→").font(Font::SMALL).opacity(DIM),
+                label("→")
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .align(Align::Center, Align::Center),
                 label(new.clone())
                     .font(Font::SMALL)
-                    .ellipsize()
+                    .ellipsize_in_middle()
+                    .align(Align::Start, Align::Center)
                     .expand_width(),
             ]
             .spacing(8.0)
@@ -617,11 +631,9 @@ fn batch_rename_dialog(
 /// Asks for the name and format of an archive to make.
 fn compress_dialog(win_id: WindowId, name: &str, format_idx: usize) -> View<Message> {
     let formats = crate::ops::archive::creatable_formats();
-    let names: Vec<String> = formats
-        .iter()
-        .map(|f| format!("{} — {}", f.extension, f.description))
-        .collect();
+    let names: Vec<String> = formats.iter().map(|f| f.extension.to_owned()).collect();
     let chosen = (format_idx).min(formats.len().saturating_sub(1));
+    let hint = formats.get(chosen).map(|f| f.description.clone());
     let confirm = (!name.trim().is_empty() && !formats.is_empty())
         .then_some(Message::ConfirmCompress(win_id));
     let mut field = entry(name)
@@ -635,6 +647,7 @@ fn compress_dialog(win_id: WindowId, name: &str, format_idx: usize) -> View<Mess
         combo_row(tr!("format"), &names, chosen, move |i| {
             Message::CompressFormat(win_id, i)
         }),
+        ..hint.map(|h| label(h).font(Font::SMALL).opacity(DIM).wrap()),
     ]
     .spacing(8.0)
     .margin(dlg_insets());
@@ -751,11 +764,16 @@ fn open_with_dialog(
                     .unwrap_or_else(|| {
                         themed_icon(["application-x-executable".to_owned()], 32.0).into()
                     });
+            let is_chosen = chosen.is_some_and(|c| c.id() == app.id());
             let mut line = list_row(app.name()).prefix(ic);
             if default == Some(app.id()) {
-                line = line.suffix(label(tr!("default")).font(Font::SMALL).opacity(DIM));
+                line = line.suffix(
+                    label(tr!("default"))
+                        .font(Font::SMALL)
+                        .opacity(if is_chosen { 0.9 } else { DIM }),
+                );
             }
-            line.list_item(chosen.is_some_and(|c| c.id() == app.id()))
+            line.list_item(is_chosen)
                 .on_press(Message::OpenWithChoose(win_id, app.id().to_owned()))
                 .key(app.id().to_owned())
                 .into()

@@ -831,11 +831,13 @@ fn zoom_controls(
     pages: Option<(usize, usize)>,
 ) -> View<Message> {
     let level = zoom.map_or_else(|| tr!("fit"), |zoom| format!("{}%", (zoom * 100.0).round()));
+    let zoomed = zoom.is_some();
     let zooming = vec![
         View::from(
             icon_button("zoom-out-symbolic", tr!("zoom-out"))
                 .flat()
                 .small()
+                .enabled(zoomed)
                 .on_press_maybe(zoom.map(|_| Message::PreviewZoom(win_id, 1.0 / ZOOM_STEP))),
         ),
         label(level)
@@ -846,6 +848,7 @@ fn zoom_controls(
         icon_button("zoom-fit-best-symbolic", tr!("fit-to-window"))
             .flat()
             .small()
+            .enabled(zoomed)
             .on_press_maybe(zoom.map(|_| Message::PreviewZoom(win_id, 0.0)))
             .into(),
         icon_button("zoom-in-symbolic", tr!("zoom-in"))
@@ -856,12 +859,15 @@ fn zoom_controls(
     ];
     let mut capsules = vec![capsule(zooming)];
     if let Some((page, count)) = pages {
+        let has_prev = page > 0;
+        let has_next = page + 1 < count;
         capsules.push(capsule([
             View::from(
                 icon_button("go-previous-symbolic", tr!("previous-page"))
                     .flat()
                     .small()
-                    .on_press_maybe((page > 0).then_some(Message::PreviewPage(win_id, -1))),
+                    .enabled(has_prev)
+                    .on_press_maybe(has_prev.then_some(Message::PreviewPage(win_id, -1))),
             ),
             label(format!("{} / {count}", page + 1))
                 .font(Font::SMALL)
@@ -871,7 +877,8 @@ fn zoom_controls(
             icon_button("go-next-symbolic", tr!("next-page"))
                 .flat()
                 .small()
-                .on_press_maybe((page + 1 < count).then_some(Message::PreviewPage(win_id, 1)))
+                .enabled(has_next)
+                .on_press_maybe(has_next.then_some(Message::PreviewPage(win_id, 1)))
                 .into(),
         ]));
     }

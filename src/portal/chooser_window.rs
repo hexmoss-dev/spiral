@@ -1808,6 +1808,18 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             .on_press(Message::ExitSelectionMode(id))
     });
 
+    let can_accept = !computer
+        && match &s.mode {
+            Mode::Open {
+                directory: false, ..
+            } => !s.selection.is_empty(),
+            Mode::Open {
+                directory: true, ..
+            } => s.location.is_local() || !s.selection.is_empty(),
+            Mode::Save => !s.save_name.trim().is_empty() && s.location.is_local(),
+            Mode::SaveFiles(_) => s.location.is_local(),
+        };
+
     let footer = column![
         ..s.error
             .as_ref()
@@ -1821,8 +1833,8 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             button(tr!("cancel")).on_press(Message::Cancel(id)),
             button(s.accept_label.clone())
                 .suggested()
-                .enabled(!computer)
-                .on_press_maybe((!computer).then_some(Message::Accept(id))),
+                .enabled(can_accept)
+                .on_press_maybe(can_accept.then_some(Message::Accept(id))),
         ]
         .spacing(8.0)
         .align(Align::Fill, Align::Center),
@@ -1835,7 +1847,21 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         left: 16.0,
     });
 
+    let title_bar = (!s.title.is_empty()).then(|| {
+        label(s.title.clone())
+            .font(Font::HEADING)
+            .ellipsize()
+            .align(Align::Start, Align::Center)
+            .margin(Insets {
+                top: 2.0,
+                right: 16.0,
+                bottom: 6.0,
+                left: 16.0,
+            })
+    });
+
     let content = column![
+        ..title_bar,
         list_area.expand(),
         empty()
             .min_size(0.0, 1.0)
@@ -1978,11 +2004,11 @@ fn new_folder_dialog(s: &ChooserSession, name: &str) -> View<Message> {
         dir.and_then(crate::naming::name_max),
     ) {
         Verdict::Ok => (true, None),
-        Verdict::Warning(warning) => (true, Some(warning)),
-        Verdict::Error(error) => (false, (!error.is_empty()).then_some(error)),
+        Verdict::Warning(warning) => (true, Some((warning, false))),
+        Verdict::Error(error) => (false, (!error.is_empty()).then_some((error, true))),
     };
     let (valid, note) = if valid && dir.is_some_and(|dir| dir.join(name.trim()).exists()) {
-        (false, Some(tr!("a-folder-with-this-name-already")))
+        (false, Some((tr!("a-folder-with-this-name-already"), true)))
     } else {
         (valid, note)
     };
@@ -1996,7 +2022,14 @@ fn new_folder_dialog(s: &ChooserSession, name: &str) -> View<Message> {
     }
     let content = column![
         entry_row(tr!("name"), field),
-        ..note.map(|note| label(note).font(Font::SMALL).color(paint::ERROR_TEXT)),
+        ..note.map(|(note, is_error)| {
+            let lbl = label(note).font(Font::SMALL);
+            if is_error {
+                lbl.color(paint::ERROR_TEXT)
+            } else {
+                lbl.opacity(DIM)
+            }
+        }),
     ]
     .spacing(8.0)
     .margin(Insets {

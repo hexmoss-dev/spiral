@@ -299,7 +299,6 @@ impl SpiralApp {
                     (tr!("previous-tab"), vec!["<Control>Page_Up".into()]),
                     (tr!("reopen-closed-tab"), vec!["<Control><Shift>t".into()]),
                     (tr!("split-view"), vec!["F3".into()]),
-                    (tr!("toggle-details-panel"), vec!["F8".into()]),
                     (tr!("grid-view"), vec!["<Control>1".into()]),
                     (tr!("list-view"), vec!["<Control>2".into()]),
                     (tr!("column-view"), vec!["<Control>3".into()]),
@@ -2305,15 +2304,23 @@ impl SpiralApp {
             Message::SetViewMode(wid, mode) => {
                 if let Some(w) = self.win_mut(wid) {
                     let pane = w.pane_mut();
-                    pane.view_mode = mode;
-                    pane.unfold();
-                    if crate::prefs::remember_view() {
-                        crate::prefs::set_remembered_view(
-                            &pane.location.to_uri(),
-                            pane.view_mode,
-                            pane.sort_key,
-                            pane.sort_reversed,
-                        );
+                    if pane.location == Location::Computer {
+                        match mode {
+                            ViewMode::Grid => pane.computer_list_mode = false,
+                            ViewMode::List => pane.computer_list_mode = true,
+                            ViewMode::Columns => {}
+                        }
+                    } else {
+                        pane.view_mode = mode;
+                        pane.unfold();
+                        if crate::prefs::remember_view() {
+                            crate::prefs::set_remembered_view(
+                                &pane.location.to_uri(),
+                                pane.view_mode,
+                                pane.sort_key,
+                                pane.sort_reversed,
+                            );
+                        }
                     }
                 }
             }
@@ -2628,8 +2635,13 @@ impl SpiralApp {
             Message::SelectAll(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     let pane = w.pane_mut();
-                    let n = pane.visible_entries().len();
+                    let entries = pane.visible_entries();
+                    let n = entries.len();
+                    let first = entries.first().map(|e| e.path.clone());
                     pane.selection.all(n);
+                    if pane.cursor.is_none() {
+                        pane.cursor = first;
+                    }
                     w.context_menu = None;
                 }
                 self.refresh_details_metadata(wid);
@@ -2645,6 +2657,13 @@ impl SpiralApp {
                     for i in 0..n {
                         pane.selection.press(i, ctrl);
                     }
+                    let first = pane
+                        .selection
+                        .chosen()
+                        .next()
+                        .and_then(|i| pane.visible_entries().get(i))
+                        .map(|e| e.path.clone());
+                    pane.cursor = first;
                 }
                 self.refresh_details_metadata(wid);
             }
@@ -4509,13 +4528,17 @@ impl SpiralApp {
                 {
                     let pane = w.pane_mut();
                     pane.selection.clear();
-                    let matched: Vec<usize> = pane
-                        .visible_entries()
+                    let entries = pane.visible_entries();
+                    let matched: Vec<usize> = entries
                         .iter()
                         .enumerate()
                         .filter(|(_, e)| crate::glob::matches(&pattern, &e.display_name))
                         .map(|(i, _)| i)
                         .collect();
+                    let first = matched
+                        .first()
+                        .and_then(|&i| entries.get(i))
+                        .map(|e| e.path.clone());
                     let ctrl = Modifiers {
                         control: true,
                         ..Modifiers::default()
@@ -4523,7 +4546,12 @@ impl SpiralApp {
                     for idx in matched {
                         pane.selection.press(idx, ctrl);
                     }
+                    if let Some(path) = first {
+                        pane.cursor = Some(path);
+                        pane.stepped += 1;
+                    }
                 }
+                self.refresh_details_metadata(wid);
             }
             Message::CancelJob(id) => {
                 self.jobs.cancel(id);

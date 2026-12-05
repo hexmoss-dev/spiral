@@ -74,7 +74,9 @@ pub fn build_content(
     taking_tab: bool,
 ) -> View<Message> {
     let tab = win.tab();
-    let tabs_strip = crate::ui::toolbar::tabs_strip(win, taking_tab);
+    let tabs_strip = (!narrow || taking_tab)
+        .then(|| crate::ui::toolbar::tabs_strip(win, taking_tab))
+        .flatten();
 
     let body: View<Message> = if tab.panes.len() > 1 && !narrow {
         let divider_w = density_sized(7.0, 22.0);
@@ -269,7 +271,38 @@ fn pane_files(
         }
     };
 
-    let mut content: View<Message> = column![..trash_banner, ..search_filters, main_area.expand()]
+    let sel_pill = (!pane.selection.is_empty() && !pane.selection_mode).then(|| {
+        let selected = pane.selected_entries();
+        let count = selected.len() as u32;
+        let files_bytes: u64 = selected.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+        let has_files = selected.iter().any(|e| !e.is_dir);
+        let summary = if has_files {
+            format!(
+                "{} · {}",
+                tr!("count-item-selected", count = count),
+                crate::prefs::size(files_bytes)
+            )
+        } else {
+            tr!("count-item-selected", count = count)
+        };
+        overlay![label(summary).font(Font::SMALL).margin(Insets {
+            top: 5.0,
+            right: 12.0,
+            bottom: 5.0,
+            left: 12.0,
+        })]
+        .radius(14.0)
+        .background(paint::WINDOW)
+        .border(1.0, Paint::Foreground(0.12))
+        .align(Align::End, Align::End)
+        .margin(Insets::all(12.0))
+        .inert()
+        .key("selection-pill")
+    });
+
+    let body_area: View<Message> = overlay![main_area.expand(), ..sel_pill].expand().into();
+
+    let mut content: View<Message> = column![..trash_banner, ..search_filters, body_area]
         .expand()
         .into();
 
@@ -435,6 +468,7 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
 
     row![kind_pill, date_pill, match_pill]
         .spacing(8.0)
+        .align(Align::Center, Align::Center)
         .margin(Insets {
             top: 0.0,
             right: 16.0,
@@ -1192,7 +1226,10 @@ fn build_list(
             .ellipsize_in_middle()
             .into(),
             "trashed-on" => dim(date(entry.trash_deleted.as_ref())).into(),
-            "size" if entry.is_dir => empty(),
+            "size" if entry.is_dir => match entry.item_count {
+                Some(n) => dim(crate::file_utils::format_item_count(n)).into(),
+                None => dim("—".into()).into(),
+            },
             "size" => dim(crate::prefs::size(entry.size)).into(),
             "type" => dim(entry.short_type())
                 .tooltip(entry.type_description())

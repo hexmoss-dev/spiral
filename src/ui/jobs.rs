@@ -569,16 +569,35 @@ pub fn jobs_button(jobs: &JobManager) -> Option<View<Message>> {
         .iter()
         .map(|job| {
             if job.is_finished() {
-                row![
-                    icon("object-select-symbolic", 16.0).align(Align::Start, Align::Center),
-                    label(job.description.clone())
-                        .ellipsize()
+                let badge: View<Message> = match job.status {
+                    JobStatus::Done => icon("object-select-symbolic", 16.0)
                         .align(Align::Start, Align::Center)
-                        .expand_width(),
-                ]
-                .spacing(9.0)
-                .key(("job-line", job.id.0))
-                .into()
+                        .into(),
+                    JobStatus::Cancelled => icon("action-unavailable-symbolic", 16.0)
+                        .opacity(DIM)
+                        .align(Align::Start, Align::Center)
+                        .into(),
+                    JobStatus::Failed => icon("dialog-error-symbolic", 16.0)
+                        .foreground(paint::ERROR_TEXT)
+                        .align(Align::Start, Align::Center)
+                        .into(),
+                    _ => icon("object-select-symbolic", 16.0)
+                        .align(Align::Start, Align::Center)
+                        .into(),
+                };
+                let title = label(job.description.clone())
+                    .ellipsize()
+                    .align(Align::Start, Align::Center)
+                    .expand_width();
+                let title = if job.status == JobStatus::Cancelled {
+                    title.opacity(DIM)
+                } else {
+                    title
+                };
+                row![badge, title]
+                    .spacing(9.0)
+                    .key(("job-line", job.id.0))
+                    .into()
             } else if job.fraction > 0.0 {
                 let pct = (job.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
                 column![

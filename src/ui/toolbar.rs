@@ -3,10 +3,9 @@
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, AppWindowMessage, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring,
-    TabItem, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
-    button, capsule, entry, first_fitting, icon, icon_button, path_bar_with, pill, row,
-    tab_bar_items,
+    Align, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring, TabItem, View, Widget,
+    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule, entry,
+    first_fitting, icon, icon_button, path_bar_with, pill, row, tab_bar_items,
 };
 
 use crate::enums::{SortKey, ViewMode};
@@ -192,9 +191,14 @@ pub fn decorate(
     };
     page = page.middle(middle);
 
-    if pane.location.is_local() {
+    if pane.location != Location::Computer {
         let search_btn = icon_button("system-search-symbolic", tr!("search"))
             .on_press(Message::ToggleSearch(win_id));
+        let search_btn = if pane.search_open {
+            search_btn.suggested()
+        } else {
+            search_btn
+        };
         page = page.action(search_btn);
     }
 
@@ -223,7 +227,8 @@ pub fn decorate(
             button(win.tabs.len().to_string())
                 .flat()
                 .on_press(Message::OpenTabOverview(win_id))
-                .tooltip(tr!("show-all-tabs")),
+                .tooltip(tr!("show-all-tabs"))
+                .accessible_name(tr!("show-all-tabs")),
         );
     }
 
@@ -242,42 +247,45 @@ pub fn decorate(
         );
     }
 
-    let modes = [
+    let files = pane.location != Location::Computer;
+    let modes: Vec<MenuItem<Message>> = [
         (tr!("grid"), ViewMode::Grid),
         (tr!("list"), ViewMode::List),
         (tr!("columns"), ViewMode::Columns),
     ]
     .into_iter()
+    .filter(|(_, mode)| *mode != ViewMode::Columns || (files && crate::prefs::column_view()))
     .map(|(label, mode)| {
-        MenuItem::new(label, Message::SetViewMode(win_id, mode)).checked(pane.view_mode == mode)
+        let checked = if files {
+            pane.view_mode == mode
+        } else {
+            match mode {
+                ViewMode::Grid => !pane.computer_list_mode,
+                ViewMode::List => pane.computer_list_mode,
+                ViewMode::Columns => false,
+            }
+        };
+        MenuItem::new(label, Message::SetViewMode(win_id, mode)).checked(checked)
     })
     .collect();
-    let size = vec![
-        MenuItem::new(tr!("larger-icons"), Message::ZoomIn(win_id)),
-        MenuItem::new(tr!("smaller-icons"), Message::ZoomOut(win_id)),
-        MenuItem::new(tr!("normal-size"), Message::ZoomReset(win_id)),
-    ];
-    let mut details = vec![
-        MenuItem::new(
-            tr!("show-details"),
-            Message::Chrome(win_id, AppWindowMessage::Info),
-        )
-        .checked(!win.chrome.is_info_hidden()),
-    ];
-    let files = pane.location != Location::Computer;
-    match pane.view_mode {
-        ViewMode::List if files => details.insert(
-            0,
-            MenuItem::new(
+    let mut view_sections = vec![modes];
+    if files {
+        view_sections.push(vec![
+            MenuItem::new(tr!("larger-icons"), Message::ZoomIn(win_id)),
+            MenuItem::new(tr!("smaller-icons"), Message::ZoomOut(win_id)),
+            MenuItem::new(tr!("normal-size"), Message::ZoomReset(win_id)),
+        ]);
+        match pane.view_mode {
+            ViewMode::List => view_sections.push(vec![MenuItem::new(
                 tr!("visible-columns-2"),
                 Message::OpenVisibleColumns(win_id),
-            ),
-        ),
-        ViewMode::Grid if files => details.insert(
-            0,
-            MenuItem::new(tr!("captions-2"), Message::OpenCaptions(win_id)),
-        ),
-        _ => {}
+            )]),
+            ViewMode::Grid => view_sections.push(vec![MenuItem::new(
+                tr!("captions-2"),
+                Message::OpenCaptions(win_id),
+            )]),
+            ViewMode::Columns => {}
+        }
     }
     let sorts = [
         (tr!("a-z"), SortKey::Name, false),
@@ -304,7 +312,7 @@ pub fn decorate(
         ));
     }
     page_menu.extend([
-        MenuItem::submenu(tr!("view"), vec![modes, size, details]),
+        MenuItem::submenu(tr!("view"), view_sections),
         MenuItem::submenu(tr!("sort"), vec![sorts]),
         MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
             .checked(pane.show_hidden),
@@ -337,7 +345,7 @@ pub fn tabs_strip(win: &WindowState, taking_tab: bool) -> Option<View<Message>> 
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| loc.display_name());
             TabItem::new(tab.title())
-                .leading(icon(loc.icon_name(), 14.0).align(Align::Center, Align::Center))
+                .leading(icon(loc.symbolic_icon_name(), 14.0).align(Align::Center, Align::Center))
                 .tooltip(tip)
         })
         .collect();

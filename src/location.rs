@@ -151,6 +151,24 @@ impl Location {
         }
     }
 
+    /// Symbolic icon for compact chrome such as tabs.
+    pub fn symbolic_icon_name(&self) -> String {
+        let name = self.icon_name();
+        if name.ends_with("-symbolic") {
+            name.to_owned()
+        } else {
+            format!("{name}-symbolic")
+        }
+    }
+
+    /// Full-colour folder icon for large overview tiles where available.
+    pub fn tile_icon_name(&self) -> &'static str {
+        match self {
+            Self::Path(p) if *p != Path::new("/") => user::icon_of(p).unwrap_or("folder"),
+            _ => self.icon_name(),
+        }
+    }
+
     pub fn parent(&self) -> Option<Self> {
         match self {
             Self::Path(p) => p.parent().map(|parent| Self::Path(parent.to_path_buf())),

@@ -4,8 +4,8 @@ use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
     Align, Axis, Font, Insets, Paint, Spring, View, Widget, WidgetAccess, WidgetInput,
-    WidgetLayout, WidgetLook, WidgetMotion, column, empty, fitted_picture, icon_button, label,
-    overlay, row, scroll, swatch, themed_icon, wrap_box,
+    WidgetLayout, WidgetLook, WidgetMotion, button, column, empty, fitted_picture, icon_button,
+    label, overlay, row, scroll, swatch, themed_icon, wrap_box,
 };
 
 use crate::file_utils::FileEntry;
@@ -27,9 +27,23 @@ pub fn build(win: &WindowState) -> View<Message> {
         many => multi_summary(many),
     };
 
-    scroll(Axis::Down, content.margin(Insets::all(16.0)))
-        .expand()
-        .into()
+    let has_props = !selected.is_empty() || pane.location.is_local();
+    let props_footer = has_props.then(|| {
+        column![
+            divider(),
+            button(tr!("properties"))
+                .on_press(Message::OpenProperties(win_id, None))
+                .expand_width()
+                .margin(Insets::all(12.0)),
+        ]
+    });
+
+    column![
+        scroll(Axis::Down, content.margin(Insets::all(16.0))).expand(),
+        ..props_footer,
+    ]
+    .expand()
+    .into()
 }
 
 fn folder_summary(pane: &crate::ui::state::PaneState) -> View<Message> {
@@ -88,12 +102,8 @@ fn multi_summary(entries: &[&FileEntry]) -> View<Message> {
     }
     column![
         themed_icon(
-            [
-                "document-multiple".to_owned(),
-                "folder-documents".to_owned(),
-                "text-x-generic".to_owned()
-            ],
-            ICON / 2.0
+            ["document-multiple".to_owned(), "text-x-generic".to_owned()],
+            ICON / 2.0,
         )
         .align(Align::Center, Align::Start),
         label(title)
