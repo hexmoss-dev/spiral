@@ -284,31 +284,12 @@ impl Group for WindowPrefs {
 
 static PREFS_GEN: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Default)]
-struct Cache {
-    generation: u64,
-    general: Option<General>,
-    views: Option<Views>,
-    desktop: Option<DesktopPrefs>,
-    window: Option<WindowPrefs>,
-}
-
-impl Cache {
-    fn sync(&mut self) {
-        let current = PREFS_GEN.load(Ordering::Acquire);
-        if self.generation != current {
-            self.generation = current;
-            self.general = None;
-            self.views = None;
-            self.desktop = None;
-            self.window = None;
-        }
-    }
-}
-
 thread_local! {
     static SETTINGS: Settings = new_settings();
-    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    static GENERAL_CACHE: RefCell<(u64, Option<General>)> = const { RefCell::new((0, None)) };
+    static VIEWS_CACHE: RefCell<(u64, Option<Views>)> = const { RefCell::new((0, None)) };
+    static DESKTOP_CACHE: RefCell<(u64, Option<DesktopPrefs>)> = const { RefCell::new((0, None)) };
+    static WINDOW_CACHE: RefCell<(u64, Option<WindowPrefs>)> = const { RefCell::new((0, None)) };
 }
 
 /// Drops cached preference snapshots across all threads so the next read
@@ -344,34 +325,31 @@ pub fn settings() -> Settings {
 }
 
 macro_rules! cached_group {
-    ($fn_name:ident, $field:ident, $ty:ty) => {
+    ($fn_name:ident, $cell:ident, $ty:ty) => {
         pub fn $fn_name<R>(f: impl FnOnce(&$ty) -> R) -> R {
-            CACHE.with(|cache| {
+            $cell.with(|cache| {
                 let current = PREFS_GEN.load(Ordering::Acquire);
                 let ready = {
                     let c = cache.borrow();
-                    c.generation == current && c.$field.is_some()
+                    c.0 == current && c.1.is_some()
                 };
-                if !ready {
-                    let mut c = cache.borrow_mut();
-                    c.sync();
-                    if c.$field.is_none() {
-                        c.$field = Some(SETTINGS.with(Settings::get));
+                if !ready && let Ok(mut c) = cache.try_borrow_mut() {
+                    if c.0 != current || c.1.is_none() {
+                        c.0 = current;
+                        c.1 = Some(SETTINGS.with(Settings::get));
                     }
                 }
                 let c = cache.borrow();
-                f(c.$field
-                    .as_ref()
-                    .expect("cached preference group populated"))
+                f(c.1.as_ref().expect("cached preference group populated"))
             })
         }
     };
 }
 
-cached_group!(with_general, general, General);
-cached_group!(with_views, views, Views);
-cached_group!(with_desktop, desktop, DesktopPrefs);
-cached_group!(with_window, window, WindowPrefs);
+cached_group!(with_general, GENERAL_CACHE, General);
+cached_group!(with_views, VIEWS_CACHE, Views);
+cached_group!(with_desktop, DESKTOP_CACHE, DesktopPrefs);
+cached_group!(with_window, WINDOW_CACHE, WindowPrefs);
 
 pub fn general() -> General {
     with_general(Clone::clone)
