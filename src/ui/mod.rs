@@ -5277,8 +5277,13 @@ impl Component for SpiralApp {
                         .front()
                         .filter(|_| self.asking_window() == Some(wid));
                     let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
-                    let (over, toast, cards) =
-                        dialogs::desktop_parts(win, asking, &self.devices, preview_size);
+                    let (over, toast, cards) = dialogs::desktop_parts(
+                        win,
+                        asking,
+                        &self.devices,
+                        self.trash_full,
+                        preview_size,
+                    );
                     let mut surfaces = self
                         .desktop
                         .as_ref()
@@ -5339,7 +5344,7 @@ impl Component for SpiralApp {
                     .asking
                     .front()
                     .filter(|_| self.asking_window() == Some(wid));
-                let overlays = dialogs::overlays(win, asking, &self.devices);
+                let overlays = dialogs::overlays(win, asking, &self.devices, self.trash_full);
 
                 let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
                 let mut body = Body::sidebar(
@@ -7596,7 +7601,8 @@ mod tests {
         driver.send(Message::OpenNewFolder(wid));
         driver.with(|app| {
             let win = &app.windows[0];
-            let (over, toast, cards) = dialogs::desktop_parts(win, None, &app.devices, None);
+            let (over, toast, cards) =
+                dialogs::desktop_parts(win, None, &app.devices, app.trash_full, None);
             assert!(over.is_empty());
             assert!(toast.is_some());
             assert_eq!(cards.len(), 1);
@@ -7608,7 +7614,7 @@ mod tests {
         driver.send(Message::OpenPreview(wid));
         driver.run_until("preview card shown", |d| {
             d.with(|app| {
-                !dialogs::desktop_parts(&app.windows[0], None, &app.devices, None)
+                !dialogs::desktop_parts(&app.windows[0], None, &app.devices, app.trash_full, None)
                     .2
                     .is_empty()
             })
@@ -7617,8 +7623,13 @@ mod tests {
         driver.with(|app| {
             let size = app.desktop.as_ref().and_then(|d| d.preview_size);
             assert!(size.is_some());
-            let (_, _, cards) =
-                dialogs::desktop_parts(&app.windows[0], None, &app.devices, Some((900.0, 680.0)));
+            let (_, _, cards) = dialogs::desktop_parts(
+                &app.windows[0],
+                None,
+                &app.devices,
+                app.trash_full,
+                Some((900.0, 680.0)),
+            );
             assert_eq!(cards.len(), 1);
             assert_eq!(cards[0].title, "report.txt");
             assert!(cards[0].min_size.0 > 0 && cards[0].min_size.1 > 0);

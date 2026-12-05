@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -68,13 +69,16 @@ struct Job {
     custom_icon: bool,
 }
 
+type ReadyBatch = Vec<(PathBuf, u64, PathBuf)>;
+type SharedTold = Rc<dyn Fn(ReadyBatch)>;
+
 /// Tells the program a batch of thumbnails found or made for files, each as
 /// `(path, modified_seconds, thumbnail_path)`.
-pub(crate) type Told = Box<dyn Fn(Vec<(PathBuf, u64, PathBuf)>)>;
+pub(crate) type Told = Box<dyn Fn(ReadyBatch)>;
 
 #[derive(Default)]
 struct Queue {
-    told: Option<Told>,
+    told: Option<SharedTold>,
     /// What is waiting or being made, so that a row built again asks nothing more.
     asked: HashSet<Key>,
     /// What was found or made, or that nothing could be, for each file asked about.
@@ -100,7 +104,7 @@ static THUMBNAILERS: OnceLock<Vec<Thumbnailer>> = OnceLock::new();
 
 /// Has thumbnails found or made from here on told through `told`.
 pub(crate) fn serve(told: Told) {
-    QUEUE.with(|q| q.borrow_mut().told = Some(told));
+    QUEUE.with(|q| q.borrow_mut().told = Some(Rc::from(told)));
 }
 
 /// Whether the active thread has a thumbnail observer wired on its event loop.
@@ -113,7 +117,7 @@ pub(crate) fn has_observer() -> bool {
 pub(crate) fn cached_for_file(path: &Path) -> Option<(u64, u64, Option<PathBuf>)> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(path).ok()?;
-    let mtime = meta.mtime().max(0) as u64;
+    let mtime = u64::try_from(meta.mtime()).unwrap_or(0);
     let size = meta.len();
     let uri = uri_of_path(path);
     let cached = match cached_thumbnail(&uri, mtime) {
@@ -187,17 +191,19 @@ fn queue_ready(q: &mut Queue, item: (PathBuf, u64, PathBuf), immediate: bool) {
 }
 
 fn flush_ready() {
-    QUEUE.with(|q| {
+    let pending = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.flush_scheduled = false;
         if q.ready.is_empty() {
-            return;
+            return None;
         }
         let batch = std::mem::take(&mut q.ready);
-        if let Some(told) = &q.told {
-            told(batch);
-        }
+        let told = q.told.as_ref().map(Rc::clone)?;
+        Some((told, batch))
     });
+    if let Some((told, batch)) = pending {
+        told(batch);
+    }
 }
 
 /// Asks for the thumbnail of `entry`, shown in row `at`, as its row is built. What is
@@ -239,15 +245,18 @@ pub(crate) fn want(entry: &FileEntry, at: usize) {
 }
 
 fn serve_waiting() {
-    let started: Vec<Job> = QUEUE.with(|q| {
+    let (evicted, started): (Vec<PictureDone>, Vec<Job>) = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.served_soon = false;
         q.round += 1;
+        let mut evicted = Vec::new();
         if q.waiting.len() > WAITING_LIMIT {
             q.waiting.sort_by_key(|job| std::cmp::Reverse(job.round));
             for gone in q.waiting.split_off(WAITING_LIMIT) {
                 q.asked.remove(&gone.key);
-                q.picture_done.remove(&gone.key);
+                if let Some(callbacks) = q.picture_done.remove(&gone.key) {
+                    evicted.extend(callbacks);
+                }
             }
         }
         let mut started = Vec::new();
@@ -261,8 +270,11 @@ fn serve_waiting() {
             q.running += 1;
             started.push(q.waiting.swap_remove(next));
         }
-        started
+        (evicted, started)
     });
+    for done in evicted {
+        done(None);
+    }
     for job in started {
         meridian_loop::Task::start(async move {
             let key = job.key.clone();
@@ -1087,5 +1099,71 @@ mod tests {
         assert!(!still(&file, mtime + 10, 4), "written again since");
         assert!(recent(mtime));
         assert!(!recent(mtime.saturating_sub(10)));
+    }
+
+    #[test]
+    fn flush_ready_releases_queue_borrow_for_reentrant_observer() {
+        let observed = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&observed);
+        serve(Box::new(move |batch| {
+            assert_eq!(batch.len(), 1);
+            assert!(has_observer());
+            flag.set(true);
+        }));
+        QUEUE.with(|q| {
+            q.borrow_mut().ready.push((
+                PathBuf::from("/tmp/a.png"),
+                1,
+                PathBuf::from("/tmp/t.png"),
+            ));
+        });
+        flush_ready();
+        assert!(observed.get());
+        QUEUE.with(|q| *q.borrow_mut() = Queue::default());
+    }
+
+    #[test]
+    fn serve_waiting_eviction_notifies_picture_callbacks_with_none() {
+        let received = Rc::new(Cell::new(None::<Option<PathBuf>>));
+        let slot = Rc::clone(&received);
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            *q = Queue::default();
+            q.running = LIMIT.get();
+            let old_key = (PathBuf::from("/tmp/evicted.png"), 1, 1024);
+            q.asked.insert(old_key.clone());
+            q.picture_done.insert(
+                old_key.clone(),
+                vec![Box::new(move |made| slot.set(Some(made)))],
+            );
+            q.waiting.push(Job {
+                key: old_key,
+                content_type: "image/png".into(),
+                at: 0,
+                round: 0,
+                custom_icon: true,
+            });
+            for i in 0..WAITING_LIMIT {
+                let key = (PathBuf::from(format!("/tmp/keep-{i}.png")), 1, 1024);
+                q.asked.insert(key.clone());
+                q.waiting.push(Job {
+                    key,
+                    content_type: "image/png".into(),
+                    at: i,
+                    round: 10,
+                    custom_icon: false,
+                });
+            }
+        });
+        serve_waiting();
+        assert_eq!(received.take(), Some(None));
+        QUEUE.with(|q| *q.borrow_mut() = Queue::default());
+    }
+
+    #[test]
+    fn render_video_thumbnail_fails_on_missing_input() {
+        let dir = scratch("missing-video");
+        let err = render_video_thumbnail(&dir.join("absent.mp4"), &dir.join("out.png"), 256);
+        assert!(err.is_err());
     }
 }

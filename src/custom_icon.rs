@@ -58,7 +58,7 @@ pub enum Resolved {
     Pending,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum RasterState {
     Original,
     Cached(PathBuf),
@@ -96,15 +96,27 @@ pub fn serve_redraw(redraw: Box<dyn Fn()>) {
 }
 
 /// Clears cached icon-theme state and bumps [`generation`] so memoized views
-/// resolve custom icons against the updated theme.
+/// resolve custom icons against the active theme.
 pub fn invalidate_theme() {
     *ACTIVE_THEME.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    invalidate_resolved();
+}
+
+fn invalidate_resolved() {
     RESOLVED_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .entries
         .clear();
     GENERATION.fetch_add(1, Ordering::Release);
+}
+
+fn insert_raster_cache(picture: PathBuf, state: RasterState) {
+    let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(picture, state);
 }
 
 /// Watches the desktop `Themes` config group and invalidates cached theme
@@ -145,13 +157,19 @@ fn warm_raster_cache(picture: &Path) {
     } else {
         RasterState::NeedsThumb { mtime, size }
     };
-    let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.len() >= CACHE_LIMIT {
-        cache.clear();
-    }
-    // Preserve an already-in-flight job instead of re-queueing it.
-    if !matches!(cache.get(picture), Some(RasterState::Pending)) {
-        cache.insert(picture.to_path_buf(), state);
+    let changed = {
+        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(cache.get(picture), Some(RasterState::Pending)) {
+            return;
+        }
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        let previous = cache.insert(picture.to_path_buf(), state.clone());
+        previous.is_some_and(|old| old != state)
+    };
+    if changed {
+        invalidate_resolved();
     }
 }
 
@@ -160,16 +178,8 @@ fn finish_raster(picture: PathBuf, made: Option<PathBuf>) {
         Some(png) => RasterState::Cached(png),
         None => RasterState::Original,
     };
-    {
-        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(picture, state);
-    }
-    RESOLVED_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entries
-        .clear();
-    GENERATION.fetch_add(1, Ordering::Release);
+    insert_raster_cache(picture, state);
+    invalidate_resolved();
     REDRAW.with(|slot| {
         if let Some(redraw) = slot.borrow().as_ref() {
             redraw();
@@ -301,19 +311,11 @@ fn resolve_with(picture: &Path, px: u32, bases: &[PathBuf], active: &str) -> Res
         return Resolved::Picture(picture.to_owned());
     };
     if size <= SMALL_RASTER_BYTES {
-        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(picture.to_path_buf(), RasterState::Original);
+        insert_raster_cache(picture.to_path_buf(), RasterState::Original);
         return Resolved::Picture(picture.to_owned());
     }
     if let Some(png) = cached {
-        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(picture.to_path_buf(), RasterState::Cached(png.clone()));
+        insert_raster_cache(picture.to_path_buf(), RasterState::Cached(png.clone()));
         return Resolved::Picture(png);
     }
     request_raster_thumb(picture, mtime, size, mime)
@@ -323,13 +325,7 @@ fn request_raster_thumb(picture: &Path, mtime: u64, size: u64, mime: &str) -> Re
     if !crate::thumbnails::has_observer() {
         return Resolved::Picture(picture.to_owned());
     }
-    {
-        let mut cache = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(picture.to_path_buf(), RasterState::Pending);
-    }
+    insert_raster_cache(picture.to_path_buf(), RasterState::Pending);
     let key = picture.to_path_buf();
     crate::thumbnails::want_picture(
         key.clone(),
@@ -798,12 +794,43 @@ mod tests {
         assert!(generation() > before);
         assert!(notified.load(Ordering::Acquire));
         assert_eq!(
-            resolve_with(&original, 64, &[], "Meridian"),
+            resolve_with(&original, 64, &[], "OtherTheme"),
             Resolved::Picture(cached_png)
         );
 
         let gen_before_inv = generation();
         invalidate_theme();
         assert!(generation() > gen_before_inv);
+    }
+
+    #[test]
+    fn warm_raster_cache_invalidates_resolved_cache_when_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("changed.png");
+        let stale_png = dir.path().join("stale-256.png");
+        std::fs::write(&original, vec![0u8; (SMALL_RASTER_BYTES + 1) as usize]).unwrap();
+        std::fs::write(&stale_png, b"png").unwrap();
+
+        finish_raster(original.clone(), Some(stale_png.clone()));
+        assert_eq!(resolve(&original, 64.0), Resolved::Picture(stale_png));
+
+        // Replacing the file with a small image changes its RasterState and must
+        // evict the stale resolved entry.
+        std::fs::write(&original, b"small").unwrap();
+        let before = generation();
+        warm_raster_cache(&original);
+        assert!(generation() > before);
+        assert_eq!(resolve(&original, 64.0), Resolved::Picture(original));
+    }
+
+    #[test]
+    fn resolve_with_falls_back_to_original_without_thumbnail_observer() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = dir.path().join("large-no-observer.png");
+        std::fs::write(&large, vec![0u8; (SMALL_RASTER_BYTES + 1) as usize]).unwrap();
+        assert_eq!(
+            resolve_with(&large, 64, &[], "OtherTheme"),
+            Resolved::Picture(large)
+        );
     }
 }

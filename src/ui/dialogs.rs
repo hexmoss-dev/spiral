@@ -63,12 +63,13 @@ pub fn overlays(
     win: &WindowState,
     asking: Option<&Asking>,
     devices: &[DiskDevice],
+    trash_full: bool,
 ) -> Vec<View<Message>> {
     let mut out = Vec::new();
     let win_id = win.id;
 
     if let Some(menu_state) = &win.context_menu {
-        out.push(build_context_menu(win, menu_state, devices));
+        out.push(build_context_menu(win, menu_state, devices, trash_full));
     }
 
     // A preview waits a moment for its file before it shows.
@@ -156,12 +157,13 @@ pub fn desktop_parts(
     win: &WindowState,
     asking: Option<&Asking>,
     devices: &[DiskDevice],
+    trash_full: bool,
     preview_size: Option<(f32, f32)>,
 ) -> (Vec<View<Message>>, Option<View<Message>>, Vec<DesktopCard>) {
     let win_id = win.id;
     let mut over = Vec::new();
     if let Some(menu_state) = &win.context_menu {
-        over.push(build_context_menu(win, menu_state, devices));
+        over.push(build_context_menu(win, menu_state, devices, trash_full));
     }
     let toast = win.toast.as_ref().map(|notice| toast_view(win_id, notice));
     let mut cards = Vec::new();
@@ -2385,6 +2387,7 @@ fn build_context_menu(
     win: &WindowState,
     ctx: &ContextMenu,
     devices: &[DiskDevice],
+    trash_full: bool,
 ) -> View<Message> {
     let win_id = win.id;
 
@@ -2477,7 +2480,7 @@ fn build_context_menu(
                         making.push(MenuItem::new(tr!("new-tag-2"), Message::OpenNewTag(win_id)));
                     }
                 }
-                if loc == &Location::Trash && crate::trash::is_full() {
+                if loc == &Location::Trash && trash_full {
                     naming.push(
                         MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id))
                             .destructive(),
@@ -2606,7 +2609,7 @@ fn build_context_menu(
                 tr!("open"),
                 Message::DesktopOpenSpecial(special.location.clone()),
             )];
-            if special.location == Location::Trash && crate::trash::is_full() {
+            if special.location == Location::Trash && trash_full {
                 items.push(
                     MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive(),
                 );

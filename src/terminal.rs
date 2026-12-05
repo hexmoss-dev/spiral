@@ -1,9 +1,17 @@
 //! Terminal discovery and "Open in Terminal" built on `meridian_desktop::terminal`.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use meridian_desktop::{DesktopEntry, apps, terminal};
+
+const AVAILABLE_TTL: Duration = Duration::from_secs(5);
+
+thread_local! {
+    static AVAILABLE_CACHE: Cell<Option<(u64, Instant, bool)>> = const { Cell::new(None) };
+}
 
 /// Installed terminal emulators as `(desktop_id, display_name)`, sorted by name.
 pub fn installed() -> Vec<(String, String)> {
@@ -49,6 +57,20 @@ fn chosen(all: &[DesktopEntry]) -> Option<DesktopEntry> {
 
 /// Whether at least one terminal emulator can be launched.
 pub fn available() -> bool {
+    let pref_gen = crate::prefs::generation();
+    let now = Instant::now();
+    if let Some((cached_gen, at, result)) = AVAILABLE_CACHE.with(Cell::get)
+        && cached_gen == pref_gen
+        && now.saturating_duration_since(at) < AVAILABLE_TTL
+    {
+        return result;
+    }
+    let found = probe_available();
+    AVAILABLE_CACHE.with(|cache| cache.set(Some((pref_gen, now, found))));
+    found
+}
+
+fn probe_available() -> bool {
     let pref = crate::prefs::general().terminal;
     if !pref.is_empty()
         && !pref.ends_with(".desktop")
@@ -94,4 +116,25 @@ pub fn open_in(dir: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_respects_configured_executable_and_invalidates_on_pref_change() {
+        let previous = crate::prefs::general().terminal;
+        crate::prefs::change_general(|g| g.terminal = "sh".to_owned());
+        assert!(available());
+
+        // Switching to a missing executable invalidates the cached result on prefs generation bump.
+        crate::prefs::change_general(|g| {
+            g.terminal = "spiral-nonexistent-terminal-binary-xyz".to_owned();
+        });
+        let expected = probe_available();
+        assert_eq!(available(), expected);
+
+        crate::prefs::change_general(|g| g.terminal = previous);
+    }
 }
