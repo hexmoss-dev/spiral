@@ -21,11 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::tr;
+use meridian_desktop::DesktopEntry;
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
 use meridian_toolkit::{
-    About, AppWindow, AppWindowMessage, Body, Component, Context, Display, DragPhase, DropAction,
-    MenuItem, Modifiers, Page, Program, Sender, ShortcutSection, Subscription, Surface,
-    WindowOptions,
+    About, AppWindow, AppWindowMessage, Band, Body, ColumnResize, Component, Context, Display,
+    DragPhase, DropAction, MenuItem, Modifiers, Page, Program, Secret, Sender, ShortcutSection,
+    Subscription, Surface, WindowOptions,
 };
 
 use crate::config::{APP_ID, DESKTOP_APP_ID, VERSION};
@@ -35,13 +36,16 @@ use crate::disks::{self, DiskDevice};
 use crate::enums::{SortKey, ViewMode};
 use crate::file_utils::{self, FileEntry};
 use crate::location::Location;
+use crate::metadata::Facts;
 use crate::ops::JobManager;
 use crate::ops::{JobId, JobKind};
 use crate::prefs::{DesktopPrefs, General, Views};
+use crate::search::{SearchDate, SearchKind, SearchMatch};
+use crate::ui::desktop::Desktop;
 use crate::ui::state::{
     Choosing, ContextMenu, DiskPage, DropChoice, Dropped, Message, NamedPlace, PaneState, Pasting,
-    SidebarDrag, SidebarSection, StripColumn, StripMenuTarget, TabDrag, TabState, ToastAction,
-    ToastNotice, WindowDialog, WindowId, WindowKind, WindowState,
+    SidebarDrag, SidebarMenuTarget, SidebarSection, StripColumn, StripMenuTarget, TabDrag,
+    TabState, ToastAction, ToastNotice, WindowDialog, WindowId, WindowKind, WindowState,
 };
 
 const DOUBLE_CLICK_MS: u128 = 450;
@@ -1703,166 +1707,3593 @@ impl SpiralApp {
 }
 
 impl SpiralApp {
-    #[expect(clippy::too_many_lines, reason = "central component message dispatch")]
-    fn handle(&mut self, message: Message) {
-        match message {
-            Message::Noop => {}
-            Message::Chrome(wid, msg) => {
-                let mut save_panels = false;
-                let mut save_maximized = None;
-                if let Some(w) = self.win_mut(wid) {
-                    match &msg {
-                        AppWindowMessage::Sidebar | AppWindowMessage::Info => {
-                            save_panels = true;
-                        }
-                        AppWindowMessage::State(state) if w.kind == WindowKind::Window => {
-                            if w.maximized != state.maximized {
-                                w.maximized = state.maximized;
-                                save_maximized = Some(state.maximized);
-                            }
-                        }
-                        AppWindowMessage::Sized(width, height)
-                            if w.kind == WindowKind::Window && !w.maximized =>
-                        {
-                            let width = width.round().max(0.0) as u32;
-                            let height = height.round().max(0.0) as u32;
-                            if width >= 360 && height >= 348 {
-                                w.last_size = Some((width, height));
-                            }
-                        }
-                        _ => {}
-                    }
-                    w.chrome.update(msg);
-                    if save_panels {
-                        let sb = !w.chrome.is_sidebar_hidden();
-                        let info = !w.chrome.is_info_hidden();
-                        crate::prefs::change_window(|wp| {
-                            wp.sidebar_visible = sb;
-                            wp.details_visible = info;
-                        });
-                    }
-                }
-                if let Some(maximized) = save_maximized {
-                    crate::prefs::change_window(|wp| wp.maximized = maximized);
-                }
-                if save_panels {
-                    self.refresh_details_metadata(wid);
+    fn drop_files_on_desktop(
+        &mut self,
+        wid: WindowId,
+        dest: &Location,
+        uris: &[String],
+        at: (f32, f32),
+    ) {
+        if !self
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.win == wid)
+        {
+            return;
+        }
+        let Location::Path(dir) = dest else {
+            return;
+        };
+        if self.win(wid).and_then(|w| w.pane().location.as_path()) != Some(dir.as_path()) {
+            return;
+        }
+        let own: Vec<String> = uris
+            .iter()
+            .filter_map(|uri| path_of_uri(uri))
+            .filter(|path| path.parent() == Some(dir.as_path()))
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        if !own.is_empty() {
+            self.move_desktop_icons(own, at);
+        }
+        let coming: Vec<String> = uris
+            .iter()
+            .filter_map(|uri| path_of_uri(uri))
+            .filter(|path| path.parent() != Some(dir.as_path()) && path != dir)
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        if let Some(desktop) = &mut self.desktop
+            && let Some(on) = desktop.on.clone()
+            && !coming.is_empty()
+        {
+            desktop.expect(coming, on, at);
+        }
+    }
+
+    fn apply_drop_files(&mut self, dropped: Dropped) {
+        let Dropped {
+            win: wid,
+            dest,
+            uris,
+            action,
+            at,
+        } = dropped;
+        self.drop_files_on_desktop(wid, &dest, &uris, at);
+        let files = uris.iter().filter_map(|u| path_of_uri(u));
+        match dest {
+            // Trashed whichever way they were dragged.
+            Location::Trash => {
+                let files: Vec<PathBuf> = files.collect();
+                if !files.is_empty() {
+                    self.start_job(wid, JobKind::Trash { files });
                 }
             }
+            Location::Path(dest) => {
+                let sources: Vec<PathBuf> = files
+                    .filter(|p| p != &dest && p.parent() != Some(dest.as_path()))
+                    .collect();
+                if sources.is_empty() {
+                    return;
+                }
+                match action {
+                    DropAction::Copy => self.drop_as(wid, dest, sources, DropChoice::Copy),
+                    DropAction::Move => self.drop_as(wid, dest, sources, DropChoice::Move),
+                    DropAction::Ask => {
+                        if let Some(w) = self.win_mut(wid) {
+                            w.context_menu = Some(ContextMenu::Drop { at, dest, sources });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_multi_properties(&mut self, wid: WindowId, selected: Vec<FileEntry>) {
+        self.props_generation += 1;
+        let summary_gen = self.props_generation;
+        let paths: Vec<(PathBuf, bool, u64)> = selected
+            .iter()
+            .map(|e| (e.path.clone(), e.is_dir, e.size))
+            .collect();
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::MultiProperties {
+                entries: selected,
+                summary: None,
+                summary_gen,
+            });
+        }
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let (bytes, count) = blocking::unblock(move || {
+                let mut total_bytes = 0u64;
+                let mut total_items = 0usize;
+                for (path, is_dir, size) in paths {
+                    if is_dir {
+                        let (b, c) = dir_size(&path);
+                        total_bytes = total_bytes.saturating_add(b);
+                        total_items = total_items.saturating_add(c);
+                    } else {
+                        total_bytes = total_bytes.saturating_add(size);
+                        total_items = total_items.saturating_add(1);
+                    }
+                }
+                (total_bytes, total_items)
+            })
+            .await;
+            sender.send(Message::PropertiesSummaryReady(
+                wid,
+                summary_gen,
+                bytes,
+                count,
+            ));
+        })
+        .detach();
+    }
+
+    fn spawn_single_properties_tasks(&self, wid: WindowId, summary_gen: u64, entry: FileEntry) {
+        let sender = self.sender.clone();
+        let path = entry.path.clone();
+        if entry.is_dir {
+            let (sizing, disk_sender) = (path.clone(), sender.clone());
+            meridian_loop::Task::start(async move {
+                let (bytes, count) = blocking::unblock(move || dir_size(&sizing)).await;
+                sender.send(Message::PropertiesSummaryReady(
+                    wid,
+                    summary_gen,
+                    bytes,
+                    count,
+                ));
+            })
+            .detach();
+            meridian_loop::Task::start(async move {
+                let on = path.clone();
+                let facts = blocking::unblock(move || crate::disks::disk_facts(&on)).await;
+                disk_sender.send(Message::PropertiesDiskReady(wid, path, facts));
+            })
+            .detach();
+        } else {
+            meridian_loop::Task::start(async move {
+                let facts = crate::metadata::read(&entry).await;
+                sender.send(Message::DetailsFactsReady {
+                    win: wid,
+                    path,
+                    facts,
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn open_properties(&mut self, wid: WindowId, explicit: Option<Box<FileEntry>>) {
+        if explicit.is_none()
+            && let Some(selected) = self.win(wid).map(|w| {
+                w.pane()
+                    .selected_entries()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            && selected.len() > 1
+        {
+            self.open_multi_properties(wid, selected);
+            return;
+        }
+        let entry = explicit.map(|e| *e).or_else(|| {
+            let w = self.win(wid)?;
+            w.pane()
+                .selected_entries()
+                .first()
+                .copied()
+                .cloned()
+                .or_else(|| {
+                    w.pane()
+                        .location
+                        .as_path()
+                        .and_then(|p| file_utils::inspect_path(p, false))
+                })
+        });
+        let Some(entry) = entry else {
+            return;
+        };
+        self.props_generation += 1;
+        let summary_gen = self.props_generation;
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::Properties {
+                mode: entry.mode,
+                entry: entry.clone(),
+                page: 0,
+                facts: None,
+                dir_summary: None,
+                enclosed: None,
+                disk: entry.is_dir.then_some(DiskPage::Reading),
+                summary_gen,
+            });
+        }
+        self.spawn_single_properties_tasks(wid, summary_gen, entry);
+    }
+
+    fn apply_desktop_output_message(
+        desktop: &mut Desktop,
+        entries: &[FileEntry],
+        output: &str,
+        message: &Message,
+        pressed_unchosen: bool,
+    ) -> (Vec<Location>, Option<Vec<usize>>) {
+        let mut places_opened = Vec::new();
+        let mut all_shown = None;
+        desktop.on = Some(output.to_owned());
+        match message {
+            Message::ItemClick(_, _, idx, keys) => {
+                desktop.cursor = entries
+                    .get(*idx)
+                    .map(|entry| Place::File(entry.name.clone()));
+                if !keys.control && !keys.shift {
+                    desktop.chosen.clear();
+                }
+            }
+            Message::ClearSelection(_) => desktop.chosen.clear(),
+            Message::OpenItemMenu(..) if pressed_unchosen => desktop.chosen.clear(),
+            Message::DragBegan(_, at) => desktop.grabbed = Some((output.to_owned(), *at)),
+            Message::OpenSelected(_) => {
+                places_opened = desktop
+                    .specials
+                    .iter()
+                    .filter(|special| desktop.chosen.contains(&special.id))
+                    .map(|special| special.location.clone())
+                    .collect();
+            }
+            Message::SelectAll(_) => {
+                let (files, places) = desktop.shown_on(entries, output);
+                desktop.chosen = places.into_iter().collect();
+                all_shown = Some(files);
+            }
+            _ => {}
+        }
+        (places_opened, all_shown)
+    }
+
+    fn dispatch_desktop_on(&mut self, output: String, message: Message) {
+        let Some(mut desktop) = self.desktop.take() else {
+            return self.handle(message);
+        };
+        let wid = desktop.win;
+        let entries = self
+            .win(wid)
+            .map_or(&[][..], |w| w.pane().visible_entries());
+        let pressed_unchosen = match &message {
+            Message::OpenItemMenu(_, _, idx, ..) => self
+                .win(wid)
+                .is_some_and(|w| !w.pane().selection.is_chosen(*idx)),
+            _ => false,
+        };
+        let (places_opened, all_shown) = Self::apply_desktop_output_message(
+            &mut desktop,
+            entries,
+            &output,
+            &message,
+            pressed_unchosen,
+        );
+        self.desktop = Some(desktop);
+        if let Some(files) = all_shown {
+            if let Some(w) = self.win_mut(wid) {
+                w.context_menu = None;
+                let selection = &mut w.pane_mut().selection;
+                selection.clear();
+                for idx in files {
+                    selection.press(idx, ctrl_held());
+                }
+            }
+            self.refresh_details_metadata(wid);
+            return;
+        }
+        for location in places_opened {
+            desktop::open_in_files(&location);
+        }
+        self.handle(message);
+    }
+
+    fn resolve_desktop_context_menu(
+        desktop: &Desktop,
+        at: (f32, f32),
+        paths: Vec<PathBuf>,
+        dir: Option<PathBuf>,
+    ) -> ContextMenu {
+        if !paths.is_empty() {
+            return ContextMenu::Item {
+                at,
+                paths,
+                by_finger: false,
+            };
+        }
+        if !desktop.chosen.is_empty() {
+            let picked = desktop
+                .cursor
+                .as_ref()
+                .and_then(|place| match place {
+                    Place::Special(id) if desktop.chosen.contains(id) => Some(id.as_str()),
+                    _ => None,
+                })
+                .or_else(|| desktop.chosen.iter().next().map(String::as_str));
+            if let Some(special) = picked.and_then(|id| {
+                desktop
+                    .specials
+                    .iter()
+                    .find(|special| special.id == id)
+                    .cloned()
+            }) {
+                return ContextMenu::DesktopPlace {
+                    at,
+                    special: Box::new(special),
+                };
+            }
+        }
+        ContextMenu::Background { at, dir }
+    }
+
+    fn open_desktop_context_menu_from_key(&mut self, wid: WindowId) {
+        let Some((entries, paths, dir)) = self.win(wid).map(|w| {
+            let pane = w.pane();
+            (
+                pane.visible_entries().to_vec(),
+                pane.selected_paths(),
+                pane.location.as_path().map(Path::to_path_buf),
+            )
+        }) else {
+            return;
+        };
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
+        let has_selection = !paths.is_empty() || !desktop.chosen.is_empty();
+        let Some(at) = desktop.menu_anchor(&entries, has_selection) else {
+            return;
+        };
+        let menu = Self::resolve_desktop_context_menu(desktop, at, paths, dir);
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = Some(menu);
+        }
+    }
+
+    fn desktop_window_surfaces(&self, win: &WindowState) -> Vec<Surface<Message>> {
+        let wid = win.id;
+        let asking = self
+            .asking
+            .front()
+            .filter(|_| self.asking_window() == Some(wid));
+        let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
+        let (over, toast, cards) =
+            dialogs::desktop_parts(win, asking, &self.devices, self.trash_full, preview_size);
+        let mut surfaces = self
+            .desktop
+            .as_ref()
+            .map(|desktop| desktop.surfaces(win, over, &self.cut))
+            .unwrap_or_default();
+        if let Some(toast) = toast
+            && let Some(desktop) = &self.desktop
+            && let Some(surface) = desktop.toast_surface(toast)
+        {
+            surfaces.push(surface);
+        }
+        surfaces.extend(
+            cards
+                .into_iter()
+                .enumerate()
+                .map(|(at, card)| desktop::card_window(wid, at, card)),
+        );
+        surfaces
+    }
+
+    fn window_app_menu(&self, win: &WindowState) -> Vec<Vec<MenuItem<Message>>> {
+        let wid = win.id;
+        vec![
+            vec![
+                MenuItem::new(tr!("new-window"), Message::NewWindow(None)),
+                MenuItem::new(tr!("new-tab"), Message::NewTab(wid, None)),
+                MenuItem::new(tr!("show-all-tabs"), Message::OpenTabOverview(wid)),
+                MenuItem::new(tr!("restore-closed-tab"), Message::RestoreClosedTab(wid))
+                    .enabled(!win.closed_tabs.is_empty()),
+            ],
+            vec![
+                MenuItem::new(tr!("undo"), Message::Undo(wid)).enabled(self.jobs.can_undo()),
+                MenuItem::new(tr!("redo"), Message::Redo(wid)).enabled(self.jobs.can_redo()),
+            ],
+            vec![MenuItem::new(
+                tr!("preferences"),
+                Message::OpenPreferences(wid),
+            )],
+        ]
+    }
+
+    fn file_window_surface(
+        &self,
+        win: &WindowState,
+        wp: (u32, u32, bool),
+        corner_scale: f32,
+    ) -> Surface<Message> {
+        let (wid, narrow) = (win.id, win.chrome.narrow());
+        let taking_tab = self.tab_drag.is_some_and(|drag| drag.detached != Some(wid));
+        let dragged_tab = self
+            .tab_drag
+            .filter(|drag| drag.at.0 == wid && drag.detached != Some(wid))
+            .map(|drag| drag.at.1);
+        let content = views::build_content(
+            win,
+            &self.devices,
+            narrow,
+            &self.cut,
+            taking_tab,
+            dragged_tab,
+        );
+        let page = toolbar::decorate(Page::new(content), win, &self.jobs, narrow);
+        let asking = self
+            .asking
+            .front()
+            .filter(|_| self.asking_window() == Some(wid));
+        let overlays = dialogs::overlays(win, asking, &self.devices, self.trash_full);
+        let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
+        let sidebar_view = sidebar::build(
+            win,
+            &self.devices,
+            &self.jobs,
+            self.trash_full,
+            sidebar_drag,
+        );
+        let body = window_shortcuts(
+            Body::sidebar(sidebar_view, page)
+                .info(details::build(win))
+                .menu(self.window_app_menu(win)),
+            win,
+        )
+        .over(overlays);
+        let options = WindowOptions {
+            title: format!("{} — Spiral", win.pane().location.display_name()),
+            app_id: APP_ID.to_owned(),
+            size: (wp.0, wp.1),
+            min_size: (360, 348),
+            maximized: wp.2,
+            ..WindowOptions::default()
+        };
+        win.chrome.window(
+            ("spiral-win", wid.0),
+            options,
+            body,
+            move |msg| Message::Chrome(wid, msg),
+            Message::CloseWindow(wid),
+            corner_scale,
+        )
+    }
+
+    fn on_chrome(&mut self, wid: WindowId, msg: AppWindowMessage) {
+        let mut save_panels = false;
+        let mut save_maximized = None;
+        if let Some(w) = self.win_mut(wid) {
+            match &msg {
+                AppWindowMessage::Sidebar | AppWindowMessage::Info => {
+                    save_panels = true;
+                }
+                AppWindowMessage::State(state) if w.kind == WindowKind::Window => {
+                    if w.maximized != state.maximized {
+                        w.maximized = state.maximized;
+                        save_maximized = Some(state.maximized);
+                    }
+                }
+                AppWindowMessage::Sized(width, height)
+                    if w.kind == WindowKind::Window && !w.maximized =>
+                {
+                    let width = width.round().max(0.0) as u32;
+                    let height = height.round().max(0.0) as u32;
+                    if width >= 360 && height >= 348 {
+                        w.last_size = Some((width, height));
+                    }
+                }
+                _ => {}
+            }
+            w.chrome.update(msg);
+            if save_panels {
+                let sb = !w.chrome.is_sidebar_hidden();
+                let info = !w.chrome.is_info_hidden();
+                crate::prefs::change_window(|wp| {
+                    wp.sidebar_visible = sb;
+                    wp.details_visible = info;
+                });
+            }
+        }
+        if let Some(maximized) = save_maximized {
+            crate::prefs::change_window(|wp| wp.maximized = maximized);
+        }
+        if save_panels {
+            self.refresh_details_metadata(wid);
+        }
+    }
+
+    fn on_quit(&mut self) {
+        if let Some(wid) = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.kind == WindowKind::Window)
+            .map(|w| w.id)
+        {
+            self.persist_window_geometry(wid);
+        }
+        self.windows.clear();
+        if self.desktop.is_some() {
+            meridian_loop::quit();
+        }
+    }
+
+    fn on_new_window(&mut self, loc: Option<Location>) {
+        let target = loc.unwrap_or_else(Self::default_start_location);
+        if self.desktop.is_some() {
+            desktop::open_in_files(&target);
+        } else {
+            self.open_window(target);
+        }
+    }
+
+    fn on_open_arguments(&mut self, args: Vec<String>) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| meridian_dirs::home());
+        let cur = Location::Path(cwd);
+        let locs: Vec<Location> = args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .filter_map(|a| Location::from_user_input(a, &cur))
+            .collect();
+        if locs.is_empty() {
+            if self.windows.is_empty() {
+                self.open_window(Self::default_start_location());
+            }
+        } else {
+            for loc in locs {
+                if let Location::Path(p) = &loc
+                    && p.is_file()
+                    && let Some(parent) = p.parent()
+                {
+                    let wid = self.open_window(Location::Path(parent.to_path_buf()));
+                    if let Some(w) = self.win_mut(wid) {
+                        w.pane_mut().show_once_read(vec![p.clone()]);
+                    }
+                } else {
+                    self.open_window(loc);
+                }
+            }
+        }
+    }
+
+    fn on_new_tab(&mut self, wid: WindowId, loc: Option<Location>) {
+        let target = loc.unwrap_or_else(|| {
+            self.win(wid)
+                .map(|w| w.pane().location.clone())
+                .unwrap_or_else(Self::default_start_location)
+        });
+        if self.win(wid).is_some_and(|w| w.kind == WindowKind::Desktop) {
+            desktop::open_in_files(&target);
+            return;
+        }
+        let Some(tab_idx) = self.win_mut(wid).map(|w| {
+            if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
+                w.dialog = None;
+            }
+            w.tabs.push(TabState::new(target));
+            w.active_tab = w.tabs.len() - 1;
+            w.active_tab
+        }) else {
+            return;
+        };
+        self.load_pane(wid, tab_idx, 0);
+    }
+
+    fn on_open_tab_overview(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::TabOverview);
+        }
+    }
+
+    fn on_select_tab(&mut self, wid: WindowId, idx: usize) {
+        if let Some(w) = self.win_mut(wid)
+            && idx < w.tabs.len()
+        {
+            w.active_tab = idx;
+            w.context_menu = None;
+            if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
+                w.dialog = None;
+            }
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_close_tab(&mut self, wid: WindowId, idx: usize) {
+        let close_win = self.win_mut(wid).is_some_and(|w| {
+            if w.tabs.len() <= 1 {
+                return true;
+            }
+            if idx < w.tabs.len() {
+                let removed = w.tabs.remove(idx);
+                w.closed_tabs.push(removed.pane().location.clone());
+                if w.active_tab >= w.tabs.len() {
+                    w.active_tab = w.tabs.len() - 1;
+                }
+            }
+            false
+        });
+        if close_win {
+            self.windows.retain(|w| w.id != wid);
+        }
+    }
+
+    fn on_copy_location(&mut self, wid: WindowId, location: Location) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        let text = match location.as_path() {
+            Some(path) => path.display().to_string(),
+            None => location.to_uri(),
+        };
+        if let Some(display) = &self.display {
+            display.copy(text);
+        }
+    }
+
+    fn on_move_tab(&mut self, wid: WindowId, index: usize, right: bool) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let to = if right {
+                index + 1
+            } else {
+                index.wrapping_sub(1)
+            };
+            if index < w.tabs.len() && to < w.tabs.len() {
+                w.tabs.swap(index, to);
+                if w.active_tab == index {
+                    w.active_tab = to;
+                } else if w.active_tab == to {
+                    w.active_tab = index;
+                }
+            }
+        }
+    }
+
+    fn on_move_tab_to_new_window(&mut self, wid: WindowId, index: usize) {
+        let moved = self.win_mut(wid).and_then(|w| {
+            w.context_menu = None;
+            if w.tabs.len() < 2 || index >= w.tabs.len() {
+                return None;
+            }
+            let tab = w.tabs.remove(index);
+            w.active_tab = w.active_tab.min(w.tabs.len() - 1);
+            Some(tab)
+        });
+        if let Some(tab) = moved {
+            let id = self.open_window_holding(tab, WindowKind::Window);
+            self.read_again_where_moved(wid);
+            self.read_again_where_moved(id);
+        }
+    }
+
+    fn on_drag_tab(&mut self, wid: WindowId, index: usize, phase: DragPhase) {
+        match phase {
+            DragPhase::Began => {
+                self.close_menu(wid);
+                let shown = self.win(wid).map_or(index, |w| w.active_tab);
+                self.tab_drag = Some(TabDrag {
+                    from: (wid, index),
+                    shown,
+                    at: (wid, index),
+                    detached: None,
+                });
+            }
+            DragPhase::Moved => {}
+            DragPhase::Ended => self.tab_drag = None,
+            DragPhase::Refused => {
+                if let Some(drag) = self.tab_drag.take() {
+                    self.move_tab_to(drag.at, drag.from);
+                    if let Some(w) = self.win_mut(drag.from.0) {
+                        w.active_tab = drag.shown.min(w.tabs.len() - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_tab_over(&mut self, wid: WindowId, before: usize) {
+        let Some(mut drag) = self.tab_drag else {
+            return;
+        };
+        let to = if wid == drag.at.0 && before > drag.at.1 {
+            before - 1
+        } else {
+            before
+        };
+        if (wid, to) != drag.at && self.move_tab_to(drag.at, (wid, to)) {
+            drag.at = (wid, to);
+            drag.detached = drag.detached.filter(|&id| self.win(id).is_some());
+            self.tab_drag = Some(drag);
+        }
+    }
+
+    fn on_detach_tab(&mut self) {
+        let Some(drag) = self.tab_drag.filter(|drag| drag.detached.is_none()) else {
+            return;
+        };
+        let (wid, index) = drag.at;
+        let moved = self.win_mut(wid).and_then(|w| {
+            if w.tabs.len() < 2 || index >= w.tabs.len() {
+                return None;
+            }
+            let tab = w.tabs.remove(index);
+            if w.active_tab > index || w.active_tab >= w.tabs.len() {
+                w.active_tab -= 1;
+            }
+            Some(tab)
+        });
+        if let Some(tab) = moved {
+            let id = self.open_window_holding(tab, WindowKind::Window);
+            self.read_again_where_moved(wid);
+            self.read_again_where_moved(id);
+            self.refresh_details_metadata(wid);
+            self.tab_drag = Some(TabDrag {
+                at: (id, 0),
+                detached: Some(id),
+                ..drag
+            });
+            self.sender.carry_window(("spiral-win", id.0));
+        }
+    }
+
+    fn on_close_other_tabs(&mut self, wid: WindowId, index: usize) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            if index < w.tabs.len() {
+                let kept = w.tabs.remove(index);
+                w.closed_tabs
+                    .extend(w.tabs.drain(..).map(|t| t.pane().location.clone()));
+                w.tabs = vec![kept];
+                w.active_tab = 0;
+            }
+        }
+    }
+
+    fn on_toggle_split_pane(&mut self, wid: WindowId) {
+        let load = self.win_mut(wid).and_then(|w| {
+            let ti = w.active_tab;
+            let tab = w.tab_mut();
+            if tab.panes.len() > 1 {
+                tab.panes.truncate(1);
+                tab.active_pane = 0;
+                crate::prefs::change_window(|wp| wp.split_view = false);
+                None
+            } else {
+                let loc = tab.panes[0].location.clone();
+                tab.panes.push(PaneState::new(loc));
+                tab.active_pane = 1;
+                crate::prefs::change_window(|wp| wp.split_view = true);
+                Some((ti, 1))
+            }
+        });
+        if let Some((ti, pi)) = load {
+            self.load_pane(wid, ti, pi);
+        }
+    }
+
+    fn on_focus_pane(&mut self, wid: WindowId, pane_idx: usize) {
+        if let Some(w) = self.win_mut(wid) {
+            let tab = w.tab_mut();
+            if pane_idx < tab.panes.len() {
+                tab.active_pane = pane_idx;
+            }
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_drag_split(&mut self, wid: WindowId, drag: meridian_toolkit::Drag) {
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let tab = w.tab_mut();
+        match drag.phase {
+            DragPhase::Began => tab.split_drag_from = Some(tab.split_ratio),
+            DragPhase::Moved => {
+                let available = tab.split_width - views::split_divider_width();
+                if available > 0.0 {
+                    let base = *tab.split_drag_from.get_or_insert(tab.split_ratio);
+                    let min_ratio = (160.0 / available).clamp(0.15, 0.5);
+                    let max_ratio = (1.0 - min_ratio).max(min_ratio);
+                    tab.split_ratio = (base + drag.dx / available).clamp(min_ratio, max_ratio);
+                }
+            }
+            DragPhase::Ended => tab.split_drag_from = None,
+            DragPhase::Refused => {
+                if let Some(prev) = tab.split_drag_from.take() {
+                    tab.split_ratio = prev;
+                }
+            }
+        }
+    }
+
+    fn on_go_back(&mut self, wid: WindowId) {
+        let load = self.win_mut(wid).and_then(|w| {
+            let ti = w.active_tab;
+            let pi = w.tab().active_pane;
+            let pane = w.pane_mut();
+            if pane.can_go_back() {
+                pane.leave();
+                pane.history_pos -= 1;
+                let target = pane.history[pane.history_pos].clone();
+                pane.switch_to(target);
+                pane.come_back();
+                Some((ti, pi))
+            } else {
+                None
+            }
+        });
+        if let Some((ti, pi)) = load {
+            self.load_pane(wid, ti, pi);
+            self.prune_search(wid, ti, pi);
+        }
+    }
+
+    fn on_go_forward(&mut self, wid: WindowId) {
+        let load = self.win_mut(wid).and_then(|w| {
+            let ti = w.active_tab;
+            let pi = w.tab().active_pane;
+            let pane = w.pane_mut();
+            if pane.can_go_forward() {
+                pane.leave();
+                pane.history_pos += 1;
+                let target = pane.history[pane.history_pos].clone();
+                pane.switch_to(target);
+                pane.come_back();
+                Some((ti, pi))
+            } else {
+                None
+            }
+        });
+        if let Some((ti, pi)) = load {
+            self.load_pane(wid, ti, pi);
+            self.prune_search(wid, ti, pi);
+        }
+    }
+
+    fn on_back_or_up(&mut self, wid: WindowId) {
+        let back = self.win(wid).is_some_and(|w| w.pane().opened_from_search());
+        self.update(if back {
+            Message::GoBack(wid)
+        } else {
+            Message::GoUp(wid)
+        });
+    }
+
+    fn on_go_up(&mut self, wid: WindowId) {
+        let parent = self
+            .win(wid)
+            .and_then(|w| w.pane().location.parent().map(|p| (w.tab().active_pane, p)));
+        if let Some((pi, p)) = parent {
+            self.navigate_pane(wid, pi, p);
+        }
+    }
+
+    fn on_reload(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            pane.search_again = pane.search_open && !pane.search.is_empty();
+            if pane.search_again {
+                pane.search_results = Some(Rc::new(Vec::new()));
+            }
+        }
+        if let Some((ti, pi)) = self.win(wid).map(|w| (w.active_tab, w.tab().active_pane)) {
+            self.load_pane(wid, ti, pi);
+        }
+    }
+
+    fn on_start_edit_location(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            pane.search_open = false;
+            pane.location_editing = true;
+            pane.location_input = pane.location.editable_text();
+            pane.location_completion = None;
+        }
+        self.sender.focus("location-bar");
+    }
+
+    fn on_edit_location_input(&mut self, wid: WindowId, text: String) {
+        let sender = self.sender.clone();
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            // Completed after typing only, so deleting never fights the completion.
+            let grew = text.len() > pane.location_input.len();
+            pane.location_input = text;
+            pane.location_completion = None;
+            if grew {
+                let typed = pane.location_input.clone();
+                let current = pane.location.clone();
+                meridian_loop::Task::start(async move {
+                    let completing = typed.clone();
+                    let suffix = blocking::unblock(move || {
+                        crate::location::folder_completion(&completing, &current)
+                    })
+                    .await;
+                    if let Some(suffix) = suffix {
+                        sender.send(Message::LocationCompleted(wid, typed, suffix));
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn on_location_completed(&mut self, wid: WindowId, typed: String, suffix: String) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            if pane.location_editing && pane.location_input == typed {
+                pane.location_completion = Some(suffix);
+            }
+        }
+    }
+
+    fn on_submit_location(&mut self, wid: WindowId) {
+        let parsed = self.win_mut(wid).and_then(|w| {
+            let pi = w.tab().active_pane;
+            let pane = w.pane_mut();
+            pane.location_editing = false;
+            let current = pane.location.clone();
+            Location::from_user_input(&pane.location_input, &current).map(|l| (pi, l))
+        });
+        if let Some((pi, loc)) = parsed {
+            self.navigate_pane(wid, pi, loc);
+        } else {
+            self.toast(wid, tr!("location-does-not-exist"), None);
+        }
+    }
+
+    fn on_toggle_search(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            pane.location_editing = false;
+            pane.search_open = !pane.search_open;
+            if pane.search_open {
+                self.sender.focus("search-bar");
+            } else {
+                pane.end_search();
+                pane.search.text.clear();
+            }
+        }
+    }
+
+    fn on_search_input(&mut self, wid: WindowId, text: String) {
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let pane = w.pane_mut();
+        pane.search.text = text;
+        if pane.search.is_empty() {
+            pane.end_search();
+        } else {
+            self.trigger_search(wid, false);
+        }
+    }
+
+    fn on_search_kind_changed(&mut self, wid: WindowId, kind: SearchKind) {
+        if let Some(w) = self.win_mut(wid) {
+            w.pane_mut().search.kind = kind;
+        }
+        self.trigger_search(wid, false);
+    }
+
+    fn on_search_date_changed(&mut self, wid: WindowId, date: SearchDate) {
+        if let Some(w) = self.win_mut(wid) {
+            w.pane_mut().search.date = date;
+        }
+        self.trigger_search(wid, false);
+    }
+
+    fn on_search_match_changed(&mut self, wid: WindowId, mode: SearchMatch) {
+        if let Some(w) = self.win_mut(wid) {
+            w.pane_mut().search.match_mode = mode;
+        }
+        self.trigger_search(wid, false);
+    }
+
+    fn on_clear_search(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            pane.end_search();
+            pane.search_open = false;
+            pane.search = crate::search::SearchQuery::default();
+        }
+    }
+
+    fn on_search_gone(&mut self, win: WindowId, tab: usize, pane: usize, gone: Vec<PathBuf>) {
+        if let Some(p) = self
+            .win_mut(win)
+            .and_then(|w| w.tabs.get_mut(tab)?.panes.get_mut(pane))
+            && let Some(results) = p.search_results.as_ref()
+        {
+            let kept = p.selected_paths();
+            let left: Vec<FileEntry> = (results.iter())
+                .filter(|e| !gone.contains(&e.path))
+                .cloned()
+                .collect();
+            p.search_results = Some(Rc::new(left));
+            p.select_paths(&kept);
+        }
+    }
+
+    fn on_stop(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            if pane.searching {
+                pane.stop_search();
+            } else if pane.loading {
+                pane.stop_listing();
+            }
+        }
+    }
+
+    fn on_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) {
+        if batch.is_empty() {
+            return;
+        }
+        let by_path: HashMap<&Path, (u64, &PathBuf)> = batch
+            .iter()
+            .map(|(path, modified, thumb)| (path.as_path(), (*modified, thumb)))
+            .collect();
+        let matches = |e: &FileEntry| -> Option<&PathBuf> {
+            if e.is_dir {
+                return None;
+            }
+            let &(modified, thumb) = by_path.get(e.path.as_path())?;
+            (crate::thumbnails::mtime_of(e) == modified).then_some(thumb)
+        };
+        let apply_rc = |rc: &mut Rc<Vec<FileEntry>>| {
+            if rc.iter().any(|e| matches(e).is_some()) {
+                for e in Rc::make_mut(rc) {
+                    if let Some(thumb) = matches(e) {
+                        e.thumbnail = Some(thumb.clone());
+                    }
+                }
+            }
+        };
+        for w in &mut self.windows {
+            for tab in &mut w.tabs {
+                for pane in &mut tab.panes {
+                    apply_rc(&mut pane.entries);
+                    if let Some(results) = &mut pane.search_results {
+                        apply_rc(results);
+                    }
+                    apply_rc(&mut pane.tree_rows);
+                    for e in pane.expanded_children.values_mut().flatten() {
+                        if let Some(thumb) = matches(e) {
+                            e.thumbnail = Some(thumb.clone());
+                        }
+                    }
+                    for column in pane.strip.iter_mut().chain(&mut pane.strip_next) {
+                        if let Some(entries) = &mut column.entries {
+                            apply_rc(entries);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_details_facts_ready(&mut self, win: WindowId, path: PathBuf, facts: Option<Arc<Facts>>) {
+        if let Some(w) = self.win_mut(win) {
+            if w.details_path.as_ref() == Some(&path) {
+                w.details_facts = facts.clone();
+            }
+            if let Some(WindowDialog::Properties {
+                entry, facts: slot, ..
+            }) = &mut w.dialog
+                && entry.path == path
+            {
+                *slot = facts;
+            }
+        }
+    }
+
+    fn on_cycle_view_mode(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            if pane.location == Location::Computer {
+                pane.computer_list_mode = !pane.computer_list_mode;
+            } else {
+                pane.view_mode = pane.view_mode.next();
+                pane.unfold();
+                if crate::prefs::remember_view() {
+                    crate::prefs::set_remembered_view(
+                        &pane.location.to_uri(),
+                        pane.view_mode,
+                        pane.sort_key,
+                        pane.sort_reversed,
+                    );
+                }
+                crate::prefs::change_views(|v| v.view_mode = pane.view_mode);
+            }
+        }
+    }
+
+    fn on_set_view_mode(&mut self, wid: WindowId, mode: ViewMode) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            if pane.location == Location::Computer {
+                match mode {
+                    ViewMode::Grid => pane.computer_list_mode = false,
+                    ViewMode::List => pane.computer_list_mode = true,
+                    ViewMode::Columns => {}
+                }
+            } else {
+                pane.view_mode = mode;
+                pane.unfold();
+                if crate::prefs::remember_view() {
+                    crate::prefs::set_remembered_view(
+                        &pane.location.to_uri(),
+                        pane.view_mode,
+                        pane.sort_key,
+                        pane.sort_reversed,
+                    );
+                }
+            }
+        }
+    }
+
+    fn on_set_sort(&mut self, wid: WindowId, key: SortKey, reversed: bool) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            pane.sort_key = key;
+            pane.sort_reversed = reversed;
+            w.context_menu = None;
+        }
+        self.resort_pane(wid);
+    }
+
+    fn on_toggle_sort_column(&mut self, wid: WindowId, key: SortKey) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            if pane.sort_key == key {
+                pane.sort_reversed = !pane.sort_reversed;
+            } else {
+                pane.sort_key = key;
+                pane.sort_reversed = false;
+            }
+        }
+        self.resort_pane(wid);
+    }
+
+    fn on_toggle_hidden(&mut self, wid: WindowId) {
+        if let Some((ti, pi)) = self.win_mut(wid).map(|w| {
+            let pane = w.pane_mut();
+            pane.show_hidden = !pane.show_hidden;
+            pane.strip.clear();
+            pane.strip_next = None;
+            let val = pane.show_hidden;
+            crate::prefs::change_views(|v| v.show_hidden = val);
+            w.context_menu = None;
+            (w.active_tab, w.tab().active_pane)
+        }) {
+            self.load_pane(wid, ti, pi);
+        }
+    }
+
+    fn on_zoom_pane(&mut self, wid: WindowId, pane_idx: usize, steps: i32) {
+        if let Some(pane) = self
+            .win_mut(wid)
+            .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+        {
+            zoom_pane_steps(pane, steps);
+        }
+    }
+
+    fn on_zoom_reset(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            pane.grid_zoom = 96;
+            pane.list_zoom = 32;
+            crate::prefs::change_views(|v| {
+                v.grid_zoom = 96;
+                v.list_zoom = 32;
+            });
+        }
+    }
+
+    fn on_toggle_tree_dir(&mut self, wid: WindowId, pane_idx: usize, dir: PathBuf) {
+        let read = self.win_mut(wid).and_then(|w| {
+            let pane = w.tab_mut().panes.get_mut(pane_idx)?;
+            if pane.expanded_dirs.remove(&dir) {
+                pane.unfold();
+                return None;
+            }
+            pane.expanded_dirs.insert(dir.clone());
+            Some((pane.show_hidden, pane.sort_key, pane.sort_reversed))
+        });
+        if let Some((show_hidden, sort_key, sort_reversed)) = read {
+            let sender = self.sender.clone();
+            meridian_loop::Task::start(async move {
+                let location = Location::Path(dir.clone());
+                let listing = blocking::unblock(move || {
+                    crate::folder::load(&location, show_hidden, sort_key, sort_reversed)
+                })
+                .await;
+                sender.send(Message::TreeDirLoaded(wid, pane_idx, dir, listing.entries));
+            })
+            .detach();
+        }
+    }
+
+    fn on_unfold_at_cursor(&mut self, wid: WindowId, pane_idx: usize, unfold: bool) {
+        let Some(pane) = self.win(wid).and_then(|w| w.tab().panes.get(pane_idx)) else {
+            return;
+        };
+        let rows = pane.visible_entries();
+        let Some(at) = pane
+            .cursor
+            .as_ref()
+            .and_then(|cursor| rows.iter().position(|entry| &entry.path == cursor))
+        else {
+            return;
+        };
+        let entry = &rows[at];
+        let unfolded = pane.expanded_dirs.contains(&entry.path);
+        let depth = pane.depth(at);
+        let next = if entry.is_dir && unfold != unfolded {
+            Message::ToggleTreeDir(wid, pane_idx, entry.path.clone())
+        } else if !unfold && depth > 0 {
+            let Some(holder) = (0..at).rev().find(|&row| pane.depth(row) < depth) else {
+                return;
+            };
+            Message::Step(wid, pane_idx, holder, Modifiers::default())
+        } else {
+            return;
+        };
+        self.update(next);
+    }
+
+    fn on_tree_dir_loaded(
+        &mut self,
+        wid: WindowId,
+        pane_idx: usize,
+        dir: PathBuf,
+        entries: Vec<FileEntry>,
+    ) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(pane) = w.tab_mut().panes.get_mut(pane_idx)
+            && pane.expanded_dirs.contains(&dir)
+        {
+            pane.expanded_children.insert(dir, entries);
+            pane.unfold();
+        }
+    }
+
+    fn on_navigate_choosing(
+        &mut self,
+        wid: WindowId,
+        pane_idx: usize,
+        location: Location,
+        path: PathBuf,
+    ) {
+        self.navigate_pane(wid, pane_idx, location);
+        if let Some(pane) = self
+            .win_mut(wid)
+            .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+        {
+            pane.show_once_read(vec![path]);
+        }
+    }
+
+    fn on_strip_loaded(&mut self, win: WindowId, dir: PathBuf, entries: Vec<FileEntry>) {
+        if let Some(w) = self.win_mut(win) {
+            let shared = Rc::new(entries);
+            let panes = w.tabs.iter_mut().flat_map(|t| &mut t.panes);
+            let columns = panes.flat_map(|p| p.strip.iter_mut().chain(&mut p.strip_next));
+            for column in columns.filter(|c| c.dir == dir) {
+                column.entries = Some(Rc::clone(&shared));
+            }
+        }
+    }
+
+    fn on_strip_next_due(&mut self, wid: WindowId, dir: PathBuf) {
+        let hidden = self.win(wid).and_then(|w| {
+            w.tabs
+                .iter()
+                .flat_map(|t| &t.panes)
+                .find(|p| {
+                    p.strip_next
+                        .as_ref()
+                        .is_some_and(|c| c.dir == dir && c.entries.is_none())
+                })
+                .map(|p| p.show_hidden)
+        });
+        if let Some(hidden) = hidden {
+            self.read_strip_column(wid, dir, hidden);
+        }
+    }
+
+    fn on_item_click(&mut self, wid: WindowId, pane_idx: usize, idx: usize, mods: Modifiers) {
+        let single_click = crate::prefs::single_click();
+        let mut activate: Option<FileEntry> = None;
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let tab = w.tab_mut();
+            tab.active_pane = pane_idx;
+            let pane = tab.pane_mut();
+            pane.cursor = pane
+                .visible_entries()
+                .get(idx)
+                .map(|entry| entry.path.clone());
+            if pane.selection_mode {
+                pane.selection.press(idx, ctrl);
+            } else if mods.control || mods.shift {
+                pane.selection.press(idx, mods);
+            } else {
+                let now = Instant::now();
+                let is_double = pane.last_click.is_some_and(|(last_idx, at)| {
+                    last_idx == idx && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
+                });
+                pane.selection.press(idx, Modifiers::default());
+                pane.last_click = Some((idx, now));
+                if single_click || is_double {
+                    pane.last_click = None;
+                    activate = pane.visible_entries().get(idx).cloned();
+                }
+            }
+        }
+        if let Some(entry) = activate {
+            self.activate_entry(wid, pane_idx, entry);
+        } else {
+            self.refresh_details_metadata(wid);
+        }
+    }
+
+    fn on_band_select(&mut self, wid: WindowId, pane_idx: usize, band: Band) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let tab = w.tab_mut();
+            tab.active_pane = pane_idx;
+            let pane = tab.pane_mut();
+            let base = pane.band_base.get_or_insert_with(|| pane.selection.clone());
+            let mut selection = base.clone();
+            selection.band(band.cells, band.keys);
+            pane.selection = selection;
+            if band.ended {
+                pane.band_base = None;
+            }
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_column_resize(
+        &mut self,
+        wid: WindowId,
+        pane_idx: usize,
+        key: &'static str,
+        width: f32,
+        resize: ColumnResize,
+    ) {
+        if let Some(w) = self.win_mut(wid) {
+            let tab = w.tab_mut();
+            tab.active_pane = pane_idx;
+            let pane = tab.pane_mut();
+            let from = *pane.resized_from.get_or_insert(width);
+            pane.column_widths
+                .insert(key, (from + resize.wider).max(COLUMN_LEAST));
+            if resize.ended {
+                pane.resized_from = None;
+            }
+        }
+    }
+
+    fn on_step(&mut self, wid: WindowId, pane_idx: usize, to: usize, keys: Modifiers) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let tab = w.tab_mut();
+            tab.active_pane = pane_idx;
+            let pane = tab.pane_mut();
+            pane.cursor = pane
+                .visible_entries()
+                .get(to)
+                .map(|entry| entry.path.clone());
+            pane.stepped += 1;
+            // Ctrl alone moves the cursor and leaves the selection.
+            if keys.shift || !keys.control {
+                pane.selection.press(to, keys);
+            }
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_toggle_cursor(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            let at = pane.cursor.as_ref().and_then(|cursor| {
+                pane.visible_entries()
+                    .iter()
+                    .position(|entry| &entry.path == cursor)
+            });
+            if let Some(at) = at {
+                let ctrl = Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                };
+                pane.selection.press(at, ctrl);
+            }
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_type_to_search(&mut self, wid: WindowId, typed: String) {
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let pane = w.pane_mut();
+        if !pane.location.is_local() {
+            return;
+        }
+        pane.location_editing = false;
+        pane.search_open = true;
+        pane.search.text.push_str(&typed);
+        self.sender.focus_typing("search-bar");
+        self.trigger_search(wid, false);
+    }
+
+    fn on_item_activate(&mut self, wid: WindowId, pane_idx: usize, idx: usize) {
+        let entry = self
+            .win(wid)
+            .and_then(|w| w.tab().panes.get(pane_idx))
+            .and_then(|p| p.visible_entries().get(idx).cloned());
+        if let Some(entry) = entry {
+            self.activate_entry(wid, pane_idx, entry);
+        }
+    }
+
+    fn on_select_all(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            let entries = pane.visible_entries();
+            let n = entries.len();
+            let first = entries.first().map(|e| e.path.clone());
+            pane.selection.all(n);
+            if pane.cursor.is_none() {
+                pane.cursor = first;
+            }
+            w.context_menu = None;
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_invert_selection(&mut self, wid: WindowId) {
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            let n = pane.visible_entries().len();
+            for i in 0..n {
+                pane.selection.press(i, ctrl);
+            }
+            let first = pane
+                .selection
+                .chosen()
+                .next()
+                .and_then(|i| pane.visible_entries().get(i))
+                .map(|e| e.path.clone());
+            pane.cursor = first;
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_clear_selection(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.pane_mut().selection.clear();
+            w.pane_mut().selection_mode = false;
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_enter_selection_mode(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            if w.kind != WindowKind::Desktop {
+                w.pane_mut().selection_mode = true;
+            }
+        }
+    }
+
+    fn on_exit_selection_mode(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let pane = w.pane_mut();
+            pane.selection_mode = false;
+            pane.selection.clear();
+        }
+    }
+
+    fn on_open_selected(&mut self, wid: WindowId) {
+        let items: Vec<(usize, FileEntry)> = self
+            .win_mut(wid)
+            .map(|w| {
+                w.context_menu = None;
+                let pi = w.tab().active_pane;
+                w.pane()
+                    .selected_entries()
+                    .into_iter()
+                    .map(|e| (pi, e.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (pi, entry) in items {
+            self.activate_entry(wid, pi, entry);
+        }
+    }
+
+    fn on_open_item_menu(
+        &mut self,
+        wid: WindowId,
+        pane_idx: usize,
+        idx: usize,
+        at: (f32, f32),
+        by_finger: bool,
+    ) {
+        if let Some(w) = self.win_mut(wid) {
+            w.tab_mut().active_pane = pane_idx;
+            let pane = w.pane_mut();
+            if !pane.selection.is_chosen(idx) {
+                pane.selection.press(idx, Modifiers::default());
+            }
+            let paths = pane.selected_paths();
+            if !paths.is_empty() {
+                w.context_menu = Some(ContextMenu::Item {
+                    at,
+                    paths,
+                    by_finger,
+                });
+            }
+        }
+    }
+
+    fn on_open_bg_menu(&mut self, wid: WindowId, pane_idx: usize, at: (f32, f32)) {
+        if let Some(w) = self.win_mut(wid) {
+            w.tab_mut().active_pane = pane_idx;
+            if w.pane().location != Location::Computer {
+                let dir = w.pane().location.as_path().map(Path::to_path_buf);
+                w.context_menu = Some(ContextMenu::Background { at, dir });
+            }
+        }
+    }
+
+    fn on_open_sidebar_place_menu(&mut self, target: SidebarMenuTarget) {
+        if let Some(w) = self.win_mut(target.win) {
+            w.context_menu = Some(ContextMenu::SidebarPlace {
+                at: target.at,
+                key: target.key,
+                location: target.location,
+                section: target.section,
+                is_bookmark: target.is_bookmark,
+                device_id: target.device_id,
+                is_hidden: target.is_hidden,
+            });
+        }
+    }
+
+    fn on_open_computer_tile_menu(
+        &mut self,
+        wid: WindowId,
+        device: Box<DiskDevice>,
+        is_hidden: bool,
+        at: (f32, f32),
+    ) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = Some(ContextMenu::ComputerTile {
+                at,
+                device: *device,
+                is_hidden,
+            });
+        }
+    }
+
+    fn on_copy_or_cut_selected(&mut self, wid: WindowId, cut: bool) {
+        let uris: Vec<String> = self
+            .win_mut(wid)
+            .map(|w| {
+                w.context_menu = None;
+                w.pane()
+                    .selected_paths()
+                    .iter()
+                    .map(|p| uri_of_path(p))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !uris.is_empty() {
+            if let Some(display) = &self.display {
+                display.copy_files(uris.clone(), cut);
+            }
+            self.cut = Rc::new(if cut {
+                uris.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            });
+            let n = uris.len();
+            let msg = if cut {
+                tr!("cut-count-item", count = n)
+            } else {
+                tr!("copied-count-item", count = n)
+            };
+            self.toast(wid, msg, None);
+        }
+    }
+
+    fn on_clipboard_files_ready_some(
+        &mut self,
+        wid: WindowId,
+        pasting: Pasting,
+        clip: meridian_toolkit::ClipboardFiles,
+    ) {
+        let Some(here) = self
+            .win(wid)
+            .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        let files: Vec<PathBuf> = clip.uris.iter().filter_map(|u| path_of_uri(u)).collect();
+        if files.is_empty() {
+            return;
+        }
+        let kind = match pasting {
+            Pasting::Links => JobKind::Link { files, dest: here },
+            Pasting::Here | Pasting::Into(_) => {
+                let dest = match pasting {
+                    Pasting::Into(folder) => folder,
+                    _ => here,
+                };
+                JobKind::Transfer {
+                    pairs: files.into_iter().map(|f| (f, dest.clone())).collect(),
+                    is_move: clip.cut,
+                }
+            }
+        };
+        self.start_job(wid, kind);
+    }
+
+    fn on_clipboard_files_ready_none(&mut self, wid: WindowId, pasting: Pasting) {
+        let here = self
+            .win(wid)
+            .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf));
+        let dest = match pasting {
+            Pasting::Into(folder) => Some(folder),
+            Pasting::Here => here,
+            Pasting::Links => None,
+        };
+        if let (Some(dest), Some(display)) = (dest, &self.display)
+            && display.has_clipboard_image()
+        {
+            let sender = self.sender.clone();
+            display.read_clipboard_image(move |image| {
+                sender.send(Message::ClipboardImageReady(wid, dest, image));
+            });
+        }
+    }
+
+    fn on_clipboard_image_ready(
+        &mut self,
+        wid: WindowId,
+        parent: PathBuf,
+        image: Option<meridian_toolkit::ClipboardImage>,
+    ) {
+        match image {
+            Some(image) => {
+                let extension = crate::ops::walk::image_extension(&image.mime);
+                self.start_job(
+                    wid,
+                    JobKind::SaveImage {
+                        parent,
+                        image: image.bytes.into(),
+                        extension,
+                    },
+                );
+            }
+            None => self.toast(wid, tr!("could-not-paste-image"), None),
+        }
+    }
+
+    fn on_transfer_to_other_pane(&mut self, wid: WindowId, is_move: bool) {
+        let Some((dest, sources)) = self.win_mut(wid).and_then(|w| {
+            w.context_menu = None;
+            let tab = w.tab();
+            let other = tab.panes.get(1 - tab.active_pane.min(1))?;
+            let dest = other.location.as_path()?.to_path_buf();
+            Some((dest, w.pane().selected_paths()))
+        }) else {
+            return;
+        };
+        let pairs: Vec<(PathBuf, PathBuf)> =
+            sources.into_iter().map(|s| (s, dest.clone())).collect();
+        if !pairs.is_empty() {
+            self.start_job(wid, JobKind::Transfer { pairs, is_move });
+        }
+    }
+
+    fn on_open_item_location(&mut self, wid: WindowId, new_tab: bool) {
+        let Some(file) = self.win_mut(wid).and_then(|w| {
+            w.context_menu = None;
+            match w.pane().selected_paths().as_slice() {
+                [file] => Some(file.clone()),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let Some(folder) = file.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        if new_tab {
+            let Some(tab_idx) = self.win_mut(wid).map(|w| {
+                let mut tab = TabState::new(Location::Path(folder));
+                tab.pane_mut().show_once_read(vec![file]);
+                w.tabs.push(tab);
+                w.active_tab = w.tabs.len() - 1;
+                w.active_tab
+            }) else {
+                return;
+            };
+            self.load_pane(wid, tab_idx, 0);
+        } else {
+            let pane_idx = self.win(wid).map_or(0, |w| w.tab().active_pane);
+            if let Some(w) = self.win_mut(wid) {
+                w.pane_mut().show_once_read(vec![file]);
+            }
+            self.navigate_pane(wid, pane_idx, Location::Path(folder));
+        }
+    }
+
+    fn on_run_selected(&mut self, wid: WindowId) {
+        let entry = self.win_mut(wid).and_then(|w| {
+            w.context_menu = None;
+            match w.pane().selected_entries().as_slice() {
+                [entry] => Some((*entry).clone()),
+                _ => None,
+            }
+        });
+        if let Some(entry) = entry {
+            self.run_program(wid, entry);
+        }
+    }
+
+    fn on_set_starred(&mut self, wid: WindowId, paths: Vec<PathBuf>, starred: bool) {
+        for path in &paths {
+            crate::starred::set_starred(path, starred);
+        }
+        for w in &mut self.windows {
+            w.context_menu = None;
+            for tab in &mut w.tabs {
+                for pane in &mut tab.panes {
+                    mark_starred(pane, |p| paths.iter().any(|x| x == p), starred);
+                }
+            }
+        }
+        if self
+            .win(wid)
+            .is_some_and(|w| w.pane().location == Location::Favorites)
+        {
+            self.reload_panes_in(&[]);
+        }
+    }
+
+    fn on_open_new_folder_with_selection(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let names: Vec<String> = w
+                .pane()
+                .selected_entries()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            let files = w.pane().selected_paths();
+            if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf)
+                && files.len() > 1
+            {
+                w.dialog = Some(WindowDialog::NewFolder {
+                    dir,
+                    name: crate::naming::common_name(&names),
+                    files,
+                });
+            }
+        }
+    }
+
+    fn on_trash_selected(&mut self, wid: WindowId) {
+        let paths = self
+            .win_mut(wid)
+            .map(|w| {
+                w.context_menu = None;
+                w.pane().selected_paths()
+            })
+            .unwrap_or_default();
+        if !paths.is_empty() {
+            self.start_job(wid, JobKind::Trash { files: paths });
+        }
+    }
+
+    fn on_restore_selected(&mut self, wid: WindowId) {
+        let entries: Vec<FileEntry> = self
+            .win_mut(wid)
+            .map(|w| {
+                w.context_menu = None;
+                w.pane().selected_entries().into_iter().cloned().collect()
+            })
+            .unwrap_or_default();
+        let pairs: Vec<(PathBuf, PathBuf)> = entries
+            .into_iter()
+            .filter_map(|e| Some((e.path, e.trash_original?)))
+            .collect();
+        if !pairs.is_empty() {
+            self.start_job(wid, JobKind::Restore { pairs });
+        }
+    }
+
+    fn on_ask_delete_selected(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let paths = w.pane().selected_paths();
+            if !paths.is_empty() {
+                w.dialog = Some(WindowDialog::ConfirmDelete { paths });
+            }
+        }
+    }
+
+    fn on_confirm_delete(&mut self, wid: WindowId) {
+        let paths = self.win_mut(wid).and_then(|w| {
+            if let Some(WindowDialog::ConfirmDelete { paths }) = w.dialog.take() {
+                Some(paths)
+            } else {
+                None
+            }
+        });
+        if let Some(paths) = paths {
+            self.start_job(wid, JobKind::Delete { files: paths });
+        }
+    }
+
+    fn on_confirm_empty_trash(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.dialog = None;
+        }
+        // Everything in the trash goes, hidden items and those a view leaves out
+        // too.
+        let files: Vec<PathBuf> = crate::trash::folders()
+            .into_iter()
+            .filter_map(|trash| fs::read_dir(trash.join("files")).ok())
+            .flat_map(|read| read.flatten().map(|item| item.path()))
+            .collect();
+        if !files.is_empty() {
+            self.start_job(wid, JobKind::Delete { files });
+        }
+    }
+
+    fn on_create_link(&mut self, wid: WindowId) {
+        let Some((dir, paths)) = self.win_mut(wid).and_then(|w| {
+            w.context_menu = None;
+            Some((
+                w.pane().location.as_path()?.to_path_buf(),
+                w.pane().selected_paths(),
+            ))
+        }) else {
+            return;
+        };
+        if !paths.is_empty() {
+            self.start_job(
+                wid,
+                JobKind::Link {
+                    files: paths,
+                    dest: dir,
+                },
+            );
+        }
+    }
+
+    fn on_open_terminal(&mut self, wid: WindowId, dir: Option<PathBuf>) {
+        let target = dir.or_else(|| {
+            self.win(wid)
+                .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf))
+        });
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        if let Some(dir) = target
+            && let Err(e) = crate::terminal::open_in(&dir)
+        {
+            self.toast(wid, e, None);
+        }
+    }
+
+    fn on_toggle_star(&mut self, wid: WindowId, path: PathBuf) {
+        let now_starred = crate::starred::toggle(&path);
+        for w in &mut self.windows {
+            w.context_menu = None;
+            for tab in &mut w.tabs {
+                for pane in &mut tab.panes {
+                    mark_starred(pane, |p| p == path.as_path(), now_starred);
+                }
+            }
+        }
+        if self
+            .win(wid)
+            .is_some_and(|w| w.pane().location == Location::Favorites)
+        {
+            self.reload_panes_in(&[]);
+        }
+    }
+
+    fn on_pick_icon(&mut self, wid: WindowId, folder: PathBuf) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            match blocking::unblock(crate::custom_icon::pick).await {
+                Ok(Some(picture)) => {
+                    sender.send(Message::SetIcon(wid, folder, Some(picture)));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "no file chooser to pick an icon for {}: {error}",
+                        folder.display()
+                    );
+                    sender.send(Message::IconSet(wid, folder, false));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_set_icon(&mut self, wid: WindowId, folder: PathBuf, picture: Option<PathBuf>) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let (folder, set) = blocking::unblock(move || {
+                let set = crate::custom_icon::set(&folder, picture.as_deref());
+                if let Err(error) = &set {
+                    tracing::warn!("could not set the icon of {}: {error}", folder.display());
+                }
+                (folder, set.is_ok())
+            })
+            .await;
+            sender.send(Message::IconSet(wid, folder, set));
+        })
+        .detach();
+    }
+
+    fn on_icon_set(&mut self, wid: WindowId, folder: PathBuf, set: bool) {
+        if set {
+            let picture = crate::custom_icon::of(&folder);
+            for w in &mut self.windows {
+                if let Some(WindowDialog::Properties { entry, .. }) = &mut w.dialog
+                    && entry.path == folder
+                {
+                    entry.thumbnail.clone_from(&picture);
+                }
+            }
+            self.reload_panes_in(&[folder]);
+        } else {
+            self.toast(wid, tr!("could-not-change-icon"), None);
+        }
+    }
+
+    fn on_add_bookmark(&mut self, wid: WindowId, loc: Location) {
+        crate::bookmarks::add(&loc);
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+    }
+
+    fn on_drag_sidebar_item(
+        &mut self,
+        wid: WindowId,
+        section: SidebarSection,
+        item: String,
+        index: usize,
+        phase: DragPhase,
+    ) {
+        match phase {
+            DragPhase::Began => {
+                self.close_menu(wid);
+                self.sidebar_drag = Some(SidebarDrag {
+                    win: wid,
+                    section,
+                    item,
+                    at: index,
+                });
+            }
+            DragPhase::Moved => {}
+            DragPhase::Ended | DragPhase::Refused => {
+                self.sidebar_drag = None;
+            }
+        }
+    }
+
+    fn on_sidebar_item_over(&mut self, wid: WindowId, section: SidebarSection, before: usize) {
+        if let Some(drag) = self
+            .sidebar_drag
+            .as_mut()
+            .filter(|d| d.win == wid && d.section == section)
+        {
+            let to = if before > drag.at { before - 1 } else { before };
+            if to != drag.at {
+                drag.at = to;
+            }
+        }
+    }
+
+    fn on_drop_sidebar_item(
+        &mut self,
+        wid: WindowId,
+        section: SidebarSection,
+        slot: Option<usize>,
+        fallback: Option<Box<Message>>,
+    ) {
+        let Some(mut drag) = self
+            .sidebar_drag
+            .take()
+            .filter(|d| d.win == wid && d.section == section)
+        else {
+            if let Some(msg) = fallback {
+                self.handle(*msg);
+            }
+            return;
+        };
+        if let Some(before) = slot {
+            drag.at = if before > drag.at { before - 1 } else { before };
+        }
+        let show_hidden = self.win(wid).is_some_and(|w| w.sidebar_show_hidden);
+        Self::commit_sidebar_drop(&drag, show_hidden);
+    }
+
+    fn on_bookmark_folders(&mut self, wid: WindowId, paths: Vec<PathBuf>) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            // A share that stopped answering would hold the window up.
+            let folders = blocking::unblock(move || {
+                paths
+                    .into_iter()
+                    .filter(|path| path.is_dir())
+                    .collect::<Vec<_>>()
+            })
+            .await;
+            for folder in folders {
+                sender.send(Message::AddBookmark(wid, Location::Path(folder)));
+            }
+        })
+        .detach();
+    }
+
+    fn on_remove_bookmark(&mut self, wid: WindowId, loc: Location) {
+        crate::bookmarks::remove(&loc);
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+    }
+
+    fn on_extract_selected(&mut self, wid: WindowId) {
+        let Some((dest, paths)) = self.win_mut(wid).and_then(|w| {
+            w.context_menu = None;
+            Some((
+                w.pane().location.as_path()?.to_path_buf(),
+                w.pane().selected_paths(),
+            ))
+        }) else {
+            return;
+        };
+        if !paths.is_empty() {
+            self.start_job(
+                wid,
+                JobKind::Extract {
+                    archives: paths,
+                    dest,
+                },
+            );
+        }
+    }
+
+    fn on_run_drop_in(&mut self, wid: WindowId, entry: DesktopEntry, paths: Vec<PathBuf>) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        file_utils::open_with_entry(entry, paths);
+    }
+
+    fn on_create_from_template(&mut self, wid: WindowId, template: PathBuf) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf) {
+                let name = template
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                w.dialog = Some(WindowDialog::NewFile {
+                    dir,
+                    name,
+                    template: Some(template),
+                });
+            }
+        }
+    }
+
+    fn on_drop_as(
+        &mut self,
+        wid: WindowId,
+        dest: PathBuf,
+        sources: Vec<PathBuf>,
+        choice: DropChoice,
+    ) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        self.drop_as(wid, dest, sources, choice);
+    }
+
+    fn on_hide_sidebar_place(&mut self, wid: WindowId, key: String, hide: bool) {
+        crate::prefs::set_place_hidden(&key, hide);
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+    }
+
+    fn on_toggle_sidebar_show_hidden(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.sidebar_show_hidden = !w.sidebar_show_hidden;
+            w.context_menu = None;
+        }
+    }
+
+    fn on_hide_computer_place(&mut self, wid: WindowId, key: String, hide: bool) {
+        crate::prefs::set_hidden_on_computer(&key, hide);
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+    }
+
+    fn on_activate_device(&mut self, wid: WindowId, dev: Box<DiskDevice>) {
+        let dev = *dev;
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        if let Some(mp) = dev.mount_point {
+            let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
+            self.navigate_pane(wid, pi, Location::Path(mp));
+        } else if dev.is_encrypted {
+            if let Some(obj) = dev.object_path
+                && let Some(w) = self.win_mut(wid)
+            {
+                w.dialog = Some(WindowDialog::UnlockDevice {
+                    object_path: obj,
+                    name: dev.name,
+                    passphrase: meridian_toolkit::Secret::default(),
+                });
+            }
+        } else if let Some(obj) = dev.object_path {
+            let sender = self.sender.clone();
+            meridian_loop::Task::start(async move {
+                let res = disks::mount_device(&obj).await;
+                sender.send(Message::DeviceMounted(wid, res));
+            })
+            .detach();
+        }
+    }
+
+    fn on_eject_device(&mut self, wid: WindowId, dev: Box<DiskDevice>) {
+        let dev = *dev;
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let res = disks::unmount_device(&dev).await;
+            sender.send(Message::DeviceUnmounted(wid, res));
+        })
+        .detach();
+    }
+
+    fn on_device_mounted(&mut self, wid: WindowId, res: Result<PathBuf, String>) {
+        self.refresh_devices_async();
+        match res {
+            Ok(mp) => {
+                let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
+                self.navigate_pane(wid, pi, Location::Path(mp));
+            }
+            Err(e) => self.toast(wid, e, None),
+        }
+    }
+
+    fn on_device_unmounted(&mut self, wid: WindowId, res: Result<(), String>) {
+        self.refresh_devices_async();
+        match res {
+            Ok(()) => self.toast(wid, tr!("drive-ejected"), None),
+            Err(e) => self.toast(wid, e, None),
+        }
+    }
+
+    fn on_device_unlocked(&mut self, wid: WindowId, res: Result<String, String>) {
+        match res {
+            Ok(cleartext) => {
+                let sender = self.sender.clone();
+                meridian_loop::Task::start(async move {
+                    let res = disks::mount_device(&cleartext).await;
+                    sender.send(Message::DeviceMounted(wid, res));
+                })
+                .detach();
+            }
+            Err(e) => self.toast(wid, e, None),
+        }
+    }
+
+    fn on_open_preferences_at(&mut self, wid: WindowId, page: usize) {
+        let terminals = crate::terminal::installed();
+        let mut displays = crate::desktop::displays::Displays::open(
+            &crate::desktop::displays::Displays::default_path(),
+        )
+        .known_keys();
+        if let Some(desktop) = &self.desktop {
+            for key in desktop.displays.known_keys() {
+                if !displays.contains(&key) {
+                    displays.push(key);
+                }
+            }
+        }
+        let chosen_display = crate::prefs::desktop().main_display;
+        if !chosen_display.is_empty() && !displays.contains(&chosen_display) {
+            displays.push(chosen_display);
+        }
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::Preferences {
+                page,
+                terminals,
+                displays,
+            });
+        }
+    }
+
+    fn on_set_preferences_page(&mut self, wid: WindowId, page: usize) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Preferences { page: slot, .. }) = &mut w.dialog
+        {
+            *slot = page;
+        }
+    }
+
+    fn on_set_properties_page(&mut self, wid: WindowId, page: usize) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Properties { page: slot, .. }) = &mut w.dialog
+        {
+            *slot = page;
+        }
+    }
+
+    fn on_properties_disk_ready(
+        &mut self,
+        wid: WindowId,
+        path: PathBuf,
+        facts: Option<crate::disks::DiskFacts>,
+    ) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Properties { entry, disk, .. }) = &mut w.dialog
+            && entry.path == path
+        {
+            *disk = Some(facts.map_or(DiskPage::Unknown, |facts| DiskPage::Read(Arc::new(facts))));
+        }
+    }
+
+    fn on_open_in_disks(&mut self, device: String) {
+        let tool = crate::disks::DISK_TOOL;
+        if let Some(program) = file_utils::find_program_in_path(tool)
+            && let Err(e) = std::process::Command::new(program)
+                .args(["--block-device", &device])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        {
+            tracing::warn!("cannot start {tool} for {device}: {e}");
+        }
+    }
+
+    fn on_properties_summary_ready(
+        &mut self,
+        wid: WindowId,
+        generation: u64,
+        bytes: u64,
+        count: usize,
+    ) {
+        if let Some(w) = self.win_mut(wid) {
+            match &mut w.dialog {
+                Some(WindowDialog::Properties {
+                    dir_summary,
+                    summary_gen,
+                    ..
+                }) if *summary_gen == generation => {
+                    *dir_summary = Some((bytes, count));
+                }
+                Some(WindowDialog::MultiProperties {
+                    summary,
+                    summary_gen,
+                    ..
+                }) if *summary_gen == generation => {
+                    *summary = Some((bytes, count));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_reveal_from_properties(&mut self, wid: WindowId, dir: PathBuf, select: Option<PathBuf>) {
+        let (is_desktop, pane_idx) = self
+            .win(wid)
+            .map(|w| (w.kind == WindowKind::Desktop, w.tab().active_pane))
+            .unwrap_or((false, 0));
+        if let Some(w) = self.win_mut(wid) {
+            w.dialog = None;
+        }
+        if is_desktop {
+            desktop::open_in_files(&Location::Path(dir));
+        } else if let Some(target) = select {
+            self.handle(Message::NavigateChoosing(
+                wid,
+                pane_idx,
+                Location::Path(dir),
+                target,
+            ));
+        } else {
+            self.navigate_pane(wid, pane_idx, Location::Path(dir));
+        }
+    }
+
+    fn on_toggle_executable_bit(&mut self, wid: WindowId, path: PathBuf) {
+        if let Ok(meta) = fs::metadata(&path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            let next = if (mode & 0o111) != 0 {
+                mode & !0o111
+            } else {
+                mode | ((mode & 0o444) >> 2) | 0o100
+            };
+            self.set_mode(wid, &path, next);
+        }
+    }
+
+    fn on_set_access_level(&mut self, wid: WindowId, shift: u32, level: usize) {
+        if let Some(w) = self.win(wid)
+            && let Some(WindowDialog::Properties { entry, mode, .. }) = &w.dialog
+        {
+            let next = file_utils::with_access_level(*mode, shift, level, entry.is_dir);
+            let path = entry.path.clone();
+            self.set_mode(wid, &path, next);
+        }
+    }
+
+    fn on_open_enclosed_access(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Properties { enclosed, .. }) = &mut w.dialog
+        {
+            *enclosed = Some([[0; 3]; 2]);
+        }
+    }
+
+    fn on_set_enclosed_access(
+        &mut self,
+        wid: WindowId,
+        folders: bool,
+        class: usize,
+        choice: usize,
+    ) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Properties {
+                enclosed: Some(picked),
+                ..
+            }) = &mut w.dialog
+        {
+            picked[usize::from(folders)][class] = choice;
+        }
+    }
+
+    fn on_dismiss_enclosed_access(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Properties { enclosed, .. }) = &mut w.dialog
+        {
+            *enclosed = None;
+        }
+    }
+
+    fn on_confirm_enclosed_access(&mut self, wid: WindowId) {
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let Some(WindowDialog::Properties {
+            entry, enclosed, ..
+        }) = &mut w.dialog
+        else {
+            return;
+        };
+        let Some([files, folders]) = enclosed.take() else {
+            return;
+        };
+        // (value, mask) over the three classes, owner first; a class
+        // left at 0 is left as it is.
+        let bits = |picked: [usize; 3], levels: &[u32], mask: u32| {
+            picked
+                .into_iter()
+                .zip([6, 3, 0])
+                .filter(|(choice, _)| *choice > 0)
+                .fold((0, 0), |(value, all), (choice, shift)| {
+                    (value | levels[choice - 1] << shift, all | mask << shift)
+                })
+        };
+        // A file keeps its execute bits; the levels speak of reading
+        // and writing only.
+        let files = bits(files, &file_utils::FILE_LEVELS, 6);
+        let folders = bits(folders, &file_utils::DIR_LEVELS, 7);
+        if files.1 != 0 || folders.1 != 0 {
+            let folder = entry.path.clone();
+            self.start_job(
+                wid,
+                JobKind::SetPermissions {
+                    folder,
+                    files,
+                    folders,
+                },
+            );
+        }
+    }
+
+    fn on_open_preview(&mut self, wid: WindowId) {
+        self.close_menu(wid);
+        if self
+            .win(wid)
+            .is_some_and(|w| matches!(w.dialog, Some(WindowDialog::Preview(_))))
+        {
+            if let Some(w) = self.win_mut(wid) {
+                w.dialog = None;
+            }
+            if let Some(desktop) = &mut self.desktop
+                && desktop.win == wid
+            {
+                desktop.preview_size = None;
+            }
+            return;
+        }
+        let Some(entry) = self
+            .win(wid)
+            .and_then(|w| w.pane().selected_entries().first().copied().cloned())
+        else {
+            return;
+        };
+        if entry.is_dir {
+            return;
+        }
+        self.preview_generation += 1;
+        let generation = self.preview_generation;
+        if let Some(w) = self.win_mut(wid) {
+            w.dialog = Some(WindowDialog::Preview(preview::Preview::of(
+                entry, generation,
+            )));
+        }
+        self.update(Message::PreviewSettled(wid, generation));
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            meridian_loop::sleep(preview::REVEAL_DELAY).await;
+            sender.send(Message::PreviewReveal(wid, generation));
+        })
+        .detach();
+    }
+
+    fn on_preview_step(&mut self, wid: WindowId, delta: isize) {
+        self.preview_generation += 1;
+        let generation = self.preview_generation;
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let Some(WindowDialog::Preview(shown)) = &w.dialog else {
+            return;
+        };
+        let pane = w.pane();
+        let Some(next) =
+            preview::stepped(pane.visible_entries(), &shown.entry.path, delta).cloned()
+        else {
+            return;
+        };
+        let path = next.path.clone();
+        w.dialog = Some(WindowDialog::Preview(shown.stepped_to(next, generation)));
+        let pane = w.pane_mut();
+        pane.select_paths(std::slice::from_ref(&path));
+        pane.cursor = Some(path);
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            meridian_loop::sleep(preview::LOAD_DELAY).await;
+            sender.send(Message::PreviewSettled(wid, generation));
+        })
+        .detach();
+    }
+
+    fn on_preview_settled(&mut self, wid: WindowId, generation: u64) {
+        let Some(entry) = self.win(wid).and_then(|w| match &w.dialog {
+            Some(WindowDialog::Preview(shown)) if shown.generation == generation => {
+                Some(shown.entry.clone())
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        if preview::is_mp4_video(&entry.mime_type)
+            && let Some(display) = &self.display
+        {
+            let notify = self.sender.clone();
+            if let Some(video) = preview::Video::open(&entry.path, display, move || {
+                notify.send(Message::PreviewVideoTick(wid, generation));
+            }) {
+                if let Some(w) = self.win_mut(wid)
+                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+                    && preview.generation == generation
+                {
+                    preview.video = Some(video);
+                    preview.loading = false;
+                    preview.revealed = true;
+                }
+                return;
+            }
+        }
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let shown = blocking::unblock(move || preview::load(&entry)).await;
+            sender.send(Message::PreviewLoaded {
+                win: wid,
+                generation,
+                shown,
+            });
+        })
+        .detach();
+    }
+
+    fn on_preview_loaded(
+        &mut self,
+        win: WindowId,
+        generation: u64,
+        shown: crate::ui::preview::Shown,
+    ) {
+        if let Some(w) = self.win_mut(win)
+            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+            && preview.generation == generation
+        {
+            preview.shown = shown;
+            preview.loading = false;
+            self.read_preview_picture(win);
+        }
+    }
+
+    fn on_preview_reveal(&mut self, wid: WindowId, generation: u64) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+            && preview.generation == generation
+        {
+            preview.revealed = true;
+        }
+    }
+
+    fn on_preview_picture_read(&mut self, win: WindowId, generation: u64, path: PathBuf) {
+        if let Some(w) = self.win_mut(win)
+            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+            && preview.generation == generation
+            && preview.to_read().as_ref() == Some(&path)
+        {
+            preview.picture_read = true;
+            preview.revealed = true;
+        }
+    }
+
+    fn on_preview_open(&mut self, wid: WindowId) {
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let Some(WindowDialog::Preview(preview)) = w.dialog.take() else {
+            return;
+        };
+        let pane_idx = w.tab().active_pane;
+        if let Some(desktop) = &mut self.desktop
+            && desktop.win == wid
+        {
+            desktop.preview_size = None;
+        }
+        self.activate_entry(wid, pane_idx, preview.entry);
+    }
+
+    fn on_preview_page(&mut self, wid: WindowId, delta: isize) {
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let Some(WindowDialog::Preview(preview)) = &mut w.dialog else {
+            return;
+        };
+        let preview::Shown::Pages { pages, .. } = &preview.shown else {
+            return;
+        };
+        let last = pages.len().saturating_sub(1);
+        let page = preview.page.saturating_add_signed(delta).min(last);
+        if page == preview.page {
+            return;
+        }
+        let drawn = pages[page].is_some();
+        preview.page = page;
+        preview.zoom = None;
+        preview.pan = (0.0, 0.0);
+        if drawn {
+            self.read_preview_picture(wid);
+            return;
+        }
+        let (pdf, generation) = (preview.entry.path.clone(), preview.generation);
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let drawn = blocking::unblock(move || preview::draw_page(&pdf, page)).await;
+            sender.send(Message::PreviewPageDrawn {
+                win: wid,
+                generation,
+                page,
+                drawn,
+            });
+        })
+        .detach();
+    }
+
+    fn on_preview_page_drawn(
+        &mut self,
+        win: WindowId,
+        generation: u64,
+        page: usize,
+        drawn: Option<PathBuf>,
+    ) {
+        if let Some(w) = self.win_mut(win)
+            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+            && preview.generation == generation
+            && let preview::Shown::Pages { pages, .. } = &mut preview.shown
+            && let Some(slot) = pages.get_mut(page)
+        {
+            *slot = drawn;
+            if preview.page == page {
+                self.read_preview_picture(win);
+            }
+        }
+    }
+
+    fn on_preview_zoom(&mut self, wid: WindowId, step: f32) {
+        if let Some(w) = self.win_mut(wid) {
+            let room = preview::room(w.chrome.size());
+            if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
+                let shape = preview.shape(room);
+                let before = preview.zoom;
+                preview.zoom = preview.zoomed(step, shape);
+                // Zoomed around the middle: what was there stays there.
+                preview.pan = match (before, preview.zoom) {
+                    (Some(from), Some(to)) => {
+                        let ratio = to / from;
+                        (preview.pan.0 * ratio, preview.pan.1 * ratio)
+                    }
+                    _ => (0.0, 0.0),
+                };
+            }
+        }
+    }
+
+    fn on_preview_zoom_toggle(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            let room = preview::room(w.chrome.size());
+            if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
+                preview.zoom = preview.toggled(preview.shape(room));
+                preview.pan = (0.0, 0.0);
+            }
+        }
+    }
+
+    fn on_preview_pinch(&mut self, wid: WindowId, pinch: meridian_toolkit::Pinch) {
+        if let Some(w) = self.win_mut(wid) {
+            let size = w.chrome.size();
+            let room = preview::room(size);
+            if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
+                let shape = preview.shape(room);
+                preview.pinch(pinch, shape, size);
+            }
+        }
+    }
+
+    fn on_preview_scroll(&mut self, wid: WindowId, delta: meridian_toolkit::ScrollDelta) {
+        if let Some(w) = self.win_mut(wid) {
+            let room = preview::room(w.chrome.size());
+            if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
+                let shape = preview.shape(room);
+                preview.scroll(delta, shape);
+            }
+        }
+    }
+
+    fn on_preview_pan(&mut self, wid: WindowId, drag: meridian_toolkit::Drag) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+        {
+            preview::panned(preview, drag);
+        }
+    }
+
+    fn on_preview_video(&mut self, wid: WindowId, event: meridian_toolkit::VideoEvent) {
+        if let Some(w) = self.win(wid)
+            && let Some(WindowDialog::Preview(preview)) = &w.dialog
+            && let Some(video) = &preview.video
+        {
+            video.apply(event);
+        }
+    }
+
+    fn on_preview_video_tick(&mut self, wid: WindowId, generation: u64) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
+            && preview.generation == generation
+        {
+            preview.video_tick = preview.video_tick.wrapping_add(1);
+        }
+    }
+
+    fn on_open_new_folder(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf) {
+                w.dialog = Some(WindowDialog::NewFolder {
+                    dir,
+                    name: String::new(),
+                    files: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn on_new_folder_input(&mut self, wid: WindowId, name: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::NewFolder { name: slot, .. }) = &mut w.dialog
+        {
+            *slot = name;
+        }
+    }
+
+    fn on_confirm_new_folder(&mut self, wid: WindowId) {
+        let data = self.win_mut(wid).and_then(|w| {
+            if let Some(WindowDialog::NewFolder { dir, name, files }) = w.dialog.take() {
+                Some((dir, name, files))
+            } else {
+                None
+            }
+        });
+        if let Some((parent, name, files)) = data {
+            let name = name.trim().to_owned();
+            let kind = if files.is_empty() {
+                JobKind::CreateFolder { parent, name }
+            } else {
+                JobKind::NewFolderWith {
+                    parent,
+                    name,
+                    files,
+                }
+            };
+            self.start_job(wid, kind);
+        }
+    }
+
+    fn on_open_new_file(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf) {
+                w.dialog = Some(WindowDialog::NewFile {
+                    dir,
+                    name: tr!("untitled-document"),
+                    template: None,
+                });
+            }
+        }
+    }
+
+    fn on_new_file_input(&mut self, wid: WindowId, name: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::NewFile { name: slot, .. }) = &mut w.dialog
+        {
+            *slot = name;
+        }
+    }
+
+    fn on_confirm_new_file(&mut self, wid: WindowId) {
+        let data = self.win_mut(wid).and_then(|w| {
+            if let Some(WindowDialog::NewFile {
+                dir,
+                name,
+                template,
+            }) = w.dialog.take()
+            {
+                Some((dir, name, template))
+            } else {
+                None
+            }
+        });
+        if let Some((dir, name, template)) = data {
+            let name = name.trim().to_owned();
+            self.start_job(
+                wid,
+                JobKind::CreateFile {
+                    parent: dir,
+                    name,
+                    template,
+                },
+            );
+        }
+    }
+
+    fn on_open_rename(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let selected: Vec<FileEntry> =
+                w.pane().selected_entries().into_iter().cloned().collect();
+            match selected.len() {
+                0 => {}
+                1 => {
+                    let entry = selected[0].clone();
+                    let name = entry.name.clone();
+                    w.dialog = Some(WindowDialog::Rename { entry, name });
+                }
+                _ => {
+                    w.dialog = Some(WindowDialog::BatchRename {
+                        entries: selected,
+                        mode: 0,
+                        find: String::new(),
+                        replace: String::new(),
+                        add_text: String::new(),
+                        at_end: true,
+                        prefix: String::new(),
+                        start: 1,
+                        pad: 3,
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_rename_input(&mut self, wid: WindowId, name: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Rename { name: slot, .. }) = &mut w.dialog
+        {
+            *slot = name;
+        }
+    }
+
+    fn on_confirm_rename(&mut self, wid: WindowId) {
+        let data = self.win_mut(wid).and_then(|w| {
+            if let Some(WindowDialog::Rename { entry, name }) = w.dialog.take() {
+                Some((entry, name))
+            } else {
+                None
+            }
+        });
+        if let Some((entry, name)) = data
+            && name.trim() != entry.name
+        {
+            let renames = vec![(entry.path, name.trim().to_owned())];
+            self.start_job(wid, JobKind::Rename { renames });
+        }
+    }
+
+    fn on_batch_rename_mode(&mut self, wid: WindowId, m: usize) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { mode, .. }) = &mut w.dialog
+        {
+            *mode = m;
+        }
+    }
+
+    fn on_batch_rename_find(&mut self, wid: WindowId, s: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { find, .. }) = &mut w.dialog
+        {
+            *find = s;
+        }
+    }
+
+    fn on_batch_rename_replace(&mut self, wid: WindowId, s: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { replace, .. }) = &mut w.dialog
+        {
+            *replace = s;
+        }
+    }
+
+    fn on_batch_rename_add(&mut self, wid: WindowId, s: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { add_text, .. }) = &mut w.dialog
+        {
+            *add_text = s;
+        }
+    }
+
+    fn on_batch_rename_at_end(&mut self, wid: WindowId, v: bool) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { at_end, .. }) = &mut w.dialog
+        {
+            *at_end = v;
+        }
+    }
+
+    fn on_batch_rename_prefix(&mut self, wid: WindowId, s: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { prefix, .. }) = &mut w.dialog
+        {
+            *prefix = s;
+        }
+    }
+
+    fn on_batch_rename_start(&mut self, wid: WindowId, v: f64) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { start, .. }) = &mut w.dialog
+        {
+            *start = v.max(0.0) as u32;
+        }
+    }
+
+    fn on_batch_rename_pad(&mut self, wid: WindowId, v: f64) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::BatchRename { pad, .. }) = &mut w.dialog
+        {
+            *pad = v.clamp(1.0, 6.0) as usize;
+        }
+    }
+
+    fn on_confirm_batch_rename(&mut self, wid: WindowId) {
+        let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
+        if let Some(WindowDialog::BatchRename {
+            entries,
+            mode,
+            find,
+            replace,
+            add_text,
+            at_end,
+            prefix,
+            start,
+            pad,
+        }) = dlg
+        {
+            let pairs = dialogs::compute_batch_renames(
+                &entries, mode, &find, &replace, &add_text, at_end, &prefix, start, pad,
+            );
+            let renames: Vec<(PathBuf, String)> = entries
+                .into_iter()
+                .zip(pairs)
+                .filter(|(entry, (_, new_name))| *new_name != entry.name && !new_name.contains('/'))
+                .map(|(entry, (_, new_name))| (entry.path, new_name))
+                .collect();
+            if !renames.is_empty() {
+                self.start_job(wid, JobKind::Rename { renames });
+            }
+        }
+    }
+
+    fn on_open_compress(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let sources = w.pane().selected_paths();
+            if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf)
+                && !sources.is_empty()
+            {
+                let default_name = if sources.len() == 1 {
+                    sources[0]
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Archive".to_owned())
+                } else {
+                    "Archive".to_owned()
+                };
+                w.dialog = Some(WindowDialog::Compress {
+                    sources,
+                    dir,
+                    name: default_name,
+                    format_idx: 0,
+                });
+            }
+        }
+    }
+
+    fn on_compress_name(&mut self, wid: WindowId, name: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Compress { name: slot, .. }) = &mut w.dialog
+        {
+            *slot = name;
+        }
+    }
+
+    fn on_compress_format(&mut self, wid: WindowId, idx: usize) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Compress { format_idx, .. }) = &mut w.dialog
+        {
+            *format_idx = idx;
+        }
+    }
+
+    fn on_confirm_compress(&mut self, wid: WindowId) {
+        let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
+        if let Some(WindowDialog::Compress {
+            sources,
+            dir,
+            name,
+            format_idx,
+        }) = dlg
+        {
+            let formats = crate::ops::archive::creatable_formats();
+            if let Some(fmt) = formats.get(format_idx).or_else(|| formats.first()) {
+                let file_name = format!("{}{}", name.trim(), fmt.extension);
+                self.start_job(
+                    wid,
+                    JobKind::Compress {
+                        files: sources,
+                        dest: dir,
+                        file_name,
+                        password: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn on_open_folder_chooser(&mut self, wid: WindowId, purpose: Choosing) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let sources = w.pane().selected_paths();
+            if !sources.is_empty() {
+                let current = w
+                    .pane()
+                    .location
+                    .as_path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(meridian_dirs::home);
+                let listing = crate::folder::load(
+                    &Location::Path(current.clone()),
+                    false,
+                    SortKey::Name,
+                    false,
+                );
+                w.dialog = Some(WindowDialog::FolderChooser {
+                    purpose,
+                    sources,
+                    current,
+                    entries: listing.entries,
+                    selected: None,
+                });
+            }
+        }
+    }
+
+    fn on_folder_chooser_open(&mut self, wid: WindowId, dir: PathBuf) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::FolderChooser {
+                current,
+                entries,
+                selected,
+                ..
+            }) = &mut w.dialog
+        {
+            let listing =
+                crate::folder::load(&Location::Path(dir.clone()), false, SortKey::Name, false);
+            *current = dir;
+            *entries = listing.entries;
+            *selected = None;
+        }
+    }
+
+    fn on_folder_chooser_select(&mut self, wid: WindowId, idx: usize) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::FolderChooser { selected, .. }) = &mut w.dialog
+        {
+            *selected = Some(idx);
+        }
+    }
+
+    fn on_confirm_folder_chooser(&mut self, wid: WindowId) {
+        let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
+        if let Some(WindowDialog::FolderChooser {
+            purpose,
+            sources,
+            current,
+            entries,
+            selected,
+        }) = dlg
+        {
+            let destination = selected
+                .and_then(|i| entries.get(i))
+                .filter(|e| e.is_dir)
+                .map(|e| e.path.clone())
+                .unwrap_or(current);
+            let kind = match purpose {
+                Choosing::ExtractTo => JobKind::Extract {
+                    archives: sources,
+                    dest: destination,
+                },
+                Choosing::CopyTo | Choosing::MoveTo => JobKind::Transfer {
+                    pairs: sources
+                        .into_iter()
+                        .map(|s| (s, destination.clone()))
+                        .collect(),
+                    is_move: purpose == Choosing::MoveTo,
+                },
+            };
+            self.start_job(wid, kind);
+        }
+    }
+
+    fn on_open_with_dialog(&mut self, wid: WindowId, paths: Vec<PathBuf>, mime: String) {
+        let (mut apps, assoc) = file_utils::load_apps();
+        apps.retain(|a| a.shows());
+        apps.sort_by_key(|a| a.name().to_lowercase());
+        let db = file_utils::mime_db();
+        let fitting: Vec<String> = assoc
+            .all_for(&mime, &apps, &db)
+            .into_iter()
+            .map(|app| app.id().to_owned())
+            .collect();
+        let default = assoc
+            .default_for(&mime, &apps, &db)
+            .map(|app| app.id().to_owned());
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::OpenWith {
+                paths,
+                mime,
+                search: String::new(),
+                apps,
+                show_all: fitting.is_empty(),
+                fitting,
+                picked: default.clone(),
+                default,
+                set_default: false,
+            });
+        }
+    }
+
+    fn on_open_with_search(&mut self, wid: WindowId, s: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::OpenWith { search, .. }) = &mut w.dialog
+        {
+            *search = s;
+        }
+    }
+
+    fn on_open_with_toggle_default(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::OpenWith { set_default, .. }) = &mut w.dialog
+        {
+            *set_default = !*set_default;
+        }
+    }
+
+    fn on_open_with_toggle_all(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::OpenWith { show_all, .. }) = &mut w.dialog
+        {
+            *show_all = !*show_all;
+        }
+    }
+
+    fn on_open_with_choose(&mut self, wid: WindowId, id: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::OpenWith { picked, .. }) = &mut w.dialog
+        {
+            *picked = Some(id);
+        }
+    }
+
+    fn on_open_with_pick(&mut self, wid: WindowId, app: DesktopEntry) {
+        let (paths, mime_to_set) = self
+            .win_mut(wid)
+            .map(|w| {
+                w.context_menu = None;
+                match w.dialog.take() {
+                    Some(WindowDialog::OpenWith {
+                        paths,
+                        mime,
+                        set_default,
+                        ..
+                    }) => (paths, set_default.then_some(mime)),
+                    _ => (w.pane().selected_paths(), None),
+                }
+            })
+            .unwrap_or_default();
+        if let Some(mime) = mime_to_set {
+            let _ = meridian_desktop::defaults::set_default(&[mime.as_str()], app.id());
+        }
+        if !paths.is_empty() {
+            file_utils::open_with_entry(app, paths);
+        }
+    }
+
+    fn on_confirm_trust_executable(&mut self, wid: WindowId, path: PathBuf) {
+        if let Some(w) = self.win_mut(wid) {
+            w.dialog = None;
+        }
+        if let Err(e) = file_utils::mark_executable(&path) {
+            self.toast(wid, e.to_string(), None);
+        } else if let Err(e) = file_utils::run_program(&path) {
+            self.toast(wid, e, None);
+        }
+    }
+
+    fn on_unlock_passphrase(&mut self, wid: WindowId, secret: Secret) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::UnlockDevice { passphrase, .. }) = &mut w.dialog
+        {
+            *passphrase = secret;
+        }
+    }
+
+    fn on_confirm_unlock(&mut self, wid: WindowId) {
+        let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
+        if let Some(WindowDialog::UnlockDevice {
+            object_path,
+            passphrase,
+            ..
+        }) = dlg
+        {
+            let sender = self.sender.clone();
+            meridian_loop::Task::start(async move {
+                let res = disks::unlock_device(&object_path, passphrase.as_str()).await;
+                sender.send(Message::DeviceUnlocked(wid, object_path, res));
+            })
+            .detach();
+        }
+    }
+
+    fn on_open_visible_columns(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::VisibleColumns);
+        }
+    }
+
+    fn on_toggle_column(&mut self, key: &'static str) {
+        let order: Vec<&str> = file_utils::optional_columns()
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(["star"])
+            .collect();
+        crate::prefs::change_views(|v| {
+            match v.visible_columns.iter().position(|shown| shown == key) {
+                Some(at) => {
+                    v.visible_columns.remove(at);
+                }
+                None => v.visible_columns.push(key.to_owned()),
+            }
+            v.visible_columns
+                .sort_by_key(|shown| order.iter().position(|key| key == shown));
+        });
+    }
+
+    fn on_open_captions(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::Captions);
+        }
+    }
+
+    fn on_set_caption(&mut self, line: usize, key: &'static str) {
+        crate::prefs::change_views(|v| {
+            v.captions.resize(3, "none".to_owned());
+            if let Some(caption) = v.captions.get_mut(line) {
+                *caption = key.to_owned();
+            }
+        });
+    }
+
+    fn on_open_select_pattern(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            w.dialog = Some(WindowDialog::SelectPattern {
+                pattern: String::new(),
+            });
+        }
+    }
+
+    fn on_select_pattern_input(&mut self, wid: WindowId, p: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::SelectPattern { pattern }) = &mut w.dialog
+        {
+            *pattern = p;
+        }
+    }
+
+    fn on_confirm_select_pattern(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::SelectPattern { pattern }) = w.dialog.take()
+        {
+            let pane = w.pane_mut();
+            pane.selection.clear();
+            let entries = pane.visible_entries();
+            let matched: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| crate::glob::matches(&pattern, &e.display_name))
+                .map(|(i, _)| i)
+                .collect();
+            let first = matched
+                .first()
+                .and_then(|&i| entries.get(i))
+                .map(|e| e.path.clone());
+            let ctrl = Modifiers {
+                control: true,
+                ..Modifiers::default()
+            };
+            for idx in matched {
+                pane.selection.press(idx, ctrl);
+            }
+            if let Some(path) = first {
+                pane.cursor = Some(path);
+                pane.stepped += 1;
+            }
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_dismiss_dialog(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.dialog = None;
+        }
+        if let Some(desktop) = &mut self.desktop
+            && desktop.win == wid
+        {
+            desktop.preview_size = None;
+        }
+    }
+
+    fn on_pref_folders_first(&mut self) {
+        crate::prefs::change_general(|g| g.folders_first = !g.folders_first);
+        let ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
+        for wid in ids {
+            self.resort_pane(wid);
+        }
+    }
+
+    fn on_pref_tree_view(&mut self) {
+        crate::prefs::change_views(|v| v.use_tree_view = !v.use_tree_view);
+        for pane in self
+            .windows
+            .iter_mut()
+            .flat_map(|w| &mut w.tabs)
+            .flat_map(|t| &mut t.panes)
+        {
+            pane.unfold();
+        }
+    }
+
+    fn on_settings_reloaded(&mut self) {
+        crate::prefs::invalidate();
+        if let Some(id) = self.desktop.as_ref().map(|desktop| desktop.win) {
+            self.read_specials();
+            let prefs = crate::prefs::desktop();
+            let sorted = self
+                .win(id)
+                .map(|w| (w.pane().sort_key, w.pane().sort_reversed));
+            if sorted.is_some_and(|sorted| sorted != (prefs.sort_key, prefs.sort_reversed)) {
+                self.handle(Message::SetSort(id, prefs.sort_key, prefs.sort_reversed));
+            }
+        }
+    }
+
+    fn on_desktop_specials(
+        &mut self,
+        specials: Vec<crate::desktop::specials::SpecialItem>,
+        facts: HashMap<String, crate::ui::desktop::PlaceFacts>,
+    ) {
+        if let Some(desktop) = &mut self.desktop {
+            desktop.specials = specials;
+            desktop.facts = facts;
+        }
+    }
+
+    fn on_desktop_places_dropped(&mut self, wid: WindowId, at: (f32, f32)) {
+        let names: Vec<String> = self
+            .win(wid)
+            .map(|w| {
+                let pane = w.pane();
+                pane.selection
+                    .chosen()
+                    .filter_map(|idx| pane.visible_entries().get(idx))
+                    .map(|entry| entry.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.move_desktop_icons(names, at);
+    }
+
+    fn on_desktop_step(&mut self, wid: WindowId, step: (f64, f64), extend: bool) {
+        let next = self
+            .desktop
+            .as_ref()
+            .zip(self.win(wid))
+            .and_then(|(desktop, w)| desktop.neighbour(w.pane().visible_entries(), step));
+        if let Some(place) = next {
+            self.desktop_go_to(wid, place, extend);
+        }
+    }
+
+    fn on_desktop_type(&mut self, wid: WindowId, text: String) {
+        let Some(mut desktop) = self.desktop.take() else {
+            return;
+        };
+        let found = self.win(wid).and_then(|w| {
+            let entries = w.pane().visible_entries();
+            let idx = desktop.typed_ahead(entries, &text)?;
+            Some(entries[idx].name.clone())
+        });
+        self.desktop = Some(desktop);
+        if let Some(name) = found {
+            self.desktop_go_to(wid, Place::File(name), false);
+        }
+    }
+
+    fn on_desktop_special_click(&mut self, wid: WindowId, id: String, keys: Modifiers) {
+        self.close_menu(wid);
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        desktop.cursor = Some(Place::Special(id.clone()));
+        let mut open = None;
+        if keys.control {
+            if !desktop.chosen.remove(&id) {
+                desktop.chosen.insert(id);
+            }
+        } else if keys.shift {
+            desktop.chosen.insert(id);
+        } else {
+            let now = Instant::now();
+            let is_double = desktop.last_click.as_ref().is_some_and(|(last, at)| {
+                *last == id && now.duration_since(*at).as_millis() <= DOUBLE_CLICK_MS
+            });
+            desktop.last_click = Some((id.clone(), now));
+            if crate::prefs::single_click() || is_double {
+                desktop.last_click = None;
+                open = desktop
+                    .specials
+                    .iter()
+                    .find(|special| special.id == id)
+                    .map(|special| special.location.clone());
+            }
+            desktop.chosen = HashSet::from([id]);
+            if let Some(w) = self.win_mut(wid) {
+                w.pane_mut().selection.clear();
+            }
+        }
+        if let Some(location) = open {
+            desktop::open_in_files(&location);
+        }
+    }
+
+    fn on_desktop_special_menu(&mut self, wid: WindowId, id: String, at: (f32, f32)) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        let alone = !desktop.chosen.contains(&id);
+        if alone {
+            desktop.chosen = HashSet::from([id.clone()]);
+        }
+        let special = desktop
+            .specials
+            .iter()
+            .find(|special| special.id == id)
+            .cloned();
+        if let Some(w) = self.win_mut(wid) {
+            if alone {
+                w.pane_mut().selection.clear();
+            }
+            let paths = w.pane().selected_paths();
+            w.context_menu = if paths.is_empty() {
+                special.map(|special| ContextMenu::DesktopPlace {
+                    at,
+                    special: Box::new(special),
+                })
+            } else {
+                Some(ContextMenu::Item {
+                    at,
+                    paths,
+                    by_finger: false,
+                })
+            };
+        }
+    }
+
+    fn on_toggle_desktop_sort_reversed(&mut self, wid: WindowId) {
+        self.close_menu(wid);
+        crate::prefs::change_desktop(|desktop| desktop.sort_reversed = !desktop.sort_reversed);
+        self.handle(Message::SettingsReloaded);
+    }
+
+    fn on_sort_desktop_now(&mut self, wid: WindowId) {
+        self.close_menu(wid);
+        let entries = self
+            .win(wid)
+            .map(|w| w.pane().visible_entries().to_vec())
+            .unwrap_or_default();
+        if let Some(desktop) = &mut self.desktop {
+            desktop.sort_now(&entries);
+        }
+    }
+
+    fn on_desktop_preview_sized(&mut self, wid: WindowId, size: (f32, f32)) {
+        if let Some(desktop) = &mut self.desktop
+            && desktop.win == wid
+            && size.0 > 0.0
+            && size.1 > 0.0
+        {
+            let changed = desktop.preview_size.is_none_or(|prev| {
+                (prev.0 - size.0).abs() >= 1.0 || (prev.1 - size.1).abs() >= 1.0
+            });
+            if changed {
+                desktop.preview_size = Some(size);
+            }
+        }
+    }
+
+    fn on_show_files(&mut self, wid: WindowId, folder: PathBuf, files: Vec<PathBuf>) {
+        let pane_idx = self.win(wid).map_or(0, |w| w.tab().active_pane);
+        if let Some(w) = self.win_mut(wid) {
+            w.toast = None;
+            w.pane_mut().show_once_read(files);
+        }
+        self.navigate_pane(wid, pane_idx, Location::Path(folder));
+    }
+
+    fn on_file_manager1(&mut self, req: FileManager1Request) {
+        match req {
+            FileManager1Request::Folders(locs) => {
+                for loc in locs {
+                    self.open_window(loc);
+                }
+            }
+            FileManager1Request::Items(paths) => {
+                if let Some(first) = paths.first()
+                    && let Some(parent) = first.parent()
+                {
+                    let wid = self.open_window(Location::Path(parent.to_path_buf()));
+                    if let Some(w) = self.win_mut(wid) {
+                        w.pane_mut().show_once_read(paths.clone());
+                    }
+                }
+            }
+            FileManager1Request::ItemProperties(paths) => {
+                if let Some(first) = paths.first()
+                    && let Some(entry) = file_utils::inspect_path(first, false)
+                {
+                    let wid = self
+                        .windows
+                        .first()
+                        .map(|w| w.id)
+                        .unwrap_or_else(|| self.open_window(Self::default_start_location()));
+                    self.update(Message::OpenProperties(wid, Some(Box::new(entry))));
+                }
+            }
+        }
+    }
+
+    fn route_window_and_tabs(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::Noop => {}
+            Message::Chrome(wid, msg) => self.on_chrome(wid, msg),
             Message::CloseWindow(wid) => {
                 self.persist_window_geometry(wid);
                 self.windows.retain(|w| w.id != wid);
             }
-            Message::Quit => {
-                if let Some(wid) = self
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|w| w.kind == WindowKind::Window)
-                    .map(|w| w.id)
-                {
-                    self.persist_window_geometry(wid);
-                }
-                self.windows.clear();
-                if self.desktop.is_some() {
-                    meridian_loop::quit();
-                }
-            }
-            Message::NewWindow(loc) => {
-                let target = loc.unwrap_or_else(Self::default_start_location);
-                if self.desktop.is_some() {
-                    desktop::open_in_files(&target);
-                } else {
-                    self.open_window(target);
-                }
-            }
-            Message::OpenArguments(args) => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| meridian_dirs::home());
-                let cur = Location::Path(cwd);
-                let locs: Vec<Location> = args
-                    .iter()
-                    .filter(|a| !a.starts_with('-'))
-                    .filter_map(|a| Location::from_user_input(a, &cur))
-                    .collect();
-                if locs.is_empty() {
-                    if self.windows.is_empty() {
-                        self.open_window(Self::default_start_location());
-                    }
-                } else {
-                    for loc in locs {
-                        if let Location::Path(p) = &loc
-                            && p.is_file()
-                            && let Some(parent) = p.parent()
-                        {
-                            let wid = self.open_window(Location::Path(parent.to_path_buf()));
-                            if let Some(w) = self.win_mut(wid) {
-                                w.pane_mut().show_once_read(vec![p.clone()]);
-                            }
-                        } else {
-                            self.open_window(loc);
-                        }
-                    }
-                }
-            }
-
-            Message::NewTab(wid, loc) => {
-                let target = loc.unwrap_or_else(|| {
-                    self.win(wid)
-                        .map(|w| w.pane().location.clone())
-                        .unwrap_or_else(Self::default_start_location)
-                });
-                if self.win(wid).is_some_and(|w| w.kind == WindowKind::Desktop) {
-                    desktop::open_in_files(&target);
-                    return;
-                }
-                let Some(tab_idx) = self.win_mut(wid).map(|w| {
-                    if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
-                        w.dialog = None;
-                    }
-                    w.tabs.push(TabState::new(target));
-                    w.active_tab = w.tabs.len() - 1;
-                    w.active_tab
-                }) else {
-                    return;
-                };
-                self.load_pane(wid, tab_idx, 0);
-            }
-            Message::OpenTabOverview(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    w.dialog = Some(WindowDialog::TabOverview);
-                }
-            }
-            Message::SelectTab(wid, idx) => {
-                if let Some(w) = self.win_mut(wid)
-                    && idx < w.tabs.len()
-                {
-                    w.active_tab = idx;
-                    w.context_menu = None;
-                    if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
-                        w.dialog = None;
-                    }
-                }
-                self.refresh_details_metadata(wid);
-            }
-            Message::CloseTab(wid, idx) => {
-                let close_win = self.win_mut(wid).is_some_and(|w| {
-                    if w.tabs.len() <= 1 {
-                        return true;
-                    }
-                    if idx < w.tabs.len() {
-                        let removed = w.tabs.remove(idx);
-                        w.closed_tabs.push(removed.pane().location.clone());
-                        if w.active_tab >= w.tabs.len() {
-                            w.active_tab = w.tabs.len() - 1;
-                        }
-                    }
-                    false
-                });
-                if close_win {
-                    self.windows.retain(|w| w.id != wid);
-                }
-            }
+            Message::Quit => self.on_quit(),
+            Message::NewWindow(loc) => self.on_new_window(loc),
+            Message::OpenArguments(args) => self.on_open_arguments(args),
+            Message::NewTab(wid, loc) => self.on_new_tab(wid, loc),
+            Message::OpenTabOverview(wid) => self.on_open_tab_overview(wid),
+            Message::SelectTab(wid, idx) => self.on_select_tab(wid, idx),
+            Message::CloseTab(wid, idx) => self.on_close_tab(wid, idx),
             Message::OpenTabMenu(wid, index, at) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.context_menu = Some(ContextMenu::Tab { at, index });
@@ -1873,129 +5304,20 @@ impl SpiralApp {
                     w.context_menu = Some(ContextMenu::Crumb { at, location });
                 }
             }
-            Message::CopyLocation(wid, location) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-                let text = match location.as_path() {
-                    Some(path) => path.display().to_string(),
-                    None => location.to_uri(),
-                };
-                if let Some(display) = &self.display {
-                    display.copy(text);
-                }
-            }
-            Message::MoveTab(wid, index, right) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let to = if right {
-                        index + 1
-                    } else {
-                        index.wrapping_sub(1)
-                    };
-                    if index < w.tabs.len() && to < w.tabs.len() {
-                        w.tabs.swap(index, to);
-                        if w.active_tab == index {
-                            w.active_tab = to;
-                        } else if w.active_tab == to {
-                            w.active_tab = index;
-                        }
-                    }
-                }
-            }
-            Message::MoveTabToNewWindow(wid, index) => {
-                let moved = self.win_mut(wid).and_then(|w| {
-                    w.context_menu = None;
-                    if w.tabs.len() < 2 || index >= w.tabs.len() {
-                        return None;
-                    }
-                    let tab = w.tabs.remove(index);
-                    w.active_tab = w.active_tab.min(w.tabs.len() - 1);
-                    Some(tab)
-                });
-                if let Some(tab) = moved {
-                    let id = self.open_window_holding(tab, WindowKind::Window);
-                    self.read_again_where_moved(wid);
-                    self.read_again_where_moved(id);
-                }
-            }
-            Message::DragTab(wid, index, phase) => match phase {
-                DragPhase::Began => {
-                    self.close_menu(wid);
-                    let shown = self.win(wid).map_or(index, |w| w.active_tab);
-                    self.tab_drag = Some(TabDrag {
-                        from: (wid, index),
-                        shown,
-                        at: (wid, index),
-                        detached: None,
-                    });
-                }
-                DragPhase::Moved => {}
-                DragPhase::Ended => self.tab_drag = None,
-                DragPhase::Refused => {
-                    if let Some(drag) = self.tab_drag.take() {
-                        self.move_tab_to(drag.at, drag.from);
-                        if let Some(w) = self.win_mut(drag.from.0) {
-                            w.active_tab = drag.shown.min(w.tabs.len() - 1);
-                        }
-                    }
-                }
-            },
-            Message::TabOver(wid, before) => {
-                let Some(mut drag) = self.tab_drag else {
-                    return;
-                };
-                let to = if wid == drag.at.0 && before > drag.at.1 {
-                    before - 1
-                } else {
-                    before
-                };
-                if (wid, to) != drag.at && self.move_tab_to(drag.at, (wid, to)) {
-                    drag.at = (wid, to);
-                    drag.detached = drag.detached.filter(|&id| self.win(id).is_some());
-                    self.tab_drag = Some(drag);
-                }
-            }
-            Message::DetachTab => {
-                let Some(drag) = self.tab_drag.filter(|drag| drag.detached.is_none()) else {
-                    return;
-                };
-                let (wid, index) = drag.at;
-                let moved = self.win_mut(wid).and_then(|w| {
-                    if w.tabs.len() < 2 || index >= w.tabs.len() {
-                        return None;
-                    }
-                    let tab = w.tabs.remove(index);
-                    if w.active_tab > index || w.active_tab >= w.tabs.len() {
-                        w.active_tab -= 1;
-                    }
-                    Some(tab)
-                });
-                if let Some(tab) = moved {
-                    let id = self.open_window_holding(tab, WindowKind::Window);
-                    self.read_again_where_moved(wid);
-                    self.read_again_where_moved(id);
-                    self.refresh_details_metadata(wid);
-                    self.tab_drag = Some(TabDrag {
-                        at: (id, 0),
-                        detached: Some(id),
-                        ..drag
-                    });
-                    self.sender.carry_window(("spiral-win", id.0));
-                }
-            }
-            Message::CloseOtherTabs(wid, index) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    if index < w.tabs.len() {
-                        let kept = w.tabs.remove(index);
-                        w.closed_tabs
-                            .extend(w.tabs.drain(..).map(|t| t.pane().location.clone()));
-                        w.tabs = vec![kept];
-                        w.active_tab = 0;
-                    }
-                }
-            }
+            Message::CopyLocation(wid, location) => self.on_copy_location(wid, location),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_tab_reordering(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::MoveTab(wid, index, right) => self.on_move_tab(wid, index, right),
+            Message::MoveTabToNewWindow(wid, index) => self.on_move_tab_to_new_window(wid, index),
+            Message::DragTab(wid, index, phase) => self.on_drag_tab(wid, index, phase),
+            Message::TabOver(wid, before) => self.on_tab_over(wid, before),
+            Message::DetachTab => self.on_detach_tab(),
+            Message::CloseOtherTabs(wid, index) => self.on_close_other_tabs(wid, index),
             Message::CloseActiveTab(wid) => {
                 if let Some(active) = self.win(wid).map(|w| w.active_tab) {
                     self.update(Message::CloseTab(wid, active));
@@ -2006,257 +5328,63 @@ impl SpiralApp {
                     self.update(Message::NewTab(wid, Some(loc)));
                 }
             }
-            Message::ToggleSplitPane(wid) => {
-                let load = self.win_mut(wid).and_then(|w| {
-                    let ti = w.active_tab;
-                    let tab = w.tab_mut();
-                    if tab.panes.len() > 1 {
-                        tab.panes.truncate(1);
-                        tab.active_pane = 0;
-                        crate::prefs::change_window(|wp| wp.split_view = false);
-                        None
-                    } else {
-                        let loc = tab.panes[0].location.clone();
-                        tab.panes.push(PaneState::new(loc));
-                        tab.active_pane = 1;
-                        crate::prefs::change_window(|wp| wp.split_view = true);
-                        Some((ti, 1))
-                    }
-                });
-                if let Some((ti, pi)) = load {
-                    self.load_pane(wid, ti, pi);
-                }
-            }
-            Message::FocusPane(wid, pane_idx) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let tab = w.tab_mut();
-                    if pane_idx < tab.panes.len() {
-                        tab.active_pane = pane_idx;
-                    }
-                }
-                self.refresh_details_metadata(wid);
-            }
+            Message::ToggleSplitPane(wid) => self.on_toggle_split_pane(wid),
+            Message::FocusPane(wid, pane_idx) => self.on_focus_pane(wid, pane_idx),
             Message::SplitSized(wid, width) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.tab_mut().split_width = width;
                 }
             }
-            Message::DragSplit(wid, drag) => {
-                let Some(w) = self.win_mut(wid) else {
-                    return;
-                };
-                let tab = w.tab_mut();
-                match drag.phase {
-                    DragPhase::Began => tab.split_drag_from = Some(tab.split_ratio),
-                    DragPhase::Moved => {
-                        let available = tab.split_width - views::split_divider_width();
-                        if available > 0.0 {
-                            let base = *tab.split_drag_from.get_or_insert(tab.split_ratio);
-                            let min_ratio = (160.0 / available).clamp(0.15, 0.5);
-                            let max_ratio = (1.0 - min_ratio).max(min_ratio);
-                            tab.split_ratio =
-                                (base + drag.dx / available).clamp(min_ratio, max_ratio);
-                        }
-                    }
-                    DragPhase::Ended => tab.split_drag_from = None,
-                    DragPhase::Refused => {
-                        if let Some(prev) = tab.split_drag_from.take() {
-                            tab.split_ratio = prev;
-                        }
-                    }
-                }
-            }
+            Message::DragSplit(wid, drag) => self.on_drag_split(wid, drag),
+            other => return Some(other),
+        }
+        None
+    }
 
+    fn route_navigation(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::Navigate(wid, pane_idx, loc) => {
                 self.navigate_pane(wid, pane_idx, loc);
             }
             Message::GoBack(wid) if self.win(wid).is_some_and(|w| w.pane().search_open) => {
                 self.update(Message::ClearSearch(wid));
             }
-            Message::GoBack(wid) => {
-                let load = self.win_mut(wid).and_then(|w| {
-                    let ti = w.active_tab;
-                    let pi = w.tab().active_pane;
-                    let pane = w.pane_mut();
-                    if pane.can_go_back() {
-                        pane.leave();
-                        pane.history_pos -= 1;
-                        let target = pane.history[pane.history_pos].clone();
-                        pane.switch_to(target);
-                        pane.come_back();
-                        Some((ti, pi))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((ti, pi)) = load {
-                    self.load_pane(wid, ti, pi);
-                    self.prune_search(wid, ti, pi);
-                }
-            }
-            Message::GoForward(wid) => {
-                let load = self.win_mut(wid).and_then(|w| {
-                    let ti = w.active_tab;
-                    let pi = w.tab().active_pane;
-                    let pane = w.pane_mut();
-                    if pane.can_go_forward() {
-                        pane.leave();
-                        pane.history_pos += 1;
-                        let target = pane.history[pane.history_pos].clone();
-                        pane.switch_to(target);
-                        pane.come_back();
-                        Some((ti, pi))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((ti, pi)) = load {
-                    self.load_pane(wid, ti, pi);
-                    self.prune_search(wid, ti, pi);
-                }
-            }
-            Message::BackOrUp(wid) => {
-                let back = self.win(wid).is_some_and(|w| w.pane().opened_from_search());
-                self.update(if back {
-                    Message::GoBack(wid)
-                } else {
-                    Message::GoUp(wid)
-                });
-            }
-            Message::GoUp(wid) => {
-                let parent = self
-                    .win(wid)
-                    .and_then(|w| w.pane().location.parent().map(|p| (w.tab().active_pane, p)));
-                if let Some((pi, p)) = parent {
-                    self.navigate_pane(wid, pi, p);
-                }
-            }
-            Message::Reload(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.search_again = pane.search_open && !pane.search.is_empty();
-                    if pane.search_again {
-                        pane.search_results = Some(Rc::new(Vec::new()));
-                    }
-                }
-                if let Some((ti, pi)) = self.win(wid).map(|w| (w.active_tab, w.tab().active_pane)) {
-                    self.load_pane(wid, ti, pi);
-                }
-            }
-            Message::StartEditLocation(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.search_open = false;
-                    pane.location_editing = true;
-                    pane.location_input = pane.location.editable_text();
-                    pane.location_completion = None;
-                }
-                self.sender.focus("location-bar");
-            }
-            Message::EditLocationInput(wid, text) => {
-                let sender = self.sender.clone();
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    // Completed after typing only, so deleting never fights the completion.
-                    let grew = text.len() > pane.location_input.len();
-                    pane.location_input = text;
-                    pane.location_completion = None;
-                    if grew {
-                        let typed = pane.location_input.clone();
-                        let current = pane.location.clone();
-                        meridian_loop::Task::start(async move {
-                            let completing = typed.clone();
-                            let suffix = blocking::unblock(move || {
-                                crate::location::folder_completion(&completing, &current)
-                            })
-                            .await;
-                            if let Some(suffix) = suffix {
-                                sender.send(Message::LocationCompleted(wid, typed, suffix));
-                            }
-                        })
-                        .detach();
-                    }
-                }
-            }
+            Message::GoBack(wid) => self.on_go_back(wid),
+            Message::GoForward(wid) => self.on_go_forward(wid),
+            Message::BackOrUp(wid) => self.on_back_or_up(wid),
+            Message::GoUp(wid) => self.on_go_up(wid),
+            Message::Reload(wid) => self.on_reload(wid),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_location_and_search(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::StartEditLocation(wid) => self.on_start_edit_location(wid),
+            Message::EditLocationInput(wid, text) => self.on_edit_location_input(wid, text),
             Message::LocationCompleted(wid, typed, suffix) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    if pane.location_editing && pane.location_input == typed {
-                        pane.location_completion = Some(suffix);
-                    }
-                }
+                self.on_location_completed(wid, typed, suffix)
             }
-            Message::SubmitLocation(wid) => {
-                let parsed = self.win_mut(wid).and_then(|w| {
-                    let pi = w.tab().active_pane;
-                    let pane = w.pane_mut();
-                    pane.location_editing = false;
-                    let current = pane.location.clone();
-                    Location::from_user_input(&pane.location_input, &current).map(|l| (pi, l))
-                });
-                if let Some((pi, loc)) = parsed {
-                    self.navigate_pane(wid, pi, loc);
-                } else {
-                    self.toast(wid, tr!("location-does-not-exist"), None);
-                }
-            }
+            Message::SubmitLocation(wid) => self.on_submit_location(wid),
             Message::CancelEditLocation(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.pane_mut().location_editing = false;
                 }
             }
-            Message::ToggleSearch(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.location_editing = false;
-                    pane.search_open = !pane.search_open;
-                    if pane.search_open {
-                        self.sender.focus("search-bar");
-                    } else {
-                        pane.end_search();
-                        pane.search.text.clear();
-                    }
-                }
-            }
-            Message::SearchInput(wid, text) => {
-                let Some(w) = self.win_mut(wid) else {
-                    return;
-                };
-                let pane = w.pane_mut();
-                pane.search.text = text;
-                if pane.search.is_empty() {
-                    pane.end_search();
-                } else {
-                    self.trigger_search(wid, false);
-                }
-            }
-            Message::SearchKindChanged(wid, kind) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.pane_mut().search.kind = kind;
-                }
-                self.trigger_search(wid, false);
-            }
-            Message::SearchDateChanged(wid, date) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.pane_mut().search.date = date;
-                }
-                self.trigger_search(wid, false);
-            }
-            Message::SearchMatchChanged(wid, mode) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.pane_mut().search.match_mode = mode;
-                }
-                self.trigger_search(wid, false);
-            }
-            Message::ClearSearch(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.end_search();
-                    pane.search_open = false;
-                    pane.search = crate::search::SearchQuery::default();
-                }
-            }
+            Message::ToggleSearch(wid) => self.on_toggle_search(wid),
+            Message::SearchInput(wid, text) => self.on_search_input(wid, text),
+            Message::SearchKindChanged(wid, kind) => self.on_search_kind_changed(wid, kind),
+            Message::SearchDateChanged(wid, date) => self.on_search_date_changed(wid, date),
+            Message::SearchMatchChanged(wid, mode) => self.on_search_match_changed(wid, mode),
+            Message::ClearSearch(wid) => self.on_clear_search(wid),
+            other => return Some(other),
+        }
+        None
+    }
 
+    fn route_background_loads(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::FolderLoaded {
                 win,
                 tab,
@@ -2279,90 +5407,11 @@ impl SpiralApp {
                 tab,
                 pane,
                 gone,
-            } => {
-                if let Some(p) = self
-                    .win_mut(win)
-                    .and_then(|w| w.tabs.get_mut(tab)?.panes.get_mut(pane))
-                    && let Some(results) = p.search_results.as_ref()
-                {
-                    let kept = p.selected_paths();
-                    let left: Vec<FileEntry> = (results.iter())
-                        .filter(|e| !gone.contains(&e.path))
-                        .cloned()
-                        .collect();
-                    p.search_results = Some(Rc::new(left));
-                    p.select_paths(&kept);
-                }
-            }
-            Message::Stop(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    if pane.searching {
-                        pane.stop_search();
-                    } else if pane.loading {
-                        pane.stop_listing();
-                    }
-                }
-            }
-            Message::ThumbnailsReady(batch) => {
-                if batch.is_empty() {
-                    return;
-                }
-                let by_path: HashMap<&Path, (u64, &PathBuf)> = batch
-                    .iter()
-                    .map(|(path, modified, thumb)| (path.as_path(), (*modified, thumb)))
-                    .collect();
-                let matches = |e: &FileEntry| -> Option<&PathBuf> {
-                    if e.is_dir {
-                        return None;
-                    }
-                    let &(modified, thumb) = by_path.get(e.path.as_path())?;
-                    (crate::thumbnails::mtime_of(e) == modified).then_some(thumb)
-                };
-                let apply_rc = |rc: &mut Rc<Vec<FileEntry>>| {
-                    if rc.iter().any(|e| matches(e).is_some()) {
-                        for e in Rc::make_mut(rc) {
-                            if let Some(thumb) = matches(e) {
-                                e.thumbnail = Some(thumb.clone());
-                            }
-                        }
-                    }
-                };
-                for w in &mut self.windows {
-                    for tab in &mut w.tabs {
-                        for pane in &mut tab.panes {
-                            apply_rc(&mut pane.entries);
-                            if let Some(results) = &mut pane.search_results {
-                                apply_rc(results);
-                            }
-                            apply_rc(&mut pane.tree_rows);
-                            for e in pane.expanded_children.values_mut().flatten() {
-                                if let Some(thumb) = matches(e) {
-                                    e.thumbnail = Some(thumb.clone());
-                                }
-                            }
-                            for column in pane.strip.iter_mut().chain(&mut pane.strip_next) {
-                                if let Some(entries) = &mut column.entries {
-                                    apply_rc(entries);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            } => self.on_search_gone(win, tab, pane, gone),
+            Message::Stop(wid) => self.on_stop(wid),
+            Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(batch),
             Message::DetailsFactsReady { win, path, facts } => {
-                if let Some(w) = self.win_mut(win) {
-                    if w.details_path.as_ref() == Some(&path) {
-                        w.details_facts = facts.clone();
-                    }
-                    if let Some(WindowDialog::Properties {
-                        entry, facts: slot, ..
-                    }) = &mut w.dialog
-                        && entry.path == path
-                    {
-                        *slot = facts;
-                    }
-                }
+                self.on_details_facts_ready(win, path, facts)
             }
             Message::DevicesRefreshed(devs) => {
                 self.devices = Rc::new(devs);
@@ -2374,85 +5423,18 @@ impl SpiralApp {
             Message::DirWatchedChanged(dir) => {
                 self.reload_panes_in(&[dir]);
             }
+            other => return Some(other),
+        }
+        None
+    }
 
-            Message::CycleViewMode(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    if pane.location == Location::Computer {
-                        pane.computer_list_mode = !pane.computer_list_mode;
-                    } else {
-                        pane.view_mode = pane.view_mode.next();
-                        pane.unfold();
-                        if crate::prefs::remember_view() {
-                            crate::prefs::set_remembered_view(
-                                &pane.location.to_uri(),
-                                pane.view_mode,
-                                pane.sort_key,
-                                pane.sort_reversed,
-                            );
-                        }
-                        crate::prefs::change_views(|v| v.view_mode = pane.view_mode);
-                    }
-                }
-            }
-            Message::SetViewMode(wid, mode) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    if pane.location == Location::Computer {
-                        match mode {
-                            ViewMode::Grid => pane.computer_list_mode = false,
-                            ViewMode::List => pane.computer_list_mode = true,
-                            ViewMode::Columns => {}
-                        }
-                    } else {
-                        pane.view_mode = mode;
-                        pane.unfold();
-                        if crate::prefs::remember_view() {
-                            crate::prefs::set_remembered_view(
-                                &pane.location.to_uri(),
-                                pane.view_mode,
-                                pane.sort_key,
-                                pane.sort_reversed,
-                            );
-                        }
-                    }
-                }
-            }
-            Message::SetSort(wid, key, reversed) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.sort_key = key;
-                    pane.sort_reversed = reversed;
-                    w.context_menu = None;
-                }
-                self.resort_pane(wid);
-            }
-            Message::ToggleSortColumn(wid, key) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    if pane.sort_key == key {
-                        pane.sort_reversed = !pane.sort_reversed;
-                    } else {
-                        pane.sort_key = key;
-                        pane.sort_reversed = false;
-                    }
-                }
-                self.resort_pane(wid);
-            }
-            Message::ToggleHidden(wid) => {
-                if let Some((ti, pi)) = self.win_mut(wid).map(|w| {
-                    let pane = w.pane_mut();
-                    pane.show_hidden = !pane.show_hidden;
-                    pane.strip.clear();
-                    pane.strip_next = None;
-                    let val = pane.show_hidden;
-                    crate::prefs::change_views(|v| v.show_hidden = val);
-                    w.context_menu = None;
-                    (w.active_tab, w.tab().active_pane)
-                }) {
-                    self.load_pane(wid, ti, pi);
-                }
-            }
+    fn route_view_and_zoom(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::CycleViewMode(wid) => self.on_cycle_view_mode(wid),
+            Message::SetViewMode(wid, mode) => self.on_set_view_mode(wid, mode),
+            Message::SetSort(wid, key, reversed) => self.on_set_sort(wid, key, reversed),
+            Message::ToggleSortColumn(wid, key) => self.on_toggle_sort_column(wid, key),
+            Message::ToggleHidden(wid) => self.on_toggle_hidden(wid),
             Message::ZoomIn(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     zoom_pane(w.pane_mut(), true);
@@ -2463,378 +5445,75 @@ impl SpiralApp {
                     zoom_pane(w.pane_mut(), false);
                 }
             }
-            Message::ZoomPane(wid, pane_idx, steps) => {
-                if let Some(pane) = self
-                    .win_mut(wid)
-                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
-                {
-                    zoom_pane_steps(pane, steps);
-                }
-            }
-            Message::ZoomReset(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.grid_zoom = 96;
-                    pane.list_zoom = 32;
-                    crate::prefs::change_views(|v| {
-                        v.grid_zoom = 96;
-                        v.list_zoom = 32;
-                    });
-                }
-            }
+            Message::ZoomPane(wid, pane_idx, steps) => self.on_zoom_pane(wid, pane_idx, steps),
+            Message::ZoomReset(wid) => self.on_zoom_reset(wid),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_tree_and_columns(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::ToggleTreeDir(wid, pane_idx, dir) => {
-                let read = self.win_mut(wid).and_then(|w| {
-                    let pane = w.tab_mut().panes.get_mut(pane_idx)?;
-                    if pane.expanded_dirs.remove(&dir) {
-                        pane.unfold();
-                        return None;
-                    }
-                    pane.expanded_dirs.insert(dir.clone());
-                    Some((pane.show_hidden, pane.sort_key, pane.sort_reversed))
-                });
-                if let Some((show_hidden, sort_key, sort_reversed)) = read {
-                    let sender = self.sender.clone();
-                    meridian_loop::Task::start(async move {
-                        let location = Location::Path(dir.clone());
-                        let listing = blocking::unblock(move || {
-                            crate::folder::load(&location, show_hidden, sort_key, sort_reversed)
-                        })
-                        .await;
-                        sender.send(Message::TreeDirLoaded(wid, pane_idx, dir, listing.entries));
-                    })
-                    .detach();
-                }
+                self.on_toggle_tree_dir(wid, pane_idx, dir)
             }
             Message::UnfoldAtCursor(wid, pane_idx, unfold) => {
-                let Some(pane) = self.win(wid).and_then(|w| w.tab().panes.get(pane_idx)) else {
-                    return;
-                };
-                let rows = pane.visible_entries();
-                let Some(at) = pane
-                    .cursor
-                    .as_ref()
-                    .and_then(|cursor| rows.iter().position(|entry| &entry.path == cursor))
-                else {
-                    return;
-                };
-                let entry = &rows[at];
-                let unfolded = pane.expanded_dirs.contains(&entry.path);
-                let depth = pane.depth(at);
-                let next = if entry.is_dir && unfold != unfolded {
-                    Message::ToggleTreeDir(wid, pane_idx, entry.path.clone())
-                } else if !unfold && depth > 0 {
-                    let Some(holder) = (0..at).rev().find(|&row| pane.depth(row) < depth) else {
-                        return;
-                    };
-                    Message::Step(wid, pane_idx, holder, Modifiers::default())
-                } else {
-                    return;
-                };
-                self.update(next);
+                self.on_unfold_at_cursor(wid, pane_idx, unfold)
             }
             Message::TreeDirLoaded(wid, pane_idx, dir, entries) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(pane) = w.tab_mut().panes.get_mut(pane_idx)
-                    && pane.expanded_dirs.contains(&dir)
-                {
-                    pane.expanded_children.insert(dir, entries);
-                    pane.unfold();
-                }
+                self.on_tree_dir_loaded(wid, pane_idx, dir, entries)
             }
             Message::NavigateChoosing(wid, pane_idx, location, path) => {
-                self.navigate_pane(wid, pane_idx, location);
-                if let Some(pane) = self
-                    .win_mut(wid)
-                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
-                {
-                    pane.show_once_read(vec![path]);
-                }
+                self.on_navigate_choosing(wid, pane_idx, location, path)
             }
-            Message::StripLoaded { win, dir, entries } => {
-                if let Some(w) = self.win_mut(win) {
-                    let shared = Rc::new(entries);
-                    let panes = w.tabs.iter_mut().flat_map(|t| &mut t.panes);
-                    let columns = panes.flat_map(|p| p.strip.iter_mut().chain(&mut p.strip_next));
-                    for column in columns.filter(|c| c.dir == dir) {
-                        column.entries = Some(Rc::clone(&shared));
-                    }
-                }
-            }
-            Message::StripNextDue(wid, dir) => {
-                let hidden = self.win(wid).and_then(|w| {
-                    w.tabs
-                        .iter()
-                        .flat_map(|t| &t.panes)
-                        .find(|p| {
-                            p.strip_next
-                                .as_ref()
-                                .is_some_and(|c| c.dir == dir && c.entries.is_none())
-                        })
-                        .map(|p| p.show_hidden)
-                });
-                if let Some(hidden) = hidden {
-                    self.read_strip_column(wid, dir, hidden);
-                }
-            }
+            Message::StripLoaded { win, dir, entries } => self.on_strip_loaded(win, dir, entries),
+            Message::StripNextDue(wid, dir) => self.on_strip_next_due(wid, dir),
+            other => return Some(other),
+        }
+        None
+    }
 
+    fn route_selection(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::ItemClick(wid, pane_idx, idx, mods) => {
-                let single_click = crate::prefs::single_click();
-                let mut activate: Option<FileEntry> = None;
-                let ctrl = Modifiers {
-                    control: true,
-                    ..Modifiers::default()
-                };
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let tab = w.tab_mut();
-                    tab.active_pane = pane_idx;
-                    let pane = tab.pane_mut();
-                    pane.cursor = pane
-                        .visible_entries()
-                        .get(idx)
-                        .map(|entry| entry.path.clone());
-                    if pane.selection_mode {
-                        pane.selection.press(idx, ctrl);
-                    } else if mods.control || mods.shift {
-                        pane.selection.press(idx, mods);
-                    } else {
-                        let now = Instant::now();
-                        let is_double = pane.last_click.is_some_and(|(last_idx, at)| {
-                            last_idx == idx && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
-                        });
-                        pane.selection.press(idx, Modifiers::default());
-                        pane.last_click = Some((idx, now));
-                        if single_click || is_double {
-                            pane.last_click = None;
-                            activate = pane.visible_entries().get(idx).cloned();
-                        }
-                    }
-                }
-                if let Some(entry) = activate {
-                    self.activate_entry(wid, pane_idx, entry);
-                } else {
-                    self.refresh_details_metadata(wid);
-                }
+                self.on_item_click(wid, pane_idx, idx, mods)
             }
-            Message::BandSelect(wid, pane_idx, band) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let tab = w.tab_mut();
-                    tab.active_pane = pane_idx;
-                    let pane = tab.pane_mut();
-                    let base = pane.band_base.get_or_insert_with(|| pane.selection.clone());
-                    let mut selection = base.clone();
-                    selection.band(band.cells, band.keys);
-                    pane.selection = selection;
-                    if band.ended {
-                        pane.band_base = None;
-                    }
-                }
-                self.refresh_details_metadata(wid);
-            }
+            Message::BandSelect(wid, pane_idx, band) => self.on_band_select(wid, pane_idx, band),
             Message::ColumnResize(wid, pane_idx, key, width, resize) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let tab = w.tab_mut();
-                    tab.active_pane = pane_idx;
-                    let pane = tab.pane_mut();
-                    let from = *pane.resized_from.get_or_insert(width);
-                    pane.column_widths
-                        .insert(key, (from + resize.wider).max(COLUMN_LEAST));
-                    if resize.ended {
-                        pane.resized_from = None;
-                    }
-                }
+                self.on_column_resize(wid, pane_idx, key, width, resize)
             }
-            Message::Step(wid, pane_idx, to, keys) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let tab = w.tab_mut();
-                    tab.active_pane = pane_idx;
-                    let pane = tab.pane_mut();
-                    pane.cursor = pane
-                        .visible_entries()
-                        .get(to)
-                        .map(|entry| entry.path.clone());
-                    pane.stepped += 1;
-                    // Ctrl alone moves the cursor and leaves the selection.
-                    if keys.shift || !keys.control {
-                        pane.selection.press(to, keys);
-                    }
-                }
-                self.refresh_details_metadata(wid);
-            }
-            Message::ToggleCursor(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    let at = pane.cursor.as_ref().and_then(|cursor| {
-                        pane.visible_entries()
-                            .iter()
-                            .position(|entry| &entry.path == cursor)
-                    });
-                    if let Some(at) = at {
-                        let ctrl = Modifiers {
-                            control: true,
-                            ..Modifiers::default()
-                        };
-                        pane.selection.press(at, ctrl);
-                    }
-                }
-                self.refresh_details_metadata(wid);
-            }
-            Message::TypeToSearch(wid, typed) => {
-                let Some(w) = self.win_mut(wid) else {
-                    return;
-                };
-                let pane = w.pane_mut();
-                if !pane.location.is_local() {
-                    return;
-                }
-                pane.location_editing = false;
-                pane.search_open = true;
-                pane.search.text.push_str(&typed);
-                self.sender.focus_typing("search-bar");
-                self.trigger_search(wid, false);
-            }
-            Message::ItemActivate(wid, pane_idx, idx) => {
-                let entry = self
-                    .win(wid)
-                    .and_then(|w| w.tab().panes.get(pane_idx))
-                    .and_then(|p| p.visible_entries().get(idx).cloned());
-                if let Some(entry) = entry {
-                    self.activate_entry(wid, pane_idx, entry);
-                }
-            }
-            Message::SelectAll(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    let entries = pane.visible_entries();
-                    let n = entries.len();
-                    let first = entries.first().map(|e| e.path.clone());
-                    pane.selection.all(n);
-                    if pane.cursor.is_none() {
-                        pane.cursor = first;
-                    }
-                    w.context_menu = None;
-                }
-                self.refresh_details_metadata(wid);
-            }
-            Message::InvertSelection(wid) => {
-                let ctrl = Modifiers {
-                    control: true,
-                    ..Modifiers::default()
-                };
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    let n = pane.visible_entries().len();
-                    for i in 0..n {
-                        pane.selection.press(i, ctrl);
-                    }
-                    let first = pane
-                        .selection
-                        .chosen()
-                        .next()
-                        .and_then(|i| pane.visible_entries().get(i))
-                        .map(|e| e.path.clone());
-                    pane.cursor = first;
-                }
-                self.refresh_details_metadata(wid);
-            }
-            Message::ClearSelection(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.pane_mut().selection.clear();
-                    w.pane_mut().selection_mode = false;
-                }
-                self.refresh_details_metadata(wid);
-            }
-            Message::EnterSelectionMode(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    if w.kind != WindowKind::Desktop {
-                        w.pane_mut().selection_mode = true;
-                    }
-                }
-            }
-            Message::ExitSelectionMode(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.selection_mode = false;
-                    pane.selection.clear();
-                }
-            }
-            Message::OpenSelected(wid) => {
-                let items: Vec<(usize, FileEntry)> = self
-                    .win_mut(wid)
-                    .map(|w| {
-                        w.context_menu = None;
-                        let pi = w.tab().active_pane;
-                        w.pane()
-                            .selected_entries()
-                            .into_iter()
-                            .map(|e| (pi, e.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (pi, entry) in items {
-                    self.activate_entry(wid, pi, entry);
-                }
-            }
+            Message::Step(wid, pane_idx, to, keys) => self.on_step(wid, pane_idx, to, keys),
+            Message::ToggleCursor(wid) => self.on_toggle_cursor(wid),
+            Message::TypeToSearch(wid, typed) => self.on_type_to_search(wid, typed),
+            Message::ItemActivate(wid, pane_idx, idx) => self.on_item_activate(wid, pane_idx, idx),
+            Message::SelectAll(wid) => self.on_select_all(wid),
+            Message::InvertSelection(wid) => self.on_invert_selection(wid),
+            Message::ClearSelection(wid) => self.on_clear_selection(wid),
+            Message::EnterSelectionMode(wid) => self.on_enter_selection_mode(wid),
+            Message::ExitSelectionMode(wid) => self.on_exit_selection_mode(wid),
+            other => return Some(other),
+        }
+        None
+    }
 
+    fn route_context_menus(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::OpenSelected(wid) => self.on_open_selected(wid),
             Message::OpenItemMenu(wid, pane_idx, idx, at, by_finger) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.tab_mut().active_pane = pane_idx;
-                    let pane = w.pane_mut();
-                    if !pane.selection.is_chosen(idx) {
-                        pane.selection.press(idx, Modifiers::default());
-                    }
-                    let paths = pane.selected_paths();
-                    if !paths.is_empty() {
-                        w.context_menu = Some(ContextMenu::Item {
-                            at,
-                            paths,
-                            by_finger,
-                        });
-                    }
-                }
+                self.on_open_item_menu(wid, pane_idx, idx, at, by_finger)
             }
-            Message::OpenBgMenu(wid, pane_idx, at) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.tab_mut().active_pane = pane_idx;
-                    if w.pane().location != Location::Computer {
-                        let dir = w.pane().location.as_path().map(Path::to_path_buf);
-                        w.context_menu = Some(ContextMenu::Background { at, dir });
-                    }
-                }
-            }
+            Message::OpenBgMenu(wid, pane_idx, at) => self.on_open_bg_menu(wid, pane_idx, at),
             Message::OpenStripMenu(target) => {
                 self.open_strip_menu(*target);
             }
-            Message::OpenSidebarPlaceMenu(target) => {
-                let target = *target;
-                if let Some(w) = self.win_mut(target.win) {
-                    w.context_menu = Some(ContextMenu::SidebarPlace {
-                        at: target.at,
-                        key: target.key,
-                        location: target.location,
-                        section: target.section,
-                        is_bookmark: target.is_bookmark,
-                        device_id: target.device_id,
-                        is_hidden: target.is_hidden,
-                    });
-                }
-            }
+            Message::OpenSidebarPlaceMenu(target) => self.on_open_sidebar_place_menu(*target),
             Message::OpenSidebarEmptyMenu(wid, at) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.context_menu = Some(ContextMenu::SidebarEmpty { at });
                 }
             }
             Message::OpenComputerTileMenu(wid, device, is_hidden, at) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = Some(ContextMenu::ComputerTile {
-                        at,
-                        device: *device,
-                        is_hidden,
-                    });
-                }
+                self.on_open_computer_tile_menu(wid, device, is_hidden, at)
             }
             Message::EditLeftOut(wid, out) => {
                 if let Some(w) = self.win_mut(wid) {
@@ -2846,378 +5525,78 @@ impl SpiralApp {
                     w.context_menu = None;
                 }
             }
+            other => return Some(other),
+        }
+        None
+    }
 
-            Message::CopySelected(wid) | Message::CutSelected(wid) => {
-                let cut = matches!(message, Message::CutSelected(_));
-                let uris: Vec<String> = self
-                    .win_mut(wid)
-                    .map(|w| {
-                        w.context_menu = None;
-                        w.pane()
-                            .selected_paths()
-                            .iter()
-                            .map(|p| uri_of_path(p))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !uris.is_empty() {
-                    if let Some(display) = &self.display {
-                        display.copy_files(uris.clone(), cut);
-                    }
-                    self.cut = Rc::new(if cut {
-                        uris.iter().cloned().collect()
-                    } else {
-                        HashSet::new()
-                    });
-                    let n = uris.len();
-                    let msg = if cut {
-                        tr!("cut-count-item", count = n)
-                    } else {
-                        tr!("copied-count-item", count = n)
-                    };
-                    self.toast(wid, msg, None);
-                }
-            }
+    fn route_clipboard(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::CopySelected(wid) => self.on_copy_or_cut_selected(wid, false),
+            Message::CutSelected(wid) => self.on_copy_or_cut_selected(wid, true),
             Message::Paste(wid) => self.read_clipboard(wid, Pasting::Here),
             Message::PasteInto(wid, folder) => self.read_clipboard(wid, Pasting::Into(folder)),
             Message::PasteLinks(wid) => self.read_clipboard(wid, Pasting::Links),
             Message::ClipboardFilesReady(wid, pasting, Some(clip)) => {
-                let Some(here) = self
-                    .win(wid)
-                    .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf))
-                else {
-                    return;
-                };
-                let files: Vec<PathBuf> = clip.uris.iter().filter_map(|u| path_of_uri(u)).collect();
-                if files.is_empty() {
-                    return;
-                }
-                let kind = match pasting {
-                    Pasting::Links => JobKind::Link { files, dest: here },
-                    Pasting::Here | Pasting::Into(_) => {
-                        let dest = match pasting {
-                            Pasting::Into(folder) => folder,
-                            _ => here,
-                        };
-                        JobKind::Transfer {
-                            pairs: files.into_iter().map(|f| (f, dest.clone())).collect(),
-                            is_move: clip.cut,
-                        }
-                    }
-                };
-                self.start_job(wid, kind);
+                self.on_clipboard_files_ready_some(wid, pasting, clip)
             }
             Message::ClipboardFilesReady(wid, pasting, None) => {
-                let here = self
-                    .win(wid)
-                    .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf));
-                let dest = match pasting {
-                    Pasting::Into(folder) => Some(folder),
-                    Pasting::Here => here,
-                    Pasting::Links => None,
-                };
-                if let (Some(dest), Some(display)) = (dest, &self.display)
-                    && display.has_clipboard_image()
-                {
-                    let sender = self.sender.clone();
-                    display.read_clipboard_image(move |image| {
-                        sender.send(Message::ClipboardImageReady(wid, dest, image));
-                    });
-                }
+                self.on_clipboard_files_ready_none(wid, pasting)
             }
-            Message::ClipboardImageReady(wid, parent, image) => match image {
-                Some(image) => {
-                    let extension = crate::ops::walk::image_extension(&image.mime);
-                    self.start_job(
-                        wid,
-                        JobKind::SaveImage {
-                            parent,
-                            image: image.bytes.into(),
-                            extension,
-                        },
-                    );
-                }
-                None => self.toast(wid, tr!("could-not-paste-image"), None),
-            },
+            Message::ClipboardImageReady(wid, parent, image) => {
+                self.on_clipboard_image_ready(wid, parent, image)
+            }
             Message::ClipboardFilesLost => {
                 if !self.cut.is_empty() {
                     self.cut = Rc::new(HashSet::new());
                 }
             }
             Message::TransferToOtherPane(wid, is_move) => {
-                let Some((dest, sources)) = self.win_mut(wid).and_then(|w| {
-                    w.context_menu = None;
-                    let tab = w.tab();
-                    let other = tab.panes.get(1 - tab.active_pane.min(1))?;
-                    let dest = other.location.as_path()?.to_path_buf();
-                    Some((dest, w.pane().selected_paths()))
-                }) else {
-                    return;
-                };
-                let pairs: Vec<(PathBuf, PathBuf)> =
-                    sources.into_iter().map(|s| (s, dest.clone())).collect();
-                if !pairs.is_empty() {
-                    self.start_job(wid, JobKind::Transfer { pairs, is_move });
-                }
+                self.on_transfer_to_other_pane(wid, is_move)
             }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_file_actions(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::OpenInNewTabs(wid) => self.open_selected_folders(wid, false),
             Message::OpenInNewWindows(wid) => self.open_selected_folders(wid, true),
-            Message::OpenItemLocation(wid, new_tab) => {
-                let Some(file) = self.win_mut(wid).and_then(|w| {
-                    w.context_menu = None;
-                    match w.pane().selected_paths().as_slice() {
-                        [file] => Some(file.clone()),
-                        _ => None,
-                    }
-                }) else {
-                    return;
-                };
-                let Some(folder) = file.parent().map(Path::to_path_buf) else {
-                    return;
-                };
-                if new_tab {
-                    let Some(tab_idx) = self.win_mut(wid).map(|w| {
-                        let mut tab = TabState::new(Location::Path(folder));
-                        tab.pane_mut().show_once_read(vec![file]);
-                        w.tabs.push(tab);
-                        w.active_tab = w.tabs.len() - 1;
-                        w.active_tab
-                    }) else {
-                        return;
-                    };
-                    self.load_pane(wid, tab_idx, 0);
-                } else {
-                    let pane_idx = self.win(wid).map_or(0, |w| w.tab().active_pane);
-                    if let Some(w) = self.win_mut(wid) {
-                        w.pane_mut().show_once_read(vec![file]);
-                    }
-                    self.navigate_pane(wid, pane_idx, Location::Path(folder));
-                }
-            }
-            Message::RunSelected(wid) => {
-                let entry = self.win_mut(wid).and_then(|w| {
-                    w.context_menu = None;
-                    match w.pane().selected_entries().as_slice() {
-                        [entry] => Some((*entry).clone()),
-                        _ => None,
-                    }
-                });
-                if let Some(entry) = entry {
-                    self.run_program(wid, entry);
-                }
-            }
-            Message::SetStarred(wid, paths, starred) => {
-                for path in &paths {
-                    crate::starred::set_starred(path, starred);
-                }
-                for w in &mut self.windows {
-                    w.context_menu = None;
-                    for tab in &mut w.tabs {
-                        for pane in &mut tab.panes {
-                            mark_starred(pane, |p| paths.iter().any(|x| x == p), starred);
-                        }
-                    }
-                }
-                if self
-                    .win(wid)
-                    .is_some_and(|w| w.pane().location == Location::Favorites)
-                {
-                    self.reload_panes_in(&[]);
-                }
-            }
-            Message::OpenNewFolderWithSelection(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let names: Vec<String> = w
-                        .pane()
-                        .selected_entries()
-                        .iter()
-                        .map(|e| e.name.clone())
-                        .collect();
-                    let files = w.pane().selected_paths();
-                    if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf)
-                        && files.len() > 1
-                    {
-                        w.dialog = Some(WindowDialog::NewFolder {
-                            dir,
-                            name: crate::naming::common_name(&names),
-                            files,
-                        });
-                    }
-                }
-            }
-            Message::TrashSelected(wid) => {
-                let paths = self
-                    .win_mut(wid)
-                    .map(|w| {
-                        w.context_menu = None;
-                        w.pane().selected_paths()
-                    })
-                    .unwrap_or_default();
-                if !paths.is_empty() {
-                    self.start_job(wid, JobKind::Trash { files: paths });
-                }
-            }
-            Message::RestoreSelected(wid) => {
-                let entries: Vec<FileEntry> = self
-                    .win_mut(wid)
-                    .map(|w| {
-                        w.context_menu = None;
-                        w.pane().selected_entries().into_iter().cloned().collect()
-                    })
-                    .unwrap_or_default();
-                let pairs: Vec<(PathBuf, PathBuf)> = entries
-                    .into_iter()
-                    .filter_map(|e| Some((e.path, e.trash_original?)))
-                    .collect();
-                if !pairs.is_empty() {
-                    self.start_job(wid, JobKind::Restore { pairs });
-                }
-            }
-            Message::AskDeleteSelected(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let paths = w.pane().selected_paths();
-                    if !paths.is_empty() {
-                        w.dialog = Some(WindowDialog::ConfirmDelete { paths });
-                    }
-                }
-            }
-            Message::ConfirmDelete(wid) => {
-                let paths = self.win_mut(wid).and_then(|w| {
-                    if let Some(WindowDialog::ConfirmDelete { paths }) = w.dialog.take() {
-                        Some(paths)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(paths) = paths {
-                    self.start_job(wid, JobKind::Delete { files: paths });
-                }
-            }
+            Message::OpenItemLocation(wid, new_tab) => self.on_open_item_location(wid, new_tab),
+            Message::RunSelected(wid) => self.on_run_selected(wid),
+            Message::SetStarred(wid, paths, starred) => self.on_set_starred(wid, paths, starred),
+            Message::OpenNewFolderWithSelection(wid) => self.on_open_new_folder_with_selection(wid),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_delete_and_links(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::TrashSelected(wid) => self.on_trash_selected(wid),
+            Message::RestoreSelected(wid) => self.on_restore_selected(wid),
+            Message::AskDeleteSelected(wid) => self.on_ask_delete_selected(wid),
+            Message::ConfirmDelete(wid) => self.on_confirm_delete(wid),
             Message::AskEmptyTrash(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.dialog = Some(WindowDialog::ConfirmEmptyTrash);
                 }
             }
-            Message::ConfirmEmptyTrash(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.dialog = None;
-                }
-                // Everything in the trash goes, hidden items and those a view leaves out
-                // too.
-                let files: Vec<PathBuf> = crate::trash::folders()
-                    .into_iter()
-                    .filter_map(|trash| fs::read_dir(trash.join("files")).ok())
-                    .flat_map(|read| read.flatten().map(|item| item.path()))
-                    .collect();
-                if !files.is_empty() {
-                    self.start_job(wid, JobKind::Delete { files });
-                }
-            }
-            Message::CreateLink(wid) => {
-                let Some((dir, paths)) = self.win_mut(wid).and_then(|w| {
-                    w.context_menu = None;
-                    Some((
-                        w.pane().location.as_path()?.to_path_buf(),
-                        w.pane().selected_paths(),
-                    ))
-                }) else {
-                    return;
-                };
-                if !paths.is_empty() {
-                    self.start_job(
-                        wid,
-                        JobKind::Link {
-                            files: paths,
-                            dest: dir,
-                        },
-                    );
-                }
-            }
-            Message::OpenTerminal(wid, dir) => {
-                let target = dir.or_else(|| {
-                    self.win(wid)
-                        .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf))
-                });
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-                if let Some(dir) = target
-                    && let Err(e) = crate::terminal::open_in(&dir)
-                {
-                    self.toast(wid, e, None);
-                }
-            }
-            Message::ToggleStar(wid, path) => {
-                let now_starred = crate::starred::toggle(&path);
-                for w in &mut self.windows {
-                    w.context_menu = None;
-                    for tab in &mut w.tabs {
-                        for pane in &mut tab.panes {
-                            mark_starred(pane, |p| p == path.as_path(), now_starred);
-                        }
-                    }
-                }
-                if self
-                    .win(wid)
-                    .is_some_and(|w| w.pane().location == Location::Favorites)
-                {
-                    self.reload_panes_in(&[]);
-                }
-            }
-            Message::PickIcon(wid, folder) => {
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    match blocking::unblock(crate::custom_icon::pick).await {
-                        Ok(Some(picture)) => {
-                            sender.send(Message::SetIcon(wid, folder, Some(picture)));
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::warn!(
-                                "no file chooser to pick an icon for {}: {error}",
-                                folder.display()
-                            );
-                            sender.send(Message::IconSet(wid, folder, false));
-                        }
-                    }
-                })
-                .detach();
-            }
-            Message::SetIcon(wid, folder, picture) => {
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    let (folder, set) = blocking::unblock(move || {
-                        let set = crate::custom_icon::set(&folder, picture.as_deref());
-                        if let Err(error) = &set {
-                            tracing::warn!(
-                                "could not set the icon of {}: {error}",
-                                folder.display()
-                            );
-                        }
-                        (folder, set.is_ok())
-                    })
-                    .await;
-                    sender.send(Message::IconSet(wid, folder, set));
-                })
-                .detach();
-            }
-            Message::IconSet(wid, folder, set) => {
-                if set {
-                    let picture = crate::custom_icon::of(&folder);
-                    for w in &mut self.windows {
-                        if let Some(WindowDialog::Properties { entry, .. }) = &mut w.dialog
-                            && entry.path == folder
-                        {
-                            entry.thumbnail.clone_from(&picture);
-                        }
-                    }
-                    self.reload_panes_in(&[folder]);
-                } else {
-                    self.toast(wid, tr!("could-not-change-icon"), None);
-                }
-            }
+            Message::ConfirmEmptyTrash(wid) => self.on_confirm_empty_trash(wid),
+            Message::CreateLink(wid) => self.on_create_link(wid),
+            Message::OpenTerminal(wid, dir) => self.on_open_terminal(wid, dir),
+            Message::ToggleStar(wid, path) => self.on_toggle_star(wid, path),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_icons_and_tags(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::PickIcon(wid, folder) => self.on_pick_icon(wid, folder),
+            Message::SetIcon(wid, folder, picture) => self.on_set_icon(wid, folder, picture),
+            Message::IconSet(wid, folder, set) => self.on_icon_set(wid, folder, set),
             message @ (Message::TagFiles(..)
             | Message::Tagged(..)
             | Message::SetTagColour(..)
@@ -3235,1490 +5614,248 @@ impl SpiralApp {
             | Message::OpenRenamePlace(..)
             | Message::RenamePlaceInput(..)
             | Message::ConfirmRenamePlace(..)) => self.tags_message(message),
-            Message::AddBookmark(wid, loc) => {
-                crate::bookmarks::add(&loc);
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_sidebar_and_bookmarks(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::AddBookmark(wid, loc) => self.on_add_bookmark(wid, loc),
             Message::MoveBookmark(moved, anchor, after) => {
                 crate::bookmarks::move_to(&moved, Some((&anchor, after)));
             }
             Message::MoveTag(moved, anchor, after) => {
                 crate::tags::move_to(&moved, Some((&anchor, after)));
             }
-            Message::DragSidebarItem(wid, section, item, index, phase) => match phase {
-                DragPhase::Began => {
-                    self.close_menu(wid);
-                    self.sidebar_drag = Some(SidebarDrag {
-                        win: wid,
-                        section,
-                        item,
-                        at: index,
-                    });
-                }
-                DragPhase::Moved => {}
-                DragPhase::Ended | DragPhase::Refused => {
-                    self.sidebar_drag = None;
-                }
-            },
+            Message::DragSidebarItem(wid, section, item, index, phase) => {
+                self.on_drag_sidebar_item(wid, section, item, index, phase)
+            }
             Message::SidebarItemOver(wid, section, before) => {
-                if let Some(drag) = self
-                    .sidebar_drag
-                    .as_mut()
-                    .filter(|d| d.win == wid && d.section == section)
-                {
-                    let to = if before > drag.at { before - 1 } else { before };
-                    if to != drag.at {
-                        drag.at = to;
-                    }
-                }
+                self.on_sidebar_item_over(wid, section, before)
             }
             Message::DropSidebarItem(wid, section, slot, fallback) => {
-                let Some(mut drag) = self
-                    .sidebar_drag
-                    .take()
-                    .filter(|d| d.win == wid && d.section == section)
-                else {
-                    if let Some(msg) = fallback {
-                        self.handle(*msg);
-                    }
-                    return;
-                };
-                if let Some(before) = slot {
-                    drag.at = if before > drag.at { before - 1 } else { before };
-                }
-                let show_hidden = self.win(wid).is_some_and(|w| w.sidebar_show_hidden);
-                Self::commit_sidebar_drop(&drag, show_hidden);
+                self.on_drop_sidebar_item(wid, section, slot, fallback)
             }
-            Message::BookmarkFolders(wid, paths) => {
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    // A share that stopped answering would hold the window up.
-                    let folders = blocking::unblock(move || {
-                        paths
-                            .into_iter()
-                            .filter(|path| path.is_dir())
-                            .collect::<Vec<_>>()
-                    })
-                    .await;
-                    for folder in folders {
-                        sender.send(Message::AddBookmark(wid, Location::Path(folder)));
-                    }
-                })
-                .detach();
-            }
-            Message::RemoveBookmark(wid, loc) => {
-                crate::bookmarks::remove(&loc);
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-            }
-            Message::ExtractSelected(wid) => {
-                let Some((dest, paths)) = self.win_mut(wid).and_then(|w| {
-                    w.context_menu = None;
-                    Some((
-                        w.pane().location.as_path()?.to_path_buf(),
-                        w.pane().selected_paths(),
-                    ))
-                }) else {
-                    return;
-                };
-                if !paths.is_empty() {
-                    self.start_job(
-                        wid,
-                        JobKind::Extract {
-                            archives: paths,
-                            dest,
-                        },
-                    );
-                }
-            }
-            Message::RunDropIn(wid, entry, paths) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-                file_utils::open_with_entry(*entry, paths);
-            }
+            Message::BookmarkFolders(wid, paths) => self.on_bookmark_folders(wid, paths),
+            Message::RemoveBookmark(wid, loc) => self.on_remove_bookmark(wid, loc),
+            Message::ExtractSelected(wid) => self.on_extract_selected(wid),
+            Message::RunDropIn(wid, entry, paths) => self.on_run_drop_in(wid, *entry, paths),
             Message::CreateFromTemplate(wid, template) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf) {
-                        let name = template
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        w.dialog = Some(WindowDialog::NewFile {
-                            dir,
-                            name,
-                            template: Some(template),
-                        });
-                    }
-                }
+                self.on_create_from_template(wid, template)
             }
-            Message::DropFiles(dropped) => {
-                let Dropped {
-                    win: wid,
-                    dest,
-                    uris,
-                    action,
-                    at,
-                } = *dropped;
-                if self
-                    .desktop
-                    .as_ref()
-                    .is_some_and(|desktop| desktop.win == wid)
-                    && let Location::Path(dir) = &dest
-                    && self.win(wid).and_then(|w| w.pane().location.as_path())
-                        == Some(dir.as_path())
-                {
-                    let own: Vec<String> = uris
-                        .iter()
-                        .filter_map(|uri| path_of_uri(uri))
-                        .filter(|path| path.parent() == Some(dir.as_path()))
-                        .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
-                        .collect();
-                    if !own.is_empty() {
-                        self.move_desktop_icons(own, at);
-                    }
-                    let coming: Vec<String> = uris
-                        .iter()
-                        .filter_map(|uri| path_of_uri(uri))
-                        .filter(|path| path.parent() != Some(dir.as_path()) && path != dir)
-                        .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
-                        .collect();
-                    if let Some(desktop) = &mut self.desktop
-                        && let Some(on) = desktop.on.clone()
-                        && !coming.is_empty()
-                    {
-                        desktop.expect(coming, on, at);
-                    }
-                }
-                let files = uris.iter().filter_map(|u| path_of_uri(u));
-                match dest {
-                    // Trashed whichever way they were dragged.
-                    Location::Trash => {
-                        let files: Vec<PathBuf> = files.collect();
-                        if !files.is_empty() {
-                            self.start_job(wid, JobKind::Trash { files });
-                        }
-                    }
-                    Location::Path(dest) => {
-                        let sources: Vec<PathBuf> = files
-                            .filter(|p| p != &dest && p.parent() != Some(dest.as_path()))
-                            .collect();
-                        if sources.is_empty() {
-                            return;
-                        }
-                        match action {
-                            DropAction::Copy => self.drop_as(wid, dest, sources, DropChoice::Copy),
-                            DropAction::Move => self.drop_as(wid, dest, sources, DropChoice::Move),
-                            DropAction::Ask => {
-                                if let Some(w) = self.win_mut(wid) {
-                                    w.context_menu = Some(ContextMenu::Drop { at, dest, sources });
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            Message::DropFiles(dropped) => self.apply_drop_files(*dropped),
             Message::DropAs(wid, dest, sources, choice) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-                self.drop_as(wid, dest, sources, choice);
+                self.on_drop_as(wid, dest, sources, choice)
             }
             Message::Undo(wid) => self.undo(wid),
             Message::Redo(wid) => self.redo(wid),
+            other => return Some(other),
+        }
+        None
+    }
 
-            Message::HideSidebarPlace(wid, key, hide) => {
-                crate::prefs::set_place_hidden(&key, hide);
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-            }
-            Message::ToggleSidebarShowHidden(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.sidebar_show_hidden = !w.sidebar_show_hidden;
-                    w.context_menu = None;
-                }
-            }
+    fn route_devices_and_prefs_dialog(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::HideSidebarPlace(wid, key, hide) => self.on_hide_sidebar_place(wid, key, hide),
+            Message::ToggleSidebarShowHidden(wid) => self.on_toggle_sidebar_show_hidden(wid),
             Message::HideComputerPlace(wid, key, hide) => {
-                crate::prefs::set_hidden_on_computer(&key, hide);
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
+                self.on_hide_computer_place(wid, key, hide)
             }
             Message::ToggleComputerShowHidden(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.pane_mut().computer_show_hidden = !w.pane().computer_show_hidden;
                 }
             }
-            Message::ActivateDevice(wid, dev) => {
-                let dev = *dev;
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-                if let Some(mp) = dev.mount_point {
-                    let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
-                    self.navigate_pane(wid, pi, Location::Path(mp));
-                } else if dev.is_encrypted {
-                    if let Some(obj) = dev.object_path
-                        && let Some(w) = self.win_mut(wid)
-                    {
-                        w.dialog = Some(WindowDialog::UnlockDevice {
-                            object_path: obj,
-                            name: dev.name,
-                            passphrase: meridian_toolkit::Secret::default(),
-                        });
-                    }
-                } else if let Some(obj) = dev.object_path {
-                    let sender = self.sender.clone();
-                    meridian_loop::Task::start(async move {
-                        let res = disks::mount_device(&obj).await;
-                        sender.send(Message::DeviceMounted(wid, res));
-                    })
-                    .detach();
-                }
-            }
-            Message::EjectDevice(wid, dev) => {
-                let dev = *dev;
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    let res = disks::unmount_device(&dev).await;
-                    sender.send(Message::DeviceUnmounted(wid, res));
-                })
-                .detach();
-            }
-            Message::DeviceMounted(wid, res) => {
-                self.refresh_devices_async();
-                match res {
-                    Ok(mp) => {
-                        let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
-                        self.navigate_pane(wid, pi, Location::Path(mp));
-                    }
-                    Err(e) => self.toast(wid, e, None),
-                }
-            }
-            Message::DeviceUnmounted(wid, res) => {
-                self.refresh_devices_async();
-                match res {
-                    Ok(()) => self.toast(wid, tr!("drive-ejected"), None),
-                    Err(e) => self.toast(wid, e, None),
-                }
-            }
-            Message::DeviceUnlocked(wid, _obj, res) => match res {
-                Ok(cleartext) => {
-                    let sender = self.sender.clone();
-                    meridian_loop::Task::start(async move {
-                        let res = disks::mount_device(&cleartext).await;
-                        sender.send(Message::DeviceMounted(wid, res));
-                    })
-                    .detach();
-                }
-                Err(e) => self.toast(wid, e, None),
-            },
-
+            Message::ActivateDevice(wid, dev) => self.on_activate_device(wid, dev),
+            Message::EjectDevice(wid, dev) => self.on_eject_device(wid, dev),
+            Message::DeviceMounted(wid, res) => self.on_device_mounted(wid, res),
+            Message::DeviceUnmounted(wid, res) => self.on_device_unmounted(wid, res),
+            Message::DeviceUnlocked(wid, _obj, res) => self.on_device_unlocked(wid, res),
             Message::OpenPreferences(wid) => self.handle(Message::OpenPreferencesAt(wid, 0)),
-            Message::OpenPreferencesAt(wid, page) => {
-                let terminals = crate::terminal::installed();
-                let mut displays = crate::desktop::displays::Displays::open(
-                    &crate::desktop::displays::Displays::default_path(),
-                )
-                .known_keys();
-                if let Some(desktop) = &self.desktop {
-                    for key in desktop.displays.known_keys() {
-                        if !displays.contains(&key) {
-                            displays.push(key);
-                        }
-                    }
-                }
-                let chosen_display = crate::prefs::desktop().main_display;
-                if !chosen_display.is_empty() && !displays.contains(&chosen_display) {
-                    displays.push(chosen_display);
-                }
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    w.dialog = Some(WindowDialog::Preferences {
-                        page,
-                        terminals,
-                        displays,
-                    });
-                }
-            }
-            Message::SetPreferencesPage(wid, page) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Preferences { page: slot, .. }) = &mut w.dialog
-                {
-                    *slot = page;
-                }
-            }
-            Message::OpenProperties(wid, explicit) => {
-                if explicit.is_none()
-                    && let Some(selected) = self.win(wid).map(|w| {
-                        w.pane()
-                            .selected_entries()
-                            .into_iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
-                    && selected.len() > 1
-                {
-                    self.props_generation += 1;
-                    let summary_gen = self.props_generation;
-                    let paths: Vec<(PathBuf, bool, u64)> = selected
-                        .iter()
-                        .map(|e| (e.path.clone(), e.is_dir, e.size))
-                        .collect();
-                    if let Some(w) = self.win_mut(wid) {
-                        w.context_menu = None;
-                        w.dialog = Some(WindowDialog::MultiProperties {
-                            entries: selected,
-                            summary: None,
-                            summary_gen,
-                        });
-                    }
-                    let sender = self.sender.clone();
-                    meridian_loop::Task::start(async move {
-                        let (bytes, count) = blocking::unblock(move || {
-                            let mut total_bytes = 0u64;
-                            let mut total_items = 0usize;
-                            for (path, is_dir, size) in paths {
-                                if is_dir {
-                                    let (b, c) = dir_size(&path);
-                                    total_bytes = total_bytes.saturating_add(b);
-                                    total_items = total_items.saturating_add(c);
-                                } else {
-                                    total_bytes = total_bytes.saturating_add(size);
-                                    total_items = total_items.saturating_add(1);
-                                }
-                            }
-                            (total_bytes, total_items)
-                        })
-                        .await;
-                        sender.send(Message::PropertiesSummaryReady(
-                            wid,
-                            summary_gen,
-                            bytes,
-                            count,
-                        ));
-                    })
-                    .detach();
-                    return;
-                }
-                let entry = explicit.map(|e| *e).or_else(|| {
-                    let w = self.win(wid)?;
-                    w.pane()
-                        .selected_entries()
-                        .first()
-                        .copied()
-                        .cloned()
-                        .or_else(|| {
-                            w.pane()
-                                .location
-                                .as_path()
-                                .and_then(|p| file_utils::inspect_path(p, false))
-                        })
-                });
-                let Some(entry) = entry else {
-                    return;
-                };
-                self.props_generation += 1;
-                let summary_gen = self.props_generation;
-                let is_dir = entry.is_dir;
-                let path = entry.path.clone();
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    w.dialog = Some(WindowDialog::Properties {
-                        mode: entry.mode,
-                        entry: entry.clone(),
-                        page: 0,
-                        facts: None,
-                        dir_summary: None,
-                        enclosed: None,
-                        disk: is_dir.then_some(DiskPage::Reading),
-                        summary_gen,
-                    });
-                }
-                let sender = self.sender.clone();
-                if is_dir {
-                    let (sizing, disk_sender) = (path.clone(), sender.clone());
-                    meridian_loop::Task::start(async move {
-                        let (bytes, count) = blocking::unblock(move || dir_size(&sizing)).await;
-                        sender.send(Message::PropertiesSummaryReady(
-                            wid,
-                            summary_gen,
-                            bytes,
-                            count,
-                        ));
-                    })
-                    .detach();
-                    meridian_loop::Task::start(async move {
-                        let on = path.clone();
-                        let facts = blocking::unblock(move || crate::disks::disk_facts(&on)).await;
-                        disk_sender.send(Message::PropertiesDiskReady(wid, path, facts));
-                    })
-                    .detach();
-                } else {
-                    meridian_loop::Task::start(async move {
-                        let facts = crate::metadata::read(&entry).await;
-                        sender.send(Message::DetailsFactsReady {
-                            win: wid,
-                            path,
-                            facts,
-                        });
-                    })
-                    .detach();
-                }
-            }
-            Message::SetPropertiesPage(wid, page) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Properties { page: slot, .. }) = &mut w.dialog
-                {
-                    *slot = page;
-                }
-            }
+            Message::OpenPreferencesAt(wid, page) => self.on_open_preferences_at(wid, page),
+            Message::SetPreferencesPage(wid, page) => self.on_set_preferences_page(wid, page),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_properties(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::OpenProperties(wid, explicit) => self.open_properties(wid, explicit),
+            Message::SetPropertiesPage(wid, page) => self.on_set_properties_page(wid, page),
             Message::PropertiesDiskReady(wid, path, facts) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Properties { entry, disk, .. }) = &mut w.dialog
-                    && entry.path == path
-                {
-                    *disk = Some(
-                        facts.map_or(DiskPage::Unknown, |facts| DiskPage::Read(Arc::new(facts))),
-                    );
-                }
+                self.on_properties_disk_ready(wid, path, facts)
             }
-            Message::OpenInDisks(device) => {
-                let tool = crate::disks::DISK_TOOL;
-                if let Some(program) = file_utils::find_program_in_path(tool)
-                    && let Err(e) = std::process::Command::new(program)
-                        .args(["--block-device", &device])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                {
-                    tracing::warn!("cannot start {tool} for {device}: {e}");
-                }
-            }
+            Message::OpenInDisks(device) => self.on_open_in_disks(device),
             Message::PropertiesSummaryReady(wid, generation, bytes, count) => {
-                if let Some(w) = self.win_mut(wid) {
-                    match &mut w.dialog {
-                        Some(WindowDialog::Properties {
-                            dir_summary,
-                            summary_gen,
-                            ..
-                        }) if *summary_gen == generation => {
-                            *dir_summary = Some((bytes, count));
-                        }
-                        Some(WindowDialog::MultiProperties {
-                            summary,
-                            summary_gen,
-                            ..
-                        }) if *summary_gen == generation => {
-                            *summary = Some((bytes, count));
-                        }
-                        _ => {}
-                    }
-                }
+                self.on_properties_summary_ready(wid, generation, bytes, count)
             }
             Message::RevealFromProperties(wid, dir, select) => {
-                let (is_desktop, pane_idx) = self
-                    .win(wid)
-                    .map(|w| (w.kind == WindowKind::Desktop, w.tab().active_pane))
-                    .unwrap_or((false, 0));
-                if let Some(w) = self.win_mut(wid) {
-                    w.dialog = None;
-                }
-                if is_desktop {
-                    desktop::open_in_files(&Location::Path(dir));
-                } else if let Some(target) = select {
-                    self.handle(Message::NavigateChoosing(
-                        wid,
-                        pane_idx,
-                        Location::Path(dir),
-                        target,
-                    ));
-                } else {
-                    self.navigate_pane(wid, pane_idx, Location::Path(dir));
-                }
+                self.on_reveal_from_properties(wid, dir, select)
             }
-            Message::ToggleExecutableBit(wid, path) => {
-                if let Ok(meta) = fs::metadata(&path) {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = meta.permissions().mode();
-                    let next = if (mode & 0o111) != 0 {
-                        mode & !0o111
-                    } else {
-                        mode | ((mode & 0o444) >> 2) | 0o100
-                    };
-                    self.set_mode(wid, &path, next);
-                }
-            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_permissions(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::ToggleExecutableBit(wid, path) => self.on_toggle_executable_bit(wid, path),
             Message::SetAccessLevel(wid, shift, level) => {
-                if let Some(w) = self.win(wid)
-                    && let Some(WindowDialog::Properties { entry, mode, .. }) = &w.dialog
-                {
-                    let next = file_utils::with_access_level(*mode, shift, level, entry.is_dir);
-                    let path = entry.path.clone();
-                    self.set_mode(wid, &path, next);
-                }
+                self.on_set_access_level(wid, shift, level)
             }
-            Message::OpenEnclosedAccess(wid) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Properties { enclosed, .. }) = &mut w.dialog
-                {
-                    *enclosed = Some([[0; 3]; 2]);
-                }
-            }
+            Message::OpenEnclosedAccess(wid) => self.on_open_enclosed_access(wid),
             Message::SetEnclosedAccess(wid, folders, class, choice) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Properties {
-                        enclosed: Some(picked),
-                        ..
-                    }) = &mut w.dialog
-                {
-                    picked[usize::from(folders)][class] = choice;
-                }
+                self.on_set_enclosed_access(wid, folders, class, choice)
             }
-            Message::DismissEnclosedAccess(wid) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Properties { enclosed, .. }) = &mut w.dialog
-                {
-                    *enclosed = None;
-                }
-            }
-            Message::ConfirmEnclosedAccess(wid) => {
-                let Some(w) = self.win_mut(wid) else {
-                    return;
-                };
-                let Some(WindowDialog::Properties {
-                    entry, enclosed, ..
-                }) = &mut w.dialog
-                else {
-                    return;
-                };
-                let Some([files, folders]) = enclosed.take() else {
-                    return;
-                };
-                // (value, mask) over the three classes, owner first; a class
-                // left at 0 is left as it is.
-                let bits = |picked: [usize; 3], levels: &[u32], mask: u32| {
-                    picked
-                        .into_iter()
-                        .zip([6, 3, 0])
-                        .filter(|(choice, _)| *choice > 0)
-                        .fold((0, 0), |(value, all), (choice, shift)| {
-                            (value | levels[choice - 1] << shift, all | mask << shift)
-                        })
-                };
-                // A file keeps its execute bits; the levels speak of reading
-                // and writing only.
-                let files = bits(files, &file_utils::FILE_LEVELS, 6);
-                let folders = bits(folders, &file_utils::DIR_LEVELS, 7);
-                if files.1 != 0 || folders.1 != 0 {
-                    let folder = entry.path.clone();
-                    self.start_job(
-                        wid,
-                        JobKind::SetPermissions {
-                            folder,
-                            files,
-                            folders,
-                        },
-                    );
-                }
-            }
-            Message::OpenPreview(wid) => {
-                self.close_menu(wid);
-                if self
-                    .win(wid)
-                    .is_some_and(|w| matches!(w.dialog, Some(WindowDialog::Preview(_))))
-                {
-                    if let Some(w) = self.win_mut(wid) {
-                        w.dialog = None;
-                    }
-                    if let Some(desktop) = &mut self.desktop
-                        && desktop.win == wid
-                    {
-                        desktop.preview_size = None;
-                    }
-                    return;
-                }
-                let Some(entry) = self
-                    .win(wid)
-                    .and_then(|w| w.pane().selected_entries().first().copied().cloned())
-                else {
-                    return;
-                };
-                if entry.is_dir {
-                    return;
-                }
-                self.preview_generation += 1;
-                let generation = self.preview_generation;
-                if let Some(w) = self.win_mut(wid) {
-                    w.dialog = Some(WindowDialog::Preview(preview::Preview::of(
-                        entry, generation,
-                    )));
-                }
-                self.update(Message::PreviewSettled(wid, generation));
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    meridian_loop::sleep(preview::REVEAL_DELAY).await;
-                    sender.send(Message::PreviewReveal(wid, generation));
-                })
-                .detach();
-            }
-            Message::PreviewStep(wid, delta) => {
-                self.preview_generation += 1;
-                let generation = self.preview_generation;
-                let Some(w) = self.win_mut(wid) else {
-                    return;
-                };
-                let Some(WindowDialog::Preview(shown)) = &w.dialog else {
-                    return;
-                };
-                let pane = w.pane();
-                let Some(next) =
-                    preview::stepped(pane.visible_entries(), &shown.entry.path, delta).cloned()
-                else {
-                    return;
-                };
-                let path = next.path.clone();
-                w.dialog = Some(WindowDialog::Preview(shown.stepped_to(next, generation)));
-                let pane = w.pane_mut();
-                pane.select_paths(std::slice::from_ref(&path));
-                pane.cursor = Some(path);
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    meridian_loop::sleep(preview::LOAD_DELAY).await;
-                    sender.send(Message::PreviewSettled(wid, generation));
-                })
-                .detach();
-            }
-            Message::PreviewSettled(wid, generation) => {
-                let Some(entry) = self.win(wid).and_then(|w| match &w.dialog {
-                    Some(WindowDialog::Preview(shown)) if shown.generation == generation => {
-                        Some(shown.entry.clone())
-                    }
-                    _ => None,
-                }) else {
-                    return;
-                };
-                if preview::is_mp4_video(&entry.mime_type)
-                    && let Some(display) = &self.display
-                {
-                    let notify = self.sender.clone();
-                    if let Some(video) = preview::Video::open(&entry.path, display, move || {
-                        notify.send(Message::PreviewVideoTick(wid, generation));
-                    }) {
-                        if let Some(w) = self.win_mut(wid)
-                            && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
-                            && preview.generation == generation
-                        {
-                            preview.video = Some(video);
-                            preview.loading = false;
-                            preview.revealed = true;
-                        }
-                        return;
-                    }
-                }
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    let shown = blocking::unblock(move || preview::load(&entry)).await;
-                    sender.send(Message::PreviewLoaded {
-                        win: wid,
-                        generation,
-                        shown,
-                    });
-                })
-                .detach();
-            }
+            Message::DismissEnclosedAccess(wid) => self.on_dismiss_enclosed_access(wid),
+            Message::ConfirmEnclosedAccess(wid) => self.on_confirm_enclosed_access(wid),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_preview(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::OpenPreview(wid) => self.on_open_preview(wid),
+            Message::PreviewStep(wid, delta) => self.on_preview_step(wid, delta),
+            Message::PreviewSettled(wid, generation) => self.on_preview_settled(wid, generation),
             Message::PreviewLoaded {
                 win,
                 generation,
                 shown,
-            } => {
-                if let Some(w) = self.win_mut(win)
-                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
-                    && preview.generation == generation
-                {
-                    preview.shown = shown;
-                    preview.loading = false;
-                    self.read_preview_picture(win);
-                }
-            }
-            Message::PreviewReveal(wid, generation) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
-                    && preview.generation == generation
-                {
-                    preview.revealed = true;
-                }
-            }
+            } => self.on_preview_loaded(win, generation, shown),
+            Message::PreviewReveal(wid, generation) => self.on_preview_reveal(wid, generation),
             Message::PreviewPictureRead {
                 win,
                 generation,
                 path,
-            } => {
-                if let Some(w) = self.win_mut(win)
-                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
-                    && preview.generation == generation
-                    && preview.to_read().as_ref() == Some(&path)
-                {
-                    preview.picture_read = true;
-                    preview.revealed = true;
-                }
-            }
-            Message::PreviewOpen(wid) => {
-                let Some(w) = self.win_mut(wid) else {
-                    return;
-                };
-                let Some(WindowDialog::Preview(preview)) = w.dialog.take() else {
-                    return;
-                };
-                let pane_idx = w.tab().active_pane;
-                if let Some(desktop) = &mut self.desktop
-                    && desktop.win == wid
-                {
-                    desktop.preview_size = None;
-                }
-                self.activate_entry(wid, pane_idx, preview.entry);
-            }
-            Message::PreviewPage(wid, delta) => {
-                let Some(w) = self.win_mut(wid) else {
-                    return;
-                };
-                let Some(WindowDialog::Preview(preview)) = &mut w.dialog else {
-                    return;
-                };
-                let preview::Shown::Pages { pages, .. } = &preview.shown else {
-                    return;
-                };
-                let last = pages.len().saturating_sub(1);
-                let page = preview.page.saturating_add_signed(delta).min(last);
-                if page == preview.page {
-                    return;
-                }
-                let drawn = pages[page].is_some();
-                preview.page = page;
-                preview.zoom = None;
-                preview.pan = (0.0, 0.0);
-                if drawn {
-                    self.read_preview_picture(wid);
-                    return;
-                }
-                let (pdf, generation) = (preview.entry.path.clone(), preview.generation);
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    let drawn = blocking::unblock(move || preview::draw_page(&pdf, page)).await;
-                    sender.send(Message::PreviewPageDrawn {
-                        win: wid,
-                        generation,
-                        page,
-                        drawn,
-                    });
-                })
-                .detach();
-            }
+            } => self.on_preview_picture_read(win, generation, path),
+            Message::PreviewOpen(wid) => self.on_preview_open(wid),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_preview_viewport(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::PreviewPage(wid, delta) => self.on_preview_page(wid, delta),
             Message::PreviewPageDrawn {
                 win,
                 generation,
                 page,
                 drawn,
-            } => {
-                if let Some(w) = self.win_mut(win)
-                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
-                    && preview.generation == generation
-                    && let preview::Shown::Pages { pages, .. } = &mut preview.shown
-                    && let Some(slot) = pages.get_mut(page)
-                {
-                    *slot = drawn;
-                    if preview.page == page {
-                        self.read_preview_picture(win);
-                    }
-                }
-            }
-            Message::PreviewZoom(wid, step) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let room = preview::room(w.chrome.size());
-                    if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
-                        let shape = preview.shape(room);
-                        let before = preview.zoom;
-                        preview.zoom = preview.zoomed(step, shape);
-                        // Zoomed around the middle: what was there stays there.
-                        preview.pan = match (before, preview.zoom) {
-                            (Some(from), Some(to)) => {
-                                let ratio = to / from;
-                                (preview.pan.0 * ratio, preview.pan.1 * ratio)
-                            }
-                            _ => (0.0, 0.0),
-                        };
-                    }
-                }
-            }
-            Message::PreviewZoomToggle(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let room = preview::room(w.chrome.size());
-                    if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
-                        preview.zoom = preview.toggled(preview.shape(room));
-                        preview.pan = (0.0, 0.0);
-                    }
-                }
-            }
-            Message::PreviewPinch(wid, pinch) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let size = w.chrome.size();
-                    let room = preview::room(size);
-                    if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
-                        let shape = preview.shape(room);
-                        preview.pinch(pinch, shape, size);
-                    }
-                }
-            }
-            Message::PreviewScroll(wid, delta) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let room = preview::room(w.chrome.size());
-                    if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
-                        let shape = preview.shape(room);
-                        preview.scroll(delta, shape);
-                    }
-                }
-            }
-            Message::PreviewPan(wid, drag) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
-                {
-                    preview::panned(preview, drag);
-                }
-            }
-            Message::PreviewVideo(wid, event) => {
-                if let Some(w) = self.win(wid)
-                    && let Some(WindowDialog::Preview(preview)) = &w.dialog
-                    && let Some(video) = &preview.video
-                {
-                    video.apply(event);
-                }
-            }
+            } => self.on_preview_page_drawn(win, generation, page, drawn),
+            Message::PreviewZoom(wid, step) => self.on_preview_zoom(wid, step),
+            Message::PreviewZoomToggle(wid) => self.on_preview_zoom_toggle(wid),
+            Message::PreviewPinch(wid, pinch) => self.on_preview_pinch(wid, pinch),
+            Message::PreviewScroll(wid, delta) => self.on_preview_scroll(wid, delta),
+            Message::PreviewPan(wid, drag) => self.on_preview_pan(wid, drag),
+            Message::PreviewVideo(wid, event) => self.on_preview_video(wid, event),
             Message::PreviewVideoTick(wid, generation) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
-                    && preview.generation == generation
-                {
-                    preview.video_tick = preview.video_tick.wrapping_add(1);
-                }
+                self.on_preview_video_tick(wid, generation)
             }
+            other => return Some(other),
+        }
+        None
+    }
 
-            Message::OpenNewFolder(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf) {
-                        w.dialog = Some(WindowDialog::NewFolder {
-                            dir,
-                            name: String::new(),
-                            files: Vec::new(),
-                        });
-                    }
-                }
-            }
-            Message::NewFolderInput(wid, name) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::NewFolder { name: slot, .. }) = &mut w.dialog
-                {
-                    *slot = name;
-                }
-            }
-            Message::ConfirmNewFolder(wid) => {
-                let data = self.win_mut(wid).and_then(|w| {
-                    if let Some(WindowDialog::NewFolder { dir, name, files }) = w.dialog.take() {
-                        Some((dir, name, files))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((parent, name, files)) = data {
-                    let name = name.trim().to_owned();
-                    let kind = if files.is_empty() {
-                        JobKind::CreateFolder { parent, name }
-                    } else {
-                        JobKind::NewFolderWith {
-                            parent,
-                            name,
-                            files,
-                        }
-                    };
-                    self.start_job(wid, kind);
-                }
-            }
-            Message::OpenNewFile(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf) {
-                        w.dialog = Some(WindowDialog::NewFile {
-                            dir,
-                            name: tr!("untitled-document"),
-                            template: None,
-                        });
-                    }
-                }
-            }
-            Message::NewFileInput(wid, name) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::NewFile { name: slot, .. }) = &mut w.dialog
-                {
-                    *slot = name;
-                }
-            }
-            Message::ConfirmNewFile(wid) => {
-                let data = self.win_mut(wid).and_then(|w| {
-                    if let Some(WindowDialog::NewFile {
-                        dir,
-                        name,
-                        template,
-                    }) = w.dialog.take()
-                    {
-                        Some((dir, name, template))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((dir, name, template)) = data {
-                    let name = name.trim().to_owned();
-                    self.start_job(
-                        wid,
-                        JobKind::CreateFile {
-                            parent: dir,
-                            name,
-                            template,
-                        },
-                    );
-                }
-            }
-            Message::OpenRename(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let selected: Vec<FileEntry> =
-                        w.pane().selected_entries().into_iter().cloned().collect();
-                    match selected.len() {
-                        0 => {}
-                        1 => {
-                            let entry = selected[0].clone();
-                            let name = entry.name.clone();
-                            w.dialog = Some(WindowDialog::Rename { entry, name });
-                        }
-                        _ => {
-                            w.dialog = Some(WindowDialog::BatchRename {
-                                entries: selected,
-                                mode: 0,
-                                find: String::new(),
-                                replace: String::new(),
-                                add_text: String::new(),
-                                at_end: true,
-                                prefix: String::new(),
-                                start: 1,
-                                pad: 3,
-                            });
-                        }
-                    }
-                }
-            }
-            Message::RenameInput(wid, name) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Rename { name: slot, .. }) = &mut w.dialog
-                {
-                    *slot = name;
-                }
-            }
-            Message::ConfirmRename(wid) => {
-                let data = self.win_mut(wid).and_then(|w| {
-                    if let Some(WindowDialog::Rename { entry, name }) = w.dialog.take() {
-                        Some((entry, name))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((entry, name)) = data
-                    && name.trim() != entry.name
-                {
-                    let renames = vec![(entry.path, name.trim().to_owned())];
-                    self.start_job(wid, JobKind::Rename { renames });
-                }
-            }
-            Message::BatchRenameMode(wid, m) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { mode, .. }) = &mut w.dialog
-                {
-                    *mode = m;
-                }
-            }
-            Message::BatchRenameFind(wid, s) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { find, .. }) = &mut w.dialog
-                {
-                    *find = s;
-                }
-            }
-            Message::BatchRenameReplace(wid, s) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { replace, .. }) = &mut w.dialog
-                {
-                    *replace = s;
-                }
-            }
-            Message::BatchRenameAdd(wid, s) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { add_text, .. }) = &mut w.dialog
-                {
-                    *add_text = s;
-                }
-            }
-            Message::BatchRenameAtEnd(wid, v) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { at_end, .. }) = &mut w.dialog
-                {
-                    *at_end = v;
-                }
-            }
-            Message::BatchRenamePrefix(wid, s) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { prefix, .. }) = &mut w.dialog
-                {
-                    *prefix = s;
-                }
-            }
-            Message::BatchRenameStart(wid, v) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { start, .. }) = &mut w.dialog
-                {
-                    *start = v.max(0.0) as u32;
-                }
-            }
-            Message::BatchRenamePad(wid, v) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::BatchRename { pad, .. }) = &mut w.dialog
-                {
-                    *pad = v.clamp(1.0, 6.0) as usize;
-                }
-            }
-            Message::ConfirmBatchRename(wid) => {
-                let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
-                if let Some(WindowDialog::BatchRename {
-                    entries,
-                    mode,
-                    find,
-                    replace,
-                    add_text,
-                    at_end,
-                    prefix,
-                    start,
-                    pad,
-                }) = dlg
-                {
-                    let pairs = dialogs::compute_batch_renames(
-                        &entries, mode, &find, &replace, &add_text, at_end, &prefix, start, pad,
-                    );
-                    let renames: Vec<(PathBuf, String)> = entries
-                        .into_iter()
-                        .zip(pairs)
-                        .filter(|(entry, (_, new_name))| {
-                            *new_name != entry.name && !new_name.contains('/')
-                        })
-                        .map(|(entry, (_, new_name))| (entry.path, new_name))
-                        .collect();
-                    if !renames.is_empty() {
-                        self.start_job(wid, JobKind::Rename { renames });
-                    }
-                }
-            }
+    fn route_create_and_rename(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::OpenNewFolder(wid) => self.on_open_new_folder(wid),
+            Message::NewFolderInput(wid, name) => self.on_new_folder_input(wid, name),
+            Message::ConfirmNewFolder(wid) => self.on_confirm_new_folder(wid),
+            Message::OpenNewFile(wid) => self.on_open_new_file(wid),
+            Message::NewFileInput(wid, name) => self.on_new_file_input(wid, name),
+            Message::ConfirmNewFile(wid) => self.on_confirm_new_file(wid),
+            Message::OpenRename(wid) => self.on_open_rename(wid),
+            Message::RenameInput(wid, name) => self.on_rename_input(wid, name),
+            Message::ConfirmRename(wid) => self.on_confirm_rename(wid),
+            other => return Some(other),
+        }
+        None
+    }
 
-            Message::OpenCompress(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let sources = w.pane().selected_paths();
-                    if let Some(dir) = w.pane().location.as_path().map(Path::to_path_buf)
-                        && !sources.is_empty()
-                    {
-                        let default_name = if sources.len() == 1 {
-                            sources[0]
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "Archive".to_owned())
-                        } else {
-                            "Archive".to_owned()
-                        };
-                        w.dialog = Some(WindowDialog::Compress {
-                            sources,
-                            dir,
-                            name: default_name,
-                            format_idx: 0,
-                        });
-                    }
-                }
-            }
-            Message::CompressName(wid, name) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Compress { name: slot, .. }) = &mut w.dialog
-                {
-                    *slot = name;
-                }
-            }
-            Message::CompressFormat(wid, idx) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::Compress { format_idx, .. }) = &mut w.dialog
-                {
-                    *format_idx = idx;
-                }
-            }
-            Message::ConfirmCompress(wid) => {
-                let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
-                if let Some(WindowDialog::Compress {
-                    sources,
-                    dir,
-                    name,
-                    format_idx,
-                }) = dlg
-                {
-                    let formats = crate::ops::archive::creatable_formats();
-                    if let Some(fmt) = formats.get(format_idx).or_else(|| formats.first()) {
-                        let file_name = format!("{}{}", name.trim(), fmt.extension);
-                        self.start_job(
-                            wid,
-                            JobKind::Compress {
-                                files: sources,
-                                dest: dir,
-                                file_name,
-                                password: None,
-                            },
-                        );
-                    }
-                }
-            }
+    fn route_batch_rename(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::BatchRenameMode(wid, m) => self.on_batch_rename_mode(wid, m),
+            Message::BatchRenameFind(wid, s) => self.on_batch_rename_find(wid, s),
+            Message::BatchRenameReplace(wid, s) => self.on_batch_rename_replace(wid, s),
+            Message::BatchRenameAdd(wid, s) => self.on_batch_rename_add(wid, s),
+            Message::BatchRenameAtEnd(wid, v) => self.on_batch_rename_at_end(wid, v),
+            Message::BatchRenamePrefix(wid, s) => self.on_batch_rename_prefix(wid, s),
+            Message::BatchRenameStart(wid, v) => self.on_batch_rename_start(wid, v),
+            Message::BatchRenamePad(wid, v) => self.on_batch_rename_pad(wid, v),
+            Message::ConfirmBatchRename(wid) => self.on_confirm_batch_rename(wid),
+            other => return Some(other),
+        }
+        None
+    }
 
-            Message::OpenFolderChooser(wid, purpose) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    let sources = w.pane().selected_paths();
-                    if !sources.is_empty() {
-                        let current = w
-                            .pane()
-                            .location
-                            .as_path()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(meridian_dirs::home);
-                        let listing = crate::folder::load(
-                            &Location::Path(current.clone()),
-                            false,
-                            SortKey::Name,
-                            false,
-                        );
-                        w.dialog = Some(WindowDialog::FolderChooser {
-                            purpose,
-                            sources,
-                            current,
-                            entries: listing.entries,
-                            selected: None,
-                        });
-                    }
-                }
-            }
-            Message::FolderChooserOpen(wid, dir) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::FolderChooser {
-                        current,
-                        entries,
-                        selected,
-                        ..
-                    }) = &mut w.dialog
-                {
-                    let listing = crate::folder::load(
-                        &Location::Path(dir.clone()),
-                        false,
-                        SortKey::Name,
-                        false,
-                    );
-                    *current = dir;
-                    *entries = listing.entries;
-                    *selected = None;
-                }
-            }
-            Message::FolderChooserSelect(wid, idx) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::FolderChooser { selected, .. }) = &mut w.dialog
-                {
-                    *selected = Some(idx);
-                }
-            }
-            Message::ConfirmFolderChooser(wid) => {
-                let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
-                if let Some(WindowDialog::FolderChooser {
-                    purpose,
-                    sources,
-                    current,
-                    entries,
-                    selected,
-                }) = dlg
-                {
-                    let destination = selected
-                        .and_then(|i| entries.get(i))
-                        .filter(|e| e.is_dir)
-                        .map(|e| e.path.clone())
-                        .unwrap_or(current);
-                    let kind = match purpose {
-                        Choosing::ExtractTo => JobKind::Extract {
-                            archives: sources,
-                            dest: destination,
-                        },
-                        Choosing::CopyTo | Choosing::MoveTo => JobKind::Transfer {
-                            pairs: sources
-                                .into_iter()
-                                .map(|s| (s, destination.clone()))
-                                .collect(),
-                            is_move: purpose == Choosing::MoveTo,
-                        },
-                    };
-                    self.start_job(wid, kind);
-                }
-            }
+    fn route_compress_and_chooser(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::OpenCompress(wid) => self.on_open_compress(wid),
+            Message::CompressName(wid, name) => self.on_compress_name(wid, name),
+            Message::CompressFormat(wid, idx) => self.on_compress_format(wid, idx),
+            Message::ConfirmCompress(wid) => self.on_confirm_compress(wid),
+            Message::OpenFolderChooser(wid, purpose) => self.on_open_folder_chooser(wid, purpose),
+            Message::FolderChooserOpen(wid, dir) => self.on_folder_chooser_open(wid, dir),
+            Message::FolderChooserSelect(wid, idx) => self.on_folder_chooser_select(wid, idx),
+            Message::ConfirmFolderChooser(wid) => self.on_confirm_folder_chooser(wid),
+            other => return Some(other),
+        }
+        None
+    }
 
-            Message::OpenWithDialog(wid, paths, mime) => {
-                let (mut apps, assoc) = file_utils::load_apps();
-                apps.retain(|a| a.shows());
-                apps.sort_by_key(|a| a.name().to_lowercase());
-                let db = file_utils::mime_db();
-                let fitting: Vec<String> = assoc
-                    .all_for(&mime, &apps, &db)
-                    .into_iter()
-                    .map(|app| app.id().to_owned())
-                    .collect();
-                let default = assoc
-                    .default_for(&mime, &apps, &db)
-                    .map(|app| app.id().to_owned());
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    w.dialog = Some(WindowDialog::OpenWith {
-                        paths,
-                        mime,
-                        search: String::new(),
-                        apps,
-                        show_all: fitting.is_empty(),
-                        fitting,
-                        picked: default.clone(),
-                        default,
-                        set_default: false,
-                    });
-                }
-            }
-            Message::OpenWithSearch(wid, s) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::OpenWith { search, .. }) = &mut w.dialog
-                {
-                    *search = s;
-                }
-            }
-            Message::OpenWithToggleDefault(wid) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::OpenWith { set_default, .. }) = &mut w.dialog
-                {
-                    *set_default = !*set_default;
-                }
-            }
-            Message::OpenWithToggleAll(wid) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::OpenWith { show_all, .. }) = &mut w.dialog
-                {
-                    *show_all = !*show_all;
-                }
-            }
-            Message::OpenWithChoose(wid, id) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::OpenWith { picked, .. }) = &mut w.dialog
-                {
-                    *picked = Some(id);
-                }
-            }
-            Message::OpenWithPick(wid, app) => {
-                let (paths, mime_to_set) = self
-                    .win_mut(wid)
-                    .map(|w| {
-                        w.context_menu = None;
-                        match w.dialog.take() {
-                            Some(WindowDialog::OpenWith {
-                                paths,
-                                mime,
-                                set_default,
-                                ..
-                            }) => (paths, set_default.then_some(mime)),
-                            _ => (w.pane().selected_paths(), None),
-                        }
-                    })
-                    .unwrap_or_default();
-                if let Some(mime) = mime_to_set {
-                    let _ = meridian_desktop::defaults::set_default(&[mime.as_str()], app.id());
-                }
-                if !paths.is_empty() {
-                    file_utils::open_with_entry(*app, paths);
-                }
-            }
+    fn route_open_with_and_unlock(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::OpenWithDialog(wid, paths, mime) => self.on_open_with_dialog(wid, paths, mime),
+            Message::OpenWithSearch(wid, s) => self.on_open_with_search(wid, s),
+            Message::OpenWithToggleDefault(wid) => self.on_open_with_toggle_default(wid),
+            Message::OpenWithToggleAll(wid) => self.on_open_with_toggle_all(wid),
+            Message::OpenWithChoose(wid, id) => self.on_open_with_choose(wid, id),
+            Message::OpenWithPick(wid, app) => self.on_open_with_pick(wid, *app),
             Message::ConfirmTrustExecutable(wid, path) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.dialog = None;
-                }
-                if let Err(e) = file_utils::mark_executable(&path) {
-                    self.toast(wid, e.to_string(), None);
-                } else if let Err(e) = file_utils::run_program(&path) {
-                    self.toast(wid, e, None);
-                }
+                self.on_confirm_trust_executable(wid, path)
             }
-            Message::UnlockPassphrase(wid, secret) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::UnlockDevice { passphrase, .. }) = &mut w.dialog
-                {
-                    *passphrase = secret;
-                }
-            }
-            Message::ConfirmUnlock(wid) => {
-                let dlg = self.win_mut(wid).and_then(|w| w.dialog.take());
-                if let Some(WindowDialog::UnlockDevice {
-                    object_path,
-                    passphrase,
-                    ..
-                }) = dlg
-                {
-                    let sender = self.sender.clone();
-                    meridian_loop::Task::start(async move {
-                        let res = disks::unlock_device(&object_path, passphrase.as_str()).await;
-                        sender.send(Message::DeviceUnlocked(wid, object_path, res));
-                    })
-                    .detach();
-                }
-            }
-            Message::OpenVisibleColumns(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    w.dialog = Some(WindowDialog::VisibleColumns);
-                }
-            }
-            Message::ToggleColumn(key) => {
-                let order: Vec<&str> = file_utils::optional_columns()
-                    .iter()
-                    .map(|(key, _)| *key)
-                    .chain(["star"])
-                    .collect();
-                crate::prefs::change_views(|v| {
-                    match v.visible_columns.iter().position(|shown| shown == key) {
-                        Some(at) => {
-                            v.visible_columns.remove(at);
-                        }
-                        None => v.visible_columns.push(key.to_owned()),
-                    }
-                    v.visible_columns
-                        .sort_by_key(|shown| order.iter().position(|key| key == shown));
-                });
-            }
-            Message::OpenCaptions(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    w.dialog = Some(WindowDialog::Captions);
-                }
-            }
-            Message::SetCaption(line, key) => {
-                crate::prefs::change_views(|v| {
-                    v.captions.resize(3, "none".to_owned());
-                    if let Some(caption) = v.captions.get_mut(line) {
-                        *caption = key.to_owned();
-                    }
-                });
-            }
-            Message::OpenSelectPattern(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                    w.dialog = Some(WindowDialog::SelectPattern {
-                        pattern: String::new(),
-                    });
-                }
-            }
-            Message::SelectPatternInput(wid, p) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::SelectPattern { pattern }) = &mut w.dialog
-                {
-                    *pattern = p;
-                }
-            }
-            Message::ConfirmSelectPattern(wid) => {
-                if let Some(w) = self.win_mut(wid)
-                    && let Some(WindowDialog::SelectPattern { pattern }) = w.dialog.take()
-                {
-                    let pane = w.pane_mut();
-                    pane.selection.clear();
-                    let entries = pane.visible_entries();
-                    let matched: Vec<usize> = entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| crate::glob::matches(&pattern, &e.display_name))
-                        .map(|(i, _)| i)
-                        .collect();
-                    let first = matched
-                        .first()
-                        .and_then(|&i| entries.get(i))
-                        .map(|e| e.path.clone());
-                    let ctrl = Modifiers {
-                        control: true,
-                        ..Modifiers::default()
-                    };
-                    for idx in matched {
-                        pane.selection.press(idx, ctrl);
-                    }
-                    if let Some(path) = first {
-                        pane.cursor = Some(path);
-                        pane.stepped += 1;
-                    }
-                }
-                self.refresh_details_metadata(wid);
-            }
+            Message::UnlockPassphrase(wid, secret) => self.on_unlock_passphrase(wid, secret),
+            Message::ConfirmUnlock(wid) => self.on_confirm_unlock(wid),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_view_dialogs(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::OpenVisibleColumns(wid) => self.on_open_visible_columns(wid),
+            Message::ToggleColumn(key) => self.on_toggle_column(key),
+            Message::OpenCaptions(wid) => self.on_open_captions(wid),
+            Message::SetCaption(line, key) => self.on_set_caption(line, key),
+            Message::OpenSelectPattern(wid) => self.on_open_select_pattern(wid),
+            Message::SelectPatternInput(wid, p) => self.on_select_pattern_input(wid, p),
+            Message::ConfirmSelectPattern(wid) => self.on_confirm_select_pattern(wid),
             Message::CancelJob(id) => {
                 self.jobs.cancel(id);
             }
-            Message::DismissDialog(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.dialog = None;
-                }
-                if let Some(desktop) = &mut self.desktop
-                    && desktop.win == wid
-                {
-                    desktop.preview_size = None;
-                }
-            }
+            Message::DismissDialog(wid) => self.on_dismiss_dialog(wid),
             Message::DismissToast(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.toast = None;
                 }
             }
+            other => return Some(other),
+        }
+        None
+    }
 
-            // Preferences mutations
+    fn route_general_preferences(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::PrefSizeUnits(u) => crate::prefs::change_general(|g| g.size_units = u),
             Message::PrefClickPolicy(p) => crate::prefs::change_general(|g| g.click_policy = p),
             Message::PrefDateFormat(f) => crate::prefs::change_general(|g| g.date_format = f),
-            Message::PrefFoldersFirst => {
-                crate::prefs::change_general(|g| g.folders_first = !g.folders_first);
-                let ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
-                for wid in ids {
-                    self.resort_pane(wid);
-                }
-            }
-            Message::PrefTreeView => {
-                crate::prefs::change_views(|v| v.use_tree_view = !v.use_tree_view);
-                for pane in self
-                    .windows
-                    .iter_mut()
-                    .flat_map(|w| &mut w.tabs)
-                    .flat_map(|t| &mut t.panes)
-                {
-                    pane.unfold();
-                }
-            }
+            Message::PrefFoldersFirst => self.on_pref_folders_first(),
+            Message::PrefTreeView => self.on_pref_tree_view(),
             Message::PrefColumnView => {
                 crate::prefs::change_views(|v| v.use_column_view = !v.use_column_view);
             }
@@ -4749,6 +5886,13 @@ impl SpiralApp {
             Message::PrefAskOnDrop => {
                 crate::prefs::change_general(|g| g.ask_on_drop = !g.ask_on_drop)
             }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_menu_preferences(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::PrefShowDeletePerm => {
                 crate::prefs::change_general(|g| {
                     g.show_delete_permanently = !g.show_delete_permanently;
@@ -4772,6 +5916,13 @@ impl SpiralApp {
             Message::PrefTerminal(term) => {
                 crate::prefs::change_general(|g| g.terminal = term);
             }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_desktop_preferences(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::PrefDesktopArrangement(a) => {
                 crate::prefs::change_desktop(|d| d.arrangement = a);
             }
@@ -4808,202 +5959,38 @@ impl SpiralApp {
             Message::PrefDesktopShowCaptions => {
                 crate::prefs::change_desktop(|d| d.show_captions = !d.show_captions);
             }
-            Message::SettingsReloaded => {
-                crate::prefs::invalidate();
-                if let Some(id) = self.desktop.as_ref().map(|desktop| desktop.win) {
-                    self.read_specials();
-                    let prefs = crate::prefs::desktop();
-                    let sorted = self
-                        .win(id)
-                        .map(|w| (w.pane().sort_key, w.pane().sort_reversed));
-                    if sorted.is_some_and(|sorted| sorted != (prefs.sort_key, prefs.sort_reversed))
-                    {
-                        self.handle(Message::SetSort(id, prefs.sort_key, prefs.sort_reversed));
-                    }
-                }
-            }
+            Message::SettingsReloaded => self.on_settings_reloaded(),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_desktop_events(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::DesktopOutputs(outputs) => {
                 if let Some(desktop) = &mut self.desktop {
                     desktop.set_outputs(outputs);
                 }
             }
-            Message::DesktopSpecials(specials, facts) => {
-                if let Some(desktop) = &mut self.desktop {
-                    desktop.specials = specials;
-                    desktop.facts = facts;
-                }
-            }
-            Message::DesktopOn(output, message) => {
-                let Some(mut desktop) = self.desktop.take() else {
-                    return self.handle(*message);
-                };
-                let wid = desktop.win;
-                let entries = self
-                    .win(wid)
-                    .map_or(&[][..], |w| w.pane().visible_entries());
-                let pressed_unchosen = match &*message {
-                    Message::OpenItemMenu(_, _, idx, ..) => self
-                        .win(wid)
-                        .is_some_and(|w| !w.pane().selection.is_chosen(*idx)),
-                    _ => false,
-                };
-                let mut places_opened = Vec::new();
-                let mut all_shown = None;
-                desktop.on = Some(output.clone());
-                match &*message {
-                    Message::ItemClick(_, _, idx, keys) => {
-                        desktop.cursor = entries
-                            .get(*idx)
-                            .map(|entry| Place::File(entry.name.clone()));
-                        if !keys.control && !keys.shift {
-                            desktop.chosen.clear();
-                        }
-                    }
-                    Message::ClearSelection(_) => desktop.chosen.clear(),
-                    Message::OpenItemMenu(..) if pressed_unchosen => desktop.chosen.clear(),
-                    Message::DragBegan(_, at) => desktop.grabbed = Some((output.clone(), *at)),
-                    Message::OpenSelected(_) => {
-                        places_opened = desktop
-                            .specials
-                            .iter()
-                            .filter(|special| desktop.chosen.contains(&special.id))
-                            .map(|special| special.location.clone())
-                            .collect();
-                    }
-                    Message::SelectAll(_) => {
-                        let (files, places) = desktop.shown_on(entries, &output);
-                        desktop.chosen = places.into_iter().collect();
-                        all_shown = Some(files);
-                    }
-                    _ => {}
-                }
-                self.desktop = Some(desktop);
-                if let Some(files) = all_shown {
-                    if let Some(w) = self.win_mut(wid) {
-                        w.context_menu = None;
-                        let selection = &mut w.pane_mut().selection;
-                        selection.clear();
-                        for idx in files {
-                            selection.press(idx, ctrl_held());
-                        }
-                    }
-                    self.refresh_details_metadata(wid);
-                    return;
-                }
-                for location in places_opened {
-                    desktop::open_in_files(&location);
-                }
-                self.handle(*message);
-            }
+            Message::DesktopSpecials(specials, facts) => self.on_desktop_specials(specials, facts),
+            Message::DesktopOn(output, message) => self.dispatch_desktop_on(output, *message),
             Message::DragBegan(wid, _) => self.close_menu(wid),
             Message::DesktopPlaceDrag(wid, id, drag) => self.drag_desktop_place(wid, id, drag),
-            Message::DesktopPlacesDropped(wid, at) => {
-                let names: Vec<String> = self
-                    .win(wid)
-                    .map(|w| {
-                        let pane = w.pane();
-                        pane.selection
-                            .chosen()
-                            .filter_map(|idx| pane.visible_entries().get(idx))
-                            .map(|entry| entry.name.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.move_desktop_icons(names, at);
-            }
+            Message::DesktopPlacesDropped(wid, at) => self.on_desktop_places_dropped(wid, at),
             Message::DesktopBand(wid, drag) => self.band_desktop(wid, drag),
-            Message::DesktopStep(wid, step, extend) => {
-                let next = self
-                    .desktop
-                    .as_ref()
-                    .zip(self.win(wid))
-                    .and_then(|(desktop, w)| desktop.neighbour(w.pane().visible_entries(), step));
-                if let Some(place) = next {
-                    self.desktop_go_to(wid, place, extend);
-                }
-            }
-            Message::DesktopType(wid, text) => {
-                let Some(mut desktop) = self.desktop.take() else {
-                    return;
-                };
-                let found = self.win(wid).and_then(|w| {
-                    let entries = w.pane().visible_entries();
-                    let idx = desktop.typed_ahead(entries, &text)?;
-                    Some(entries[idx].name.clone())
-                });
-                self.desktop = Some(desktop);
-                if let Some(name) = found {
-                    self.desktop_go_to(wid, Place::File(name), false);
-                }
-            }
+            Message::DesktopStep(wid, step, extend) => self.on_desktop_step(wid, step, extend),
+            Message::DesktopType(wid, text) => self.on_desktop_type(wid, text),
             Message::DesktopSpecialClick(wid, id, keys) => {
-                self.close_menu(wid);
-                let Some(desktop) = &mut self.desktop else {
-                    return;
-                };
-                desktop.cursor = Some(Place::Special(id.clone()));
-                let mut open = None;
-                if keys.control {
-                    if !desktop.chosen.remove(&id) {
-                        desktop.chosen.insert(id);
-                    }
-                } else if keys.shift {
-                    desktop.chosen.insert(id);
-                } else {
-                    let now = Instant::now();
-                    let is_double = desktop.last_click.as_ref().is_some_and(|(last, at)| {
-                        *last == id && now.duration_since(*at).as_millis() <= DOUBLE_CLICK_MS
-                    });
-                    desktop.last_click = Some((id.clone(), now));
-                    if crate::prefs::single_click() || is_double {
-                        desktop.last_click = None;
-                        open = desktop
-                            .specials
-                            .iter()
-                            .find(|special| special.id == id)
-                            .map(|special| special.location.clone());
-                    }
-                    desktop.chosen = HashSet::from([id]);
-                    if let Some(w) = self.win_mut(wid) {
-                        w.pane_mut().selection.clear();
-                    }
-                }
-                if let Some(location) = open {
-                    desktop::open_in_files(&location);
-                }
+                self.on_desktop_special_click(wid, id, keys)
             }
-            Message::DesktopSpecialMenu(wid, id, at) => {
-                let Some(desktop) = &mut self.desktop else {
-                    return;
-                };
-                let alone = !desktop.chosen.contains(&id);
-                if alone {
-                    desktop.chosen = HashSet::from([id.clone()]);
-                }
-                let special = desktop
-                    .specials
-                    .iter()
-                    .find(|special| special.id == id)
-                    .cloned();
-                if let Some(w) = self.win_mut(wid) {
-                    if alone {
-                        w.pane_mut().selection.clear();
-                    }
-                    let paths = w.pane().selected_paths();
-                    w.context_menu = if paths.is_empty() {
-                        special.map(|special| ContextMenu::DesktopPlace {
-                            at,
-                            special: Box::new(special),
-                        })
-                    } else {
-                        Some(ContextMenu::Item {
-                            at,
-                            paths,
-                            by_finger: false,
-                        })
-                    };
-                }
-            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_desktop_menus_and_jobs(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::DesktopSpecialMenu(wid, id, at) => self.on_desktop_special_menu(wid, id, at),
             Message::DesktopOpenSpecial(location) => desktop::open_in_files(&location),
             Message::SetDesktopArrangement(wid, arrangement) => {
                 self.close_menu(wid);
@@ -5014,97 +6001,15 @@ impl SpiralApp {
                 crate::prefs::change_desktop(|desktop| desktop.sort_key = key);
                 self.handle(Message::SettingsReloaded);
             }
-            Message::ToggleDesktopSortReversed(wid) => {
-                self.close_menu(wid);
-                crate::prefs::change_desktop(|desktop| {
-                    desktop.sort_reversed = !desktop.sort_reversed
-                });
-                self.handle(Message::SettingsReloaded);
-            }
-            Message::SortDesktopNow(wid) => {
-                self.close_menu(wid);
-                let entries = self
-                    .win(wid)
-                    .map(|w| w.pane().visible_entries().to_vec())
-                    .unwrap_or_default();
-                if let Some(desktop) = &mut self.desktop {
-                    desktop.sort_now(&entries);
-                }
-            }
-            Message::DesktopPreviewSized(wid, size) => {
-                if let Some(desktop) = &mut self.desktop
-                    && desktop.win == wid
-                    && size.0 > 0.0
-                    && size.1 > 0.0
-                {
-                    let changed = desktop.preview_size.is_none_or(|prev| {
-                        (prev.0 - size.0).abs() >= 1.0 || (prev.1 - size.1).abs() >= 1.0
-                    });
-                    if changed {
-                        desktop.preview_size = Some(size);
-                    }
-                }
-            }
-            Message::DesktopContextMenuKey(wid) => {
-                let Some((entries, paths, dir)) = self.win(wid).map(|w| {
-                    let pane = w.pane();
-                    (
-                        pane.visible_entries().to_vec(),
-                        pane.selected_paths(),
-                        pane.location.as_path().map(Path::to_path_buf),
-                    )
-                }) else {
-                    return;
-                };
-                let Some(desktop) = &self.desktop else {
-                    return;
-                };
-                let has_selection = !paths.is_empty() || !desktop.chosen.is_empty();
-                let Some(at) = desktop.menu_anchor(&entries, has_selection) else {
-                    return;
-                };
-                let menu = if !paths.is_empty() {
-                    ContextMenu::Item {
-                        at,
-                        paths,
-                        by_finger: false,
-                    }
-                } else if !desktop.chosen.is_empty() {
-                    let picked = desktop
-                        .cursor
-                        .as_ref()
-                        .and_then(|place| match place {
-                            Place::Special(id) if desktop.chosen.contains(id) => Some(id.as_str()),
-                            _ => None,
-                        })
-                        .or_else(|| desktop.chosen.iter().next().map(String::as_str));
-                    if let Some(special) = picked.and_then(|id| {
-                        desktop
-                            .specials
-                            .iter()
-                            .find(|special| special.id == id)
-                            .cloned()
-                    }) {
-                        ContextMenu::DesktopPlace {
-                            at,
-                            special: Box::new(special),
-                        }
-                    } else {
-                        ContextMenu::Background { at, dir }
-                    }
-                } else {
-                    ContextMenu::Background { at, dir }
-                };
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = Some(menu);
-                }
-            }
+            Message::ToggleDesktopSortReversed(wid) => self.on_toggle_desktop_sort_reversed(wid),
+            Message::SortDesktopNow(wid) => self.on_sort_desktop_now(wid),
+            Message::DesktopPreviewSized(wid, size) => self.on_desktop_preview_sized(wid, size),
+            Message::DesktopContextMenuKey(wid) => self.open_desktop_context_menu_from_key(wid),
             Message::DesktopBehind(output, light) => {
                 if let Some(desktop) = &mut self.desktop {
                     desktop.set_behind(output, light);
                 }
             }
-
             Message::QuestionName(name) => self.edit_question(|asking| asking.rename = name),
             Message::QuestionApplyAll => {
                 self.edit_question(|asking| asking.apply_all = !asking.apply_all)
@@ -5114,49 +6019,75 @@ impl SpiralApp {
             }
             Message::Answer(reply) => self.answer(reply),
             Message::ForgetFinishedJobs => self.jobs.forget_finished(),
-            Message::ShowFiles(wid, folder, files) => {
-                let pane_idx = self.win(wid).map_or(0, |w| w.tab().active_pane);
-                if let Some(w) = self.win_mut(wid) {
-                    w.toast = None;
-                    w.pane_mut().show_once_read(files);
-                }
-                self.navigate_pane(wid, pane_idx, Location::Path(folder));
-            }
+            Message::ShowFiles(wid, folder, files) => self.on_show_files(wid, folder, files),
             Message::JobEventReceived(slot) => {
                 if let Some(event) = slot.lock().ok().and_then(|mut g| g.take()) {
                     self.job_event(event);
                 }
             }
-
-            Message::FileManager1(req) => match req {
-                FileManager1Request::Folders(locs) => {
-                    for loc in locs {
-                        self.open_window(loc);
-                    }
-                }
-                FileManager1Request::Items(paths) => {
-                    if let Some(first) = paths.first()
-                        && let Some(parent) = first.parent()
-                    {
-                        let wid = self.open_window(Location::Path(parent.to_path_buf()));
-                        if let Some(w) = self.win_mut(wid) {
-                            w.pane_mut().show_once_read(paths.clone());
-                        }
-                    }
-                }
-                FileManager1Request::ItemProperties(paths) => {
-                    if let Some(first) = paths.first()
-                        && let Some(entry) = file_utils::inspect_path(first, false)
-                    {
-                        let wid =
-                            self.windows.first().map(|w| w.id).unwrap_or_else(|| {
-                                self.open_window(Self::default_start_location())
-                            });
-                        self.update(Message::OpenProperties(wid, Some(Box::new(entry))));
-                    }
-                }
-            },
+            Message::FileManager1(req) => self.on_file_manager1(req),
+            other => return Some(other),
         }
+        None
+    }
+
+    fn route_workspace_messages(&mut self, message: Message) -> Option<Message> {
+        let message = self.route_window_and_tabs(message)?;
+        let message = self.route_tab_reordering(message)?;
+        let message = self.route_navigation(message)?;
+        let message = self.route_location_and_search(message)?;
+        let message = self.route_background_loads(message)?;
+        let message = self.route_view_and_zoom(message)?;
+        let message = self.route_tree_and_columns(message)?;
+        Some(message)
+    }
+
+    fn route_interaction_messages(&mut self, message: Message) -> Option<Message> {
+        let message = self.route_selection(message)?;
+        let message = self.route_context_menus(message)?;
+        let message = self.route_clipboard(message)?;
+        let message = self.route_file_actions(message)?;
+        let message = self.route_delete_and_links(message)?;
+        let message = self.route_icons_and_tags(message)?;
+        let message = self.route_sidebar_and_bookmarks(message)?;
+        let message = self.route_devices_and_prefs_dialog(message)?;
+        Some(message)
+    }
+
+    fn route_dialog_and_preview_messages(&mut self, message: Message) -> Option<Message> {
+        let message = self.route_properties(message)?;
+        let message = self.route_permissions(message)?;
+        let message = self.route_preview(message)?;
+        let message = self.route_preview_viewport(message)?;
+        let message = self.route_create_and_rename(message)?;
+        let message = self.route_batch_rename(message)?;
+        let message = self.route_compress_and_chooser(message)?;
+        let message = self.route_open_with_and_unlock(message)?;
+        let message = self.route_view_dialogs(message)?;
+        Some(message)
+    }
+
+    fn route_settings_and_desktop_messages(&mut self, message: Message) -> Option<Message> {
+        let message = self.route_general_preferences(message)?;
+        let message = self.route_menu_preferences(message)?;
+        let message = self.route_desktop_preferences(message)?;
+        let message = self.route_desktop_events(message)?;
+        let message = self.route_desktop_menus_and_jobs(message)?;
+        Some(message)
+    }
+
+    fn handle(&mut self, message: Message) {
+        let Some(message) = self.route_workspace_messages(message) else {
+            return;
+        };
+        let Some(message) = self.route_interaction_messages(message) else {
+            return;
+        };
+        let Some(message) = self.route_dialog_and_preview_messages(message) else {
+            return;
+        };
+        let remaining = self.route_settings_and_desktop_messages(message);
+        debug_assert!(remaining.is_none(), "unhandled spiral message");
     }
 }
 
@@ -5201,123 +6132,16 @@ impl Component for SpiralApp {
     }
 
     fn view(&self, cx: &Context) -> Vec<Surface<Message>> {
-        let (wp_width, wp_height, wp_maximized) =
-            crate::prefs::with_window(|wp| (wp.width, wp.height, wp.maximized));
+        let wp = crate::prefs::with_window(|wp| (wp.width, wp.height, wp.maximized));
         let corner_scale = cx.style().corner_scale;
-
         self.windows
             .iter()
             .flat_map(|win| {
-                let wid = win.id;
                 if win.kind == WindowKind::Desktop {
-                    let asking = self
-                        .asking
-                        .front()
-                        .filter(|_| self.asking_window() == Some(wid));
-                    let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
-                    let (over, toast, cards) = dialogs::desktop_parts(
-                        win,
-                        asking,
-                        &self.devices,
-                        self.trash_full,
-                        preview_size,
-                    );
-                    let mut surfaces = self
-                        .desktop
-                        .as_ref()
-                        .map(|desktop| desktop.surfaces(win, over, &self.cut))
-                        .unwrap_or_default();
-                    if let Some(toast) = toast
-                        && let Some(desktop) = &self.desktop
-                        && let Some(surface) = desktop.toast_surface(toast)
-                    {
-                        surfaces.push(surface);
-                    }
-                    surfaces.extend(
-                        cards
-                            .into_iter()
-                            .enumerate()
-                            .map(|(at, card)| desktop::card_window(wid, at, card)),
-                    );
-                    return surfaces;
+                    self.desktop_window_surfaces(win)
+                } else {
+                    vec![self.file_window_surface(win, wp, corner_scale)]
                 }
-                let narrow = win.chrome.narrow();
-                let pane = win.pane();
-                let taking_tab = (self.tab_drag).is_some_and(|drag| drag.detached != Some(wid));
-                let dragged_tab = self
-                    .tab_drag
-                    .filter(|drag| drag.at.0 == wid && drag.detached != Some(wid))
-                    .map(|drag| drag.at.1);
-                let content = views::build_content(
-                    win,
-                    &self.devices,
-                    narrow,
-                    &self.cut,
-                    taking_tab,
-                    dragged_tab,
-                );
-                let page = toolbar::decorate(Page::new(content), win, &self.jobs, narrow);
-
-                let app_menu = vec![
-                    vec![
-                        MenuItem::new(tr!("new-window"), Message::NewWindow(None)),
-                        MenuItem::new(tr!("new-tab"), Message::NewTab(wid, None)),
-                        MenuItem::new(tr!("show-all-tabs"), Message::OpenTabOverview(wid)),
-                        MenuItem::new(tr!("restore-closed-tab"), Message::RestoreClosedTab(wid))
-                            .enabled(!win.closed_tabs.is_empty()),
-                    ],
-                    vec![
-                        MenuItem::new(tr!("undo"), Message::Undo(wid))
-                            .enabled(self.jobs.can_undo()),
-                        MenuItem::new(tr!("redo"), Message::Redo(wid))
-                            .enabled(self.jobs.can_redo()),
-                    ],
-                    vec![MenuItem::new(
-                        tr!("preferences"),
-                        Message::OpenPreferences(wid),
-                    )],
-                ];
-
-                let asking = self
-                    .asking
-                    .front()
-                    .filter(|_| self.asking_window() == Some(wid));
-                let overlays = dialogs::overlays(win, asking, &self.devices, self.trash_full);
-
-                let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
-                let mut body = Body::sidebar(
-                    sidebar::build(
-                        win,
-                        &self.devices,
-                        &self.jobs,
-                        self.trash_full,
-                        sidebar_drag,
-                    ),
-                    page,
-                )
-                .info(details::build(win))
-                .menu(app_menu);
-                body = window_shortcuts(body, win);
-
-                body = body.over(overlays);
-
-                let options = WindowOptions {
-                    title: format!("{} — Spiral", pane.location.display_name()),
-                    app_id: APP_ID.to_owned(),
-                    size: (wp_width, wp_height),
-                    min_size: (360, 348),
-                    maximized: wp_maximized,
-                    ..WindowOptions::default()
-                };
-
-                vec![win.chrome.window(
-                    ("spiral-win", wid.0),
-                    options,
-                    body,
-                    move |msg| Message::Chrome(wid, msg),
-                    Message::CloseWindow(wid),
-                    corner_scale,
-                )]
             })
             .collect()
     }
