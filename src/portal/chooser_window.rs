@@ -368,158 +368,516 @@ impl PortalApp {
             }
         }
     }
-}
 
-impl Component for PortalApp {
-    type Message = Message;
+    fn accept_incoming(&mut self, slot: Arc<Mutex<Option<Request>>>) {
+        let Some(req) = slot.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        crate::prefs::invalidate();
+        let id = self.next_id;
+        self.next_id += 1;
+        let chrome = AppWindow::new(
+            self.display.as_ref(),
+            crate::ui::SpiralApp::about(),
+            &self.sender,
+            move |told| Message::Chrome(id, told),
+        );
+        let sess = build_session(id, req, chrome);
+        let (loc, show_hidden, sort, rev) = (
+            sess.location.clone(),
+            sess.show_hidden,
+            sess.sort_key,
+            sess.sort_reversed,
+        );
+        self.sessions.push(sess);
+        self.load_session(id, loc, show_hidden, sort, rev);
+        self.read_devices();
+    }
 
-    /// Glass is the shell's alone: Spiral's windows, menus and dialogs are
-    /// opaque, told apart by shade.
-    fn choices(
-        &self,
-        session: meridian_toolkit::style::Choices,
-    ) -> meridian_toolkit::style::Choices {
-        meridian_toolkit::style::Choices {
-            app: true,
-            ..session
+    fn apply_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) {
+        for (path, modified, thumb) in batch {
+            let files = self.sessions.iter_mut().flat_map(|s| &mut s.entries);
+            for e in files.filter(|e| {
+                e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
+            }) {
+                e.thumbnail = Some(thumb.clone());
+            }
         }
     }
 
-    fn update(&mut self, message: Message) {
-        match message {
-            Message::Incoming(slot) => {
-                let Some(req) = slot.lock().ok().and_then(|mut g| g.take()) else {
-                    return;
-                };
-                crate::prefs::invalidate();
-                let id = self.next_id;
-                self.next_id += 1;
-                let chrome = AppWindow::new(
-                    self.display.as_ref(),
-                    crate::ui::SpiralApp::about(),
-                    &self.sender,
-                    move |told| Message::Chrome(id, told),
-                );
-                let sess = build_session(id, req, chrome);
-                let loc = sess.location.clone();
-                let show_hidden = sess.show_hidden;
-                let sort = sess.sort_key;
-                let rev = sess.sort_reversed;
-                self.sessions.push(sess);
-                self.load_session(id, loc, show_hidden, sort, rev);
-                self.read_devices();
-            }
-            Message::Devices(devices) => self.devices = devices,
-            Message::Redraw => {}
-            Message::ThumbnailsReady(batch) => {
-                for (path, modified, thumb) in batch {
-                    let files = self.sessions.iter_mut().flat_map(|s| &mut s.entries);
-                    for e in files.filter(|e| {
-                        e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
-                    }) {
-                        e.thumbnail = Some(thumb.clone());
-                    }
-                }
-            }
-            Message::ActivateDevice(id, dev) => {
-                if let Some(mount_point) = dev.mount_point {
-                    self.update(Message::Navigate(id, Location::Path(mount_point)));
-                } else if !dev.is_encrypted
-                    && let Some(object_path) = dev.object_path
-                {
-                    let sender = self.sender.clone();
-                    meridian_loop::Task::start(async move {
-                        let mounted = crate::disks::mount_device(&object_path).await;
-                        sender.send(Message::DeviceMounted(id, mounted));
-                    })
-                    .detach();
-                }
-            }
-            Message::DeviceMounted(id, mounted) => {
-                self.read_devices();
-                match mounted {
-                    Ok(mount_point) => {
-                        self.update(Message::Navigate(id, Location::Path(mount_point)))
-                    }
-                    Err(error) => {
-                        if let Some(s) = self.session_mut(id) {
-                            s.error = Some(error);
-                        }
-                    }
-                }
-            }
-            Message::Navigate(id, loc) => {
-                let params = self.session_mut(id).map(|s| {
-                    s.history.truncate(s.history_pos + 1);
-                    s.history.push(loc.clone());
-                    s.history_pos = s.history.len() - 1;
-                    s.location = loc.clone();
-                    s.reset_for_navigation();
-                    s.error = None;
-                    (s.show_hidden, s.sort_key, s.sort_reversed)
-                });
-                if let Some((h, k, r)) = params {
-                    if loc == Location::Computer {
-                        self.read_devices();
-                    }
-                    self.load_session(id, loc, h, k, r);
-                }
-            }
-            Message::GoBack(id) => self.step_history(id, false),
-            Message::GoForward(id) => self.step_history(id, true),
-            Message::ToggleView(id) => {
+    fn activate_device(&mut self, id: u64, dev: DiskDevice) {
+        if let Some(mount_point) = dev.mount_point {
+            self.update(Message::Navigate(id, Location::Path(mount_point)));
+        } else if !dev.is_encrypted
+            && let Some(object_path) = dev.object_path
+        {
+            let sender = self.sender.clone();
+            meridian_loop::Task::start(async move {
+                let mounted = crate::disks::mount_device(&object_path).await;
+                sender.send(Message::DeviceMounted(id, mounted));
+            })
+            .detach();
+        }
+    }
+
+    fn finish_device_mount(&mut self, id: u64, mounted: Result<PathBuf, String>) {
+        self.read_devices();
+        match mounted {
+            Ok(mount_point) => self.update(Message::Navigate(id, Location::Path(mount_point))),
+            Err(error) => {
                 if let Some(s) = self.session_mut(id) {
-                    s.view_mode = match s.view_mode {
-                        ViewMode::Grid => ViewMode::List,
-                        _ => ViewMode::Grid,
-                    };
-                    let mode = s.view_mode;
-                    crate::prefs::change_views(|v| v.chooser_view_mode = mode);
+                    s.error = Some(error);
                 }
             }
-            Message::ToggleHidden(id) => {
-                let params = self.session_mut(id).map(|s| {
-                    s.show_hidden = !s.show_hidden;
-                    (
+        }
+    }
+
+    fn navigate_session(&mut self, id: u64, loc: Location) {
+        let params = self.session_mut(id).map(|s| {
+            s.history.truncate(s.history_pos + 1);
+            s.history.push(loc.clone());
+            s.history_pos = s.history.len() - 1;
+            s.location = loc.clone();
+            s.reset_for_navigation();
+            s.error = None;
+            (s.show_hidden, s.sort_key, s.sort_reversed)
+        });
+        if let Some((h, k, r)) = params {
+            if loc == Location::Computer {
+                self.read_devices();
+            }
+            self.load_session(id, loc, h, k, r);
+        }
+    }
+
+    fn toggle_view(&mut self, id: u64) {
+        if let Some(s) = self.session_mut(id) {
+            s.view_mode = match s.view_mode {
+                ViewMode::Grid => ViewMode::List,
+                _ => ViewMode::Grid,
+            };
+            let mode = s.view_mode;
+            crate::prefs::change_views(|v| v.chooser_view_mode = mode);
+        }
+    }
+
+    fn toggle_hidden(&mut self, id: u64) {
+        let params = self.session_mut(id).map(|s| {
+            s.show_hidden = !s.show_hidden;
+            (
+                s.location.clone(),
+                s.show_hidden,
+                s.sort_key,
+                s.sort_reversed,
+            )
+        });
+        if let Some((loc, h, k, r)) = params {
+            self.load_session(id, loc, h, k, r);
+        }
+    }
+
+    fn set_sort(&mut self, id: u64, key: SortKey, rev: bool) {
+        crate::prefs::change_views(|v| {
+            v.chooser_sort_key = key;
+            v.chooser_sort_reversed = rev;
+        });
+        if let Some(s) = self.session_mut(id) {
+            s.sort_key = key;
+            s.sort_reversed = rev;
+            let folders_first = crate::prefs::folders_first();
+            crate::file_utils::sort_entries(&mut s.entries, key, rev, folders_first);
+            if let Some(results) = &mut s.search_results {
+                crate::file_utils::sort_entries(results, key, rev, folders_first);
+            }
+        }
+    }
+
+    fn toggle_search(&mut self, id: u64) {
+        let opened = self.session_mut(id).is_some_and(|s| {
+            if s.search_open {
+                s.end_search();
+            } else {
+                s.search_open = true;
+                s.location_input = None;
+            }
+            s.search_open
+        });
+        if opened {
+            self.sender.focus("search-bar");
+        }
+    }
+
+    fn apply_search_loaded(
+        &mut self,
+        id: u64,
+        generation: u64,
+        entries: Vec<FileEntry>,
+        finished: bool,
+    ) {
+        if let Some(s) = self.session_mut(id)
+            && s.search_gen == generation
+        {
+            let results = s.search_results.get_or_insert_with(Vec::new);
+            results.extend(entries);
+            crate::file_utils::sort_entries(
+                results,
+                s.sort_key,
+                s.sort_reversed,
+                crate::prefs::folders_first(),
+            );
+            if finished {
+                s.searching = false;
+            }
+        }
+    }
+
+    fn click_item(&mut self, id: u64, idx: usize, keys: Modifiers) {
+        let mut open_dir = None;
+        let mut accept_now = false;
+        if let Some(s) = self.session_mut(id)
+            && let Some(entry) = s.visible_entries().get(idx).cloned()
+        {
+            let now = Instant::now();
+            let is_double = s.last_click.is_some_and(|(li, at)| {
+                li == idx && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
+            });
+            s.last_click = Some((idx, now));
+            s.cursor = Some(entry.path.clone());
+            let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+            let click_keys = if multiple && s.selection_mode {
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                }
+            } else if multiple && !is_double {
+                keys
+            } else {
+                Modifiers::default()
+            };
+            s.selection.press(idx, click_keys);
+            if matches!(s.mode, Mode::Save) && !entry.is_dir {
+                s.save_name = entry.display_name.clone();
+            }
+            if is_double && !s.selection_mode {
+                if entry.is_dir {
+                    open_dir = Some(Location::Path(entry.path));
+                } else {
+                    accept_now = true;
+                }
+            }
+        }
+        if let Some(loc) = open_dir {
+            self.update(Message::Navigate(id, loc));
+        } else if accept_now {
+            self.update(Message::Accept(id));
+        }
+    }
+
+    fn enter_selection_mode(&mut self, id: u64, idx: usize) {
+        if let Some(s) = self.session_mut(id)
+            && matches!(s.mode, Mode::Open { multiple: true, .. })
+        {
+            s.selection_mode = true;
+            if !s.selection.is_chosen(idx) {
+                s.selection.press(
+                    idx,
+                    Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                );
+            }
+        }
+    }
+
+    fn step_selection(&mut self, id: u64, to: usize, keys: Modifiers) {
+        let Some(s) = self.session_mut(id) else {
+            return;
+        };
+        let visible = s.visible_entries();
+        let Some(entry) = visible.get(to) else {
+            return;
+        };
+        s.cursor = Some(entry.path.clone());
+        s.stepped += 1;
+        let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+        let step_keys = if multiple { keys } else { Modifiers::default() };
+        if !step_keys.control {
+            s.selection.press(to, step_keys);
+        }
+        if matches!(s.mode, Mode::Save) && !entry.is_dir {
+            s.save_name = entry.display_name.clone();
+        }
+    }
+
+    fn band_select(&mut self, id: u64, band: Band) {
+        let Some(s) = self.session_mut(id) else {
+            return;
+        };
+        if matches!(s.mode, Mode::Open { multiple: true, .. }) {
+            let base = s.band_base.get_or_insert_with(|| s.selection.clone());
+            let mut selection = base.clone();
+            selection.band(band.cells, band.keys);
+            s.selection = selection;
+            if band.ended {
+                s.band_base = None;
+            }
+        } else if let Some(&first) = band.cells.first() {
+            s.selection.press(first, Modifiers::default());
+        }
+    }
+
+    fn activate_selection(&mut self, id: u64) {
+        let target = self.session_mut(id).and_then(|s| {
+            let visible = s.visible_entries();
+            let chosen: Vec<&FileEntry> = s
+                .selection
+                .chosen()
+                .filter_map(|i| visible.get(i))
+                .collect();
+            match chosen.as_slice() {
+                [only] if only.is_dir => Some(Location::Path(only.path.clone())),
+                _ => None,
+            }
+        });
+        if let Some(loc) = target {
+            self.update(Message::Navigate(id, loc));
+        } else {
+            self.update(Message::Accept(id));
+        }
+    }
+
+    fn reload_session(&mut self, id: u64) {
+        let params = self.session_mut(id).map(|s| {
+            (
+                s.location.clone(),
+                s.show_hidden,
+                s.sort_key,
+                s.sort_reversed,
+            )
+        });
+        if let Some((loc, h, k, r)) = params {
+            self.load_session(id, loc, h, k, r);
+        }
+    }
+
+    fn toggle_preview(&mut self, id: u64) {
+        let to_load = self.session_mut(id).and_then(|s| {
+            if s.preview.is_some() {
+                s.preview = None;
+                return None;
+            }
+            let visible = s.visible_entries();
+            let entry = s
+                .selection
+                .chosen()
+                .next()
+                .and_then(|i| visible.get(i))
+                .cloned()?;
+            if entry.is_dir {
+                return None;
+            }
+            s.preview_gen += 1;
+            let generation = s.preview_gen;
+            s.preview = Some(ChooserPreview {
+                entry: entry.clone(),
+                shown: crate::ui::preview::Shown::Nothing,
+                loading: true,
+                generation,
+            });
+            Some((entry, generation))
+        });
+        if let Some((entry, generation)) = to_load {
+            let sender = self.sender.clone();
+            meridian_loop::Task::start(async move {
+                let shown = blocking::unblock(move || crate::ui::preview::load(&entry)).await;
+                sender.send(Message::PreviewLoaded(id, generation, shown));
+            })
+            .detach();
+        }
+    }
+
+    fn dismiss_on_escape(&mut self, id: u64) {
+        let dismissed = self.session_mut(id).is_some_and(|s| {
+            if s.preview.is_some() {
+                s.preview = None;
+                true
+            } else if s.new_folder.is_some() {
+                s.new_folder = None;
+                true
+            } else if s.replacing.is_some() {
+                s.replacing = None;
+                true
+            } else if s.location_input.is_some() {
+                s.location_input = None;
+                s.location_completion = None;
+                true
+            } else if s.search_open {
+                s.end_search();
+                true
+            } else if s.selection_mode {
+                s.selection_mode = false;
+                s.selection.clear();
+                true
+            } else {
+                false
+            }
+        });
+        if !dismissed {
+            self.update(Message::Cancel(id));
+        }
+    }
+
+    fn apply_folder_loaded(&mut self, id: u64, generation: u64, entries: Vec<FileEntry>) {
+        if let Some(s) = self.session_mut(id)
+            && s.load_gen == generation
+        {
+            s.entries = entries;
+            if let Some(made) = s.select_after.take()
+                && let Some(at) = s.visible_entries().iter().position(|e| e.path == made)
+            {
+                s.selection.clear();
+                s.selection.press(at, Modifiers::default());
+                s.cursor = Some(made);
+            }
+        }
+    }
+
+    fn accept_session(&mut self, id: u64) {
+        let outcome = self
+            .session_mut(id)
+            .map_or(AcceptOutcome::Stay, resolve_accept_outcome);
+        match outcome {
+            AcceptOutcome::Reply(res) => self.finish_session(id, res),
+            AcceptOutcome::Enter(loc) => self.update(Message::Navigate(id, loc)),
+            AcceptOutcome::Stay => {}
+        }
+    }
+
+    fn edit_location_input(&mut self, id: u64, text: String) {
+        let sender = self.sender.clone();
+        let Some(s) = self.session_mut(id) else {
+            return;
+        };
+        // Completed after typing only, so deleting never fights the completion.
+        let grew = text.len() > s.location_input.as_ref().map_or(0, String::len);
+        s.location_input = Some(text.clone());
+        s.location_completion = None;
+        if grew {
+            let current = s.location.clone();
+            meridian_loop::Task::start(async move {
+                let typed = text.clone();
+                let suffix =
+                    blocking::unblock(move || crate::location::folder_completion(&typed, &current))
+                        .await;
+                if let Some(suffix) = suffix {
+                    sender.send(Message::LocationCompleted(id, text, suffix));
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn submit_location(&mut self, id: u64) {
+        let found = self.session_mut(id).and_then(|s| {
+            let typed = s.location_input.take()?;
+            let found = Location::from_user_input(&typed, &s.location);
+            if found.is_none() {
+                s.error = Some(tr!("location-does-not-exist"));
+            }
+            found
+        });
+        if let Some(location) = found {
+            self.update(Message::Navigate(id, location));
+        }
+    }
+
+    fn reset_zoom(&mut self, id: u64) {
+        if let Some(s) = self.session_mut(id) {
+            if s.view_mode == ViewMode::Grid {
+                s.grid_zoom = 96;
+                crate::prefs::change_views(|v| v.chooser_grid_zoom = 96);
+            } else {
+                s.list_zoom = 32;
+                crate::prefs::change_views(|v| v.chooser_list_zoom = 32);
+            }
+        }
+    }
+
+    fn confirm_new_folder(&mut self, id: u64) {
+        let made = self.session_mut(id).and_then(|s| {
+            let name = s.new_folder.take()?;
+            let path = s.location.as_path()?.join(name.trim());
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    s.select_after = Some(path);
+                    Some((
                         s.location.clone(),
                         s.show_hidden,
                         s.sort_key,
                         s.sort_reversed,
-                    )
-                });
-                if let Some((loc, h, k, r)) = params {
-                    self.load_session(id, loc, h, k, r);
+                    ))
+                }
+                Err(error) => {
+                    s.error = Some(error.to_string());
+                    None
                 }
             }
-            Message::SetSort(id, key, rev) => {
-                crate::prefs::change_views(|v| {
-                    v.chooser_sort_key = key;
-                    v.chooser_sort_reversed = rev;
-                });
+        });
+        if let Some((location, hidden, key, reversed)) = made {
+            self.load_session(id, location, hidden, key, reversed);
+        }
+    }
+
+    fn update_session(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::Incoming(slot) => self.accept_incoming(slot),
+            Message::Devices(devices) => self.devices = devices,
+            Message::Redraw => {}
+            Message::ThumbnailsReady(batch) => self.apply_thumbnails_ready(batch),
+            Message::ActivateDevice(id, dev) => self.activate_device(id, *dev),
+            Message::DeviceMounted(id, mounted) => self.finish_device_mount(id, mounted),
+            Message::Chrome(id, told) => {
                 if let Some(s) = self.session_mut(id) {
-                    s.sort_key = key;
-                    s.sort_reversed = rev;
-                    let folders_first = crate::prefs::folders_first();
-                    crate::file_utils::sort_entries(&mut s.entries, key, rev, folders_first);
-                    if let Some(results) = &mut s.search_results {
-                        crate::file_utils::sort_entries(results, key, rev, folders_first);
-                    }
+                    s.chrome.update(told);
                 }
             }
-            Message::ToggleSearch(id) => {
-                let opened = self.session_mut(id).is_some_and(|s| {
-                    if s.search_open {
-                        s.end_search();
-                    } else {
-                        s.search_open = true;
-                        s.location_input = None;
-                    }
-                    s.search_open
-                });
-                if opened {
-                    self.sender.focus("search-bar");
+            Message::Cancel(id) => {
+                self.finish_session(id, Err(PortalError::Cancelled("cancelled".into())));
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn update_navigation(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::Navigate(id, loc) => self.navigate_session(id, loc),
+            Message::GoBack(id) => self.step_history(id, false),
+            Message::GoForward(id) => self.step_history(id, true),
+            Message::GoUp(id) => {
+                if let Some(parent) = self.session_mut(id).and_then(|s| s.location.parent()) {
+                    self.update(Message::Navigate(id, parent));
                 }
             }
+            Message::ToggleView(id) => self.toggle_view(id),
+            Message::ToggleHidden(id) => self.toggle_hidden(id),
+            Message::SetSort(id, key, rev) => self.set_sort(id, key, rev),
+            Message::Reload(id) => self.reload_session(id),
+            Message::FolderLoaded(id, generation, entries) => {
+                self.apply_folder_loaded(id, generation, entries);
+            }
+            Message::Zoom(id, inward) => self.zoom_session(id, if inward { 1 } else { -1 }),
+            Message::ZoomSteps(id, steps) => self.zoom_session(id, steps),
+            Message::ZoomReset(id) => self.reset_zoom(id),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn update_selection(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::ToggleSearch(id) => self.toggle_search(id),
             Message::SearchInput(id, text) => {
                 if let Some(s) = self.session_mut(id) {
                     s.search_text = text;
@@ -527,21 +885,7 @@ impl Component for PortalApp {
                 self.search(id);
             }
             Message::SearchLoaded(id, generation, entries, finished) => {
-                if let Some(s) = self.session_mut(id)
-                    && s.search_gen == generation
-                {
-                    let results = s.search_results.get_or_insert_with(Vec::new);
-                    results.extend(entries);
-                    crate::file_utils::sort_entries(
-                        results,
-                        s.sort_key,
-                        s.sort_reversed,
-                        crate::prefs::folders_first(),
-                    );
-                    if finished {
-                        s.searching = false;
-                    }
-                }
+                self.apply_search_loaded(id, generation, entries, finished);
             }
             Message::SaveNameInput(id, text) => {
                 if let Some(s) = self.session_mut(id) {
@@ -559,103 +903,16 @@ impl Component for PortalApp {
                     s.choice_values.insert(key, value);
                 }
             }
-            Message::ItemClick(id, idx, keys) => {
-                let mut open_dir = None;
-                let mut accept_now = false;
-                if let Some(s) = self.session_mut(id) {
-                    let visible = s.visible_entries();
-                    if let Some(entry) = visible.get(idx).cloned() {
-                        let now = Instant::now();
-                        let is_double = s.last_click.is_some_and(|(li, at)| {
-                            li == idx && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
-                        });
-                        s.last_click = Some((idx, now));
-                        s.cursor = Some(entry.path.clone());
-                        let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
-                        let click_keys = if multiple && s.selection_mode {
-                            Modifiers {
-                                control: true,
-                                ..Modifiers::default()
-                            }
-                        } else if multiple && !is_double {
-                            keys
-                        } else {
-                            Modifiers::default()
-                        };
-                        s.selection.press(idx, click_keys);
-                        if matches!(s.mode, Mode::Save) && !entry.is_dir {
-                            s.save_name = entry.display_name.clone();
-                        }
-                        if is_double && !s.selection_mode {
-                            if entry.is_dir {
-                                open_dir = Some(Location::Path(entry.path));
-                            } else {
-                                accept_now = true;
-                            }
-                        }
-                    }
-                }
-                if let Some(loc) = open_dir {
-                    self.update(Message::Navigate(id, loc));
-                } else if accept_now {
-                    self.update(Message::Accept(id));
-                }
-            }
-            Message::EnterSelectionMode(id, idx) => {
-                if let Some(s) = self.session_mut(id)
-                    && matches!(s.mode, Mode::Open { multiple: true, .. })
-                {
-                    s.selection_mode = true;
-                    if !s.selection.is_chosen(idx) {
-                        s.selection.press(
-                            idx,
-                            Modifiers {
-                                control: true,
-                                ..Modifiers::default()
-                            },
-                        );
-                    }
-                }
-            }
+            Message::ItemClick(id, idx, keys) => self.click_item(id, idx, keys),
+            Message::EnterSelectionMode(id, idx) => self.enter_selection_mode(id, idx),
             Message::ExitSelectionMode(id) => {
                 if let Some(s) = self.session_mut(id) {
                     s.selection_mode = false;
                     s.selection.clear();
                 }
             }
-            Message::Step(id, to, keys) => {
-                if let Some(s) = self.session_mut(id) {
-                    let visible = s.visible_entries();
-                    if let Some(entry) = visible.get(to) {
-                        s.cursor = Some(entry.path.clone());
-                        s.stepped += 1;
-                        let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
-                        let step_keys = if multiple { keys } else { Modifiers::default() };
-                        if !step_keys.control {
-                            s.selection.press(to, step_keys);
-                        }
-                        if matches!(s.mode, Mode::Save) && !entry.is_dir {
-                            s.save_name = entry.display_name.clone();
-                        }
-                    }
-                }
-            }
-            Message::BandSelect(id, band) => {
-                if let Some(s) = self.session_mut(id) {
-                    let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
-                    if multiple {
-                        let base = s.band_base.get_or_insert_with(|| s.selection.clone());
-                        let mut selection = base.clone();
-                        selection.band(band.cells, band.keys);
-                        s.selection = selection;
-                        if band.ended {
-                            s.band_base = None;
-                        }
-                    } else if let Some(&first) = band.cells.first() {
-                        s.selection.press(first, Modifiers::default());
-                    }
-                }
-            }
+            Message::Step(id, to, keys) => self.step_selection(id, to, keys),
+            Message::BandSelect(id, band) => self.band_select(id, band),
             Message::SelectAll(id) => {
                 if let Some(s) = self.session_mut(id)
                     && matches!(s.mode, Mode::Open { multiple: true, .. })
@@ -664,74 +921,45 @@ impl Component for PortalApp {
                     s.selection.all(len);
                 }
             }
-            Message::ActivateSelection(id) => {
-                let target = self.session_mut(id).and_then(|s| {
-                    let visible = s.visible_entries();
-                    let chosen: Vec<&FileEntry> = s
-                        .selection
-                        .chosen()
-                        .filter_map(|i| visible.get(i))
-                        .collect();
-                    match chosen.as_slice() {
-                        [only] if only.is_dir => Some(Location::Path(only.path.clone())),
-                        _ => None,
-                    }
-                });
-                if let Some(loc) = target {
-                    self.update(Message::Navigate(id, loc));
-                } else {
-                    self.update(Message::Accept(id));
+            Message::ActivateSelection(id) => self.activate_selection(id),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn update_location_bar(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::StartEditLocation(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.end_search();
+                    s.location_input = Some(s.location.editable_text());
+                    s.location_completion = None;
+                }
+                self.sender.focus("location-bar");
+            }
+            Message::EditLocationInput(id, text) => self.edit_location_input(id, text),
+            Message::LocationCompleted(id, typed, suffix) => {
+                if let Some(s) = self.session_mut(id)
+                    && s.location_input.as_ref() == Some(&typed)
+                {
+                    s.location_completion = Some(suffix);
                 }
             }
-            Message::Reload(id) => {
-                let params = self.session_mut(id).map(|s| {
-                    (
-                        s.location.clone(),
-                        s.show_hidden,
-                        s.sort_key,
-                        s.sort_reversed,
-                    )
-                });
-                if let Some((loc, h, k, r)) = params {
-                    self.load_session(id, loc, h, k, r);
+            Message::SubmitLocation(id) => self.submit_location(id),
+            Message::CancelEditLocation(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.location_input = None;
+                    s.location_completion = None;
                 }
             }
-            Message::TogglePreview(id) => {
-                let to_load = self.session_mut(id).and_then(|s| {
-                    if s.preview.is_some() {
-                        s.preview = None;
-                        return None;
-                    }
-                    let visible = s.visible_entries();
-                    let entry = s
-                        .selection
-                        .chosen()
-                        .next()
-                        .and_then(|i| visible.get(i))
-                        .cloned()?;
-                    if entry.is_dir {
-                        return None;
-                    }
-                    s.preview_gen += 1;
-                    let generation = s.preview_gen;
-                    s.preview = Some(ChooserPreview {
-                        entry: entry.clone(),
-                        shown: crate::ui::preview::Shown::Nothing,
-                        loading: true,
-                        generation,
-                    });
-                    Some((entry, generation))
-                });
-                if let Some((entry, generation)) = to_load {
-                    let sender = self.sender.clone();
-                    meridian_loop::Task::start(async move {
-                        let shown =
-                            blocking::unblock(move || crate::ui::preview::load(&entry)).await;
-                        sender.send(Message::PreviewLoaded(id, generation, shown));
-                    })
-                    .detach();
-                }
-            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn update_dialogs(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::TogglePreview(id) => self.toggle_preview(id),
             Message::PreviewLoaded(id, generation, shown) => {
                 if let Some(s) = self.session_mut(id)
                     && let Some(preview) = &mut s.preview
@@ -746,239 +974,8 @@ impl Component for PortalApp {
                     s.preview = None;
                 }
             }
-            Message::EscapePressed(id) => {
-                let dismissed = self.session_mut(id).is_some_and(|s| {
-                    if s.preview.is_some() {
-                        s.preview = None;
-                        true
-                    } else if s.new_folder.is_some() {
-                        s.new_folder = None;
-                        true
-                    } else if s.replacing.is_some() {
-                        s.replacing = None;
-                        true
-                    } else if s.location_input.is_some() {
-                        s.location_input = None;
-                        s.location_completion = None;
-                        true
-                    } else if s.search_open {
-                        s.end_search();
-                        true
-                    } else if s.selection_mode {
-                        s.selection_mode = false;
-                        s.selection.clear();
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if !dismissed {
-                    self.update(Message::Cancel(id));
-                }
-            }
-            Message::FolderLoaded(id, generation, entries) => {
-                if let Some(s) = self.session_mut(id)
-                    && s.load_gen == generation
-                {
-                    s.entries = entries;
-                    if let Some(made) = s.select_after.take()
-                        && let Some(at) = s.visible_entries().iter().position(|e| e.path == made)
-                    {
-                        s.selection.clear();
-                        s.selection.press(at, Modifiers::default());
-                        s.cursor = Some(made);
-                    }
-                }
-            }
-            Message::Accept(id) => {
-                enum Outcome {
-                    Reply(ashpd::backend::Result<SelectedFiles>),
-                    Enter(Location),
-                    Stay,
-                }
-                let outcome = self.session_mut(id).map_or(Outcome::Stay, |s| {
-                    if s.location == Location::Computer {
-                        return Outcome::Stay;
-                    }
-                    let visible = s.visible_entries();
-                    let chosen: Vec<FileEntry> = s
-                        .selection
-                        .chosen()
-                        .filter_map(|i| visible.get(i).cloned())
-                        .collect();
-                    let paths: Vec<PathBuf> = match &s.mode {
-                        Mode::Open {
-                            multiple,
-                            directory,
-                        } => {
-                            let mut list: Vec<PathBuf> = chosen
-                                .iter()
-                                .filter(|e| *directory == e.is_dir)
-                                .map(|e| e.path.clone())
-                                .collect();
-                            if list.is_empty()
-                                && *directory
-                                && let Some(dir) = s.location.as_path()
-                            {
-                                list.push(dir.to_path_buf());
-                            }
-                            if list.is_empty() {
-                                if let [only] = chosen.as_slice()
-                                    && only.is_dir
-                                {
-                                    return Outcome::Enter(Location::Path(only.path.clone()));
-                                }
-                                return Outcome::Stay;
-                            }
-                            if !*multiple {
-                                list.truncate(1);
-                            }
-                            list
-                        }
-                        Mode::Save => {
-                            let name = s.save_name.trim();
-                            if name.is_empty() || name == "." || name == ".." || name.contains('/')
-                            {
-                                s.error = Some(tr!("enter-a-valid-file-name"));
-                                return Outcome::Stay;
-                            }
-                            let Some(dir) = s.location.as_path() else {
-                                return Outcome::Stay;
-                            };
-                            vec![dir.join(name)]
-                        }
-                        Mode::SaveFiles(names) => {
-                            let Some(dir) = s.location.as_path() else {
-                                return Outcome::Stay;
-                            };
-                            names
-                                .iter()
-                                .filter_map(|n| n.file_name())
-                                .map(|n| dir.join(n))
-                                .collect()
-                        }
-                    };
-
-                    if matches!(s.mode, Mode::Save | Mode::SaveFiles(_)) {
-                        // The application is given the right to write what is chosen: an
-                        // existing file is replaced only once the user says so, a folder
-                        // never.
-                        match taken(&paths) {
-                            Err(()) => {
-                                s.error = Some(tr!("a-folder-with-this-name-already"));
-                                return Outcome::Stay;
-                            }
-                            Ok(existing)
-                                if !existing.is_empty()
-                                    && std::mem::take(&mut s.replace_agreed) != existing =>
-                            {
-                                s.replacing = Some(existing);
-                                return Outcome::Stay;
-                            }
-                            Ok(_) => {}
-                        }
-                    }
-                    let mut sel = SelectedFiles::default();
-                    for p in paths {
-                        if let Ok(uri) = Uri::parse(&uri_of_path(&p)) {
-                            sel = sel.uri(uri);
-                        }
-                    }
-                    for (k, v) in &s.choice_values {
-                        sel = sel.choice(k, v);
-                    }
-                    if let Some(f) = s.filters.get(s.active_filter) {
-                        sel = sel.current_filter(Some(f.clone()));
-                    }
-                    Outcome::Reply(Ok(sel))
-                });
-
-                match outcome {
-                    Outcome::Reply(res) => self.finish_session(id, res),
-                    Outcome::Enter(loc) => self.update(Message::Navigate(id, loc)),
-                    Outcome::Stay => {}
-                }
-            }
-            Message::Chrome(id, told) => {
-                if let Some(s) = self.session_mut(id) {
-                    s.chrome.update(told);
-                }
-            }
-            Message::GoUp(id) => {
-                if let Some(parent) = self.session_mut(id).and_then(|s| s.location.parent()) {
-                    self.update(Message::Navigate(id, parent));
-                }
-            }
-            Message::StartEditLocation(id) => {
-                if let Some(s) = self.session_mut(id) {
-                    s.end_search();
-                    s.location_input = Some(s.location.editable_text());
-                    s.location_completion = None;
-                }
-                self.sender.focus("location-bar");
-            }
-            Message::EditLocationInput(id, text) => {
-                let sender = self.sender.clone();
-                if let Some(s) = self.session_mut(id) {
-                    // Completed after typing only, so deleting never fights the completion.
-                    let grew = text.len() > s.location_input.as_ref().map_or(0, String::len);
-                    s.location_input = Some(text.clone());
-                    s.location_completion = None;
-                    if grew {
-                        let current = s.location.clone();
-                        meridian_loop::Task::start(async move {
-                            let typed = text.clone();
-                            let suffix = blocking::unblock(move || {
-                                crate::location::folder_completion(&typed, &current)
-                            })
-                            .await;
-                            if let Some(suffix) = suffix {
-                                sender.send(Message::LocationCompleted(id, text, suffix));
-                            }
-                        })
-                        .detach();
-                    }
-                }
-            }
-            Message::LocationCompleted(id, typed, suffix) => {
-                if let Some(s) = self.session_mut(id)
-                    && s.location_input.as_ref() == Some(&typed)
-                {
-                    s.location_completion = Some(suffix);
-                }
-            }
-            Message::SubmitLocation(id) => {
-                let found = self.session_mut(id).and_then(|s| {
-                    let typed = s.location_input.take()?;
-                    let found = Location::from_user_input(&typed, &s.location);
-                    if found.is_none() {
-                        s.error = Some(tr!("location-does-not-exist"));
-                    }
-                    found
-                });
-                if let Some(location) = found {
-                    self.update(Message::Navigate(id, location));
-                }
-            }
-            Message::CancelEditLocation(id) => {
-                if let Some(s) = self.session_mut(id) {
-                    s.location_input = None;
-                    s.location_completion = None;
-                }
-            }
-            Message::Zoom(id, inward) => self.zoom_session(id, if inward { 1 } else { -1 }),
-            Message::ZoomSteps(id, steps) => self.zoom_session(id, steps),
-            Message::ZoomReset(id) => {
-                if let Some(s) = self.session_mut(id) {
-                    if s.view_mode == ViewMode::Grid {
-                        s.grid_zoom = 96;
-                        crate::prefs::change_views(|v| v.chooser_grid_zoom = 96);
-                    } else {
-                        s.list_zoom = 32;
-                        crate::prefs::change_views(|v| v.chooser_list_zoom = 32);
-                    }
-                }
-            }
+            Message::EscapePressed(id) => self.dismiss_on_escape(id),
+            Message::Accept(id) => self.accept_session(id),
             Message::OpenNewFolder(id) => {
                 if let Some(s) = self.session_mut(id) {
                     s.new_folder = Some(String::new());
@@ -1005,34 +1002,161 @@ impl Component for PortalApp {
                     s.new_folder = None;
                 }
             }
-            Message::ConfirmNewFolder(id) => {
-                let made = self.session_mut(id).and_then(|s| {
-                    let name = s.new_folder.take()?;
-                    let path = s.location.as_path()?.join(name.trim());
-                    match std::fs::create_dir(&path) {
-                        Ok(()) => {
-                            s.select_after = Some(path);
-                            Some((
-                                s.location.clone(),
-                                s.show_hidden,
-                                s.sort_key,
-                                s.sort_reversed,
-                            ))
-                        }
-                        Err(error) => {
-                            s.error = Some(error.to_string());
-                            None
-                        }
-                    }
-                });
-                if let Some((location, hidden, key, reversed)) = made {
-                    self.load_session(id, location, hidden, key, reversed);
-                }
-            }
-            Message::Cancel(id) => {
-                self.finish_session(id, Err(PortalError::Cancelled("cancelled".into())));
-            }
+            Message::ConfirmNewFolder(id) => self.confirm_new_folder(id),
+            other => return Some(other),
         }
+        None
+    }
+}
+
+enum AcceptOutcome {
+    Reply(ashpd::backend::Result<SelectedFiles>),
+    Enter(Location),
+    Stay,
+}
+
+fn open_accept_paths(
+    s: &ChooserSession,
+    chosen: &[FileEntry],
+    multiple: bool,
+    directory: bool,
+) -> Result<Vec<PathBuf>, AcceptOutcome> {
+    let mut list: Vec<PathBuf> = chosen
+        .iter()
+        .filter(|e| directory == e.is_dir)
+        .map(|e| e.path.clone())
+        .collect();
+    if list.is_empty()
+        && directory
+        && let Some(dir) = s.location.as_path()
+    {
+        list.push(dir.to_path_buf());
+    }
+    if list.is_empty() {
+        if let [only] = chosen
+            && only.is_dir
+        {
+            return Err(AcceptOutcome::Enter(Location::Path(only.path.clone())));
+        }
+        return Err(AcceptOutcome::Stay);
+    }
+    if !multiple {
+        list.truncate(1);
+    }
+    Ok(list)
+}
+
+fn build_selected_files(s: &ChooserSession, paths: Vec<PathBuf>) -> SelectedFiles {
+    let mut sel = SelectedFiles::default();
+    for p in paths {
+        if let Ok(uri) = Uri::parse(&uri_of_path(&p)) {
+            sel = sel.uri(uri);
+        }
+    }
+    for (k, v) in &s.choice_values {
+        sel = sel.choice(k, v);
+    }
+    if let Some(f) = s.filters.get(s.active_filter) {
+        sel = sel.current_filter(Some(f.clone()));
+    }
+    sel
+}
+
+fn check_save_overwrite(s: &mut ChooserSession, paths: &[PathBuf]) -> bool {
+    // The application is given the right to write what is chosen: an
+    // existing file is replaced only once the user says so, a folder
+    // never.
+    match taken(paths) {
+        Err(()) => {
+            s.error = Some(tr!("a-folder-with-this-name-already"));
+            false
+        }
+        Ok(existing)
+            if !existing.is_empty() && std::mem::take(&mut s.replace_agreed) != existing =>
+        {
+            s.replacing = Some(existing);
+            false
+        }
+        Ok(_) => true,
+    }
+}
+
+fn resolve_accept_outcome(s: &mut ChooserSession) -> AcceptOutcome {
+    if s.location == Location::Computer {
+        return AcceptOutcome::Stay;
+    }
+    let visible = s.visible_entries();
+    let chosen: Vec<FileEntry> = s
+        .selection
+        .chosen()
+        .filter_map(|i| visible.get(i).cloned())
+        .collect();
+    let paths = match &s.mode {
+        Mode::Open {
+            multiple,
+            directory,
+        } => match open_accept_paths(s, &chosen, *multiple, *directory) {
+            Ok(paths) => paths,
+            Err(outcome) => return outcome,
+        },
+        Mode::Save => {
+            let name = s.save_name.trim();
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                s.error = Some(tr!("enter-a-valid-file-name"));
+                return AcceptOutcome::Stay;
+            }
+            let Some(dir) = s.location.as_path() else {
+                return AcceptOutcome::Stay;
+            };
+            vec![dir.join(name)]
+        }
+        Mode::SaveFiles(names) => {
+            let Some(dir) = s.location.as_path() else {
+                return AcceptOutcome::Stay;
+            };
+            names
+                .iter()
+                .filter_map(|n| n.file_name())
+                .map(|n| dir.join(n))
+                .collect()
+        }
+    };
+    if matches!(s.mode, Mode::Save | Mode::SaveFiles(_)) && !check_save_overwrite(s, &paths) {
+        return AcceptOutcome::Stay;
+    }
+    AcceptOutcome::Reply(Ok(build_selected_files(s, paths)))
+}
+
+impl Component for PortalApp {
+    type Message = Message;
+
+    /// Glass is the shell's alone: Spiral's windows, menus and dialogs are
+    /// opaque, told apart by shade.
+    fn choices(
+        &self,
+        session: meridian_toolkit::style::Choices,
+    ) -> meridian_toolkit::style::Choices {
+        meridian_toolkit::style::Choices {
+            app: true,
+            ..session
+        }
+    }
+
+    fn update(&mut self, message: Message) {
+        let Some(message) = self.update_session(message) else {
+            return;
+        };
+        let Some(message) = self.update_navigation(message) else {
+            return;
+        };
+        let Some(message) = self.update_selection(message) else {
+            return;
+        };
+        let Some(message) = self.update_location_bar(message) else {
+            return;
+        };
+        let remaining = self.update_dialogs(message);
+        debug_assert!(remaining.is_none(), "unhandled chooser message");
     }
 
     fn view(&self, cx: &Context) -> Vec<Surface<Message>> {
