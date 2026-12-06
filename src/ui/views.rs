@@ -108,6 +108,60 @@ pub(crate) fn split_divider_width() -> f32 {
     density_sized(7.0, 22.0)
 }
 
+fn split_divider(win_id: WindowId, divider_w: f32) -> View<Message> {
+    let line = empty()
+        .min_size(1.0, 0.0)
+        .background(Paint::Foreground(meridian_style::LINE))
+        .align(Align::Center, Align::Fill)
+        .expand_height();
+    overlay![line]
+        .min_size(divider_w, 0.0)
+        .expand_height()
+        .cursor(Cursor::ColumnResize)
+        .on_drag(move |drag| Message::DragSplit(win_id, drag))
+        .key("split-divider")
+        .into()
+}
+
+fn split_panes(
+    win: &WindowState,
+    devices: &[DiskDevice],
+    cut: &Rc<HashSet<String>>,
+) -> View<Message> {
+    let tab = win.tab();
+    let divider_w = split_divider_width();
+    let available = (tab.split_width - divider_w).max(0.0);
+    let left_w = (available > 0.0).then(|| {
+        let max_left = (available - 160.0).max(160.0);
+        (available * tab.split_ratio).round().clamp(160.0, max_left)
+    });
+    let mut children: Vec<View<Message>> = Vec::new();
+    for (idx, pane) in tab.panes.iter().enumerate() {
+        if idx > 0 {
+            children.push(split_divider(win.id, divider_w));
+        }
+        let active = idx == tab.active_pane;
+        let mut pane_view = build_pane(win.id, idx, pane, devices, cut);
+        if active {
+            pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
+        }
+        let pane_view = match (idx, left_w) {
+            (0, Some(width)) => pane_view.fixed_width(width).expand_height(),
+            _ => pane_view.expand(),
+        };
+        children.push(
+            pane_view
+                .on_press_maybe((!active).then_some(Message::FocusPane(win.id, idx)))
+                .key(("pane", idx)),
+        );
+    }
+    let win_id = win.id;
+    row(children)
+        .expand()
+        .on_sized(move |w, _| Message::SplitSized(win_id, w))
+        .into()
+}
+
 /// Build the main content area of a window (optional tab strip + single or split panes),
 /// the tab strip shown when `taking_tab`, for a tab dragged to be let go of there.
 pub fn build_content(
@@ -122,57 +176,11 @@ pub fn build_content(
     let tabs_strip = (!narrow || taking_tab)
         .then(|| crate::ui::toolbar::tabs_strip(win, taking_tab, dragged_tab))
         .flatten();
-
-    let body: View<Message> = if tab.panes.len() > 1 && !narrow {
-        let divider_w = split_divider_width();
-        let available = (tab.split_width - divider_w).max(0.0);
-        let left_w = (available > 0.0).then(|| {
-            let max_left = (available - 160.0).max(160.0);
-            (available * tab.split_ratio).round().clamp(160.0, max_left)
-        });
-        let mut children: Vec<View<Message>> = Vec::new();
-        for (idx, pane) in tab.panes.iter().enumerate() {
-            if idx > 0 {
-                let win_id = win.id;
-                let line = empty()
-                    .min_size(1.0, 0.0)
-                    .background(Paint::Foreground(meridian_style::LINE))
-                    .align(Align::Center, Align::Fill)
-                    .expand_height();
-                children.push(
-                    overlay![line]
-                        .min_size(divider_w, 0.0)
-                        .expand_height()
-                        .cursor(Cursor::ColumnResize)
-                        .on_drag(move |drag| Message::DragSplit(win_id, drag))
-                        .key("split-divider")
-                        .into(),
-                );
-            }
-            let active = idx == tab.active_pane;
-            let mut pane_view = build_pane(win.id, idx, pane, devices, cut);
-            if active {
-                pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
-            }
-            let pane_view = match (idx, left_w) {
-                (0, Some(width)) => pane_view.fixed_width(width).expand_height(),
-                _ => pane_view.expand(),
-            };
-            children.push(
-                pane_view
-                    .on_press_maybe((!active).then_some(Message::FocusPane(win.id, idx)))
-                    .key(("pane", idx)),
-            );
-        }
-        let win_id = win.id;
-        row(children)
-            .expand()
-            .on_sized(move |w, _| Message::SplitSized(win_id, w))
-            .into()
+    let body = if tab.panes.len() > 1 && !narrow {
+        split_panes(win, devices, cut)
     } else {
         build_pane(win.id, tab.active_pane, tab.pane(), devices, cut)
     };
-
     column![..tabs_strip, body.expand()].expand().into()
 }
 

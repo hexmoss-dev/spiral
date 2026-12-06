@@ -1965,61 +1965,88 @@ fn writable(dir: &Path) -> bool {
     rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok()
 }
 
-/// The menu of the items at `paths`, the selection: each entry where it can do something
-/// with all of them.
-pub(super) fn item_menu(
-    win: &WindowState,
-    paths: &[PathBuf],
-    devices: &[DiskDevice],
-    by_finger: bool,
-) -> Vec<Vec<MenuItem<Message>>> {
-    let win_id = win.id;
-    let tab = win.tab();
-    let pane = win.pane();
-    let general = crate::prefs::general();
-    let n = paths.len();
-    let entries: Vec<&FileEntry> = paths
-        .iter()
-        .filter_map(|p| pane.visible_entries().iter().find(|e| &e.path == p))
-        .collect();
-    let first = paths.first();
-    let all_folders = n > 0 && entries.len() == n && entries.iter().all(|e| e.is_dir);
-    let any_folder = entries.iter().any(|e| e.is_dir);
-    let single_folder = n == 1 && all_folders;
-    let in_trash = pane.location == Location::Trash;
-    let here = pane.location.as_path();
-    let searching = pane.search_results.is_some();
-    let can_write = here.is_some_and(writable);
-    let can_delete = paths.iter().all(|p| p.parent().is_some_and(writable));
-    let in_list = searching
-        || matches!(
-            pane.location,
-            Location::Favorites | Location::Recent | Location::Tag(_)
-        );
+struct ItemMenuCtx<'a> {
+    win: &'a WindowState,
+    paths: &'a [PathBuf],
+    entries: Vec<&'a FileEntry>,
+    general: crate::prefs::General,
+    all_folders: bool,
+    any_folder: bool,
+    single_folder: bool,
+    in_trash: bool,
+    here: Option<&'a Path>,
+    searching: bool,
+    can_write: bool,
+    can_delete: bool,
+    in_list: bool,
+}
 
-    let mut open = vec![MenuItem::new(tr!("open"), Message::OpenSelected(win_id))];
-    if n == 1 && !any_folder {
-        open.push(MenuItem::new(tr!("preview"), Message::OpenPreview(win_id)));
+impl<'a> ItemMenuCtx<'a> {
+    fn new(win: &'a WindowState, paths: &'a [PathBuf]) -> Self {
+        let pane = win.pane();
+        let n = paths.len();
+        let entries: Vec<&FileEntry> = paths
+            .iter()
+            .filter_map(|p| pane.visible_entries().iter().find(|e| &e.path == p))
+            .collect();
+        let all_folders = n > 0 && entries.len() == n && entries.iter().all(|e| e.is_dir);
+        let any_folder = entries.iter().any(|e| e.is_dir);
+        let here = pane.location.as_path();
+        let searching = pane.search_results.is_some();
+        let in_list = searching
+            || matches!(
+                pane.location,
+                Location::Favorites | Location::Recent | Location::Tag(_)
+            );
+        Self {
+            win,
+            paths,
+            entries,
+            general: crate::prefs::general(),
+            all_folders,
+            any_folder,
+            single_folder: n == 1 && all_folders,
+            in_trash: pane.location == Location::Trash,
+            here,
+            searching,
+            can_write: here.is_some_and(writable),
+            can_delete: paths.iter().all(|p| p.parent().is_some_and(writable)),
+            in_list,
+        }
     }
-    if all_folders && general.show_open_new_tab && win.kind != WindowKind::Desktop {
+}
+
+fn push_folder_open_items(ctx: &ItemMenuCtx<'_>, open: &mut Vec<MenuItem<Message>>) {
+    let win_id = ctx.win.id;
+    if ctx.all_folders && ctx.general.show_open_new_tab && ctx.win.kind != WindowKind::Desktop {
         open.push(MenuItem::new(
             tr!("open-in-new-tab"),
             Message::OpenInNewTabs(win_id),
         ));
     }
-    if all_folders && general.show_open_new_window {
+    if ctx.all_folders && ctx.general.show_open_new_window {
         open.push(MenuItem::new(
             tr!("open-in-new-window"),
             Message::OpenInNewWindows(win_id),
         ));
     }
-    if single_folder && crate::terminal::available() {
+    if ctx.single_folder && crate::terminal::available() {
         open.push(MenuItem::new(
             tr!("open-in-terminal"),
-            Message::OpenTerminal(win_id, first.cloned()),
+            Message::OpenTerminal(win_id, ctx.paths.first().cloned()),
         ));
     }
-    if n == 1 && in_list && first.is_some_and(|p| p.parent().is_some()) {
+}
+
+fn item_open_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
+    let win_id = ctx.win.id;
+    let n = ctx.paths.len();
+    let mut open = vec![MenuItem::new(tr!("open"), Message::OpenSelected(win_id))];
+    if n == 1 && !ctx.any_folder {
+        open.push(MenuItem::new(tr!("preview"), Message::OpenPreview(win_id)));
+    }
+    push_folder_open_items(ctx, &mut open);
+    if n == 1 && ctx.in_list && ctx.paths.first().is_some_and(|p| p.parent().is_some()) {
         open.push(MenuItem::new(
             tr!("open-item-location"),
             Message::OpenItemLocation(win_id, false),
@@ -2029,17 +2056,18 @@ pub(super) fn item_menu(
             Message::OpenItemLocation(win_id, true),
         ));
     }
-    if n > 0 && !any_folder && !in_trash {
-        let mime = entries
+    if n > 0 && !ctx.any_folder && !ctx.in_trash {
+        let mime = ctx
+            .entries
             .first()
             .map(|e| e.mime_type.clone())
             .unwrap_or_default();
         open.push(MenuItem::new(
             tr!("open-with-2"),
-            Message::OpenWithDialog(win_id, paths.to_vec(), mime),
+            Message::OpenWithDialog(win_id, ctx.paths.to_vec(), mime),
         ));
     }
-    if let [entry] = entries.as_slice()
+    if let [entry] = ctx.entries.as_slice()
         && (entry.is_launchable_program() || (entry.is_script() && entry.is_executable))
     {
         open.push(MenuItem::new(
@@ -2047,67 +2075,84 @@ pub(super) fn item_menu(
             Message::RunSelected(win_id),
         ));
     }
+    open
+}
 
+fn push_other_pane_transfer_items(ctx: &ItemMenuCtx<'_>, transfer: &mut Vec<MenuItem<Message>>) {
+    let tab = ctx.win.tab();
     let other_pane = (tab.panes.len() > 1)
         .then(|| tab.panes.get(1 - tab.active_pane.min(1)))
         .flatten()
         .and_then(|p| p.location.as_path())
         .filter(|dir| writable(dir));
+    let Some(other) = other_pane else {
+        return;
+    };
+    let win_id = ctx.win.id;
+    transfer.push(MenuItem::new(
+        tr!("copy-to-other-pane"),
+        Message::TransferToOtherPane(win_id, false),
+    ));
+    if ctx.can_delete && ctx.here != Some(other) {
+        transfer.push(MenuItem::new(
+            tr!("move-to-other-pane"),
+            Message::TransferToOtherPane(win_id, true),
+        ));
+    }
+}
+
+fn item_transfer_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
+    let win_id = ctx.win.id;
+    let n = ctx.paths.len();
     let mut transfer = vec![
         MenuItem::new(tr!("cut"), Message::CutSelected(win_id))
-            .enabled(n > 0 && !in_trash && can_delete),
+            .enabled(n > 0 && !ctx.in_trash && ctx.can_delete),
         MenuItem::new(tr!("copy-2"), Message::CopySelected(win_id)).enabled(n > 0),
     ];
-    if n > 0 && !in_trash && general.show_copy_to {
-        transfer.push(MenuItem::new(
-            tr!("copy-to"),
-            Message::OpenFolderChooser(win_id, Choosing::CopyTo),
-        ));
-    }
-    if n > 0 && !in_trash && can_delete && general.show_move_to {
-        transfer.push(MenuItem::new(
-            tr!("move-to"),
-            Message::OpenFolderChooser(win_id, Choosing::MoveTo),
-        ));
-    }
-    if n > 0
-        && !in_trash
-        && let Some(other) = other_pane
-    {
-        transfer.push(MenuItem::new(
-            tr!("copy-to-other-pane"),
-            Message::TransferToOtherPane(win_id, false),
-        ));
-        if can_delete && here != Some(other) {
+    if n > 0 && !ctx.in_trash {
+        if ctx.general.show_copy_to {
             transfer.push(MenuItem::new(
-                tr!("move-to-other-pane"),
-                Message::TransferToOtherPane(win_id, true),
+                tr!("copy-to"),
+                Message::OpenFolderChooser(win_id, Choosing::CopyTo),
             ));
         }
+        if ctx.can_delete && ctx.general.show_move_to {
+            transfer.push(MenuItem::new(
+                tr!("move-to"),
+                Message::OpenFolderChooser(win_id, Choosing::MoveTo),
+            ));
+        }
+        push_other_pane_transfer_items(ctx, &mut transfer);
     }
-    if single_folder
-        && !in_trash
-        && let Some(folder) = first.filter(|p| writable(p))
+    if ctx.single_folder
+        && !ctx.in_trash
+        && let Some(folder) = ctx.paths.first().filter(|p| writable(p))
     {
         transfer.push(MenuItem::new(
             tr!("paste-into-folder"),
             Message::PasteInto(win_id, folder.clone()),
         ));
     }
-    if n > 0 && can_write && general.show_create_link {
+    if n > 0 && ctx.can_write && ctx.general.show_create_link {
         transfer.push(MenuItem::new(
             tr!("create-link"),
             Message::CreateLink(win_id),
         ));
     }
+    transfer
+}
 
+fn item_make_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
+    let win_id = ctx.win.id;
+    let n = ctx.paths.len();
     let archives = n > 0
-        && entries.len() == n
-        && entries
+        && ctx.entries.len() == n
+        && ctx
+            .entries
             .iter()
             .all(|e| crate::ops::archive::is_archive(&e.mime_type));
     let mut make = Vec::new();
-    if archives && can_write {
+    if archives && ctx.can_write {
         make.push(MenuItem::new(
             tr!("extract-here"),
             Message::ExtractSelected(win_id),
@@ -2119,55 +2164,67 @@ pub(super) fn item_menu(
             Message::OpenFolderChooser(win_id, Choosing::ExtractTo),
         ));
     }
-    if n > 1 && can_write && can_delete && !searching {
+    if n > 1 && ctx.can_write && ctx.can_delete && !ctx.searching {
         make.push(MenuItem::new(
             tr!("new-folder-with-selection"),
             Message::OpenNewFolderWithSelection(win_id),
         ));
     }
-    if n > 0 && can_write {
+    if n > 0 && ctx.can_write {
         make.push(MenuItem::new(
             tr!("compress-2"),
             Message::OpenCompress(win_id),
         ));
     }
+    make
+}
 
-    let mut drop_ins = Vec::new();
-    if !in_trash {
-        let mimes: Vec<String> = entries.iter().map(|e| e.mime_type.clone()).collect();
-        for act in crate::drop_ins::for_selection(&mimes) {
-            drop_ins.push(MenuItem::new(
-                act.name(),
-                Message::RunDropIn(win_id, Box::new(act), paths.to_vec()),
-            ));
-        }
+fn item_drop_ins_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
+    if ctx.in_trash {
+        return Vec::new();
     }
+    let mimes: Vec<String> = ctx.entries.iter().map(|e| e.mime_type.clone()).collect();
+    crate::drop_ins::for_selection(&mimes)
+        .into_iter()
+        .map(|act| {
+            MenuItem::new(
+                act.name(),
+                Message::RunDropIn(ctx.win.id, Box::new(act), ctx.paths.to_vec()),
+            )
+        })
+        .collect()
+}
 
-    let starred = paths
+fn item_favorites_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
+    let win_id = ctx.win.id;
+    let n = ctx.paths.len();
+    let starred = ctx
+        .paths
         .iter()
         .filter(|p| crate::starred::is_starred(p))
         .count();
     let mut favorites = Vec::new();
-    if !in_trash && starred < n {
+    if !ctx.in_trash && starred < n {
         favorites.push(MenuItem::new(
             tr!("add-to-favorites"),
-            Message::SetStarred(win_id, paths.to_vec(), true),
+            Message::SetStarred(win_id, ctx.paths.to_vec(), true),
         ));
     }
     if starred > 0 {
         favorites.push(MenuItem::new(
             tr!("remove-from-favorites"),
-            Message::SetStarred(win_id, paths.to_vec(), false),
+            Message::SetStarred(win_id, ctx.paths.to_vec(), false),
         ));
     }
-    if n > 0 && !in_trash && tags::enabled() {
+    if n > 0 && !ctx.in_trash && tags::enabled() {
         let tag_items: Vec<MenuItem<Message>> = tags::all()
             .into_iter()
             .map(|t| {
-                let all = !entries.is_empty() && entries.iter().all(|e| e.tags.contains(&t.name));
+                let all =
+                    !ctx.entries.is_empty() && ctx.entries.iter().all(|e| e.tags.contains(&t.name));
                 MenuItem::new(
                     t.name.clone(),
-                    Message::TagFiles(win_id, paths.to_vec(), t.name, !all),
+                    Message::TagFiles(win_id, ctx.paths.to_vec(), t.name, !all),
                 )
                 .swatch(tags::rgba(&t.color))
                 .checked(all)
@@ -2175,9 +2232,14 @@ pub(super) fn item_menu(
             .collect();
         favorites.push(MenuItem::submenu(tr!("tags"), vec![tag_items]));
     }
+    favorites
+}
 
+fn item_remove_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
+    let win_id = ctx.win.id;
+    let n = ctx.paths.len();
     let mut remove = Vec::new();
-    if in_trash && n > 0 && entries.iter().all(|e| e.trash_original.is_some()) {
+    if ctx.in_trash && n > 0 && ctx.entries.iter().all(|e| e.trash_original.is_some()) {
         remove.push(MenuItem::new(
             tr!("restore-from-trash"),
             Message::RestoreSelected(win_id),
@@ -2185,13 +2247,13 @@ pub(super) fn item_menu(
     }
     remove.push(
         MenuItem::new(tr!("rename-2"), Message::OpenRename(win_id))
-            .enabled(n > 0 && !in_trash && can_delete),
+            .enabled(n > 0 && !ctx.in_trash && ctx.can_delete),
     );
     remove.push(
         MenuItem::new(tr!("move-to-trash"), Message::TrashSelected(win_id))
-            .enabled(n > 0 && !in_trash && can_delete),
+            .enabled(n > 0 && !ctx.in_trash && ctx.can_delete),
     );
-    if n > 0 && can_delete && !in_trash && general.show_delete_permanently {
+    if n > 0 && ctx.can_delete && !ctx.in_trash && ctx.general.show_delete_permanently {
         remove.push(
             MenuItem::new(
                 tr!("delete-permanently-3"),
@@ -2200,59 +2262,85 @@ pub(super) fn item_menu(
             .destructive(),
         );
     }
-    if n > 0 && can_delete && in_trash {
+    if n > 0 && ctx.can_delete && ctx.in_trash {
         remove.push(
             MenuItem::new(tr!("delete-from-trash"), Message::AskDeleteSelected(win_id))
                 .destructive(),
         );
     }
+    remove
+}
 
+fn item_device_section(
+    win_id: WindowId,
+    paths: &[PathBuf],
+    devices: &[DiskDevice],
+) -> Vec<MenuItem<Message>> {
     // A drive listed in the folder can be sent away from here as from the sidebar; one
     // that takes its medium back is ejected, the rest unmounted.
-    let mut device = Vec::new();
-    if let [path] = paths
-        && let Some(dev) = devices
-            .iter()
-            .find(|d| d.is_mounted && !d.is_system && d.mount_point.as_ref() == Some(path))
-    {
-        let label = if dev.can_eject {
-            tr!("eject")
-        } else {
-            tr!("unmount")
-        };
-        device.push(MenuItem::new(
-            label,
-            Message::EjectDevice(win_id, Box::new(dev.clone())),
-        ));
-    }
+    let [path] = paths else {
+        return Vec::new();
+    };
+    let Some(dev) = devices
+        .iter()
+        .find(|d| d.is_mounted && !d.is_system && d.mount_point.as_ref() == Some(path))
+    else {
+        return Vec::new();
+    };
+    let label = if dev.can_eject {
+        tr!("eject")
+    } else {
+        tr!("unmount")
+    };
+    vec![MenuItem::new(
+        label,
+        Message::EjectDevice(win_id, Box::new(dev.clone())),
+    )]
+}
 
+/// The menu of the items at `paths`, the selection: each entry where it can do something
+/// with all of them.
+pub(super) fn item_menu(
+    win: &WindowState,
+    paths: &[PathBuf],
+    devices: &[DiskDevice],
+    by_finger: bool,
+) -> Vec<Vec<MenuItem<Message>>> {
+    let ctx = ItemMenuCtx::new(win, paths);
     let properties = vec![MenuItem::new(
         tr!("properties"),
         Message::OpenProperties(
-            win_id,
-            (entries.len() == 1).then(|| Box::new(entries[0].clone())),
+            win.id,
+            (ctx.entries.len() == 1).then(|| Box::new(ctx.entries[0].clone())),
         ),
     )];
-    let select = if by_finger && n > 0 && !pane.selection_mode && win.kind != WindowKind::Desktop {
+    let select = if by_finger
+        && !paths.is_empty()
+        && !win.pane().selection_mode
+        && win.kind != WindowKind::Desktop
+    {
         vec![MenuItem::new(
             tr!("select"),
-            Message::EnterSelectionMode(win_id),
+            Message::EnterSelectionMode(win.id),
         )]
     } else {
         Vec::new()
     };
     vec![
-        open, select, transfer, make, drop_ins, favorites, remove, device, properties,
+        item_open_section(&ctx),
+        select,
+        item_transfer_section(&ctx),
+        item_make_section(&ctx),
+        item_drop_ins_section(&ctx),
+        item_favorites_section(&ctx),
+        item_remove_section(&ctx),
+        item_device_section(win.id, paths, devices),
+        properties,
     ]
 }
 
-/// The menu of the empty desktop: what is made and pasted there, how its
-/// icons are arranged and sorted, a terminal there and its settings.
-fn desktop_background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Message>>> {
-    let win_id = win.id;
-    let mut groups = background_menu(win, dir);
-    groups.truncate(3);
-    let arranging = crate::prefs::desktop().arrangement;
+fn desktop_arrange_menu(win_id: WindowId) -> Vec<MenuItem<Message>> {
+    let prefs = crate::prefs::desktop();
     let arrange_items = [
         (tr!("in-a-grid"), Arrangement::Grid),
         (tr!("by-sort-order"), Arrangement::Auto),
@@ -2261,10 +2349,9 @@ fn desktop_background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<Men
     .into_iter()
     .map(|(label, arrangement)| {
         MenuItem::new(label, Message::SetDesktopArrangement(win_id, arrangement))
-            .checked(arranging == arrangement)
+            .checked(prefs.arrangement == arrangement)
     })
     .collect();
-    let prefs = crate::prefs::desktop();
     let sort_keys = [
         (tr!("name"), SortKey::Name),
         (tr!("size"), SortKey::Size),
@@ -2287,14 +2374,23 @@ fn desktop_background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<Men
         MenuItem::submenu(tr!("arrange-icons"), vec![arrange_items]),
         MenuItem::submenu(tr!("sort-by"), vec![sort_keys, sort_order]),
     ];
-    if arranging != Arrangement::Auto {
+    if prefs.arrangement != Arrangement::Auto {
         arrange.push(MenuItem::new(
             tr!("sort-now"),
             Message::SortDesktopNow(win_id),
         ));
     }
+    arrange
+}
+
+/// The menu of the empty desktop: what is made and pasted there, how its
+/// icons are arranged and sorted, a terminal there and its settings.
+fn desktop_background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Message>>> {
+    let win_id = win.id;
+    let mut groups = background_menu(win, dir);
+    groups.truncate(3);
     let terminal = groups.pop().unwrap_or_default();
-    groups.push(arrange);
+    groups.push(desktop_arrange_menu(win_id));
     groups.push(terminal);
     groups.push(vec![MenuItem::new(
         tr!("desktop-settings"),
@@ -2383,33 +2479,287 @@ fn background_menu(win: &WindowState, dir: Option<&Path>) -> Vec<Vec<MenuItem<Me
     vec![new, edit, folder, bookmark, last]
 }
 
-fn build_context_menu(
+fn tag_place_menu_items(
+    win_id: WindowId,
+    tag: &str,
+    naming: &mut Vec<MenuItem<Message>>,
+    making: &mut Vec<MenuItem<Message>>,
+) {
+    let current = tags::color_of(tag).unwrap_or_default();
+    let named: Vec<MenuItem<Message>> = tags::COLORS
+        .iter()
+        .map(|&color| {
+            MenuItem::new(
+                tags::color_name(color),
+                Message::SetTagColour(win_id, tag.to_owned(), color.to_owned()),
+            )
+            .swatch(tags::rgba(color))
+            .checked(current == color)
+        })
+        .collect();
+    let is_custom = tags::is_custom(&current);
+    let custom_item = MenuItem::new(
+        tr!("custom-2"),
+        Message::OpenTagColour(win_id, Some(tag.to_owned())),
+    )
+    .checked(is_custom);
+    let custom_item = if is_custom {
+        custom_item.swatch(tags::rgba(&current))
+    } else {
+        custom_item
+    };
+    naming.push(MenuItem::submenu(
+        tr!("tag-colour"),
+        vec![named, vec![custom_item]],
+    ));
+    naming.push(MenuItem::new(
+        tr!("rename-2"),
+        Message::OpenRenamePlace(win_id, NamedPlace::Tag(tag.to_owned())),
+    ));
+    naming.push(
+        MenuItem::new(
+            tr!("remove-2"),
+            Message::AskRemoveTag(win_id, tag.to_owned()),
+        )
+        .destructive(),
+    );
+    if tags::all().len() < tags::MAX {
+        making.push(MenuItem::new(tr!("new-tag-2"), Message::OpenNewTag(win_id)));
+    }
+}
+
+fn sidebar_place_menu(
+    win: &WindowState,
+    key: &str,
+    location: Option<&Location>,
+    is_bookmark: bool,
+    is_hidden: bool,
+    trash_full: bool,
+) -> Vec<Vec<MenuItem<Message>>> {
+    let win_id = win.id;
+    let mut items = Vec::new();
+    let mut naming = Vec::new();
+    let mut making = Vec::new();
+    if let Some(loc) = location {
+        items.push(MenuItem::new(
+            tr!("open-in-new-tab"),
+            Message::NewTab(win_id, Some(loc.clone())),
+        ));
+        items.push(MenuItem::new(
+            tr!("open-in-new-window"),
+            Message::NewWindow(Some(loc.clone())),
+        ));
+        if is_bookmark {
+            naming.push(MenuItem::new(
+                tr!("rename-2"),
+                Message::OpenRenamePlace(win_id, NamedPlace::Bookmark(loc.clone())),
+            ));
+            naming.push(MenuItem::new(
+                tr!("remove-bookmark"),
+                Message::RemoveBookmark(win_id, loc.clone()),
+            ));
+        }
+        if let Location::Tag(tag) = loc {
+            tag_place_menu_items(win_id, tag, &mut naming, &mut making);
+        }
+        if loc == &Location::Trash && trash_full {
+            naming.push(
+                MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive(),
+            );
+        }
+    }
+    let visibility = vec![
+        MenuItem::new(
+            if is_hidden {
+                tr!("show-in-sidebar")
+            } else {
+                tr!("hide-from-sidebar")
+            },
+            Message::HideSidebarPlace(win_id, key.to_owned(), !is_hidden),
+        ),
+        MenuItem::new(
+            tr!("show-hidden-places"),
+            Message::ToggleSidebarShowHidden(win_id),
+        )
+        .checked(win.sidebar_show_hidden),
+    ];
+    vec![items, naming, making, visibility]
+}
+
+fn crumb_menu(win_id: WindowId, location: &Location) -> Vec<Vec<MenuItem<Message>>> {
+    let opening = vec![
+        MenuItem::new(
+            tr!("open-in-new-tab"),
+            Message::NewTab(win_id, Some(location.clone())),
+        ),
+        MenuItem::new(
+            tr!("open-in-new-window"),
+            Message::NewWindow(Some(location.clone())),
+        ),
+    ];
+    let mut keeping = Vec::new();
+    if location.as_path().is_some() && !crate::bookmarks::contains(location) {
+        keeping.push(MenuItem::new(
+            tr!("add-to-bookmarks"),
+            Message::AddBookmark(win_id, location.clone()),
+        ));
+    }
+    keeping.push(MenuItem::new(
+        tr!("copy-location"),
+        Message::CopyLocation(win_id, location.clone()),
+    ));
+    let properties = location
+        .as_path()
+        .and_then(|path| crate::file_utils::inspect_path(path, false))
+        .map(|entry| {
+            vec![MenuItem::new(
+                tr!("properties"),
+                Message::OpenProperties(win_id, Some(Box::new(entry))),
+            )]
+        })
+        .unwrap_or_default();
+    vec![opening, keeping, properties]
+}
+
+fn tab_context_menu(win: &WindowState, index: usize) -> Vec<Vec<MenuItem<Message>>> {
+    let (win_id, count) = (win.id, win.tabs.len());
+    let moving = vec![
+        MenuItem::new(tr!("move-tab-left"), Message::MoveTab(win_id, index, false))
+            .enabled(index > 0),
+        MenuItem::new(tr!("move-tab-right"), Message::MoveTab(win_id, index, true))
+            .enabled(index + 1 < count),
+        MenuItem::new(
+            tr!("move-tab-to-new-window"),
+            Message::MoveTabToNewWindow(win_id, index),
+        )
+        .enabled(count > 1),
+    ];
+    let closing = vec![
+        MenuItem::new(
+            tr!("close-other-tabs"),
+            Message::CloseOtherTabs(win_id, index),
+        )
+        .enabled(count > 1),
+        MenuItem::new(tr!("close-tab"), Message::CloseTab(win_id, index)),
+    ];
+    vec![moving, closing]
+}
+
+fn drop_context_menu(
+    win_id: WindowId,
+    dest: &Path,
+    sources: &[PathBuf],
+) -> Vec<Vec<MenuItem<Message>>> {
+    let choose = |choice| Message::DropAs(win_id, dest.to_path_buf(), sources.to_vec(), choice);
+    // As a move empties the folders they are in, it is left out where
+    // one of those cannot be written to.
+    let movable = sources.iter().all(|source| {
+        source
+            .parent()
+            .is_some_and(|parent| rustix::fs::access(parent, rustix::fs::Access::WRITE_OK).is_ok())
+    });
+    let items = [
+        Some(MenuItem::new(tr!("copy-here"), choose(DropChoice::Copy))),
+        movable.then(|| MenuItem::new(tr!("move-here"), choose(DropChoice::Move))),
+        Some(MenuItem::new(tr!("link-here"), choose(DropChoice::Link))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    vec![items]
+}
+
+fn desktop_place_menu(
+    win_id: WindowId,
+    special: &crate::desktop::specials::SpecialItem,
+    devices: &[DiskDevice],
+    trash_full: bool,
+) -> Vec<Vec<MenuItem<Message>>> {
+    let mut items = vec![MenuItem::new(
+        tr!("open"),
+        Message::DesktopOpenSpecial(special.location.clone()),
+    )];
+    if special.location == Location::Trash && trash_full {
+        items.push(MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive());
+    }
+    let device = special
+        .device_id
+        .as_ref()
+        .and_then(|id| devices.iter().find(|device| &device.id == id))
+        .filter(|device| device.is_mounted && !device.is_system);
+    if let Some(device) = device {
+        let label = if device.can_eject {
+            tr!("eject")
+        } else {
+            tr!("unmount")
+        };
+        items.push(MenuItem::new(
+            label,
+            Message::EjectDevice(win_id, Box::new(device.clone())),
+        ));
+    }
+    vec![items]
+}
+
+fn computer_tile_menu(
+    win_id: WindowId,
+    device: &DiskDevice,
+    is_hidden: bool,
+) -> Vec<Vec<MenuItem<Message>>> {
+    let mut primary = vec![MenuItem::new(
+        if device.is_mounted {
+            tr!("open")
+        } else if device.is_encrypted {
+            tr!("unlock")
+        } else {
+            tr!("mount")
+        },
+        Message::ActivateDevice(win_id, Box::new(device.clone())),
+    )];
+    if device.is_mounted && device.can_eject {
+        primary.push(MenuItem::new(
+            tr!("eject"),
+            Message::EjectDevice(win_id, Box::new(device.clone())),
+        ));
+    }
+    let visibility = vec![MenuItem::new(
+        if is_hidden {
+            tr!("show-on-computer-page")
+        } else {
+            tr!("hide-from-computer-page")
+        },
+        Message::HideComputerPlace(win_id, device.id.clone(), !is_hidden),
+    )];
+    vec![primary, visibility]
+}
+
+fn sidebar_empty_menu(win: &WindowState) -> Vec<Vec<MenuItem<Message>>> {
+    vec![vec![
+        MenuItem::new(
+            tr!("show-hidden-places"),
+            Message::ToggleSidebarShowHidden(win.id),
+        )
+        .checked(win.sidebar_show_hidden),
+    ]]
+}
+
+fn context_menu_sections(
     win: &WindowState,
     ctx: &ContextMenu,
     devices: &[DiskDevice],
     trash_full: bool,
-) -> View<Message> {
+) -> ((f32, f32), Vec<Vec<MenuItem<Message>>>) {
     let win_id = win.id;
-
     match ctx {
         ContextMenu::Item {
             at,
             paths,
             by_finger,
-        } => {
-            let dismiss = Message::DismissMenu(win_id);
-            let card = menu(item_menu(win, paths, devices, *by_finger));
-            menu_at(*at, true, card, dismiss)
+        } => (*at, item_menu(win, paths, devices, *by_finger)),
+        ContextMenu::Background { at, dir } if win.kind == WindowKind::Desktop => {
+            (*at, desktop_background_menu(win, dir.as_deref()))
         }
-        ContextMenu::Background { at, dir } => {
-            let dismiss = Message::DismissMenu(win_id);
-            let card = if win.kind == WindowKind::Desktop {
-                menu(desktop_background_menu(win, dir.as_deref()))
-            } else {
-                menu(background_menu(win, dir.as_deref()))
-            };
-            menu_at(*at, true, card, dismiss)
-        }
+        ContextMenu::Background { at, dir } => (*at, background_menu(win, dir.as_deref())),
         ContextMenu::SidebarPlace {
             at,
             key,
@@ -2417,258 +2767,41 @@ fn build_context_menu(
             is_bookmark,
             is_hidden,
             ..
-        } => {
-            let mut items = Vec::new();
-            let mut naming = Vec::new();
-            let mut making = Vec::new();
-            if let Some(loc) = location {
-                items.push(MenuItem::new(
-                    tr!("open-in-new-tab"),
-                    Message::NewTab(win_id, Some(loc.clone())),
-                ));
-                items.push(MenuItem::new(
-                    tr!("open-in-new-window"),
-                    Message::NewWindow(Some(loc.clone())),
-                ));
-                if *is_bookmark {
-                    naming.push(MenuItem::new(
-                        tr!("rename-2"),
-                        Message::OpenRenamePlace(win_id, NamedPlace::Bookmark(loc.clone())),
-                    ));
-                    naming.push(MenuItem::new(
-                        tr!("remove-bookmark"),
-                        Message::RemoveBookmark(win_id, loc.clone()),
-                    ));
-                }
-                if let Location::Tag(tag) = loc {
-                    let current = tags::color_of(tag).unwrap_or_default();
-                    let named: Vec<MenuItem<Message>> = tags::COLORS
-                        .iter()
-                        .map(|&color| {
-                            MenuItem::new(
-                                tags::color_name(color),
-                                Message::SetTagColour(win_id, tag.clone(), color.to_owned()),
-                            )
-                            .swatch(tags::rgba(color))
-                            .checked(current == color)
-                        })
-                        .collect();
-                    let is_custom = tags::is_custom(&current);
-                    let custom_item = MenuItem::new(
-                        tr!("custom-2"),
-                        Message::OpenTagColour(win_id, Some(tag.clone())),
-                    )
-                    .checked(is_custom);
-                    let custom_item = if is_custom {
-                        custom_item.swatch(tags::rgba(&current))
-                    } else {
-                        custom_item
-                    };
-                    naming.push(MenuItem::submenu(
-                        tr!("tag-colour"),
-                        vec![named, vec![custom_item]],
-                    ));
-                    naming.push(MenuItem::new(
-                        tr!("rename-2"),
-                        Message::OpenRenamePlace(win_id, NamedPlace::Tag(tag.clone())),
-                    ));
-                    naming.push(
-                        MenuItem::new(tr!("remove-2"), Message::AskRemoveTag(win_id, tag.clone()))
-                            .destructive(),
-                    );
-                    if tags::all().len() < tags::MAX {
-                        making.push(MenuItem::new(tr!("new-tag-2"), Message::OpenNewTag(win_id)));
-                    }
-                }
-                if loc == &Location::Trash && trash_full {
-                    naming.push(
-                        MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id))
-                            .destructive(),
-                    );
-                }
-            }
-            let sec2 = vec![
-                MenuItem::new(
-                    if *is_hidden {
-                        tr!("show-in-sidebar")
-                    } else {
-                        tr!("hide-from-sidebar")
-                    },
-                    Message::HideSidebarPlace(win_id, key.clone(), !is_hidden),
-                ),
-                MenuItem::new(
-                    tr!("show-hidden-places"),
-                    Message::ToggleSidebarShowHidden(win_id),
-                )
-                .checked(win.sidebar_show_hidden),
-            ];
-            menu_at(
-                *at,
-                true,
-                menu(vec![items, naming, making, sec2]),
-                Message::DismissMenu(win_id),
-            )
-        }
-        ContextMenu::Crumb { at, location } => {
-            let opening = vec![
-                MenuItem::new(
-                    tr!("open-in-new-tab"),
-                    Message::NewTab(win_id, Some(location.clone())),
-                ),
-                MenuItem::new(
-                    tr!("open-in-new-window"),
-                    Message::NewWindow(Some(location.clone())),
-                ),
-            ];
-            let mut keeping = Vec::new();
-            if location.as_path().is_some() && !crate::bookmarks::contains(location) {
-                keeping.push(MenuItem::new(
-                    tr!("add-to-bookmarks"),
-                    Message::AddBookmark(win_id, location.clone()),
-                ));
-            }
-            keeping.push(MenuItem::new(
-                tr!("copy-location"),
-                Message::CopyLocation(win_id, location.clone()),
-            ));
-            let entry = location
-                .as_path()
-                .and_then(|path| crate::file_utils::inspect_path(path, false));
-            let properties = entry
-                .map(|entry| {
-                    vec![MenuItem::new(
-                        tr!("properties"),
-                        Message::OpenProperties(win_id, Some(Box::new(entry))),
-                    )]
-                })
-                .unwrap_or_default();
-            menu_at(
-                *at,
-                true,
-                menu(vec![opening, keeping, properties]),
-                Message::DismissMenu(win_id),
-            )
-        }
-        ContextMenu::Tab { at, index } => {
-            let (index, count) = (*index, win.tabs.len());
-            let moving = vec![
-                MenuItem::new(tr!("move-tab-left"), Message::MoveTab(win_id, index, false))
-                    .enabled(index > 0),
-                MenuItem::new(tr!("move-tab-right"), Message::MoveTab(win_id, index, true))
-                    .enabled(index + 1 < count),
-                MenuItem::new(
-                    tr!("move-tab-to-new-window"),
-                    Message::MoveTabToNewWindow(win_id, index),
-                )
-                .enabled(count > 1),
-            ];
-            let closing = vec![
-                MenuItem::new(
-                    tr!("close-other-tabs"),
-                    Message::CloseOtherTabs(win_id, index),
-                )
-                .enabled(count > 1),
-                MenuItem::new(tr!("close-tab"), Message::CloseTab(win_id, index)),
-            ];
-            menu_at(
-                *at,
-                true,
-                menu(vec![moving, closing]),
-                Message::DismissMenu(win_id),
-            )
-        }
-        ContextMenu::Drop { at, dest, sources } => {
-            let choose = |choice| Message::DropAs(win_id, dest.clone(), sources.clone(), choice);
-            // As a move empties the folders they are in, it is left out where
-            // one of those cannot be written to.
-            let movable = sources.iter().all(|source| {
-                source.parent().is_some_and(|parent| {
-                    rustix::fs::access(parent, rustix::fs::Access::WRITE_OK).is_ok()
-                })
-            });
-            let items = [
-                Some(MenuItem::new(tr!("copy-here"), choose(DropChoice::Copy))),
-                movable.then(|| MenuItem::new(tr!("move-here"), choose(DropChoice::Move))),
-                Some(MenuItem::new(tr!("link-here"), choose(DropChoice::Link))),
-            ];
-            let items = items.into_iter().flatten().collect();
-            menu_at(*at, true, menu(vec![items]), Message::DismissMenu(win_id))
-        }
-        ContextMenu::SidebarEmpty { at } => {
-            let sec = vec![
-                MenuItem::new(
-                    tr!("show-hidden-places"),
-                    Message::ToggleSidebarShowHidden(win_id),
-                )
-                .checked(win.sidebar_show_hidden),
-            ];
-            menu_at(*at, true, menu(vec![sec]), Message::DismissMenu(win_id))
-        }
-        ContextMenu::DesktopPlace { at, special } => {
-            let mut items = vec![MenuItem::new(
-                tr!("open"),
-                Message::DesktopOpenSpecial(special.location.clone()),
-            )];
-            if special.location == Location::Trash && trash_full {
-                items.push(
-                    MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive(),
-                );
-            }
-            let device = special
-                .device_id
-                .as_ref()
-                .and_then(|id| devices.iter().find(|device| &device.id == id))
-                .filter(|device| device.is_mounted && !device.is_system);
-            if let Some(device) = device {
-                let label = if device.can_eject {
-                    tr!("eject")
-                } else {
-                    tr!("unmount")
-                };
-                items.push(MenuItem::new(
-                    label,
-                    Message::EjectDevice(win_id, Box::new(device.clone())),
-                ));
-            }
-            menu_at(*at, true, menu(vec![items]), Message::DismissMenu(win_id))
-        }
+        } => (
+            *at,
+            sidebar_place_menu(
+                win,
+                key,
+                location.as_ref(),
+                *is_bookmark,
+                *is_hidden,
+                trash_full,
+            ),
+        ),
+        ContextMenu::Crumb { at, location } => (*at, crumb_menu(win_id, location)),
+        ContextMenu::Tab { at, index } => (*at, tab_context_menu(win, *index)),
+        ContextMenu::Drop { at, dest, sources } => (*at, drop_context_menu(win_id, dest, sources)),
+        ContextMenu::SidebarEmpty { at } => (*at, sidebar_empty_menu(win)),
+        ContextMenu::DesktopPlace { at, special } => (
+            *at,
+            desktop_place_menu(win_id, special, devices, trash_full),
+        ),
         ContextMenu::ComputerTile {
             at,
             device,
             is_hidden,
-        } => {
-            let mut sec1 = vec![MenuItem::new(
-                if device.is_mounted {
-                    tr!("open")
-                } else if device.is_encrypted {
-                    tr!("unlock")
-                } else {
-                    tr!("mount")
-                },
-                Message::ActivateDevice(win_id, Box::new(device.clone())),
-            )];
-            if device.is_mounted && device.can_eject {
-                sec1.push(MenuItem::new(
-                    tr!("eject"),
-                    Message::EjectDevice(win_id, Box::new(device.clone())),
-                ));
-            }
-            let sec2 = vec![MenuItem::new(
-                if *is_hidden {
-                    tr!("show-on-computer-page")
-                } else {
-                    tr!("hide-from-computer-page")
-                },
-                Message::HideComputerPlace(win_id, device.id.clone(), !is_hidden),
-            )];
-            menu_at(
-                *at,
-                true,
-                menu(vec![sec1, sec2]),
-                Message::DismissMenu(win_id),
-            )
-        }
+        } => (*at, computer_tile_menu(win_id, device, *is_hidden)),
     }
+}
+
+fn build_context_menu(
+    win: &WindowState,
+    ctx: &ContextMenu,
+    devices: &[DiskDevice],
+    trash_full: bool,
+) -> View<Message> {
+    let (at, sections) = context_menu_sections(win, ctx, devices, trash_full);
+    menu_at(at, true, menu(sections), Message::DismissMenu(win.id))
 }
 
 /// Compute `(old_name, new_name)` pairs for Batch Rename live preview and execution.
