@@ -135,7 +135,6 @@ fn split_panes(
         let max_left = (available - 160.0).max(160.0);
         (available * tab.split_ratio).round().clamp(160.0, max_left)
     });
-    let right_w = left_w.map(|width| (available - width).max(0.0));
     let mut children: Vec<View<Message>> = Vec::new();
     for (idx, pane) in tab.panes.iter().enumerate() {
         if idx > 0 {
@@ -146,10 +145,8 @@ fn split_panes(
         if active {
             pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
         }
-        let pane_view = match (idx, left_w, right_w) {
-            (0, Some(width), _) | (1, _, Some(width)) => {
-                pane_view.fixed_width(width).expand_height()
-            }
+        let pane_view = match (idx, left_w) {
+            (0, Some(width)) => pane_view.fixed_width(width).expand_height(),
             _ => pane_view.expand(),
         };
         children.push(
