@@ -1449,8 +1449,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             .small()
             .on_press(Message::CancelEditLocation(id));
         row![
-            first_fitting([field(crate::ui::toolbar::LOCATION_WIDE), field(0.0)])
-                .key("location-bar"),
+            first_fitting([
+                field(crate::ui::toolbar::LOCATION_ROOMY),
+                field(crate::ui::toolbar::LOCATION_WIDE),
+                field(0.0),
+            ])
+            .key("location-bar"),
             capsule([done]),
         ]
         .spacing(8.0)
@@ -1831,9 +1835,9 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             .on_key(move |keystroke| chooser_files_key(id, keystroke))
             .margin(Insets {
                 top: 0.0,
-                right: 12.0,
+                right: 6.0,
                 bottom: 8.0,
-                left: 12.0,
+                left: 6.0,
             })
     };
 

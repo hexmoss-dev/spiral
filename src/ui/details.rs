@@ -3,7 +3,7 @@
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Axis, Font, Insets, Paint, Spring, View, Widget, WidgetAccess, WidgetInput,
+    Align, Axis, Font, Insets, Paint, Role, Spring, View, Widget, WidgetAccess, WidgetInput,
     WidgetLayout, WidgetLook, WidgetMotion, button, column, empty, fitted_picture, icon_button,
     label, overlay, row, scroll, swatch, themed_icon, wrap_box,
 };
@@ -180,7 +180,7 @@ fn single_entry(
     if let Some(orig) = &entry.trash_original {
         rows.push(detail_row(
             tr!("original-location"),
-            orig.display().to_string(),
+            crate::file_utils::folder_shown(orig),
         ));
     }
     rows.push(detail_row(tr!("permissions"), entry.permissions_string()));
@@ -219,6 +219,9 @@ fn single_entry(
                     .color_transition(Spring::QUICK)
                     .press_scale()
                     .tooltip(tag.name.clone())
+                    .accessible_name(tag.name.clone())
+                    .role(Role::Button)
+                    .toggled(active)
                     .on_press(Message::TagFiles(
                         win_id,
                         vec![entry.path.clone()],
@@ -263,7 +266,7 @@ fn single_entry(
 fn detail_row(title: String, value: String) -> View<Message> {
     column![
         label(title).font(Font::SMALL).opacity(DIM),
-        label(value).wrap(),
+        label(value).wrap().selectable(),
     ]
     .spacing(2.0)
     .into()

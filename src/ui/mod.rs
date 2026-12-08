@@ -8426,6 +8426,7 @@ mod tests {
             assert!(over.is_empty());
             assert!(toast.is_some());
             assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].tag, "new-folder");
             assert_eq!(cards[0].title, tr!("new-folder"));
         });
 
@@ -8451,6 +8452,7 @@ mod tests {
                 Some((900.0, 680.0)),
             );
             assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].tag, "preview");
             assert_eq!(cards[0].title, "report.txt");
             assert!(cards[0].min_size.0 > 0 && cards[0].min_size.1 > 0);
         });
@@ -8476,5 +8478,97 @@ mod tests {
         assert_eq!(reorder_target(&items, &"a", 1), Some((&"c", false)));
         assert_eq!(reorder_target(&items, &"a", 2), Some((&"c", true)));
         assert_eq!(reorder_target(&items, &"c", 0), Some((&"a", false)));
+    }
+
+    #[test]
+    fn sidebar_device_context_menu_offers_mount_unlock_and_eject_unmount() {
+        let dir = tempfile::tempdir().unwrap();
+        let (driver, _) = driven(dir.path(), &[]);
+        let make_dev = |id: &str, mounted: bool, encrypted: bool, can_eject: bool| DiskDevice {
+            id: id.to_owned(),
+            object_path: None,
+            name: id.to_owned(),
+            mount_point: mounted.then(|| PathBuf::from(format!("/mnt/{id}"))),
+            device_path: Some(format!("/dev/{id}")),
+            fs_type: "ext4".to_owned(),
+            icon_name: "drive-harddisk".to_owned(),
+            group: crate::disks::DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: mounted,
+            is_encrypted: encrypted,
+            can_eject,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+        };
+        let labels = |dev: &DiskDevice| -> Vec<String> {
+            let loc = dev.mount_point.clone().map(Location::Path);
+            driver.with(|app| {
+                dialogs::sidebar_place_menu(
+                    &app.windows[0],
+                    &dev.id,
+                    loc.as_ref(),
+                    Some(dev),
+                    false,
+                    false,
+                    false,
+                )
+                .into_iter()
+                .flatten()
+                .map(|item| item.label().to_owned())
+                .collect()
+            })
+        };
+
+        let unmounted = labels(&make_dev("usb1", false, false, true));
+        assert!(unmounted.contains(&tr!("mount")), "{unmounted:?}");
+        let locked = labels(&make_dev("luks1", false, true, false));
+        assert!(locked.contains(&tr!("unlock")), "{locked:?}");
+        let removable = labels(&make_dev("usb2", true, false, true));
+        assert!(removable.contains(&tr!("eject")), "{removable:?}");
+        let partition = labels(&make_dev("part1", true, false, false));
+        assert!(partition.contains(&tr!("unmount")), "{partition:?}");
+    }
+
+    #[test]
+    fn narrow_toolbar_moves_parent_and_forward_into_window_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, _wid) = driven(dir.path(), &["note.txt"]);
+        driver.resize(360.0, 640.0);
+        driver.press("Window Menu");
+        assert!(
+            driver.shows(&tr!("navigation")),
+            "expected Navigation submenu in narrow window menu: {:?}",
+            driver.texts()
+        );
+        driver.press(&tr!("navigation"));
+        assert!(
+            driver.shows(&tr!("parent-folder")),
+            "expected Parent Folder in narrow Navigation submenu: {:?}",
+            driver.texts()
+        );
+        assert!(
+            driver.shows(&tr!("forward")),
+            "expected Forward in narrow Navigation submenu: {:?}",
+            driver.texts()
+        );
+    }
+
+    #[test]
+    fn computer_page_omits_sort_and_show_hidden_from_window_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["note.txt"]);
+        driver.send(Message::Navigate(wid, 0, Location::Computer));
+        driver.press("Window Menu");
+        assert!(
+            !driver.shows(&tr!("sort")),
+            "Sort should be omitted on Computer page: {:?}",
+            driver.texts()
+        );
+        assert!(
+            !driver.shows(&tr!("show-hidden-files")),
+            "Show Hidden Files should be omitted on Computer page: {:?}",
+            driver.texts()
+        );
     }
 }

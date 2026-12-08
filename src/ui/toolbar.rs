@@ -13,7 +13,8 @@ use crate::location::Location;
 use crate::ops::JobManager;
 use crate::ui::state::{Message, WindowState};
 
-/// How wide a typed location's field is where the toolbar has room.
+/// How wide a typed location's field is on wide and medium toolbars.
+pub(crate) const LOCATION_ROOMY: f32 = 400.0;
 pub(crate) const LOCATION_WIDE: f32 = 240.0;
 
 /// Attach toolbar controls, middle bar, page menu, and selection action pill to `page`.
@@ -64,14 +65,18 @@ pub fn decorate(
     let back_btn = icon_button("go-previous-symbolic", tr!("back"))
         .enabled(pane.can_go_back())
         .on_press_maybe(pane.can_go_back().then_some(Message::GoBack(win_id)));
-    let fwd_btn = icon_button("go-next-symbolic", tr!("forward"))
-        .enabled(pane.can_go_forward())
-        .on_press_maybe(pane.can_go_forward().then_some(Message::GoForward(win_id)));
     let has_parent = pane.location.parent().is_some();
-    let up_btn = icon_button("go-up-symbolic", tr!("parent-folder"))
-        .enabled(has_parent)
-        .on_press_maybe(has_parent.then_some(Message::GoUp(win_id)));
-    page = page.leading(back_btn).leading(fwd_btn).up(up_btn);
+    if narrow {
+        page = page.leading(back_btn);
+    } else {
+        let fwd_btn = icon_button("go-next-symbolic", tr!("forward"))
+            .enabled(pane.can_go_forward())
+            .on_press_maybe(pane.can_go_forward().then_some(Message::GoForward(win_id)));
+        let up_btn = icon_button("go-up-symbolic", tr!("parent-folder"))
+            .enabled(has_parent)
+            .on_press_maybe(has_parent.then_some(Message::GoUp(win_id)));
+        page = page.leading(back_btn).leading(fwd_btn).up(up_btn);
+    }
 
     let middle: View<Message> = if pane.search_open {
         let clear = (!pane.search.text.is_empty()).then(|| {
@@ -144,7 +149,8 @@ pub fn decorate(
             .small()
             .on_press(Message::CancelEditLocation(win_id));
         row![
-            first_fitting([field(LOCATION_WIDE), field(0.0)]).key("location-bar"),
+            first_fitting([field(LOCATION_ROOMY), field(LOCATION_WIDE), field(0.0)])
+                .key("location-bar"),
             capsule([done])
         ]
         .spacing(8.0)
@@ -174,7 +180,12 @@ pub fn decorate(
             move |at, step| match &targets[at] {
                 target @ Location::Path(_) => {
                     let opens = Message::Navigate(win_id, pane_idx, target.clone());
-                    crate::ui::views::takes_files(step, win_id, target.clone(), Some(opens))
+                    crate::ui::views::drop_highlight(crate::ui::views::takes_files(
+                        step,
+                        win_id,
+                        target.clone(),
+                        Some(opens),
+                    ))
                 }
                 _ => step,
             },
@@ -202,25 +213,28 @@ pub fn decorate(
         page = page.action(search_btn);
     }
 
-    let view_icon = if pane.location == Location::Computer {
-        if pane.computer_list_mode {
-            "view-grid-symbolic"
+    if !narrow {
+        let view_icon = if pane.location == Location::Computer {
+            if pane.computer_list_mode {
+                "view-grid-symbolic"
+            } else {
+                "view-list-symbolic"
+            }
         } else {
-            "view-list-symbolic"
-        }
-    } else {
-        pane.view_mode.next().icon()
-    };
-    let view_label = if pane.location == Location::Computer {
-        if pane.computer_list_mode {
-            tr!("card-view")
+            pane.view_mode.next().icon()
+        };
+        let view_label = if pane.location == Location::Computer {
+            if pane.computer_list_mode {
+                tr!("card-view")
+            } else {
+                tr!("list-view")
+            }
         } else {
-            tr!("list-view")
-        }
-    } else {
-        pane.view_mode.next().label()
-    };
-    page = page.action(icon_button(view_icon, view_label).on_press(Message::CycleViewMode(win_id)));
+            pane.view_mode.next().label()
+        };
+        page = page
+            .action(icon_button(view_icon, view_label).on_press(Message::CycleViewMode(win_id)));
+    }
 
     if narrow && win.tabs.len() > 1 {
         page = page.action(
@@ -305,18 +319,34 @@ pub fn decorate(
     .collect();
 
     let mut page_menu = Vec::new();
-    if win.edit_left_out && !pane.location_editing && !pane.search_open {
+    let edit_in_menu = win.edit_left_out && !pane.location_editing && !pane.search_open;
+    if narrow {
+        let mut nav = vec![
+            MenuItem::new(tr!("parent-folder"), Message::GoUp(win_id)).enabled(has_parent),
+            MenuItem::new(tr!("forward"), Message::GoForward(win_id))
+                .enabled(pane.can_go_forward()),
+        ];
+        if edit_in_menu {
+            nav.push(MenuItem::new(
+                tr!("edit-location"),
+                Message::StartEditLocation(win_id),
+            ));
+        }
+        page_menu.push(MenuItem::submenu(tr!("navigation"), vec![nav]));
+    } else if edit_in_menu {
         page_menu.push(MenuItem::new(
             tr!("edit-location"),
             Message::StartEditLocation(win_id),
         ));
     }
-    page_menu.extend([
-        MenuItem::submenu(tr!("view"), view_sections),
-        MenuItem::submenu(tr!("sort"), vec![sorts]),
-        MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
-            .checked(pane.show_hidden),
-    ]);
+    page_menu.push(MenuItem::submenu(tr!("view"), view_sections));
+    if files {
+        page_menu.push(MenuItem::submenu(tr!("sort"), vec![sorts]));
+        page_menu.push(
+            MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
+                .checked(pane.show_hidden),
+        );
+    }
     if !narrow {
         page_menu.push(
             MenuItem::new(tr!("split-view"), Message::ToggleSplitPane(win_id))
@@ -346,7 +376,7 @@ pub fn tabs_strip(
             let loc = &tab.pane().location;
             let tip = loc
                 .as_path()
-                .map(|p| p.display().to_string())
+                .map(crate::file_utils::folder_shown)
                 .unwrap_or_else(|| loc.display_name());
             TabItem::new(tab.title())
                 .key(tab.id)

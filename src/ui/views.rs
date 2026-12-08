@@ -135,6 +135,7 @@ fn split_panes(
         let max_left = (available - 160.0).max(160.0);
         (available * tab.split_ratio).round().clamp(160.0, max_left)
     });
+    let right_w = left_w.map(|width| (available - width).max(0.0));
     let mut children: Vec<View<Message>> = Vec::new();
     for (idx, pane) in tab.panes.iter().enumerate() {
         if idx > 0 {
@@ -145,12 +146,15 @@ fn split_panes(
         if active {
             pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
         }
-        let pane_view = match (idx, left_w) {
-            (0, Some(width)) => pane_view.fixed_width(width).expand_height(),
+        let pane_view = match (idx, left_w, right_w) {
+            (0, Some(width), _) | (1, _, Some(width)) => {
+                pane_view.fixed_width(width).expand_height()
+            }
             _ => pane_view.expand(),
         };
         children.push(
             pane_view
+                .clip()
                 .on_press_maybe((!active).then_some(Message::FocusPane(win.id, idx)))
                 .key(("pane", idx)),
         );
@@ -1033,12 +1037,12 @@ impl GridTiles {
                     Some(Location::Path(entry.path.clone())),
                 ));
             }
-            tile = takes_files(
+            tile = drop_highlight(takes_files(
                 tile,
                 win_id,
                 Location::Path(entry.path.clone()),
                 Some(opens),
-            );
+            ));
         }
         if self.cut.contains(&entry.uri()) {
             tile = tile.opacity(CUT);
@@ -1631,7 +1635,12 @@ fn decorate_file_row(
             win_id,
             Some(Location::Path(entry.path.clone())),
         ));
-        row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
+        row = drop_highlight(takes_files(
+            row,
+            win_id,
+            Location::Path(entry.path.clone()),
+            Some(opens),
+        ));
     }
     if ctx.cut.contains(&entry.uri()) {
         row = row.opacity(CUT);
@@ -1757,9 +1766,9 @@ fn render_list(key: &ListKey) -> View<Message> {
         .on_key(move |keystroke| list_key_message(win_id, pane_idx, unfolds, keystroke))
         .margin(Insets {
             top: 0.0,
-            right: 12.0,
+            right: 6.0,
             bottom: 8.0,
-            left: 12.0,
+            left: 6.0,
         });
     overlay![tbl]
         .expand()
@@ -2021,7 +2030,12 @@ fn strip_column(
                     win_id,
                     Some(Location::Path(entry.path.clone())),
                 ));
-                row = takes_files(row, win_id, Location::Path(entry.path.clone()), Some(opens));
+                row = drop_highlight(takes_files(
+                    row,
+                    win_id,
+                    Location::Path(entry.path.clone()),
+                    Some(opens),
+                ));
             }
             row.key(entry.path.clone())
         },
@@ -2422,9 +2436,10 @@ fn device_tile<M: Clone + 'static>(
         }
         let opens = (actions.activate)(dev);
         let dev_drop = dev.clone();
-        card = card
-            .spring_loaded(move |carried| (*carried == DragData::Files).then(|| opens.clone()))
-            .on_drop(move |ev| on_drop(&dev_drop, ev));
+        card = drop_highlight(
+            card.spring_loaded(move |carried| (*carried == DragData::Files).then(|| opens.clone()))
+                .on_drop(move |ev| on_drop(&dev_drop, ev)),
+        );
     }
 
     if list_mode {
@@ -2469,6 +2484,11 @@ pub(crate) fn menu_left(win_id: WindowId, drag: &meridian_toolkit::Drag) -> Mess
     } else {
         Message::Noop
     }
+}
+
+pub(crate) fn drop_highlight<V: WidgetLook>(view: V) -> V {
+    view.drop_background(paint::ACCENT_SOFT)
+        .drop_border(2.0, paint::ACCENT)
 }
 
 /// Has `view` take files dropped on it into `dest`, asking what becomes of

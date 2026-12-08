@@ -111,10 +111,36 @@ pub fn overlays(
 
 /// A standalone dialog or alert window opened from the desktop.
 pub struct DesktopCard {
+    pub tag: &'static str,
     pub title: String,
     pub view: View<Message>,
     pub size: (u32, u32),
     pub min_size: (u32, u32),
+}
+
+fn dialog_tag(dlg: &WindowDialog) -> &'static str {
+    match dlg {
+        WindowDialog::TabOverview => "tab-overview",
+        WindowDialog::Preferences { .. } => "preferences",
+        WindowDialog::Properties { .. } | WindowDialog::MultiProperties { .. } => "properties",
+        WindowDialog::Preview(_) => "preview",
+        WindowDialog::NewFolder { .. } => "new-folder",
+        WindowDialog::NewFile { .. } => "new-file",
+        WindowDialog::Rename { .. } | WindowDialog::RenamePlace { .. } => "rename",
+        WindowDialog::BatchRename { .. } => "batch-rename",
+        WindowDialog::Compress { .. } => "compress",
+        WindowDialog::FolderChooser { .. } => "folder-chooser",
+        WindowDialog::ConfirmDelete { .. }
+        | WindowDialog::ConfirmEmptyTrash
+        | WindowDialog::TrustExecutable { .. }
+        | WindowDialog::RemoveTag { .. } => "confirm",
+        WindowDialog::OpenWith { .. } => "open-with",
+        WindowDialog::UnlockDevice { .. } => "unlock",
+        WindowDialog::VisibleColumns => "visible-columns",
+        WindowDialog::Captions => "captions",
+        WindowDialog::SelectPattern { .. } => "select-pattern",
+        WindowDialog::NewTag { .. } | WindowDialog::TagColour { .. } => "tag",
+    }
 }
 
 fn dialog_title(dlg: &WindowDialog) -> String {
@@ -169,11 +195,13 @@ pub fn desktop_parts(
     let mut cards = Vec::new();
     let waiting = matches!(&win.dialog, Some(WindowDialog::Preview(p)) if !p.revealed);
     if let Some(dlg) = win.dialog.as_ref().filter(|_| !waiting) {
+        let tag = dialog_tag(dlg);
         let title = dialog_title(dlg);
         if let WindowDialog::Preview(preview) = dlg {
             let (view, size, min_size) =
                 crate::ui::preview::build_standalone(win_id, preview, preview_size);
             cards.push(DesktopCard {
+                tag,
                 title,
                 view: view.key("dlg-sheet"),
                 size,
@@ -181,6 +209,7 @@ pub fn desktop_parts(
             });
         } else {
             cards.push(DesktopCard {
+                tag,
                 title,
                 view: build_dialog(win, dlg, None).key("dlg-sheet"),
                 size: (0, 0),
@@ -194,6 +223,7 @@ pub fn desktop_parts(
         } = dlg
         {
             cards.push(DesktopCard {
+                tag: "enclosed-permissions",
                 title: tr!("change-permissions-for-enclosed-files-2"),
                 view: enclosed_access(win_id, entry, *picked).key("enclosed-sheet"),
                 size: (0, 0),
@@ -203,6 +233,7 @@ pub fn desktop_parts(
     }
     if let Some(asking) = asking {
         cards.push(DesktopCard {
+            tag: "question",
             title: jobs::question_title(asking),
             view: jobs::question_view(asking).key(("question", asking.id.0)),
             size: (0, 0),
@@ -1548,7 +1579,7 @@ fn build_properties(
             );
             facts_shown.push((
                 tr!("location"),
-                parent.display().to_string(),
+                crate::file_utils::folder_shown(parent),
                 Some((tr!("open-parent-folder"), reveal)),
             ));
         }
@@ -1581,7 +1612,7 @@ fn build_properties(
             );
             facts_shown.push((
                 tr!("original-location"),
-                orig_dir.display().to_string(),
+                crate::file_utils::folder_shown(orig_dir),
                 Some(reveal),
             ));
         }
@@ -1610,6 +1641,7 @@ fn build_properties(
                 .on_press(Message::PickIcon(win_id, entry.path.clone()))
                 .tooltip(tr!("change-icon"))
                 .accessible_name(tr!("change-icon"))
+                .role(Role::Button)
                 .into()
         } else {
             icon
@@ -1824,7 +1856,7 @@ fn build_multi_properties(
     match common_parent {
         Some(dir) => facts_shown.push((
             tr!("location"),
-            dir.display().to_string(),
+            crate::file_utils::folder_shown(dir),
             Some((
                 tr!("open-parent-folder"),
                 Message::RevealFromProperties(win_id, dir.to_path_buf(), None),
@@ -2528,10 +2560,40 @@ fn tag_place_menu_items(
     }
 }
 
-fn sidebar_place_menu(
+fn sidebar_device_menu_items(
+    win_id: WindowId,
+    device: &DiskDevice,
+    items: &mut Vec<MenuItem<Message>>,
+    naming: &mut Vec<MenuItem<Message>>,
+) {
+    if !device.is_mounted {
+        let label = if device.is_encrypted {
+            tr!("unlock")
+        } else {
+            tr!("mount")
+        };
+        items.push(MenuItem::new(
+            label,
+            Message::ActivateDevice(win_id, Box::new(device.clone())),
+        ));
+    } else if !device.is_system {
+        let label = if device.can_eject {
+            tr!("eject")
+        } else {
+            tr!("unmount")
+        };
+        naming.push(MenuItem::new(
+            label,
+            Message::EjectDevice(win_id, Box::new(device.clone())),
+        ));
+    }
+}
+
+pub(super) fn sidebar_place_menu(
     win: &WindowState,
     key: &str,
     location: Option<&Location>,
+    device: Option<&DiskDevice>,
     is_bookmark: bool,
     is_hidden: bool,
     trash_full: bool,
@@ -2567,6 +2629,9 @@ fn sidebar_place_menu(
                 MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive(),
             );
         }
+    }
+    if let Some(device) = device {
+        sidebar_device_menu_items(win_id, device, &mut items, &mut naming);
     }
     let visibility = vec![
         MenuItem::new(
@@ -2765,19 +2830,26 @@ fn context_menu_sections(
             key,
             location,
             is_bookmark,
+            device_id,
             is_hidden,
             ..
-        } => (
-            *at,
-            sidebar_place_menu(
-                win,
-                key,
-                location.as_ref(),
-                *is_bookmark,
-                *is_hidden,
-                trash_full,
-            ),
-        ),
+        } => {
+            let device = device_id
+                .as_deref()
+                .and_then(|id| devices.iter().find(|dev| dev.id == id));
+            (
+                *at,
+                sidebar_place_menu(
+                    win,
+                    key,
+                    location.as_ref(),
+                    device,
+                    *is_bookmark,
+                    *is_hidden,
+                    trash_full,
+                ),
+            )
+        }
         ContextMenu::Crumb { at, location } => (*at, crumb_menu(win_id, location)),
         ContextMenu::Tab { at, index } => (*at, tab_context_menu(win, *index)),
         ContextMenu::Drop { at, dest, sources } => (*at, drop_context_menu(win_id, dest, sources)),

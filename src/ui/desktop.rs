@@ -31,8 +31,8 @@ use crate::tr;
 use crate::ui::dialogs::DesktopCard;
 use crate::ui::state::{Message, WindowId, WindowState};
 use crate::ui::views::{
-    DragPreviewFn, EMBLEM, GridTiles, PileFellow, build_pile, chosen_tile, dropped_files,
-    file_icon, grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
+    DragPreviewFn, EMBLEM, GridTiles, PileFellow, build_pile, chosen_tile, drop_highlight,
+    dropped_files, file_icon, grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
 };
 
 /// How long files dropped from elsewhere are waited for to put them where
@@ -1147,7 +1147,7 @@ fn special_tile(
     if truncates {
         tile = tile.tooltip(special.label.clone());
     }
-    let tile = takes_files(
+    let tile = drop_highlight(takes_files(
         tile.on_press_with(move |keys| Message::DesktopSpecialClick(win_id, id.clone(), keys))
             .on_secondary_press(move |x, y| {
                 Message::DesktopSpecialMenu(win_id, menu_id.clone(), (x, y))
@@ -1187,7 +1187,7 @@ fn special_tile(
         win_id,
         special.location.clone(),
         None,
-    );
+    ));
     let tile = if chosen {
         chosen_tile(
             tile.into(),
@@ -1212,6 +1212,7 @@ pub(crate) fn card_window(win: WindowId, at: usize, card: DesktopCard) -> Surfac
     let options = WindowOptions {
         title: card.title,
         app_id: DESKTOP_APP_ID.to_owned(),
+        tag: Some(card.tag.to_owned()),
         size: card.size,
         min_size: card.min_size,
         modal: !resizable,

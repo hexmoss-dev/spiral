@@ -21,7 +21,7 @@ use crate::tags;
 use crate::ui::state::{
     Message, SidebarDrag, SidebarMenuTarget, SidebarSection, WindowId, WindowState,
 };
-use crate::ui::views::{dropped_files, takes_files};
+use crate::ui::views::{drop_highlight, dropped_files, takes_files};
 
 /// The Places rows as the settings show them: each one's icon, name and
 /// where it goes.
@@ -305,6 +305,13 @@ fn place_item(ctx: &SidebarCtx<'_>, spec: &PlaceRowSpec) -> View<Message> {
     if drop_target {
         let opens = Message::Navigate(win_id, ctx.active_pane, spec.loc.clone());
         item = takes_files(item, win_id, spec.loc.clone(), Some(opens));
+        let reordering_bookmarks = spec.is_bookmark
+            && ctx
+                .drag
+                .is_some_and(|d| d.section == SidebarSection::Bookmarks);
+        if !reordering_bookmarks {
+            item = drop_highlight(item);
+        }
     }
     if spec.row_hidden {
         item = item.opacity(DISABLED);
@@ -568,7 +575,7 @@ fn device_row(
         && let Some(dest) = loc
     {
         let opens = Message::Navigate(win_id, ctx.active_pane, dest.clone());
-        item = takes_files(item, win_id, dest, Some(opens));
+        item = drop_highlight(takes_files(item, win_id, dest, Some(opens)));
     }
     if chosen {
         item = item.background(meridian_toolkit::Paint::Foreground(0.1));
@@ -741,6 +748,10 @@ fn tag_row(ctx: &SidebarCtx<'_>, spec: TagRowSpec, tag_keys: Rc<[String]>) -> Vi
             )
         })
         .on_drop(move |ev| tag_drop_message(&ev, &tag_keys, win_id, &name, at, lifted));
+    let reordering_tags = ctx.drag.is_some_and(|d| d.section == SidebarSection::Tags);
+    if !lifted && !reordering_tags {
+        item = drop_highlight(item);
+    }
     if lifted {
         item = item.background(meridian_toolkit::Paint::Foreground(0.04));
     } else if chosen {
