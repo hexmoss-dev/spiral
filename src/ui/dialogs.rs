@@ -386,9 +386,15 @@ fn build_dialog(
             entries, summary, ..
         } => build_multi_properties(win_id, entries, *summary),
         WindowDialog::Preview(preview) => crate::ui::preview::build(win_id, preview, window),
-        WindowDialog::NewFolder { dir, name, .. } => new_folder_dialog(win_id, dir, name),
-        WindowDialog::NewFile { dir, name, .. } => new_file_dialog(win_id, dir, name),
-        WindowDialog::Rename { entry: file, name } => rename_dialog(win_id, file, name),
+        WindowDialog::NewFolder { dir, name, .. } => {
+            new_folder_dialog(win_id, dir, name, &win.pane().entries)
+        }
+        WindowDialog::NewFile { dir, name, .. } => {
+            new_file_dialog(win_id, dir, name, &win.pane().entries)
+        }
+        WindowDialog::Rename { entry: file, name } => {
+            rename_dialog(win_id, file, name, &win.pane().entries)
+        }
         WindowDialog::BatchRename {
             entries,
             mode,
@@ -532,10 +538,24 @@ fn build_dialog(
     }
 }
 
+fn name_exists_in(dir: &Path, name: &str, entries: &[FileEntry]) -> bool {
+    // Avoid synchronous FUSE stat calls on the UI thread while typing in remote folders.
+    if crate::disks::is_local_path(dir) {
+        dir.join(name).exists()
+    } else {
+        entries.iter().any(|entry| entry.name == name)
+    }
+}
+
 /// Asks for the name of a folder to make in `dir`.
-fn new_folder_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
+fn new_folder_dialog(
+    win_id: WindowId,
+    dir: &Path,
+    name: &str,
+    entries: &[FileEntry],
+) -> View<Message> {
     let (valid, note) = verdict_info(naming::validate(name, None, true, naming::name_max(dir)));
-    let exists = valid && dir.join(name.trim()).exists();
+    let exists = valid && name_exists_in(dir, name.trim(), entries);
     let (valid, note) = if exists {
         (false, Some((tr!("a-folder-with-this-name-already"), true)))
     } else {
@@ -561,9 +581,14 @@ fn new_folder_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> 
 }
 
 /// Asks for the name of a file to make in `dir`.
-fn new_file_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
+fn new_file_dialog(
+    win_id: WindowId,
+    dir: &Path,
+    name: &str,
+    entries: &[FileEntry],
+) -> View<Message> {
     let (valid, note) = verdict_info(naming::validate(name, None, false, naming::name_max(dir)));
-    let exists = valid && dir.join(name.trim()).exists();
+    let exists = valid && name_exists_in(dir, name.trim(), entries);
     let (valid, note) = if exists {
         (false, Some((tr!("a-file-with-this-name-already"), true)))
     } else {
@@ -590,7 +615,12 @@ fn new_file_dialog(win_id: WindowId, dir: &Path, name: &str) -> View<Message> {
 }
 
 /// Asks for the name `file` is to take, `name` typed so far.
-fn rename_dialog(win_id: WindowId, file: &FileEntry, name: &str) -> View<Message> {
+fn rename_dialog(
+    win_id: WindowId,
+    file: &FileEntry,
+    name: &str,
+    entries: &[FileEntry],
+) -> View<Message> {
     let parent = file
         .path
         .parent()
@@ -602,7 +632,7 @@ fn rename_dialog(win_id: WindowId, file: &FileEntry, name: &str) -> View<Message
         naming::name_max(parent),
     ));
     let changed = name.trim() != file.name;
-    let exists = valid && changed && parent.join(name.trim()).exists();
+    let exists = valid && changed && name_exists_in(parent, name.trim(), entries);
     let (valid, note) = if exists {
         (false, Some((tr!("an-item-with-this-name-already"), true)))
     } else {

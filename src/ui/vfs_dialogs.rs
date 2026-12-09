@@ -296,6 +296,7 @@ fn connect_feedback<M: 'static>(
 
 fn recent_servers_section<M: Clone + 'static>(
     recent: &[String],
+    busy: bool,
     map: &impl Fn(ConnectAction) -> M,
 ) -> Option<View<M>> {
     if recent.is_empty() {
@@ -305,11 +306,13 @@ fn recent_servers_section<M: Clone + 'static>(
         let open_btn = button(uri.clone())
             .flat()
             .expand_width()
-            .on_press(map(ConnectAction::PickRecent(uri.clone())));
+            .enabled(!busy)
+            .on_press_maybe((!busy).then(|| map(ConnectAction::PickRecent(uri.clone()))));
         let forget_btn = icon_button("list-remove-symbolic", tr!("forget-this-server"))
             .flat()
             .small()
-            .on_press(map(ConnectAction::ForgetRecent(uri.clone())));
+            .enabled(!busy)
+            .on_press_maybe((!busy).then(|| map(ConnectAction::ForgetRecent(uri.clone()))));
         View::from(row![open_btn, forget_btn].spacing(6.0))
     });
     Some(View::from(section(tr!("recent-servers")).rows(rows)))
@@ -332,7 +335,7 @@ pub(crate) fn connect_server_dialog<M: Clone + 'static>(
     let content = column![
         entry_row(tr!("server-address"), address_field),
         ..connect_feedback(state, &validation),
-        ..recent_servers_section(recent, &map),
+        ..recent_servers_section(recent, state.busy, &map),
     ]
     .spacing(10.0)
     .margin(dialog_insets());

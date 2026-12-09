@@ -132,6 +132,7 @@ pub fn decorate(
                 .on_input(move |t| Message::EditLocationInput(win_id, t))
                 .on_submit(Message::SubmitLocation(win_id))
                 .align(Align::Fill, Align::Center)
+                .focus_on_show()
                 .autofocus()
                 .shortcut("Escape", Message::CancelEditLocation(win_id));
             pill(

@@ -141,7 +141,7 @@ fn split_panes(
             children.push(split_divider(win.id, divider_w));
         }
         let active = idx == tab.active_pane;
-        let mut pane_view = build_pane(win.id, idx, pane, devices, cut);
+        let mut pane_view = build_pane(win.id, idx, active, pane, devices, cut);
         if active {
             pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
         }
@@ -180,7 +180,7 @@ pub fn build_content(
     let body = if tab.panes.len() > 1 && !narrow {
         split_panes(win, devices, cut)
     } else {
-        build_pane(win.id, tab.active_pane, tab.pane(), devices, cut)
+        build_pane(win.id, tab.active_pane, true, tab.pane(), devices, cut)
     };
     column![..tabs_strip, body.expand()].expand().into()
 }
@@ -188,6 +188,7 @@ pub fn build_content(
 fn build_pane(
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     pane: &PaneState,
     devices: &[DiskDevice],
     cut: &Rc<HashSet<String>>,
@@ -197,12 +198,13 @@ fn build_pane(
         reason = "notches of a wheel, a few at a time"
     )]
     let zoomed = move |notches: f32| Message::ZoomPane(win_id, pane_idx, notches as i32);
-    pane_files(win_id, pane_idx, pane, devices, cut).on_zoom(zoomed)
+    pane_files(win_id, pane_idx, is_active, pane, devices, cut).on_zoom(zoomed)
 }
 
 fn pane_files(
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     pane: &PaneState,
     devices: &[DiskDevice],
     cut: &Rc<HashSet<String>>,
@@ -295,12 +297,14 @@ fn pane_files(
         empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
             .description(err.clone())
             .into()
-    } else if pane.loading && pane.entries.is_empty() {
+    } else if (pane.loading && pane.entries.is_empty())
+        || (pane.searching && pane.visible_entries().is_empty())
+    {
         overlay![spinner().align(Align::Center, Align::Center)]
             .expand()
             .into()
     } else if pane.visible_entries().is_empty() {
-        let (ic, title, desc) = if pane.search_open && !pane.search.text.is_empty() {
+        let (ic, title, desc) = if pane.search_open && !pane.search.is_empty() {
             (
                 "system-search-symbolic",
                 tr!("no-results-found"),
@@ -344,9 +348,9 @@ fn pane_files(
             .into()
     } else {
         match pane.view_mode {
-            ViewMode::Grid => build_grid(win_id, pane_idx, pane, cut),
-            ViewMode::List => build_list(win_id, pane_idx, pane, cut),
-            ViewMode::Columns => build_strip(win_id, pane_idx, pane, cut),
+            ViewMode::Grid => build_grid(win_id, pane_idx, is_active, pane, cut),
+            ViewMode::List => build_list(win_id, pane_idx, is_active, pane, cut),
+            ViewMode::Columns => build_strip(win_id, pane_idx, is_active, pane, cut),
         }
     };
 
@@ -1160,6 +1164,7 @@ fn selected_uris_of(entries: &[FileEntry], selection: &Selection) -> Rc<[String]
 struct GridKey {
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     location: Location,
     entries: Rc<Vec<FileEntry>>,
     selection: Selection,
@@ -1177,6 +1182,7 @@ impl PartialEq for GridKey {
     fn eq(&self, other: &Self) -> bool {
         self.win_id == other.win_id
             && self.pane_idx == other.pane_idx
+            && self.is_active == other.is_active
             && self.location == other.location
             && Rc::ptr_eq(&self.entries, &other.entries)
             && self.selection == other.selection
@@ -1194,12 +1200,14 @@ impl PartialEq for GridKey {
 fn build_grid(
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     pane: &PaneState,
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     let key = GridKey {
         win_id,
         pane_idx,
+        is_active,
         location: pane.location.clone(),
         entries: pane.visible_entries_rc(),
         selection: pane.selection.clone(),
@@ -1265,8 +1273,12 @@ fn render_grid(key: &GridKey) -> View<Message> {
         .on_step(cursor, move |to, keys| {
             Message::Step(win_id, pane_idx, to, keys)
         })
-        .on_key(move |keystroke| files_key(win_id, keystroke))
-        .autofocus();
+        .on_key(move |keystroke| files_key(win_id, keystroke));
+    let grid_view = if key.is_active {
+        grid_view.autofocus()
+    } else {
+        grid_view
+    };
     let grid_view = match cursor {
         Some(at) => grid_view.scroll_into_view(at, at, key.stepped),
         None => grid_view,
@@ -1281,6 +1293,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
 struct ListKey {
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     location: Location,
     entries: Rc<Vec<FileEntry>>,
     depths: Option<Rc<Vec<usize>>>,
@@ -1306,6 +1319,7 @@ impl PartialEq for ListKey {
     fn eq(&self, other: &Self) -> bool {
         self.win_id == other.win_id
             && self.pane_idx == other.pane_idx
+            && self.is_active == other.is_active
             && self.location == other.location
             && Rc::ptr_eq(&self.entries, &other.entries)
             && match (&self.depths, &other.depths) {
@@ -1340,6 +1354,7 @@ impl PartialEq for ListKey {
 fn build_list(
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     pane: &PaneState,
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
@@ -1349,6 +1364,7 @@ fn build_list(
     let key = ListKey {
         win_id,
         pane_idx,
+        is_active,
         location: pane.location.clone(),
         entries: pane.visible_entries_rc(),
         depths: if pane.search_results.is_some() {
@@ -1773,8 +1789,8 @@ fn build_list_table(
     .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
     .on_step(cursor, move |to, keys| {
         Message::Step(win_id, pane_idx, to, keys)
-    })
-    .autofocus();
+    });
+    let tbl = if key.is_active { tbl.autofocus() } else { tbl };
     match cursor {
         Some(at) => tbl.scroll_into_view(at, at, key.stepped).into(),
         None => tbl.into(),
@@ -1852,6 +1868,7 @@ pub(crate) fn strip_end(win_id: WindowId, pane_idx: usize) -> (&'static str, Win
 fn build_strip(
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     pane: &PaneState,
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
@@ -1869,7 +1886,7 @@ fn build_strip(
         .zip(marks)
         .map(|(column, mark)| strip_column(win_id, pane_idx, column, mark.as_deref(), icon_size))
         .collect();
-    columns.push(here_column(win_id, pane_idx, pane, cut));
+    columns.push(here_column(win_id, pane_idx, is_active, pane, cut));
     columns.extend(
         pane.strip_next
             .iter()
@@ -2186,6 +2203,7 @@ fn here_column_rows(
 fn here_column(
     win_id: WindowId,
     pane_idx: usize,
+    is_active: bool,
     pane: &PaneState,
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
@@ -2223,8 +2241,8 @@ fn here_column(
     })
     .on_key(move |keystroke| {
         here_column_key(win_id, pane_idx, out.as_ref(), into.as_ref(), keystroke)
-    })
-    .autofocus();
+    });
+    let rows = if is_active { rows.autofocus() } else { rows };
     let rows = match cursor {
         Some(at) => rows.scroll_into_view(at, at, pane.stepped),
         None => rows,

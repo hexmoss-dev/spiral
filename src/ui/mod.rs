@@ -1459,6 +1459,7 @@ impl SpiralApp {
     /// unpacked comes marked, and a launcher among those runs whatever it names.
     fn run_program(&mut self, win_id: WindowId, entry: FileEntry) {
         if !crate::disks::is_local_path(&entry.path) {
+            self.toast(win_id, tr!("cannot-run-remote-program"), None);
             return;
         }
         if entry.is_executable {
@@ -2690,13 +2691,16 @@ impl SpiralApp {
     fn on_toggle_search(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             let pane = w.pane_mut();
+            if pane.location == Location::Computer {
+                return;
+            }
             pane.location_editing = false;
             pane.search_open = !pane.search_open;
             if pane.search_open {
                 self.sender.focus("search-bar");
             } else {
                 pane.end_search();
-                pane.search.text.clear();
+                pane.search = crate::search::SearchQuery::default();
             }
         }
     }
@@ -3170,7 +3174,7 @@ impl SpiralApp {
             return;
         };
         let pane = w.pane_mut();
-        if pane.location.as_path().is_none() {
+        if pane.location == Location::Computer {
             return;
         }
         pane.location_editing = false;
@@ -3558,13 +3562,29 @@ impl SpiralApp {
     }
 
     fn on_trash_selected(&mut self, wid: WindowId) {
-        let paths = self
+        let (in_trash, paths) = self
             .win_mut(wid)
             .map(|w| {
                 w.context_menu = None;
-                w.pane().selected_paths()
+                let pane = w.pane();
+                if matches!(
+                    pane.location,
+                    Location::Computer | Location::Network | Location::RemoteHost(_)
+                ) {
+                    return (false, Vec::new());
+                }
+                (pane.location == Location::Trash, pane.selected_paths())
             })
-            .unwrap_or_default();
+            .unwrap_or((false, Vec::new()));
+        if paths.is_empty() {
+            return;
+        }
+        if in_trash {
+            if let Some(w) = self.win_mut(wid) {
+                w.dialog = Some(WindowDialog::ConfirmDelete { paths });
+            }
+            return;
+        }
         self.trash_or_confirm_delete(wid, paths);
     }
 
@@ -3588,7 +3608,14 @@ impl SpiralApp {
     fn on_ask_delete_selected(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
-            let paths = w.pane().selected_paths();
+            let pane = w.pane();
+            if matches!(
+                pane.location,
+                Location::Computer | Location::Network | Location::RemoteHost(_)
+            ) {
+                return;
+            }
+            let paths = pane.selected_paths();
             if !paths.is_empty() {
                 w.dialog = Some(WindowDialog::ConfirmDelete { paths });
             }
@@ -4583,6 +4610,12 @@ impl SpiralApp {
     fn on_open_rename(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
+            if matches!(
+                w.pane().location,
+                Location::Trash | Location::Computer | Location::Network | Location::RemoteHost(_)
+            ) {
+                return;
+            }
             let selected: Vec<FileEntry> =
                 w.pane().selected_entries().into_iter().cloned().collect();
             match selected.len() {
@@ -5422,7 +5455,9 @@ impl SpiralApp {
             Message::SubmitLocation(wid) => self.on_submit_location(wid),
             Message::CancelEditLocation(wid) => {
                 if let Some(w) = self.win_mut(wid) {
-                    w.pane_mut().location_editing = false;
+                    let pane = w.pane_mut();
+                    pane.location_editing = false;
+                    pane.location_completion = None;
                 }
             }
             Message::ToggleSearch(wid) => self.on_toggle_search(wid),
@@ -6309,6 +6344,10 @@ fn window_shortcuts(mut body: Body<Message>, win: &WindowState) -> Body<Message>
         body = body.shortcut("Escape", Message::Stop(wid));
     } else if pane.search_open {
         body = body.shortcut("Escape", Message::ClearSearch(wid));
+    } else if pane.location_editing {
+        body = body.shortcut("Escape", Message::CancelEditLocation(wid));
+    } else if pane.selection_mode {
+        body = body.shortcut("Escape", Message::ExitSelectionMode(wid));
     }
     body
 }
@@ -8843,5 +8882,122 @@ mod tests {
             ));
         });
         assert!(driver.shows(&tr!("force-disconnect")));
+    }
+
+    #[test]
+    fn escape_dismisses_location_editing_and_selection_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["alpha.txt"]);
+
+        driver.send(Message::StartEditLocation(wid));
+        driver.send(Message::LocationCompleted(
+            wid,
+            dir.path().to_string_lossy().into_owned(),
+            "/sub".into(),
+        ));
+        driver.with(|app| {
+            let pane = app.win(wid).unwrap().pane();
+            assert!(pane.location_editing);
+            assert!(pane.location_completion.is_some());
+        });
+        driver.send(Message::CancelEditLocation(wid));
+        driver.with(|app| {
+            let pane = app.win(wid).unwrap().pane();
+            assert!(!pane.location_editing);
+            assert!(pane.location_completion.is_none());
+        });
+
+        driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::EnterSelectionMode(wid));
+        driver.with(|app| assert!(app.win(wid).unwrap().pane().selection_mode));
+        driver.send(Message::ExitSelectionMode(wid));
+        driver.with(|app| {
+            let pane = app.win(wid).unwrap().pane();
+            assert!(!pane.selection_mode);
+            assert!(pane.selection.is_empty());
+        });
+    }
+
+    #[test]
+    fn computer_page_ignores_search_and_virtual_pages_ignore_file_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["alpha.txt"]);
+
+        driver.send(Message::Navigate(wid, 0, Location::Computer));
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::TypeToSearch(wid, "a".into()));
+        driver.with(|app| assert!(!app.win(wid).unwrap().pane().search_open));
+
+        driver.send(Message::Navigate(wid, 0, Location::Network));
+        driver.send(Message::VfsDiscoveredRefreshed(vec![
+            spiral_vfs_common::DiscoveredEntry {
+                id: "nas-smb".into(),
+                uri: "smb://nas.local/".into(),
+                display_name: "NAS".into(),
+                icon_name: "network-server".into(),
+                protocol_tag: "SMB".into(),
+                is_removable: false,
+                bus_device: String::new(),
+            },
+        ]));
+        driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::OpenRename(wid));
+        driver.send(Message::TrashSelected(wid));
+        driver.send(Message::AskDeleteSelected(wid));
+        driver.with(|app| assert!(app.win(wid).unwrap().dialog.is_none()));
+
+        let trashed_path = dir.path().join("alpha.txt");
+        let entry = crate::file_utils::inspect_path(&trashed_path, false).unwrap();
+        driver.send(Message::Navigate(wid, 0, Location::Trash));
+        let generation = driver.with(|app| app.win(wid).unwrap().pane().load_gen);
+        driver.send(Message::FolderLoaded {
+            win: wid,
+            tab: 0,
+            pane: 0,
+            generation,
+            entries: vec![entry],
+            error: None,
+            finished: true,
+        });
+        driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::OpenRename(wid));
+        driver.with(|app| assert!(app.win(wid).unwrap().dialog.is_none()));
+        driver.send(Message::TrashSelected(wid));
+        driver.with(|app| {
+            assert!(matches!(
+                app.win(wid).unwrap().dialog,
+                Some(WindowDialog::ConfirmDelete { ref paths })
+                    if paths == std::slice::from_ref(&trashed_path)
+            ));
+        });
+    }
+
+    #[test]
+    fn searching_empty_state_shows_spinner_until_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["alpha.txt"]);
+
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::SearchInput(wid, "zzz-no-match".into()));
+        let generation = driver.with(|app| app.win(wid).unwrap().pane().search_gen);
+        driver.send(Message::SearchLoaded {
+            win: wid,
+            tab: 0,
+            pane: 0,
+            generation,
+            entries: Vec::new(),
+            finished: false,
+        });
+        assert!(!driver.shows(&tr!("no-results-found")));
+
+        driver.send(Message::SearchLoaded {
+            win: wid,
+            tab: 0,
+            pane: 0,
+            generation,
+            entries: Vec::new(),
+            finished: true,
+        });
+        assert!(driver.shows(&tr!("no-results-found")));
     }
 }
