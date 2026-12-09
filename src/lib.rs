@@ -4,7 +4,8 @@ pub(crate) mod config;
 pub(crate) mod custom_icon;
 pub(crate) mod dbus;
 pub mod desktop;
-pub(crate) mod disks;
+#[doc(hidden)]
+pub mod disks;
 pub(crate) mod drop_ins;
 pub mod enums;
 pub mod file_utils;
@@ -17,7 +18,8 @@ pub mod location;
 pub(crate) mod metadata;
 pub mod naming;
 pub mod ops;
-pub(crate) mod portal;
+#[doc(hidden)]
+pub mod portal;
 pub mod prefs;
 #[doc(hidden)]
 pub mod programs;

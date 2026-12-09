@@ -124,7 +124,7 @@ struct ChooserSession {
 }
 
 #[derive(Clone)]
-enum Message {
+pub enum Message {
     Incoming(Arc<Mutex<Option<Request>>>),
     Navigate(u64, Location),
     GoBack(u64),
@@ -199,7 +199,23 @@ enum Message {
     Redraw,
 }
 
-struct PortalApp {
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ChooserSnapshot {
+    pub id: u64,
+    pub location: Location,
+    pub raw_entry_count: usize,
+    pub visible_entries: Vec<FileEntry>,
+    pub selected: Vec<usize>,
+    pub active_filter: usize,
+    pub save_name: String,
+    pub error: Option<String>,
+    pub replacing: Option<Vec<PathBuf>>,
+    pub chrome_size: Option<(f32, f32)>,
+    pub narrow: bool,
+}
+
+pub struct PortalApp {
     display: Option<Display>,
     sender: Sender<Message>,
     next_id: u64,
@@ -273,6 +289,52 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
 }
 
 impl PortalApp {
+    #[doc(hidden)]
+    pub fn headless(sender: Sender<Message>, rx: Option<async_channel::Receiver<Request>>) -> Self {
+        let rx_task = rx.map(|rx| {
+            let s = sender.clone();
+            meridian_loop::Task::start(async move {
+                while let Ok(req) = rx.recv().await {
+                    s.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+                }
+            })
+        });
+        Self {
+            display: None,
+            sender,
+            next_id: 1,
+            sessions: Vec::new(),
+            devices: Vec::new(),
+            _rx_task: rx_task,
+            _theme_watch: None,
+            _vfs_watch: None,
+            discovery_lease: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn session_ids(&self) -> Vec<u64> {
+        self.sessions.iter().map(|s| s.id).collect()
+    }
+
+    #[doc(hidden)]
+    pub fn session_snapshot(&self, id: u64) -> Option<ChooserSnapshot> {
+        let s = self.sessions.iter().find(|s| s.id == id)?;
+        Some(ChooserSnapshot {
+            id: s.id,
+            location: s.location.clone(),
+            raw_entry_count: s.entries.len(),
+            visible_entries: s.visible_entries(),
+            selected: s.selection.chosen().collect(),
+            active_filter: s.active_filter,
+            save_name: s.save_name.clone(),
+            error: s.error.clone(),
+            replacing: s.replacing.clone(),
+            chrome_size: s.chrome.size(),
+            narrow: s.chrome.narrow(),
+        })
+    }
+
     fn step_history(&mut self, id: u64, forward: bool) {
         let params = self.session_mut(id).and_then(|s| {
             if forward {
@@ -2901,6 +2963,162 @@ mod tests {
         driver.run_until("session closed on reply cancellation", |d| {
             d.with(|app| app.sessions.is_empty())
         });
+    }
+
+    #[test]
+    fn switching_filters_clears_stale_selection_and_updates_visible_entries() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "hello").unwrap();
+        std::fs::write(dir.path().join("photo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let all = FileFilter::new("All").glob("*");
+        let png = FileFilter::new("PNG").glob("*.png");
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default()
+                    .set_current_folder(crate::portal::file_path(dir.path()))
+                    .set_filters([all, png]),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::Driver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        driver.run_until("chooser entries loaded", |d| {
+            d.with(|app| {
+                app.session_snapshot(id)
+                    .is_some_and(|s| s.raw_entry_count == 2)
+            })
+        });
+
+        driver.send(Message::ItemClick(id, 0, Modifiers::default()));
+        assert_eq!(
+            driver.with(|app| app.session_snapshot(id).unwrap().selected),
+            vec![0]
+        );
+
+        driver.send(Message::SelectFilter(id, 1));
+        let snap = driver.with(|app| app.session_snapshot(id).unwrap());
+        assert_eq!(snap.active_filter, 1);
+        assert!(snap.selected.is_empty());
+        assert_eq!(snap.visible_entries.len(), 1);
+        assert_eq!(snap.visible_entries[0].name, "photo.png");
+
+        driver.send(Message::ItemClick(id, 0, Modifiers::default()));
+        driver.send(Message::Accept(id));
+        let selected = reply_rx.try_recv().unwrap().unwrap().unwrap();
+        assert_eq!(selected.uris().len(), 1);
+        assert!(selected.uris()[0].as_str().ends_with("/photo.png"));
+        assert!(format!("{selected:?}").contains("PNG"));
+    }
+
+    #[test]
+    fn save_and_save_files_reject_traversal_and_nul_names() {
+        use ashpd::desktop::file_chooser::{SaveFileOptions, SaveFilesOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Save(
+                SaveFileOptions::default()
+                    .set_current_folder(crate::portal::file_path(dir.path()))
+                    .set_current_name("../evil.txt")
+                    .set_accept_label("_"),
+            ),
+            title: String::new(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::Driver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        assert_eq!(
+            driver.with(|app| app.session_snapshot(id).unwrap().save_name),
+            ""
+        );
+        assert_eq!(
+            driver.with(|app| app.sessions[0].accept_label.clone()),
+            tr!("save")
+        );
+
+        driver.send(Message::SaveNameInput(id, "bad\0name.txt".into()));
+        driver.send(Message::Accept(id));
+        assert!(driver.with(|app| app.session_snapshot(id).unwrap().error.is_some()));
+        assert!(reply_rx.try_recv().unwrap().is_none());
+
+        driver.send(Message::Cancel(id));
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::SaveFiles(
+                SaveFilesOptions::default()
+                    .set_current_folder(crate::portal::file_path(dir.path()))
+                    .set_files(
+                        ["../escape.txt", "sub/nested.txt", "good.txt"]
+                            .into_iter()
+                            .map(|p| crate::portal::file_path(Path::new(p))),
+                    ),
+            ),
+            title: "Save Files".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        driver.send(Message::Accept(id));
+        let selected = reply_rx.try_recv().unwrap().unwrap().unwrap();
+        assert_eq!(selected.uris().len(), 1);
+        assert!(selected.uris()[0].as_str().ends_with("/good.txt"));
+    }
+
+    #[test]
+    fn portal_choices_normalize_empty_initial_selections() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("doc.txt"), "hi").unwrap();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let opts = OpenFileOptions::default()
+            .set_current_folder(crate::portal::file_path(dir.path()))
+            .set_choices([
+                Choice::boolean("readonly", "Read only", false),
+                Choice::new("encoding", "Encoding", "")
+                    .insert("utf8", "UTF-8")
+                    .insert("latin1", "Latin-1"),
+            ]);
+        let req = Request {
+            kind: Kind::Open(opts),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::Driver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        driver.run_until("chooser loaded", |d| {
+            d.with(|app| {
+                app.session_snapshot(id)
+                    .is_some_and(|s| s.raw_entry_count == 1)
+            })
+        });
+        driver.send(Message::ItemClick(id, 0, Modifiers::default()));
+        driver.send(Message::Accept(id));
+        let selected = reply_rx.try_recv().unwrap().unwrap().unwrap();
+        let choices: HashMap<&str, &str> = selected
+            .choices()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(choices.get("readonly"), Some(&"false"));
+        assert_eq!(choices.get("encoding"), Some(&"utf8"));
     }
 
     #[test]

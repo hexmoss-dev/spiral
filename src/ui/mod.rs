@@ -247,9 +247,7 @@ impl SpiralApp {
         app
     }
 
-    /// Build a headless instance for `AppDriver` tests (no D-Bus or Wayland display).
-    #[cfg(test)]
-    pub fn for_test(sender: Sender<Message>, start: Location) -> Self {
+    fn bare(sender: Sender<Message>, start: Location) -> Self {
         let mut app = Self {
             sender,
             display: None,
@@ -277,6 +275,39 @@ impl SpiralApp {
         };
         app.open_window(start);
         app
+    }
+
+    /// Build a headless instance for `AppDriver` tests (no D-Bus or Wayland display).
+    #[cfg(test)]
+    pub fn for_test(sender: Sender<Message>, start: Location) -> Self {
+        Self::bare(sender, start)
+    }
+
+    #[doc(hidden)]
+    pub fn headless(sender: Sender<Message>, start: Location) -> Self {
+        let mut app = Self::bare(sender.clone(), start);
+        let jobs_rx = app.jobs.receiver();
+        app._jobs_rx_task = Some(meridian_loop::Task::start(async move {
+            while let Ok(ev) = jobs_rx.recv().await {
+                sender.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(ev)))));
+            }
+        }));
+        app
+    }
+
+    #[doc(hidden)]
+    pub fn windows(&self) -> &[WindowState] {
+        &self.windows
+    }
+
+    #[doc(hidden)]
+    pub fn jobs(&self) -> &JobManager {
+        &self.jobs
+    }
+
+    #[doc(hidden)]
+    pub fn pending_question(&self) -> Option<&crate::ops::Question> {
+        self.asking.front().map(|a| &a.question)
     }
 
     fn default_start_location() -> Location {

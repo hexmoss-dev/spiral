@@ -291,11 +291,18 @@ impl Group for WindowPrefs {
 static PREFS_GEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static SETTINGS: Settings = new_settings();
+    static SETTINGS: RefCell<Settings> = RefCell::new(new_settings());
     static GENERAL_CACHE: RefCell<(u64, Option<General>)> = const { RefCell::new((0, None)) };
     static VIEWS_CACHE: RefCell<(u64, Option<Views>)> = const { RefCell::new((0, None)) };
     static DESKTOP_CACHE: RefCell<(u64, Option<DesktopPrefs>)> = const { RefCell::new((0, None)) };
     static WINDOW_CACHE: RefCell<(u64, Option<WindowPrefs>)> = const { RefCell::new((0, None)) };
+}
+
+/// Redirects this thread's settings storage to `dir` for isolated tests.
+#[doc(hidden)]
+pub fn use_folder(dir: &Path) {
+    SETTINGS.with(|s| *s.borrow_mut() = Settings::in_folder(dir));
+    invalidate();
 }
 
 /// Drops cached preference snapshots across all threads so the next read
@@ -327,7 +334,7 @@ fn new_settings() -> Settings {
 }
 
 pub fn settings() -> Settings {
-    SETTINGS.with(Clone::clone)
+    SETTINGS.with(|s| s.borrow().clone())
 }
 
 macro_rules! cached_group {
@@ -342,7 +349,7 @@ macro_rules! cached_group {
                 if !ready && let Ok(mut c) = cache.try_borrow_mut() {
                     if c.0 != current || c.1.is_none() {
                         c.0 = current;
-                        c.1 = Some(SETTINGS.with(Settings::get));
+                        c.1 = Some(settings().get());
                     }
                 }
                 let c = cache.borrow();
@@ -374,22 +381,22 @@ pub fn window() -> WindowPrefs {
 }
 
 pub fn change_general(f: impl FnOnce(&mut General)) {
-    SETTINGS.with(|s| s.change(f));
+    settings().change(f);
     invalidate();
 }
 
 pub fn change_views(f: impl FnOnce(&mut Views)) {
-    SETTINGS.with(|s| s.change(f));
+    settings().change(f);
     invalidate();
 }
 
 pub fn change_desktop(f: impl FnOnce(&mut DesktopPrefs)) {
-    SETTINGS.with(|s| s.change(f));
+    settings().change(f);
     invalidate();
 }
 
 pub fn change_window(f: impl FnOnce(&mut WindowPrefs)) {
-    SETTINGS.with(|s| s.change(f));
+    settings().change(f);
     invalidate();
 }
 
