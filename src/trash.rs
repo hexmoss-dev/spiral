@@ -32,6 +32,9 @@ pub fn put(path: &Path) -> Result<PathBuf, mtrash::Error> {
 /// Linux bind mounts where `st_dev` matches home or a parent mount so the
 /// first rename fails with `EXDEV`.
 pub(crate) fn put_file(path: &Path) -> Result<PathBuf, mtrash::Error> {
+    if crate::disks::is_managed_path(path) {
+        return Err(mtrash::Error::SystemDrive(path.to_path_buf()));
+    }
     match mtrash::put(path) {
         Ok(trashed) => Ok(trashed),
         Err(mtrash::Error::Io { source, .. }) if source.kind() == io::ErrorKind::CrossesDevices => {

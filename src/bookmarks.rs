@@ -82,22 +82,38 @@ fn save(entries: &[Entry]) {
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
+fn canonical_bookmark(location: &Location) -> Location {
+    match location {
+        Location::Path(path) => crate::vfs::remote_uri_for_path(path)
+            .map_or_else(|| location.clone(), Location::from_remote_uri),
+        other => other.clone(),
+    }
+}
+
 pub fn contains(location: &Location) -> bool {
-    load().iter().any(|(loc, _)| loc == location)
+    let target = canonical_bookmark(location);
+    load()
+        .iter()
+        .any(|(loc, _)| canonical_bookmark(loc) == target)
 }
 
 pub fn add(location: &Location) {
+    let target = canonical_bookmark(location);
     let mut entries = load();
-    if entries.iter().any(|(loc, _)| loc == location) {
+    if entries
+        .iter()
+        .any(|(loc, _)| canonical_bookmark(loc) == target)
+    {
         return;
     }
-    entries.push((location.clone(), None));
+    entries.push((target, None));
     save(&entries);
 }
 
 pub fn remove(location: &Location) {
+    let target = canonical_bookmark(location);
     let mut entries = load();
-    entries.retain(|(loc, _)| loc != location);
+    entries.retain(|(loc, _)| canonical_bookmark(loc) != target);
     save(&entries);
 }
 

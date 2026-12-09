@@ -190,8 +190,15 @@ fn save_index(list: &Lines) {
     }
 }
 
-/// Read `user.xdg.tags` from a file via `libc::getxattr`.
+/// Read `user.xdg.tags` from a file via `libc::getxattr`, skipping mounts without xattrs.
 pub fn read_xattr(path: &Path) -> Vec<String> {
+    if !crate::disks::supports_xattrs(path) {
+        return Vec::new();
+    }
+    read_xattr_unchecked(path)
+}
+
+pub(crate) fn read_xattr_unchecked(path: &Path) -> Vec<String> {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return Vec::new();
     };

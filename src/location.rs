@@ -8,6 +8,7 @@ use crate::tr;
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
 use meridian_files::user;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use spiral_vfs_common::{RemoteUri, Scheme};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Location {
@@ -17,6 +18,9 @@ pub enum Location {
     Favorites,
     Tag(String),
     Computer,
+    Network,
+    RemoteHost(RemoteUri),
+    Remote(RemoteUri),
 }
 
 impl Location {
@@ -37,6 +41,12 @@ impl Location {
         }
         if trimmed == "computer:" || trimmed.starts_with("computer:///") {
             return Some(Self::Computer);
+        }
+        if trimmed == "network:" || trimmed.starts_with("network:///") {
+            return Some(Self::Network);
+        }
+        if let Ok(remote) = RemoteUri::parse(trimmed) {
+            return Some(Self::from_remote_uri(remote));
         }
         if let Some(rest) = trimmed.strip_prefix("tag:///") {
             let decoded = percent_decode_str(rest).decode_utf8_lossy().into_owned();
@@ -84,13 +94,24 @@ impl Location {
         None
     }
 
+    pub fn from_remote_uri(uri: RemoteUri) -> Self {
+        if uri.is_host_only() {
+            Self::RemoteHost(uri)
+        } else {
+            Self::Remote(uri)
+        }
+    }
+
     pub fn to_uri(&self) -> String {
         match self {
-            Self::Path(p) => uri_of_path(p),
+            Self::Path(p) => crate::vfs::remote_uri_for_path(p)
+                .map_or_else(|| uri_of_path(p), |remote| remote.as_str().to_owned()),
             Self::Trash => "trash:///".to_owned(),
             Self::Recent => "recent:///".to_owned(),
             Self::Favorites => "starred:///".to_owned(),
             Self::Computer => "computer:///".to_owned(),
+            Self::Network => "network:///".to_owned(),
+            Self::RemoteHost(uri) | Self::Remote(uri) => uri.as_str().to_owned(),
             Self::Tag(name) => {
                 let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC);
                 format!("tag:///{encoded}")
@@ -106,17 +127,19 @@ impl Location {
     }
 
     pub fn is_local(&self) -> bool {
-        matches!(self, Self::Path(_))
+        matches!(self, Self::Path(path) if crate::disks::is_local_path(path))
     }
 
     pub fn is_virtual(&self) -> bool {
-        !self.is_local()
+        !matches!(self, Self::Path(_))
     }
 
     pub fn display_name(&self) -> String {
         match self {
             Self::Path(p) => {
-                if *p == meridian_dirs::home() {
+                if let Some(friendly) = crate::vfs::friendly_display_name_for_path(p) {
+                    friendly
+                } else if *p == meridian_dirs::home() {
                     tr!("home")
                 } else if *p == Path::new("/") {
                     tr!("file-system")
@@ -130,6 +153,8 @@ impl Location {
             Self::Recent => tr!("recent"),
             Self::Favorites => tr!("favorites"),
             Self::Computer => tr!("computer"),
+            Self::Network => tr!("network"),
+            Self::RemoteHost(uri) | Self::Remote(uri) => uri.display_label(),
             Self::Tag(name) => name.clone(),
         }
     }
@@ -137,7 +162,9 @@ impl Location {
     pub fn icon_name(&self) -> &'static str {
         match self {
             Self::Path(p) => {
-                if *p == Path::new("/") {
+                if let Some(friendly) = crate::vfs::friendly_icon_for_path(p) {
+                    friendly
+                } else if *p == Path::new("/") {
                     "drive-harddisk-symbolic"
                 } else {
                     user::icon_of(p).unwrap_or("folder-symbolic")
@@ -147,6 +174,9 @@ impl Location {
             Self::Recent => "document-open-recent-symbolic",
             Self::Favorites => "starred-symbolic",
             Self::Computer => "computer-symbolic",
+            Self::Network => "network-workgroup-symbolic",
+            Self::RemoteHost(_) => "network-server-symbolic",
+            Self::Remote(uri) => uri.scheme().icon_name(),
             Self::Tag(_) => "tag-symbolic",
         }
     }
@@ -171,7 +201,20 @@ impl Location {
 
     pub fn parent(&self) -> Option<Self> {
         match self {
-            Self::Path(p) => p.parent().map(|parent| Self::Path(parent.to_path_buf())),
+            Self::Path(p) => {
+                if let Some(managed_parent) = crate::vfs::parent_for_managed_root(p) {
+                    return managed_parent;
+                }
+                p.parent().map(|parent| Self::Path(parent.to_path_buf()))
+            }
+            Self::RemoteHost(_) => Some(Self::Network),
+            Self::Remote(uri) => {
+                if uri.path() != "/" {
+                    uri.join_relative("..").ok().map(Self::from_remote_uri)
+                } else {
+                    matches!(uri.scheme(), Scheme::Smb | Scheme::Nfs).then_some(Self::Network)
+                }
+            }
             _ => None,
         }
     }
@@ -180,6 +223,9 @@ impl Location {
     pub fn crumbs(&self) -> Vec<(Option<String>, String, Self)> {
         match self {
             Self::Path(p) => {
+                if let Some(remote_crumbs) = crate::vfs::friendly_crumbs_for_path(p) {
+                    return remote_crumbs;
+                }
                 let home = meridian_dirs::home();
                 if let Ok(rel) = p.strip_prefix(&home) {
                     let mut out = vec![(
@@ -217,6 +263,18 @@ impl Location {
                     out
                 }
             }
+            Self::RemoteHost(uri) => vec![
+                (
+                    Some("network-workgroup-symbolic".to_owned()),
+                    tr!("network"),
+                    Self::Network,
+                ),
+                (
+                    Some("network-server-symbolic".to_owned()),
+                    uri.display_label(),
+                    self.clone(),
+                ),
+            ],
             other => vec![(
                 Some(other.icon_name().to_owned()),
                 other.display_name(),
@@ -227,7 +285,10 @@ impl Location {
 
     pub fn editable_text(&self) -> String {
         match self {
-            Self::Path(p) => p.display().to_string(),
+            Self::Path(p) => crate::vfs::remote_uri_for_path(p).map_or_else(
+                || p.display().to_string(),
+                |remote| remote.as_str().to_owned(),
+            ),
             other => other.to_uri(),
         }
     }
@@ -301,6 +362,35 @@ mod tests {
 
         let path = Location::Path(PathBuf::from("/tmp/hello world"));
         assert_eq!(Location::from_uri(&path.to_uri()), Some(path));
+
+        assert_eq!(Location::from_uri("network:///"), Some(Location::Network));
+        assert_eq!(
+            Location::from_uri("smb://NAS.local/"),
+            Some(Location::RemoteHost(
+                RemoteUri::parse("smb://nas.local/").unwrap()
+            ))
+        );
+        assert_eq!(
+            Location::from_uri("nfs://NAS.local/"),
+            Some(Location::RemoteHost(
+                RemoteUri::parse("nfs://nas.local/").unwrap()
+            ))
+        );
+        for raw in [
+            "smb://nas.local/media",
+            "sftp://alice@box.local/srv",
+            "ssh://box.local:2222/home",
+            "dav://nas.local/files",
+            "davs://cloud.example/dav",
+            "mtp://usb-001-002/",
+            "nfs://nas.local/srv/export",
+        ] {
+            let loc = Location::from_uri(raw).expect(raw);
+            assert!(matches!(loc, Location::Remote(_)), "{raw}");
+            assert!(!loc.is_local(), "{raw}");
+            assert_eq!(Location::from_uri(&loc.to_uri()), Some(loc));
+        }
+        assert_eq!(Location::from_uri("ftp://example.com/"), None);
     }
 
     #[test]

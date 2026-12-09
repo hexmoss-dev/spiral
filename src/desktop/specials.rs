@@ -44,7 +44,15 @@ pub fn list() -> Vec<SpecialItem> {
         });
     }
     if prefs.show_drives {
-        for dev in disks::list_devices() {
+        let all = disks::merge_vfs_devices(
+            disks::list_devices(),
+            &crate::vfs::cached_mounts(),
+            &[],
+            &[],
+            crate::prefs::use_network(),
+            false,
+        );
+        for dev in all {
             if dev.is_system || !dev.is_mounted {
                 continue;
             }

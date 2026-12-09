@@ -31,6 +31,7 @@ pub(crate) mod terminal;
 pub mod thumbnails;
 pub mod trash;
 pub mod ui;
+pub mod vfs;
 
 /// Starts logging, before spawning threads or connecting to the bus.
 pub fn init_early() {

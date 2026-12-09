@@ -116,6 +116,8 @@ struct ChooserSession {
     preview: Option<ChooserPreview>,
     preview_gen: u64,
     load_gen: u64,
+    connect_server: Option<crate::ui::vfs_dialogs::ConnectServerState>,
+    vfs_prompt: Option<crate::ui::vfs_dialogs::VfsPromptState>,
 }
 
 #[derive(Clone)]
@@ -169,6 +171,26 @@ enum Message {
     Devices(Vec<DiskDevice>),
     ActivateDevice(u64, Box<DiskDevice>),
     DeviceMounted(u64, Result<PathBuf, String>),
+    EjectDevice(u64, Box<DiskDevice>),
+    DeviceUnmounted(u64, Result<(), String>),
+    OpenConnectServer(u64),
+    ConnectServerAction(u64, crate::ui::vfs_dialogs::ConnectAction),
+    VfsPromptRequested(
+        u64,
+        Box<spiral_vfs_common::PromptRequest>,
+        Arc<Mutex<Option<oneshot::Sender<spiral_vfs_common::PromptReply>>>>,
+    ),
+    VfsPromptAction(u64, crate::ui::vfs_dialogs::PromptAction),
+    VfsExportsLoaded(u64, u64, Result<Vec<FileEntry>, String>),
+    VfsMounted(
+        u64,
+        u64,
+        spiral_vfs_common::RemoteUri,
+        bool,
+        Result<spiral_vfs_common::MountInfo, String>,
+    ),
+    VfsDiscovered(Vec<spiral_vfs_common::DiscoveredEntry>),
+    VfsEvent(crate::vfs::VfsEvent),
     /// The thumbnail of the file at the path, as it was when last written at the time.
     ThumbnailsReady(Vec<(PathBuf, u64, PathBuf)>),
     Redraw,
@@ -183,6 +205,8 @@ struct PortalApp {
     devices: Vec<DiskDevice>,
     _rx_task: Option<meridian_loop::Task>,
     _theme_watch: Option<meridian_loop::Source>,
+    _vfs_watch: Option<meridian_loop::Task>,
+    discovery_lease: Option<crate::vfs::DiscoveryLease>,
 }
 
 pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
@@ -221,6 +245,10 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
             }
             meridian_loop::quit();
         });
+        let vfs_sender = sender.clone();
+        let vfs_watch = crate::vfs::watch_signals(move |event| {
+            vfs_sender.send(Message::VfsEvent(event));
+        });
         PortalApp {
             display: Some(shown_on),
             sender,
@@ -229,6 +257,8 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
             devices: Vec::new(),
             _rx_task: Some(rx_task),
             _theme_watch: theme_watch,
+            _vfs_watch: Some(vfs_watch),
+            discovery_lease: None,
         }
     });
     let _ = event_loop.run();
@@ -304,12 +334,50 @@ impl PortalApp {
             return;
         };
         let sender = self.sender.clone();
-        meridian_loop::Task::start(async move {
-            let listing =
-                blocking::unblock(move || crate::folder::load(&loc, show_hidden, sort, rev)).await;
-            sender.send(Message::FolderLoaded(id, generation, listing.entries));
-        })
-        .detach();
+        match loc {
+            Location::Network => {
+                let cached = crate::vfs::discovered_file_entries(&crate::vfs::cached_discovered());
+                if let Some(s) = self.session_mut(id) {
+                    s.entries = cached;
+                }
+                if self.display.is_some() {
+                    meridian_loop::Task::start(async move {
+                        if let Ok(entries) = crate::vfs::list_discovered().await {
+                            sender.send(Message::VfsDiscovered(entries));
+                        }
+                    })
+                    .detach();
+                }
+            }
+            Location::RemoteHost(host_uri) => {
+                let handler = self.vfs_prompt_handler(id);
+                meridian_loop::Task::start(async move {
+                    let res = crate::vfs::list_exports(host_uri.as_str(), handler)
+                        .await
+                        .map(|exports| crate::vfs::export_file_entries(&exports));
+                    sender.send(Message::VfsExportsLoaded(id, generation, res));
+                })
+                .detach();
+            }
+            Location::Remote(remote_uri) => {
+                if let Some((_, mounted)) = crate::vfs::cached_mount_for_uri(&remote_uri) {
+                    self.replace_session_location(id, Location::Path(mounted.clone()));
+                    self.load_session(id, Location::Path(mounted), show_hidden, sort, rev);
+                    return;
+                }
+                self.start_remote_mount(id, generation, remote_uri, false);
+            }
+            other => {
+                meridian_loop::Task::start(async move {
+                    let listing = blocking::unblock(move || {
+                        crate::folder::load(&other, show_hidden, sort, rev)
+                    })
+                    .await;
+                    sender.send(Message::FolderLoaded(id, generation, listing.entries));
+                })
+                .detach();
+            }
+        }
     }
 
     /// Searches for what is typed from the folder shown, and in what is in
@@ -350,11 +418,11 @@ impl PortalApp {
         });
     }
 
-    /// Reads the disks off the main thread, for the sidebar.
+    /// Reads hardware mounts, managed VFS mounts, lazy MTP devices, and saved servers.
     fn read_devices(&self) {
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let devices = blocking::unblock(crate::disks::list_devices).await;
+            let devices = crate::disks::list_devices_async().await;
             sender.send(Message::Devices(devices));
         })
         .detach();
@@ -405,6 +473,67 @@ impl PortalApp {
         }
     }
 
+    fn vfs_prompt_handler(&self, id: u64) -> crate::vfs::PromptHandler {
+        let sender = self.sender.clone();
+        Rc::new(move |request| {
+            let (tx, rx) = oneshot::channel();
+            sender.send(Message::VfsPromptRequested(
+                id,
+                Box::new(request),
+                Arc::new(Mutex::new(Some(tx))),
+            ));
+            rx
+        })
+    }
+
+    fn start_remote_mount(
+        &self,
+        id: u64,
+        generation: u64,
+        target: spiral_vfs_common::RemoteUri,
+        from_connect: bool,
+    ) {
+        let handler = self.vfs_prompt_handler(id);
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let outcome = crate::vfs::mount(target.as_str(), handler).await;
+            sender.send(Message::VfsMounted(
+                id,
+                generation,
+                target,
+                from_connect,
+                outcome,
+            ));
+        })
+        .detach();
+    }
+
+    fn replace_session_location(&mut self, id: u64, loc: Location) {
+        if let Some(s) = self.session_mut(id) {
+            let pos = s.history_pos;
+            s.location = loc.clone();
+            if let Some(slot) = s.history.get_mut(pos) {
+                *slot = loc;
+            }
+        }
+    }
+
+    fn sync_discovery_lease(&mut self) {
+        if self.display.is_none() {
+            self.discovery_lease = None;
+            return;
+        }
+        let wanted = self
+            .sessions
+            .iter()
+            .any(|s| s.location == Location::Network || s.connect_server.is_some());
+        match (wanted, self.discovery_lease.is_some()) {
+            (true, false) => self.discovery_lease = Some(crate::vfs::DiscoveryLease::acquire()),
+            (false, true) => self.discovery_lease = None,
+            _ => {}
+        }
+    }
+
     fn activate_device(&mut self, id: u64, dev: DiskDevice) {
         if let Some(mount_point) = dev.mount_point {
             self.update(Message::Navigate(id, Location::Path(mount_point)));
@@ -417,6 +546,10 @@ impl PortalApp {
                 sender.send(Message::DeviceMounted(id, mounted));
             })
             .detach();
+        } else if let Some(remote_uri) = dev.remote_uri
+            && let Some(target) = Location::from_uri(&remote_uri)
+        {
+            self.update(Message::Navigate(id, target));
         }
     }
 
@@ -559,8 +692,8 @@ impl PortalApp {
                 s.save_name = entry.display_name.clone();
             }
             if is_double && !s.selection_mode {
-                if entry.is_dir {
-                    open_dir = Some(Location::Path(entry.path));
+                if let Some(target) = entry.target_location() {
+                    open_dir = Some(target);
                 } else {
                     accept_now = true;
                 }
@@ -636,7 +769,7 @@ impl PortalApp {
                 .filter_map(|i| visible.get(i))
                 .collect();
             match chosen.as_slice() {
-                [only] if only.is_dir => Some(Location::Path(only.path.clone())),
+                [only] => only.target_location(),
                 _ => None,
             }
         });
@@ -699,7 +832,13 @@ impl PortalApp {
 
     fn dismiss_on_escape(&mut self, id: u64) {
         let dismissed = self.session_mut(id).is_some_and(|s| {
-            if s.preview.is_some() {
+            if let Some(prompt) = s.vfs_prompt.take() {
+                prompt.cancel();
+                true
+            } else if s.connect_server.is_some() {
+                s.connect_server = None;
+                true
+            } else if s.preview.is_some() {
                 s.preview = None;
                 true
             } else if s.new_folder.is_some() {
@@ -837,6 +976,53 @@ impl PortalApp {
             Message::ThumbnailsReady(batch) => self.apply_thumbnails_ready(batch),
             Message::ActivateDevice(id, dev) => self.activate_device(id, *dev),
             Message::DeviceMounted(id, mounted) => self.finish_device_mount(id, mounted),
+            Message::EjectDevice(id, dev) => {
+                let sender = self.sender.clone();
+                meridian_loop::Task::start(async move {
+                    let res = crate::disks::unmount_device(&dev).await;
+                    sender.send(Message::DeviceUnmounted(id, res));
+                })
+                .detach();
+            }
+            Message::DeviceUnmounted(id, res) => {
+                self.read_devices();
+                if let Err(err) = res
+                    && let Some(s) = self.session_mut(id)
+                {
+                    s.error = Some(err);
+                }
+            }
+            Message::VfsDiscovered(entries) => {
+                crate::vfs::set_cached_discovered(entries.clone());
+                let listed = crate::vfs::discovered_file_entries(&entries);
+                for s in &mut self.sessions {
+                    if s.location == Location::Network {
+                        s.entries = listed.clone();
+                    }
+                }
+            }
+            Message::VfsEvent(event) => {
+                if let crate::vfs::VfsEvent::MountLost { id: mount_id, .. } = event {
+                    let mut mounts = crate::vfs::cached_mounts();
+                    mounts.retain(|mount| mount.id != mount_id);
+                    crate::vfs::set_cached_mounts(mounts);
+                }
+                self.read_devices();
+                if self.display.is_some()
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| s.location == Location::Network)
+                {
+                    let sender = self.sender.clone();
+                    meridian_loop::Task::start(async move {
+                        if let Ok(entries) = crate::vfs::list_discovered().await {
+                            sender.send(Message::VfsDiscovered(entries));
+                        }
+                    })
+                    .detach();
+                }
+            }
             Message::Chrome(id, told) => {
                 if let Some(s) = self.session_mut(id) {
                     s.chrome.update(told);
@@ -1003,9 +1189,119 @@ impl PortalApp {
                 }
             }
             Message::ConfirmNewFolder(id) => self.confirm_new_folder(id),
+            Message::OpenConnectServer(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.connect_server = Some(crate::ui::vfs_dialogs::ConnectServerState::default());
+                }
+            }
+            Message::ConnectServerAction(id, action) => self.handle_connect_action(id, action),
+            Message::VfsPromptRequested(id, request, reply) => {
+                let tx = reply.lock().ok().and_then(|mut slot| slot.take())?;
+                if let Some(s) = self.session_mut(id) {
+                    if let Some(old) = s.vfs_prompt.take() {
+                        old.cancel();
+                    }
+                    s.vfs_prompt = Some(crate::ui::vfs_dialogs::VfsPromptState::new(*request, tx));
+                } else {
+                    let _ = tx.send(spiral_vfs_common::PromptReply::Cancel);
+                }
+            }
+            Message::VfsPromptAction(id, action) => {
+                if let Some(s) = self.session_mut(id)
+                    && s.vfs_prompt
+                        .as_mut()
+                        .is_some_and(|prompt| prompt.apply(action))
+                {
+                    s.vfs_prompt = None;
+                }
+            }
+            Message::VfsExportsLoaded(id, generation, res) => match res {
+                Ok(entries) => self.apply_folder_loaded(id, generation, entries),
+                Err(err) => {
+                    if let Some(s) = self.session_mut(id)
+                        && s.load_gen == generation
+                    {
+                        s.error = Some(err);
+                    }
+                }
+            },
+            Message::VfsMounted(id, generation, target, from_connect, outcome) => {
+                self.finish_vfs_mount(id, generation, target, from_connect, outcome);
+            }
             other => return Some(other),
         }
         None
+    }
+
+    fn finish_vfs_mount(
+        &mut self,
+        id: u64,
+        generation: u64,
+        target: spiral_vfs_common::RemoteUri,
+        from_connect: bool,
+        outcome: Result<spiral_vfs_common::MountInfo, String>,
+    ) {
+        self.read_devices();
+        match outcome {
+            Ok(info) => {
+                let dest = crate::vfs::mount_for_uri_in(&target, std::slice::from_ref(&info))
+                    .map_or_else(|| PathBuf::from(&info.mount_path), |(_, path)| path);
+                if from_connect {
+                    if let Some(s) = self.session_mut(id) {
+                        s.connect_server = None;
+                    }
+                    self.navigate_session(id, Location::Path(dest));
+                } else if let Some((h, k, r)) = self
+                    .session_mut(id)
+                    .filter(|s| s.load_gen == generation)
+                    .map(|s| (s.show_hidden, s.sort_key, s.sort_reversed))
+                {
+                    self.replace_session_location(id, Location::Path(dest.clone()));
+                    self.load_session(id, Location::Path(dest), h, k, r);
+                }
+            }
+            Err(err) => {
+                if let Some(s) = self.session_mut(id) {
+                    if from_connect && let Some(connect) = &mut s.connect_server {
+                        connect.busy = false;
+                        connect.error = Some(err);
+                    } else {
+                        s.error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_connect_action(&mut self, id: u64, action: crate::ui::vfs_dialogs::ConnectAction) {
+        use crate::ui::vfs_dialogs::ConnectOutcome;
+        let Some((outcome, generation)) = self.session_mut(id).and_then(|s| {
+            let generation = s.load_gen;
+            Some((s.connect_server.as_mut()?.apply(action), generation))
+        }) else {
+            return;
+        };
+        match outcome {
+            ConnectOutcome::Stay => {}
+            ConnectOutcome::Cancel => {
+                if let Some(s) = self.session_mut(id) {
+                    s.connect_server = None;
+                }
+            }
+            ConnectOutcome::Forget(uri) => {
+                crate::vfs::forget_server_and_credentials(&uri);
+                self.read_devices();
+            }
+            ConnectOutcome::Navigate(loc) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.connect_server = None;
+                }
+                self.navigate_session(id, loc);
+            }
+            ConnectOutcome::Mount(uri) => {
+                self.start_remote_mount(id, generation, uri, true);
+            }
+        }
     }
 }
 
@@ -1082,7 +1378,20 @@ fn check_save_overwrite(s: &mut ChooserSession, paths: &[PathBuf]) -> bool {
 }
 
 fn resolve_accept_outcome(s: &mut ChooserSession) -> AcceptOutcome {
-    if s.location == Location::Computer {
+    if matches!(
+        s.location,
+        Location::Computer | Location::Network | Location::RemoteHost(_) | Location::Remote(_)
+    ) {
+        if let Some(only) = s
+            .selection
+            .chosen()
+            .next()
+            .filter(|_| s.selection.len() == 1)
+            .and_then(|idx| s.visible_entries().get(idx).cloned())
+            .and_then(|entry| entry.target_location())
+        {
+            return AcceptOutcome::Enter(only);
+        }
         return AcceptOutcome::Stay;
     }
     let visible = s.visible_entries();
@@ -1143,19 +1452,13 @@ impl Component for PortalApp {
     }
 
     fn update(&mut self, message: Message) {
-        let Some(message) = self.update_session(message) else {
-            return;
-        };
-        let Some(message) = self.update_navigation(message) else {
-            return;
-        };
-        let Some(message) = self.update_selection(message) else {
-            return;
-        };
-        let Some(message) = self.update_location_bar(message) else {
-            return;
-        };
-        let remaining = self.update_dialogs(message);
+        let remaining = self
+            .update_session(message)
+            .and_then(|m| self.update_navigation(m))
+            .and_then(|m| self.update_selection(m))
+            .and_then(|m| self.update_location_bar(m))
+            .and_then(|m| self.update_dialogs(m));
+        self.sync_discovery_lease();
         debug_assert!(remaining.is_none(), "unhandled chooser message");
     }
 
@@ -1394,6 +1697,8 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
         preview: None,
         preview_gen: 0,
         load_gen: 0,
+        connect_server: None,
+        vfs_prompt: None,
         last_click: None,
         reply: Some(req.reply),
     }
@@ -1560,10 +1865,20 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
     } else {
         devices
             .iter()
-            .filter(|dev| !dev.is_system && !is_hidden(&dev.id))
+            .filter(|dev| {
+                !dev.is_system
+                    && !dev.is_saved_server
+                    && (dev.group != crate::disks::DeviceGroup::Network
+                        || crate::prefs::use_network())
+                    && !is_hidden(&dev.id)
+            })
             .map(|dev| {
                 let symbol = if dev.is_encrypted && !dev.is_mounted {
                     "changes-prevent-symbolic"
+                } else if dev.group == crate::disks::DeviceGroup::Network {
+                    "folder-remote-symbolic"
+                } else if crate::disks::is_mobile_fstype(&dev.fs_type) {
+                    "phone-symbolic"
                 } else if dev.can_eject {
                     "drive-removable-media-symbolic"
                 } else {
@@ -1641,11 +1956,14 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             activate: Rc::new(move |dev: &DiskDevice| {
                 Message::ActivateDevice(id, Box::new(dev.clone()))
             }),
-            eject: None,
+            eject: Some(Rc::new(move |dev: &DiskDevice| {
+                Message::EjectDevice(id, Box::new(dev.clone()))
+            })),
             menu: None,
             show_hidden: None,
             on_drop: None,
             ask_drop: false,
+            connect_server: Some(Message::OpenConnectServer(id)),
         };
         crate::ui::views::computer_page(devices, s.view_mode == ViewMode::List, actions)
     } else if visible.is_empty() && s.searched() && s.searching {
@@ -1659,6 +1977,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
     } else if visible.is_empty() {
         empty_state("folder-open-symbolic", tr!("folder-is-empty")).into()
     } else if s.view_mode == ViewMode::Grid {
+        let is_network = s.location == Location::Network;
         let sel = s.selection.clone();
         let cursor = s
             .cursor
@@ -1674,6 +1993,18 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                 crate::thumbnails::want(e, idx);
             }
             let ic: View<Message> = crate::ui::views::file_icon(e, zoom, 8.0);
+            let proto = is_network
+                .then_some(e.protocol_tag.as_deref())
+                .flatten()
+                .map(|tag| {
+                    crate::ui::views::protocol_sticker(tag)
+                        .align(Align::End, Align::End)
+                        .margin(Insets::all(2.0))
+                });
+            let icon_box = overlay![ic.align(Align::Center, Align::Center), ..proto]
+                .min_size(zoom, zoom)
+                .max_width(zoom)
+                .max_height(zoom);
             let check_badge = sel_mode.then(|| {
                 check(chosen)
                     .align(Align::End, Align::Start)
@@ -1681,7 +2012,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             });
             let tile = overlay![
                 column![
-                    ic.align(Align::Center, Align::Start),
+                    icon_box.align(Align::Center, Align::Start),
                     label(e.display_name.clone())
                         .ellipsize_in_middle()
                         .max_lines(2)
@@ -1757,6 +2088,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         });
         let kinds: Rc<[Shown]> = kinds.into();
         let sorting = Rc::clone(&kinds);
+        let is_network = s.location == Location::Network;
         let tbl = table(cols, visible.len(), move |row_idx, col_idx| {
             let e = &vis_cell[row_idx];
             match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
@@ -1769,9 +2101,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                         crate::ui::views::file_icon(e, icon_size, 4.0)
                             .align(Align::Center, Align::Center)
                     },
-                    label(e.display_name.clone())
-                        .ellipsize_in_middle()
-                        .expand_width(),
+                    label(e.display_name.clone()).ellipsize_in_middle(),
+                    ..is_network
+                        .then_some(e.protocol_tag.as_deref())
+                        .flatten()
+                        .map(crate::ui::views::protocol_sticker),
+                    empty().expand_width(),
                 ]
                 .spacing(8.0)
                 .into(),
@@ -1905,17 +2240,19 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             .on_press(Message::ExitSelectionMode(id))
     });
 
-    let can_accept = !computer
-        && match &s.mode {
-            Mode::Open {
-                directory: false, ..
-            } => !s.selection.is_empty(),
-            Mode::Open {
-                directory: true, ..
-            } => s.location.is_local() || !s.selection.is_empty(),
-            Mode::Save => !s.save_name.trim().is_empty() && s.location.is_local(),
-            Mode::SaveFiles(_) => s.location.is_local(),
-        };
+    let can_accept = !matches!(
+        s.location,
+        Location::Computer | Location::Network | Location::RemoteHost(_) | Location::Remote(_)
+    ) && match &s.mode {
+        Mode::Open {
+            directory: false, ..
+        } => !s.selection.is_empty(),
+        Mode::Open {
+            directory: true, ..
+        } => s.location.as_path().is_some() || !s.selection.is_empty(),
+        Mode::Save => !s.save_name.trim().is_empty() && s.location.as_path().is_some(),
+        Mode::SaveFiles(_) => s.location.as_path().is_some(),
+    };
 
     let footer = column![
         ..s.error
@@ -1957,8 +2294,24 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             })
     });
 
+    let network_bar = (s.location == Location::Network).then(|| {
+        row![
+            empty().expand_width(),
+            button(tr!("connect-to-server-ellipsis"))
+                .on_press(Message::OpenConnectServer(id))
+                .key("chooser-connect-to-server"),
+        ]
+        .margin(Insets {
+            top: 4.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0,
+        })
+    });
+
     let content = column![
         ..title_bar,
+        ..network_bar,
         list_area.expand(),
         empty()
             .min_size(0.0, 1.0)
@@ -1997,6 +2350,20 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
     }
     if let Some(replacing) = &s.replacing {
         overlays.push(replace_dialog(s, replacing));
+    }
+    if let Some(connect) = &s.connect_server {
+        let recent = crate::vfs::saved_servers();
+        overlays.push(crate::ui::vfs_dialogs::connect_server_dialog(
+            connect,
+            &recent,
+            move |action| Message::ConnectServerAction(id, action),
+        ));
+    }
+    if let Some(prompt) = &s.vfs_prompt {
+        overlays.push(crate::ui::vfs_dialogs::vfs_prompt_dialog(
+            prompt,
+            move |action| Message::VfsPromptAction(id, action),
+        ));
     }
     if !overlays.is_empty() {
         body = body.over(overlays);
@@ -2212,6 +2579,8 @@ mod tests {
             devices: Vec::new(),
             _rx_task: None,
             _theme_watch: None,
+            _vfs_watch: None,
+            discovery_lease: None,
         });
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
         let id = driver.with(|app| app.sessions[0].id);

@@ -365,6 +365,7 @@ impl Desktop {
             wallpaper_light: false,
             alone: alone_file,
             thumbnails: crate::prefs::thumbnails_for(&pane.location),
+            is_network_page: false,
         };
         let shown_on = self
             .on

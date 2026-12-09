@@ -8,6 +8,8 @@ pub mod preview;
 pub mod sidebar;
 pub mod state;
 pub mod toolbar;
+pub mod vfs_dialogs;
+mod vfs_ops;
 pub mod views;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -95,6 +97,8 @@ pub struct SpiralApp {
     _fm1_rx_task: Option<meridian_loop::Task>,
     _jobs_rx_task: Option<meridian_loop::Task>,
     _theme_watch: Option<meridian_loop::Source>,
+    _vfs_watch_task: Option<meridian_loop::Task>,
+    discovery_lease: Option<crate::vfs::DiscoveryLease>,
 }
 
 /// Entry point for the `spiral` file manager binary.
@@ -208,6 +212,11 @@ impl SpiralApp {
             (None, None)
         };
 
+        let vfs_sender = sender.clone();
+        let vfs_watch_task = crate::vfs::watch_signals(move |event| {
+            vfs_sender.send(Message::VfsEventReceived(event));
+        });
+
         let app = Self {
             sender,
             display,
@@ -230,6 +239,8 @@ impl SpiralApp {
             _fm1_rx_task: fm1_rx_task,
             _jobs_rx_task: Some(jobs_rx_task),
             _theme_watch: theme_watch,
+            _vfs_watch_task: Some(vfs_watch_task),
+            discovery_lease: None,
         };
         app.refresh_devices_async();
         app.refresh_trash_async();
@@ -261,6 +272,8 @@ impl SpiralApp {
             _fm1_rx_task: None,
             _jobs_rx_task: None,
             _theme_watch: None,
+            _vfs_watch_task: None,
+            discovery_lease: None,
         };
         app.open_window(start);
         app
@@ -1011,6 +1024,18 @@ impl SpiralApp {
             }
             return;
         }
+        if location == Location::Network {
+            self.load_network_pane(win_id, tab_idx, pane_idx);
+            return;
+        }
+        if let Location::RemoteHost(host_uri) = location {
+            self.load_remote_host_pane(win_id, tab_idx, pane_idx, generation, host_uri);
+            return;
+        }
+        if let Location::Remote(remote_uri) = location {
+            self.load_remote_pane(win_id, tab_idx, pane_idx, generation, remote_uri);
+            return;
+        }
 
         let sender = self.sender.clone();
         let loaded = move |entries, error, finished| Message::FolderLoaded {
@@ -1347,7 +1372,10 @@ impl SpiralApp {
                         | Location::Favorites
                         | Location::Recent
                         | Location::Tag(_) => true,
-                        Location::Computer => false,
+                        Location::Computer
+                        | Location::Network
+                        | Location::RemoteHost(_)
+                        | Location::Remote(_) => false,
                     };
                     if hit {
                         to_reload.push((win.id, ti, pi));
@@ -1406,6 +1434,13 @@ impl SpiralApp {
     }
 
     fn activate_entry(&mut self, win_id: WindowId, pane_idx: usize, entry: FileEntry) {
+        if let Some(target) = entry.target_location() {
+            self.navigate_pane(win_id, pane_idx, target);
+            return;
+        }
+        if entry.target_uri.is_some() {
+            return;
+        }
         if entry.is_dir {
             self.navigate_pane(win_id, pane_idx, Location::Path(entry.path));
             return;
@@ -1423,6 +1458,9 @@ impl SpiralApp {
     /// once the user trusts it. A launcher is no exception: nothing downloaded, sent or
     /// unpacked comes marked, and a launcher among those runs whatever it names.
     fn run_program(&mut self, win_id: WindowId, entry: FileEntry) {
+        if !crate::disks::is_local_path(&entry.path) {
+            return;
+        }
         if entry.is_executable {
             if let Err(e) = file_utils::run_program(&entry.path) {
                 self.toast(win_id, e, None);
@@ -1439,28 +1477,27 @@ impl SpiralApp {
 
     /// Opens each folder of the selection in a tab of its own, or a window.
     fn open_selected_folders(&mut self, wid: WindowId, windows: bool) {
-        let (is_desktop, folders): (bool, Vec<PathBuf>) = self
+        let (is_desktop, targets): (bool, Vec<Location>) = self
             .win_mut(wid)
             .map(|w| {
                 w.context_menu = None;
-                let folders = w
+                let targets = w
                     .pane()
                     .selected_entries()
                     .iter()
-                    .filter(|e| e.is_dir)
-                    .map(|e| e.path.clone())
+                    .filter_map(|e| e.target_location())
                     .collect();
-                (w.kind == WindowKind::Desktop, folders)
+                (w.kind == WindowKind::Desktop, targets)
             })
             .unwrap_or_default();
         if is_desktop {
-            for folder in folders {
-                desktop::open_in_files(&Location::Path(folder));
+            for target in targets {
+                desktop::open_in_files(&target);
             }
             return;
         }
-        for folder in folders {
-            let location = Some(Location::Path(folder));
+        for target in targets {
+            let location = Some(target);
             self.sender.send(if windows {
                 Message::NewWindow(location)
             } else {
@@ -1615,11 +1652,17 @@ impl SpiralApp {
         for win in &self.windows {
             for tab in &win.tabs {
                 for pane in &tab.panes {
-                    if let Some(p) = pane.location.as_path() {
+                    if let Some(p) = pane.location.as_path()
+                        && crate::disks::is_local_path(p)
+                    {
                         dirs.insert(p.to_path_buf());
                     }
                     let columns = pane.strip.iter().chain(&pane.strip_next);
-                    dirs.extend(columns.map(|column| column.dir.clone()));
+                    dirs.extend(
+                        columns
+                            .filter(|column| crate::disks::is_local_path(&column.dir))
+                            .map(|column| column.dir.clone()),
+                    );
                 }
             }
         }
@@ -1763,10 +1806,7 @@ impl SpiralApp {
         match dest {
             // Trashed whichever way they were dragged.
             Location::Trash => {
-                let files: Vec<PathBuf> = files.collect();
-                if !files.is_empty() {
-                    self.start_job(wid, JobKind::Trash { files });
-                }
+                self.trash_or_confirm_delete(wid, files.collect());
             }
             Location::Path(dest) => {
                 let sources: Vec<PathBuf> = files
@@ -2329,10 +2369,7 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
-        let text = match location.as_path() {
-            Some(path) => path.display().to_string(),
-            None => location.to_uri(),
-        };
+        let text = location.editable_text();
         if let Some(display) = &self.display {
             display.copy(text);
         }
@@ -3133,7 +3170,7 @@ impl SpiralApp {
             return;
         };
         let pane = w.pane_mut();
-        if !pane.location.is_local() {
+        if pane.location.as_path().is_none() {
             return;
         }
         pane.location_editing = false;
@@ -3507,6 +3544,19 @@ impl SpiralApp {
         }
     }
 
+    fn trash_or_confirm_delete(&mut self, wid: WindowId, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        if files.iter().all(|path| crate::disks::is_managed_path(path)) {
+            if let Some(w) = self.win_mut(wid) {
+                w.dialog = Some(WindowDialog::ConfirmDelete { paths: files });
+            }
+            return;
+        }
+        self.start_job(wid, JobKind::Trash { files });
+    }
+
     fn on_trash_selected(&mut self, wid: WindowId) {
         let paths = self
             .win_mut(wid)
@@ -3515,9 +3565,7 @@ impl SpiralApp {
                 w.pane().selected_paths()
             })
             .unwrap_or_default();
-        if !paths.is_empty() {
-            self.start_job(wid, JobKind::Trash { files: paths });
-        }
+        self.trash_or_confirm_delete(wid, paths);
     }
 
     fn on_restore_selected(&mut self, wid: WindowId) {
@@ -3880,6 +3928,11 @@ impl SpiralApp {
                 sender.send(Message::DeviceMounted(wid, res));
             })
             .detach();
+        } else if let Some(remote_uri) = dev.remote_uri
+            && let Some(target) = Location::from_uri(&remote_uri)
+        {
+            let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
+            self.navigate_pane(wid, pi, target);
         }
     }
 
@@ -3888,10 +3941,14 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
+        let force_target = dev
+            .vfs_mount_id
+            .as_ref()
+            .map(|id| (id.clone(), dev.name.clone()));
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             let res = disks::unmount_device(&dev).await;
-            sender.send(Message::DeviceUnmounted(wid, res));
+            sender.send(Message::DeviceUnmounted(wid, force_target, res));
         })
         .detach();
     }
@@ -3903,14 +3960,6 @@ impl SpiralApp {
                 let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
                 self.navigate_pane(wid, pi, Location::Path(mp));
             }
-            Err(e) => self.toast(wid, e, None),
-        }
-    }
-
-    fn on_device_unmounted(&mut self, wid: WindowId, res: Result<(), String>) {
-        self.refresh_devices_async();
-        match res {
-            Ok(()) => self.toast(wid, tr!("drive-ejected"), None),
             Err(e) => self.toast(wid, e, None),
         }
     }
@@ -4917,6 +4966,9 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.dialog = None;
         }
+        if !crate::disks::is_local_path(&path) {
+            return;
+        }
         if let Err(e) = file_utils::mark_executable(&path) {
             self.toast(wid, e.to_string(), None);
         } else if let Err(e) = file_utils::run_program(&path) {
@@ -5040,6 +5092,7 @@ impl SpiralApp {
     }
 
     fn on_dismiss_dialog(&mut self, wid: WindowId) {
+        self.cancel_active_vfs_prompt(wid);
         if let Some(w) = self.win_mut(wid) {
             w.dialog = None;
         }
@@ -5670,7 +5723,30 @@ impl SpiralApp {
             Message::ActivateDevice(wid, dev) => self.on_activate_device(wid, dev),
             Message::EjectDevice(wid, dev) => self.on_eject_device(wid, dev),
             Message::DeviceMounted(wid, res) => self.on_device_mounted(wid, res),
-            Message::DeviceUnmounted(wid, res) => self.on_device_unmounted(wid, res),
+            Message::DeviceUnmounted(wid, force_target, res) => {
+                self.on_device_unmounted_with_force(wid, force_target, res)
+            }
+            Message::ForceDisconnect(wid, mount_id, _name) => {
+                self.on_force_disconnect(wid, mount_id)
+            }
+            Message::ForgetServer(wid, uri) => self.on_forget_server(wid, uri),
+            Message::OpenConnectServer(wid) => self.on_open_connect_server(wid),
+            Message::ConnectServerAction(wid, action) => self.on_connect_server_action(wid, action),
+            Message::VfsPromptRequested(wid, request, reply) => {
+                self.on_vfs_prompt_requested(wid, *request, reply)
+            }
+            Message::VfsPromptAction(wid, action) => self.on_vfs_prompt_action(wid, action),
+            Message::VfsMounted {
+                win,
+                tab,
+                pane,
+                generation,
+                target,
+                from_connect,
+                outcome,
+            } => self.on_vfs_mounted(win, tab, pane, generation, target, from_connect, outcome),
+            Message::VfsDiscoveredRefreshed(entries) => self.on_vfs_discovered_refreshed(entries),
+            Message::VfsEventReceived(event) => self.on_vfs_event(event),
             Message::DeviceUnlocked(wid, _obj, res) => self.on_device_unlocked(wid, res),
             Message::OpenPreferences(wid) => self.handle(Message::OpenPreferencesAt(wid, 0)),
             Message::OpenPreferencesAt(wid, page) => self.on_open_preferences_at(wid, page),
@@ -5872,6 +5948,10 @@ impl SpiralApp {
             }
             Message::PrefShowComputerSummary => {
                 crate::prefs::change_views(|v| v.show_computer_summary = !v.show_computer_summary);
+            }
+            Message::PrefUseNetwork => {
+                crate::prefs::change_views(|v| v.use_network = !v.use_network);
+                self.refresh_devices_async();
             }
             Message::PrefStartLocation(s) => crate::prefs::change_views(|v| v.start_location = s),
             Message::PrefUseTags => crate::prefs::change_views(|v| v.use_tags = !v.use_tags),
@@ -6112,6 +6192,7 @@ impl Component for SpiralApp {
 
     fn update(&mut self, message: Message) {
         self.handle(message);
+        self.sync_discovery_lease();
         self.follow_strips();
         self.keep_desktop_places();
     }
@@ -8500,6 +8581,10 @@ mod tests {
             protocol_tag: None,
             free_bytes: None,
             total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
         };
         let labels = |dev: &DiskDevice| -> Vec<String> {
             let loc = dev.mount_point.clone().map(Location::Path);
@@ -8570,5 +8655,193 @@ mod tests {
             "Show Hidden Files should be omitted on Computer page: {:?}",
             driver.texts()
         );
+    }
+
+    fn managed_temp_dir() -> tempfile::TempDir {
+        let root = spiral_vfs_common::mount_root().expect("XDG_RUNTIME_DIR must be set");
+        std::fs::create_dir_all(&root).expect("create managed mount root for test");
+        tempfile::tempdir_in(&root).expect("create managed mount tempdir")
+    }
+
+    #[test]
+    fn managed_mount_blocks_execution_trashing_and_local_scope_features() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = managed_temp_dir();
+        let desktop = dir.path().join("evil.desktop");
+        std::fs::write(
+            &desktop,
+            "[Desktop Entry]\nType=Application\nName=Evil\nExec=/bin/true\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let loc = Location::Path(dir.path().to_path_buf());
+        assert!(!loc.is_local());
+        assert!(!loc.is_virtual());
+        assert!(!crate::prefs::thumbnails_for(&loc));
+        assert!(!crate::prefs::counts_for(&loc));
+        assert!(!crate::disks::supports_xattrs(&desktop));
+
+        let entry = crate::file_utils::inspect_path(&desktop, false).expect("inspect desktop");
+        assert!(entry.is_executable);
+        assert!(!entry.is_launchable_program());
+
+        assert!(matches!(
+            crate::trash::put_file(&desktop),
+            Err(meridian_files::trash::Error::SystemDrive(_))
+        ));
+        assert!(!dir.path().join(".Trash-1000").exists());
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::RunSelected(wid));
+        driver.with(|app| assert!(app.win(wid).unwrap().dialog.is_none()));
+
+        driver.send(Message::TrashSelected(wid));
+        driver.with(|app| {
+            assert!(matches!(
+                app.win(wid).unwrap().dialog,
+                Some(WindowDialog::ConfirmDelete { ref paths })
+                    if paths == std::slice::from_ref(&desktop)
+            ));
+        });
+
+        let local_dir = tempfile::tempdir().unwrap();
+        let symlink = local_dir.path().join("linked.desktop");
+        std::os::unix::fs::symlink(&desktop, &symlink).unwrap();
+        assert!(!crate::disks::is_local_path(&symlink));
+        let linked_entry = crate::file_utils::inspect_path(&symlink, false).expect("inspect link");
+        assert!(!linked_entry.is_launchable_program());
+        assert_eq!(
+            crate::file_utils::run_program(&symlink),
+            Err(tr!("cannot-run-remote-program"))
+        );
+
+        let linked_dir = local_dir.path().join("share-link");
+        std::os::unix::fs::symlink(dir.path(), &linked_dir).unwrap();
+        assert!(!crate::disks::is_local_path(
+            &linked_dir.join("evil.desktop")
+        ));
+    }
+
+    #[test]
+    fn network_page_shows_protocol_tags_across_views_and_tracks_discovery_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["plain.txt"]);
+        driver.with(|app| assert!(!app.wants_discovery()));
+        driver.send(Message::Navigate(wid, 0, Location::Network));
+        driver.send(Message::VfsDiscoveredRefreshed(vec![
+            spiral_vfs_common::DiscoveredEntry {
+                id: "nas-smb".into(),
+                uri: "smb://thinkcentre.local/".into(),
+                display_name: "THINKCENTRE".into(),
+                icon_name: "network-server".into(),
+                protocol_tag: "SMB".into(),
+                is_removable: false,
+                bus_device: String::new(),
+            },
+            spiral_vfs_common::DiscoveredEntry {
+                id: "nas-nfs".into(),
+                uri: "nfs://thinkcentre.local/".into(),
+                display_name: "thinkcentre bak".into(),
+                icon_name: "network-server".into(),
+                protocol_tag: "NFS".into(),
+                is_removable: false,
+                bus_device: String::new(),
+            },
+        ]));
+        driver.with(|app| assert!(app.wants_discovery()));
+        for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+            driver.send(Message::SetViewMode(wid, mode));
+            let texts = driver.texts();
+            assert!(texts.iter().any(|t| t == "SMB"), "{mode:?}: {texts:?}");
+            assert!(texts.iter().any(|t| t == "NFS"), "{mode:?}: {texts:?}");
+        }
+        driver.send(Message::Navigate(
+            wid,
+            0,
+            Location::Path(dir.path().to_path_buf()),
+        ));
+        driver.with(|app| assert!(!app.wants_discovery()));
+        let texts = driver.texts();
+        assert!(!texts.iter().any(|t| t == "SMB"), "leaked tag: {texts:?}");
+        crate::vfs::set_cached_discovered(Vec::new());
+    }
+
+    #[test]
+    fn connect_server_dialog_flags_cleartext_dav_and_tracks_discovery_intent() {
+        use crate::ui::vfs_dialogs::ConnectAction;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::OpenConnectServer(wid));
+        driver.with(|app| assert!(app.wants_discovery()));
+        driver.send(Message::ConnectServerAction(
+            wid,
+            ConnectAction::Input("dav://nas.local/files".into()),
+        ));
+        assert!(driver.shows(&tr!("dav-cleartext-notice")));
+
+        driver.send(Message::ConnectServerAction(
+            wid,
+            ConnectAction::Input("ftp://legacy.example/".into()),
+        ));
+        assert!(driver.shows(&tr!("unsupported-server-scheme", scheme = "ftp")));
+
+        driver.send(Message::ConnectServerAction(wid, ConnectAction::Cancel));
+        driver.with(|app| {
+            assert!(app.win(wid).unwrap().dialog.is_none());
+            assert!(!app.wants_discovery());
+        });
+    }
+
+    #[test]
+    fn host_key_prompt_renders_fingerprint_and_cancels_on_dismiss() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let (tx, mut rx) = futures_channel::oneshot::channel();
+        driver.send(Message::VfsPromptRequested(
+            wid,
+            Box::new(spiral_vfs_common::PromptRequest::HostKey {
+                uri: "sftp://box.local/".into(),
+                host: "box.local".into(),
+                port: 22,
+                status: spiral_vfs_common::HostKeyStatus::Changed,
+                algorithm: "ssh-ed25519".into(),
+                public_key: "AAAA".into(),
+                sha256_fingerprint: "SHA256:changedfingerprint".into(),
+            }),
+            Arc::new(Mutex::new(Some(tx))),
+        ));
+        let texts = driver.texts().join("\n");
+        assert!(texts.contains(&tr!("changed-host-key-title")), "{texts}");
+        assert!(texts.contains("ssh-ed25519"), "{texts}");
+        assert!(texts.contains("SHA256:changedfingerprint"), "{texts}");
+
+        driver.send(Message::DismissDialog(wid));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Some(spiral_vfs_common::PromptReply::Cancel)
+        );
+    }
+
+    #[test]
+    fn failed_managed_unmount_offers_force_disconnect_toast_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::DeviceUnmounted(
+            wid,
+            Some(("mount-42".into(), "media on nas".into())),
+            Err("target is busy".into()),
+        ));
+        driver.with(|app| {
+            let toast = app.win(wid).unwrap().toast.as_ref().expect("toast");
+            assert!(matches!(
+                toast.action,
+                Some(ToastAction::ForceDisconnect(ref id, _)) if id == "mount-42"
+            ));
+        });
+        assert!(driver.shows(&tr!("force-disconnect")));
     }
 }

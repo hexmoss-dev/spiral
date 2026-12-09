@@ -221,6 +221,8 @@ pub enum WindowDialog {
         name: String,
         carriers: usize,
     },
+    ConnectServer(crate::ui::vfs_dialogs::ConnectServerState),
+    VfsPrompt(crate::ui::vfs_dialogs::VfsPromptState),
 }
 
 /// What a folder's Disk page shows: nothing yet, the disk it is on, or
@@ -835,6 +837,8 @@ pub enum ToastAction {
     Undo,
     /// Goes to the folder and selects the files there.
     Show(PathBuf, Vec<PathBuf>),
+    /// Forces unmount of a managed VFS mount `(mount_id, display_name)`.
+    ForceDisconnect(String, String),
 }
 
 /// An answer to the question a file operation asks.
@@ -1183,7 +1187,32 @@ pub enum Message {
     ActivateDevice(WindowId, Box<DiskDevice>),
     EjectDevice(WindowId, Box<DiskDevice>),
     DeviceMounted(WindowId, Result<PathBuf, String>),
-    DeviceUnmounted(WindowId, Result<(), String>),
+    DeviceUnmounted(WindowId, Option<(String, String)>, Result<(), String>),
+    ForceDisconnect(WindowId, String, String),
+    ForgetServer(WindowId, String),
+    OpenConnectServer(WindowId),
+    ConnectServerAction(WindowId, crate::ui::vfs_dialogs::ConnectAction),
+    VfsPromptRequested(
+        WindowId,
+        Box<spiral_vfs_common::PromptRequest>,
+        Arc<
+            std::sync::Mutex<
+                Option<futures_channel::oneshot::Sender<spiral_vfs_common::PromptReply>>,
+            >,
+        >,
+    ),
+    VfsPromptAction(WindowId, crate::ui::vfs_dialogs::PromptAction),
+    VfsMounted {
+        win: WindowId,
+        tab: usize,
+        pane: usize,
+        generation: u64,
+        target: spiral_vfs_common::RemoteUri,
+        from_connect: bool,
+        outcome: Result<spiral_vfs_common::MountInfo, String>,
+    },
+    VfsDiscoveredRefreshed(Vec<spiral_vfs_common::DiscoveredEntry>),
+    VfsEventReceived(crate::vfs::VfsEvent),
     DeviceUnlocked(WindowId, String, Result<String, String>),
 
     // Dialogs
@@ -1295,6 +1324,7 @@ pub enum Message {
     PrefShowFavorites,
     PrefShowComputer,
     PrefShowComputerSummary,
+    PrefUseNetwork,
     PrefStartLocation(StartLocation),
     PrefUseTags,
     PrefThumbnails(Scope),

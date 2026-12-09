@@ -27,7 +27,7 @@ pub fn build(win: &WindowState) -> View<Message> {
         many => multi_summary(many),
     };
 
-    let has_props = !selected.is_empty() || pane.location.is_local();
+    let has_props = !selected.is_empty() || pane.location.as_path().is_some();
     let props_footer = has_props.then(|| {
         column![
             divider(),

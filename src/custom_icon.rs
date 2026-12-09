@@ -212,9 +212,13 @@ pub fn of(folder: &Path) -> Option<PathBuf> {
 
 fn of_in(kept: &Kept, folder: &Path) -> Option<PathBuf> {
     let mut value = [0u8; 4096];
-    let picture = match rustix::fs::getxattr(folder, ATTRIBUTE, &mut value) {
-        Ok(read) => PathBuf::from(OsStr::from_bytes(&value[..read])),
-        Err(_) => kept.of(folder)?,
+    let picture = if crate::disks::supports_xattrs(folder) {
+        match rustix::fs::getxattr(folder, ATTRIBUTE, &mut value) {
+            Ok(read) => PathBuf::from(OsStr::from_bytes(&value[..read])),
+            Err(_) => kept.of(folder)?,
+        }
+    } else {
+        kept.of(folder)?
     };
     let bases = crate::icon_themes::bases();
     let found = shown(&picture, &bases)?;

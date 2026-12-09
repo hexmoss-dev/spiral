@@ -26,8 +26,14 @@ use crate::ui::views::{drop_highlight, dropped_files, takes_files};
 /// The Places rows as the settings show them: each one's icon, name and
 /// where it goes.
 pub(crate) fn places(trash_full: bool) -> Vec<(&'static str, String, Location)> {
-    let (show_computer, show_root, show_favorites) =
-        crate::prefs::with_views(|v| (v.show_computer, v.show_root, v.show_favorites));
+    let (show_computer, show_root, show_favorites, use_network) = crate::prefs::with_views(|v| {
+        (
+            v.show_computer,
+            v.show_root,
+            v.show_favorites,
+            v.use_network,
+        )
+    });
     let mut rows = Vec::new();
     if show_computer {
         rows.push(("computer-symbolic", tr!("computer"), Location::Computer));
@@ -56,6 +62,13 @@ pub(crate) fn places(trash_full: bool) -> Vec<(&'static str, String, Location)> 
     }
     if show_favorites {
         rows.push(("starred-symbolic", tr!("favorites"), Location::Favorites));
+    }
+    if use_network {
+        rows.push((
+            "network-workgroup-symbolic",
+            tr!("network"),
+            Location::Network,
+        ));
     }
     let trash_icon = if trash_full {
         "user-trash-full-symbolic"
@@ -274,7 +287,7 @@ struct PlaceRowSpec {
 
 fn place_item(ctx: &SidebarCtx<'_>, spec: &PlaceRowSpec) -> View<Message> {
     let win_id = ctx.win_id;
-    let chosen = *ctx.active_loc == spec.loc;
+    let chosen = *ctx.active_loc == spec.loc || ctx.active_loc.to_uri() == spec.row_key;
     let drop_target = spec.loc.as_path().is_some() || spec.loc == Location::Trash;
     let mut item = sidebar_item(
         spec.icon_name,
@@ -493,8 +506,12 @@ fn devices_section(
     }
     let row_h = density_sized(40.0, 48.0);
     let mut items = Vec::new();
+    let use_network = crate::prefs::use_network();
     for dev in devices {
-        if dev.is_system {
+        if dev.is_system
+            || dev.is_saved_server
+            || (dev.group == crate::disks::DeviceGroup::Network && !use_network)
+        {
             continue;
         }
         let row_hidden = sec_hidden || ctx.is_hidden(&dev.id);
@@ -509,13 +526,22 @@ fn devices_section(
 fn device_row_content(win_id: WindowId, dev: &DiskDevice, chosen: bool) -> View<Message> {
     let sym = if dev.is_encrypted && !dev.is_mounted {
         "changes-prevent-symbolic"
+    } else if dev.group == crate::disks::DeviceGroup::Network {
+        "folder-remote-symbolic"
+    } else if crate::disks::is_mobile_fstype(&dev.fs_type) {
+        "phone-symbolic"
     } else if dev.can_eject {
         "drive-removable-media-symbolic"
     } else {
         "drive-harddisk-symbolic"
     };
+    let eject_label = if dev.group == crate::disks::DeviceGroup::Network {
+        tr!("disconnect")
+    } else {
+        tr!("eject")
+    };
     let eject = (dev.is_mounted && dev.can_eject).then(|| {
-        icon_button("media-eject-symbolic", tr!("eject"))
+        icon_button("media-eject-symbolic", eject_label)
             .flat()
             .small()
             .on_press(Message::EjectDevice(win_id, Box::new(dev.clone())))

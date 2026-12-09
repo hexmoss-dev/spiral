@@ -35,6 +35,10 @@ pub struct DiskDevice {
     pub protocol_tag: Option<String>,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+    pub vfs_mount_id: Option<String>,
+    pub remote_uri: Option<String>,
+    pub is_saved_server: bool,
+    pub subtitle: Option<String>,
 }
 
 impl DiskDevice {
@@ -46,7 +50,9 @@ impl DiskDevice {
     }
 
     pub fn tooltip(&self) -> String {
-        if let Some(mp) = &self.mount_point {
+        if let Some(uri) = &self.remote_uri {
+            uri.clone()
+        } else if let Some(mp) = &self.mount_point {
             if self.fs_type.is_empty() {
                 mp.display().to_string()
             } else {
@@ -174,17 +180,18 @@ pub fn mount_of(path: &Path) -> Option<Mount> {
 
 /// The mount `path` is under in the mount table `mounts`.
 fn mount_in(mounts: &str, path: &Path) -> Option<Mount> {
-    // Spaces and the like come escaped as octal, "\040" for a space.
-    let unescape = |s: &str| s.replace("\\040", " ").replace("\\011", "\t");
+    let normalized = normalize_lexical(path);
     mounts
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(' ');
-            let source = unescape(fields.next()?);
-            let point = PathBuf::from(unescape(fields.next()?));
+            let source = unescape_mount(fields.next()?)
+                .to_string_lossy()
+                .into_owned();
+            let point = unescape_mount(fields.next()?);
             let fstype = fields.next()?.to_owned();
             let options = fields.next()?.split(',').map(String::from).collect();
-            path.starts_with(&point).then_some(Mount {
+            normalized.starts_with(&point).then_some(Mount {
                 source,
                 point,
                 fstype,
@@ -192,6 +199,193 @@ fn mount_in(mounts: &str, path: &Path) -> Option<Mount> {
             })
         })
         .max_by_key(|mount| mount.point.as_os_str().len())
+}
+
+const MOBILE_FS: &[&str] = &[
+    "fuse.spiral-mtp",
+    "fuse.jmtpfs",
+    "fuse.mtpfs",
+    "fuse.simple-mtpfs",
+    "fuse.aft-mtp-mount",
+    "fuse.gphotofs",
+    "fuse.ifuse",
+];
+
+const MAX_SYMLINK_HOPS: usize = 40;
+
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn is_path_within(path: &Path, root: &Path) -> bool {
+    spiral_vfs_common::is_remote_path(path, root)
+}
+
+pub(crate) fn managed_mount_root() -> Option<PathBuf> {
+    spiral_vfs_common::mount_root().ok()
+}
+
+pub(crate) fn is_managed_fstype(fs_type: &str) -> bool {
+    spiral_vfs_common::is_managed_fstype(fs_type)
+}
+
+pub(crate) fn is_mobile_fstype(fs_type: &str) -> bool {
+    MOBILE_FS.contains(&fs_type)
+}
+
+pub(crate) fn is_managed_path_with(
+    path: &Path,
+    mounts: Option<&str>,
+    managed_root: Option<&Path>,
+) -> bool {
+    if managed_root.is_some_and(|root| is_path_within(path, root)) {
+        return true;
+    }
+    mounts
+        .and_then(|table| mount_in(table, path))
+        .is_some_and(|mount| is_managed_fstype(&mount.fstype))
+}
+
+pub(crate) fn is_managed_path(path: &Path) -> bool {
+    let root = managed_mount_root();
+    if root.as_deref().is_some_and(|r| is_path_within(path, r)) {
+        return true;
+    }
+    let mounts = fs::read_to_string("/proc/self/mounts").ok();
+    is_managed_path_with(path, mounts.as_deref(), None)
+}
+
+fn is_non_local_lexical(path: &Path, mounts: Option<&str>, managed_root: Option<&Path>) -> bool {
+    if managed_root.is_some_and(|root| is_path_within(path, root)) {
+        return true;
+    }
+    mounts
+        .and_then(|table| mount_in(table, path))
+        .is_some_and(|mount| {
+            network_tag(&mount.fstype).is_some()
+                || is_managed_fstype(&mount.fstype)
+                || is_mobile_fstype(&mount.fstype)
+        })
+}
+
+pub(crate) fn is_local_path_with(
+    path: &Path,
+    mounts: Option<&str>,
+    managed_root: Option<&Path>,
+) -> bool {
+    !is_non_local_lexical(path, mounts, managed_root)
+}
+
+fn is_local_following_links<F>(
+    path: &Path,
+    mounts: Option<&str>,
+    managed_root: Option<&Path>,
+    mut read_link: F,
+) -> bool
+where
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
+    if is_non_local_lexical(path, mounts, managed_root) {
+        return false;
+    }
+    let mut pending: std::collections::VecDeque<std::ffi::OsString> = path
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(&part);
+        // Stop before calling read_link once a step lands on a non-local mount.
+        if is_non_local_lexical(&resolved, mounts, managed_root) {
+            return false;
+        }
+        let Ok(target) = read_link(&resolved) else {
+            continue;
+        };
+        hops += 1;
+        if hops > MAX_SYMLINK_HOPS {
+            return false;
+        }
+        if target.is_absolute() {
+            resolved.clear();
+        } else {
+            resolved.pop();
+        }
+        for component in target.components().rev() {
+            pending.push_front(component.as_os_str().to_os_string());
+        }
+    }
+    !is_non_local_lexical(&resolved, mounts, managed_root)
+}
+
+/// Whether `path` resides on a native local mount rather than a network or managed VFS mount,
+/// following local symlinks incrementally without touching non-local mounts.
+pub(crate) fn is_local_path(path: &Path) -> bool {
+    let root = managed_mount_root();
+    if root.as_deref().is_some_and(|r| is_path_within(path, r)) {
+        return false;
+    }
+    let abs = if path.is_absolute() {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => std::borrow::Cow::Owned(cwd.join(path)),
+            Err(_) => std::borrow::Cow::Borrowed(path),
+        }
+    };
+    let mounts = fs::read_to_string("/proc/self/mounts").ok();
+    is_local_following_links(&abs, mounts.as_deref(), root.as_deref(), |target| {
+        fs::read_link(target)
+    })
+}
+
+pub(crate) fn supports_xattrs(path: &Path) -> bool {
+    if let Some(has_xattrs) = crate::vfs::has_xattrs_for_path(path) {
+        return has_xattrs;
+    }
+    is_local_path(path)
+}
+
+pub(crate) fn should_empty_trash_on_unmount_with(
+    device: &DiskDevice,
+    mounts: Option<&str>,
+    managed_root: Option<&Path>,
+) -> bool {
+    if device.group == DeviceGroup::Network
+        || network_tag(&device.fs_type).is_some()
+        || is_managed_fstype(&device.fs_type)
+        || is_mobile_fstype(&device.fs_type)
+    {
+        return false;
+    }
+    device
+        .mount_point
+        .as_deref()
+        .is_some_and(|mp| is_local_path_with(mp, mounts, managed_root))
+}
+
+fn should_empty_trash_on_unmount(device: &DiskDevice) -> bool {
+    let root = managed_mount_root();
+    let mounts = fs::read_to_string("/proc/self/mounts").ok();
+    should_empty_trash_on_unmount_with(device, mounts.as_deref(), root.as_deref())
 }
 
 /// The disk a folder is on, as its Disk page tells it: how full it is, then
@@ -526,10 +720,14 @@ pub fn list_devices() -> Vec<DiskDevice> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| m.mount_point.display().to_string())
         };
-        let icon_name = match group {
-            DeviceGroup::Network => "folder-remote".to_owned(),
-            DeviceGroup::Removable => "drive-removable-media".to_owned(),
-            DeviceGroup::Local => "drive-harddisk".to_owned(),
+        let icon_name = if is_mobile_fstype(&m.fs_type) {
+            "phone".to_owned()
+        } else {
+            match group {
+                DeviceGroup::Network => "folder-remote".to_owned(),
+                DeviceGroup::Removable => "drive-removable-media".to_owned(),
+                DeviceGroup::Local => "drive-harddisk".to_owned(),
+            }
         };
         let (free_bytes, total_bytes) = space(&m.mount_point)
             .map(|(f, t)| (Some(f), Some(t)))
@@ -556,6 +754,10 @@ pub fn list_devices() -> Vec<DiskDevice> {
             protocol_tag,
             free_bytes,
             total_bytes,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
         });
     }
 
@@ -757,7 +959,12 @@ fn shown(
     in_run_media || in_media || in_home
 }
 
-fn network_tag(fs_type: &str) -> Option<&'static str> {
+pub(crate) fn network_tag(fs_type: &str) -> Option<&'static str> {
+    if fs_type != spiral_vfs_common::FSTYPE_MTP
+        && let Some(tag) = spiral_vfs_common::tag_from_fstype(fs_type)
+    {
+        return Some(tag);
+    }
     match fs_type {
         "cifs" | "smb3" => Some("SMB"),
         "nfs" | "nfs4" => Some("NFS"),
@@ -771,6 +978,9 @@ fn network_tag(fs_type: &str) -> Option<&'static str> {
 fn classify_mount(m: &ProcMount) -> (DeviceGroup, Option<String>) {
     if let Some(tag) = network_tag(&m.fs_type) {
         return (DeviceGroup::Network, Some(tag.to_owned()));
+    }
+    if is_mobile_fstype(&m.fs_type) {
+        return (DeviceGroup::Removable, None);
     }
     let s = m.mount_point.to_string_lossy();
     if s.starts_with("/run/media/") || s.starts_with("/media/") {
@@ -956,14 +1166,196 @@ fn list_udisks2(places: &Places) -> zbus::Result<Vec<DiskDevice>> {
             protocol_tag: None,
             free_bytes,
             total_bytes,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
         });
     }
     Ok(out)
 }
 
-/// Enumerate devices asynchronously on a blocking pool thread.
+fn managed_mount_device(mount: &spiral_vfs_common::MountInfo, read_space: bool) -> DiskDevice {
+    let mp = PathBuf::from(&mount.mount_path);
+    let parsed = spiral_vfs_common::RemoteUri::parse(&mount.uri).ok();
+    let (free_bytes, total_bytes) = if read_space {
+        space(&mp)
+            .map(|(free, total)| (Some(free), Some(total)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let subtitle = (!mount.is_removable && total_bytes.is_none())
+        .then(|| parsed.as_ref().map(crate::vfs::mount_subtitle))
+        .flatten();
+    let icon_name = mount
+        .icon_name
+        .strip_suffix("-symbolic")
+        .unwrap_or(&mount.icon_name)
+        .to_owned();
+    DiskDevice {
+        id: format!("vfs:{}", mount.id),
+        object_path: None,
+        name: mount.display_name.clone(),
+        mount_point: Some(mp),
+        device_path: None,
+        fs_type: parsed
+            .as_ref()
+            .map(|uri| uri.scheme().fstype().to_owned())
+            .unwrap_or_default(),
+        icon_name,
+        group: if mount.is_removable {
+            DeviceGroup::Removable
+        } else {
+            DeviceGroup::Network
+        },
+        is_system: false,
+        is_mounted: true,
+        is_encrypted: false,
+        can_eject: true,
+        protocol_tag: (!mount.is_removable)
+            .then(|| mount.protocol_tag.clone())
+            .filter(|tag| !tag.is_empty()),
+        free_bytes,
+        total_bytes,
+        vfs_mount_id: Some(mount.id.clone()),
+        remote_uri: Some(mount.uri.clone()),
+        is_saved_server: false,
+        subtitle,
+    }
+}
+
+fn discovered_mtp_device(entry: &spiral_vfs_common::DiscoveredEntry) -> DiskDevice {
+    let icon_name = entry
+        .icon_name
+        .strip_suffix("-symbolic")
+        .unwrap_or(&entry.icon_name);
+    DiskDevice {
+        id: format!("mtp:{}", entry.id),
+        object_path: None,
+        name: entry.display_name.clone(),
+        mount_point: None,
+        device_path: (!entry.bus_device.is_empty()).then(|| entry.bus_device.clone()),
+        fs_type: spiral_vfs_common::FSTYPE_MTP.to_owned(),
+        icon_name: if icon_name.is_empty() {
+            "phone".to_owned()
+        } else {
+            icon_name.to_owned()
+        },
+        group: DeviceGroup::Removable,
+        is_system: false,
+        is_mounted: false,
+        is_encrypted: false,
+        can_eject: false,
+        protocol_tag: None,
+        free_bytes: None,
+        total_bytes: None,
+        vfs_mount_id: None,
+        remote_uri: Some(entry.uri.clone()),
+        is_saved_server: false,
+        subtitle: None,
+    }
+}
+
+fn saved_server_device(uri: &spiral_vfs_common::RemoteUri) -> DiskDevice {
+    DiskDevice {
+        id: format!("server:{}", uri.as_str()),
+        object_path: None,
+        name: crate::vfs::saved_server_label(uri),
+        mount_point: None,
+        device_path: None,
+        fs_type: uri.scheme().fstype().to_owned(),
+        icon_name: "folder-remote".to_owned(),
+        group: DeviceGroup::Network,
+        is_system: false,
+        is_mounted: false,
+        is_encrypted: false,
+        can_eject: false,
+        protocol_tag: Some(uri.scheme().protocol_tag().to_owned()),
+        free_bytes: None,
+        total_bytes: None,
+        vfs_mount_id: None,
+        remote_uri: Some(uri.as_str().to_owned()),
+        is_saved_server: true,
+        subtitle: None,
+    }
+}
+
+/// Merge active managed mounts, discovered unmounted removable devices (MTP),
+/// and saved network servers into a hardware/mount device listing.
+pub(crate) fn merge_vfs_devices(
+    mut devices: Vec<DiskDevice>,
+    mounts: &[spiral_vfs_common::MountInfo],
+    discovered: &[spiral_vfs_common::DiscoveredEntry],
+    saved_servers: &[String],
+    use_network: bool,
+    read_space: bool,
+) -> Vec<DiskDevice> {
+    let managed_paths: HashSet<PathBuf> = mounts
+        .iter()
+        .map(|mount| normalize_lexical(Path::new(&mount.mount_path)))
+        .collect();
+    let mounted_ids: HashSet<&str> = mounts.iter().map(|mount| mount.id.as_str()).collect();
+    devices.retain(|dev| {
+        (dev.group != DeviceGroup::Network || use_network)
+            && dev
+                .mount_point
+                .as_deref()
+                .is_none_or(|mp| !managed_paths.contains(&normalize_lexical(mp)))
+    });
+    for mount in mounts.iter().filter(|m| m.is_removable || use_network) {
+        devices.push(managed_mount_device(mount, read_space));
+    }
+    for entry in discovered.iter().filter(|entry| entry.is_removable) {
+        let already = spiral_vfs_common::RemoteUri::parse(&entry.uri)
+            .ok()
+            .is_some_and(|uri| mounted_ids.contains(uri.mount_id().as_str()));
+        if !already {
+            devices.push(discovered_mtp_device(entry));
+        }
+    }
+    if use_network {
+        for uri in saved_servers
+            .iter()
+            .filter_map(|raw| spiral_vfs_common::RemoteUri::parse(raw).ok())
+            .filter(|uri| {
+                !uri.scheme().is_removable() && !mounted_ids.contains(uri.mount_id().as_str())
+            })
+        {
+            devices.push(saved_server_device(&uri));
+        }
+    }
+    devices.sort_by(|a, b| {
+        b.is_system
+            .cmp(&a.is_system)
+            .then_with(|| b.is_mounted.cmp(&a.is_mounted))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    devices
+}
+
+/// Enumerate devices asynchronously on a blocking pool thread, including VFS mounts,
+/// discovered unmounted removable MTP devices, and saved network servers.
 pub async fn list_devices_async() -> Vec<DiskDevice> {
-    blocking::unblock(list_devices).await
+    let use_network = crate::prefs::use_network();
+    let saved = crate::vfs::saved_servers();
+    let mounts = crate::vfs::list_mounts()
+        .await
+        .unwrap_or_else(|_| crate::vfs::cached_mounts());
+    let discovered = crate::vfs::list_discovered()
+        .await
+        .unwrap_or_else(|_| crate::vfs::cached_discovered());
+    blocking::unblock(move || {
+        merge_vfs_devices(
+            list_devices(),
+            &mounts,
+            &discovered,
+            &saved,
+            use_network,
+            true,
+        )
+    })
+    .await
 }
 
 /// Mount a UDisks2 filesystem object, returning its mount point.
@@ -986,9 +1378,29 @@ pub async fn mount_device(object_path: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(mp))
 }
 
-/// Unmount a UDisks2 filesystem object (or fallback to `umount` for FUSE/user mounts).
+fn managed_unmount_target(device: &DiskDevice) -> Option<Result<String, String>> {
+    if let Some(mount_id) = &device.vfs_mount_id {
+        return Some(Ok(mount_id.clone()));
+    }
+    let mp = device.mount_point.as_deref()?;
+    if !is_managed_path(mp) && !is_managed_fstype(&device.fs_type) {
+        return None;
+    }
+    Some(
+        crate::vfs::cached_mount_for_path(mp)
+            .map(|mount| mount.id)
+            .ok_or_else(|| tr!("vfs-service-unavailable")),
+    )
+}
+
+/// Unmount a managed VFS mount, UDisks2 filesystem object, or fallback FUSE/user mount.
 pub async fn unmount_device(device: &DiskDevice) -> Result<(), String> {
-    if let Some(mp) = &device.mount_point {
+    if let Some(target) = managed_unmount_target(device) {
+        return crate::vfs::unmount(&target?, false).await;
+    }
+    if should_empty_trash_on_unmount(device)
+        && let Some(mp) = &device.mount_point
+    {
         crate::trash::empty_drive(mp);
     }
     if let Some(obj) = &device.object_path {
@@ -1159,5 +1571,241 @@ mod tests {
             "defaults,x-gvfs-show"
         );
         assert_eq!(places.fstab_options(Path::new("/mnt/other")), "");
+    }
+
+    #[test]
+    fn locality_excludes_network_managed_and_mobile_mounts() {
+        let root = Path::new("/run/user/1000/spiral-vfs");
+        let table = "\
+/dev/nvme0n1p2 / btrfs rw 0 0
+//nas/media /mnt/smb cifs rw 0 0
+//nas/work /mnt/smb3 smb3 rw 0 0
+nas:/srv /mnt/nfs nfs rw 0 0
+nas:/srv4 /mnt/nfs4 nfs4 rw 0 0
+user@host:/ /mnt/sshfs fuse.sshfs rw 0 0
+remote: /mnt/rclone fuse.rclone rw 0 0
+https://dav.example /mnt/davfs fuse.davfs rw 0 0
+https://dav.example /mnt/dav davfs rw 0 0
+spiral-smb /tmp/m-smb fuse.spiral-smb rw 0 0
+spiral-sftp /tmp/m-sftp fuse.spiral-sftp rw 0 0
+spiral-dav /tmp/m-dav fuse.spiral-dav rw 0 0
+spiral-davs /tmp/m-davs fuse.spiral-davs rw 0 0
+spiral-nfs /tmp/m-nfs fuse.spiral-nfs rw 0 0
+spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
+";
+        assert!(is_local_path_with(
+            Path::new("/home/ada/file"),
+            Some(table),
+            Some(root)
+        ));
+        assert!(!is_local_path_with(
+            Path::new("/run/user/1000/spiral-vfs/smb-nas-1234/movie.mkv"),
+            Some(table),
+            Some(root)
+        ));
+        assert!(!is_local_path_with(
+            Path::new("/tmp/../run/user/1000/spiral-vfs/mtp-phone-99/app"),
+            Some(table),
+            Some(root)
+        ));
+        assert!(is_local_path_with(
+            Path::new("/run/user/1000/spiral-vfs-other/file"),
+            Some(table),
+            Some(root)
+        ));
+        for remote in [
+            "/mnt/smb/a",
+            "/mnt/smb3/a",
+            "/mnt/nfs/a",
+            "/mnt/nfs4/a",
+            "/mnt/sshfs/a",
+            "/mnt/rclone/a",
+            "/mnt/davfs/a",
+            "/mnt/dav/a",
+            "/tmp/m-smb/a",
+            "/tmp/m-sftp/a",
+            "/tmp/m-dav/a",
+            "/tmp/m-davs/a",
+            "/tmp/m-nfs/a",
+            "/tmp/m-mtp/a",
+        ] {
+            assert!(
+                !is_local_path_with(Path::new(remote), Some(table), Some(root)),
+                "{remote} must not be treated as local"
+            );
+        }
+    }
+
+    #[test]
+    fn unmount_skips_emptying_trash_for_network_and_mobile_mounts() {
+        let root = Path::new("/run/user/1000/spiral-vfs");
+        let table = "/dev/sda1 /run/media/ada/USB vfat rw 0 0\n";
+        let make = |group: DeviceGroup, fs_type: &str, mp: &str| DiskDevice {
+            id: mp.to_owned(),
+            object_path: None,
+            name: "dev".to_owned(),
+            mount_point: Some(PathBuf::from(mp)),
+            device_path: None,
+            fs_type: fs_type.to_owned(),
+            icon_name: String::new(),
+            group,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: true,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+        let usb = make(DeviceGroup::Removable, "vfat", "/run/media/ada/USB");
+        let smb = make(DeviceGroup::Network, "cifs", "/mnt/share");
+        let managed_smb = make(
+            DeviceGroup::Network,
+            "fuse.spiral-smb",
+            "/run/user/1000/spiral-vfs/smb-nas-1",
+        );
+        let mtp = make(
+            DeviceGroup::Removable,
+            "fuse.spiral-mtp",
+            "/run/user/1000/spiral-vfs/mtp-phone-1",
+        );
+        let jmtp = make(
+            DeviceGroup::Removable,
+            "fuse.jmtpfs",
+            "/run/media/ada/Phone",
+        );
+        assert!(should_empty_trash_on_unmount_with(
+            &usb,
+            Some(table),
+            Some(root)
+        ));
+        assert!(!should_empty_trash_on_unmount_with(
+            &smb,
+            Some(table),
+            Some(root)
+        ));
+        assert!(!should_empty_trash_on_unmount_with(
+            &managed_smb,
+            Some(table),
+            Some(root)
+        ));
+        assert!(!should_empty_trash_on_unmount_with(
+            &mtp,
+            Some(table),
+            Some(root)
+        ));
+        assert!(!should_empty_trash_on_unmount_with(
+            &jmtp,
+            Some(table),
+            Some(root)
+        ));
+    }
+
+    #[test]
+    fn merge_vfs_devices_classifies_managed_mounts_mtp_and_saved_servers() {
+        let smb_uri = spiral_vfs_common::RemoteUri::parse("smb://nas.local/media").unwrap();
+        let other_uri = spiral_vfs_common::RemoteUri::parse("sftp://ada@box.local/srv").unwrap();
+        let mounts = vec![spiral_vfs_common::MountInfo {
+            id: smb_uri.mount_id(),
+            uri: smb_uri.as_str().to_owned(),
+            mount_path: "/run/user/1000/spiral-vfs/smb-nas-media-1".into(),
+            display_name: "media on nas.local".into(),
+            icon_name: "folder-remote-symbolic".into(),
+            protocol_tag: "SMB".into(),
+            is_removable: false,
+            can_copy_range: true,
+            has_random_write: true,
+            has_xattrs: false,
+        }];
+        let discovered = vec![spiral_vfs_common::DiscoveredEntry {
+            id: "usb-1-2".into(),
+            uri: "mtp://usb-001-002/".into(),
+            display_name: "Handset".into(),
+            icon_name: "phone-symbolic".into(),
+            protocol_tag: "MTP".into(),
+            is_removable: true,
+            bus_device: "1:002".into(),
+        }];
+        let saved = vec![smb_uri.as_str().to_owned(), other_uri.as_str().to_owned()];
+
+        let merged = merge_vfs_devices(Vec::new(), &mounts, &discovered, &saved, true, false);
+        assert_eq!(merged.len(), 3);
+        let mounted = merged
+            .iter()
+            .find(|d| d.vfs_mount_id.as_deref() == Some(smb_uri.mount_id().as_str()))
+            .expect("mounted smb");
+        assert_eq!(mounted.group, DeviceGroup::Network);
+        assert_eq!(mounted.protocol_tag.as_deref(), Some("SMB"));
+        assert_eq!(mounted.tooltip(), "smb://nas.local/media");
+        assert!(!mounted.is_saved_server);
+
+        let phone = merged
+            .iter()
+            .find(|d| d.name == "Handset")
+            .expect("mtp phone");
+        assert_eq!(phone.group, DeviceGroup::Removable);
+        assert!(!phone.is_mounted);
+        assert_eq!(phone.protocol_tag, None);
+
+        let saved_dev = merged
+            .iter()
+            .find(|d| d.is_saved_server)
+            .expect("saved sftp");
+        assert_eq!(saved_dev.group, DeviceGroup::Network);
+        assert_eq!(saved_dev.protocol_tag.as_deref(), Some("SFTP"));
+        assert_eq!(saved_dev.tooltip(), "sftp://ada@box.local/srv");
+
+        let no_net = merge_vfs_devices(Vec::new(), &mounts, &discovered, &saved, false, false);
+        assert_eq!(no_net.len(), 1);
+        assert_eq!(no_net[0].name, "Handset");
+    }
+
+    #[test]
+    fn is_local_following_links_stops_at_non_local_mounts_and_loops() {
+        let root = Path::new("/run/user/1000/spiral-vfs");
+        let table = "/dev/nvme0n1p2 / btrfs rw 0 0\n//nas/share /mnt/cifs cifs rw 0 0\n";
+        let links = HashMap::from([
+            (
+                PathBuf::from("/home/ada/evil.desktop"),
+                PathBuf::from("/run/user/1000/spiral-vfs/smb-nas-1/evil.desktop"),
+            ),
+            (
+                PathBuf::from("/home/ada/remote-dir"),
+                PathBuf::from("/mnt/cifs"),
+            ),
+            (
+                PathBuf::from("/home/ada/rel-link"),
+                PathBuf::from("../../mnt/cifs/app"),
+            ),
+            (PathBuf::from("/home/ada/loop-a"), PathBuf::from("loop-b")),
+            (PathBuf::from("/home/ada/loop-b"), PathBuf::from("loop-a")),
+            (
+                PathBuf::from("/home/ada/ok-link"),
+                PathBuf::from("/home/ada/bin/tool"),
+            ),
+        ]);
+        let probe = |path: &str| {
+            is_local_following_links(Path::new(path), Some(table), Some(root), |candidate| {
+                assert!(
+                    !candidate.starts_with("/mnt/cifs")
+                        && !candidate.starts_with("/run/user/1000/spiral-vfs/smb-nas-1"),
+                    "must not probe inside non-local mount: {}",
+                    candidate.display()
+                );
+                links
+                    .get(candidate)
+                    .cloned()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+            })
+        };
+        assert!(!probe("/home/ada/evil.desktop"));
+        assert!(!probe("/home/ada/remote-dir/sub/app"));
+        assert!(!probe("/home/ada/rel-link"));
+        assert!(!probe("/home/ada/loop-a"));
+        assert!(probe("/home/ada/ok-link"));
     }
 }

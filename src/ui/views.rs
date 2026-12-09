@@ -227,9 +227,24 @@ fn pane_files(
                 dropped_files(win_id, &Location::Path(mp.clone()), ev)
             })),
             ask_drop: crate::prefs::ask_on_drop(),
+            connect_server: Some(Message::OpenConnectServer(win_id)),
         };
         return computer_page(devices, pane.computer_list_mode, actions);
     }
+
+    let network_banner = (pane.location == Location::Network).then(|| {
+        let connect_btn = button(tr!("connect-to-server-ellipsis"))
+            .on_press(Message::OpenConnectServer(win_id))
+            .key("connect-to-server");
+        row![empty().expand_width(), connect_btn]
+            .margin(Insets {
+                top: 4.0,
+                right: 16.0,
+                bottom: 8.0,
+                left: 16.0,
+            })
+            .key("network-banner")
+    });
 
     let trash_banner = (pane.location == Location::Trash && !pane.entries.is_empty()).then(|| {
         let has_sel = !pane.selection.is_empty();
@@ -305,6 +320,16 @@ fn pane_files(
                     String::new(),
                 ),
                 Location::Tag(_) => ("tag-symbolic", tr!("no-tagged-files"), String::new()),
+                Location::Network => (
+                    "network-workgroup-symbolic",
+                    tr!("no-servers-found"),
+                    tr!("no-servers-found-description"),
+                ),
+                Location::RemoteHost(_) => (
+                    "folder-remote-symbolic",
+                    tr!("no-shared-folders"),
+                    String::new(),
+                ),
                 _ => (
                     "folder-open-symbolic",
                     tr!("folder-is-empty"),
@@ -356,9 +381,14 @@ fn pane_files(
 
     let body_area: View<Message> = overlay![main_area.expand(), ..sel_pill].expand().into();
 
-    let mut content: View<Message> = column![..trash_banner, ..search_filters, body_area]
-        .expand()
-        .into();
+    let mut content: View<Message> = column![
+        ..trash_banner,
+        ..network_banner,
+        ..search_filters,
+        body_area
+    ]
+    .expand()
+    .into();
 
     if let Some(dir) = pane.location.as_path().map(std::path::Path::to_path_buf) {
         content = takes_files(content, win_id, Location::Path(dir), None);
@@ -797,6 +827,26 @@ fn pile(
 /// leave from the end.
 const NAME_LEAST: f32 = 220.0;
 
+/// Untranslated rounded sticker identifying a server or share protocol (`SMB`, `NFS`, etc.).
+pub(crate) fn protocol_sticker<M: 'static>(tag: &str) -> View<M> {
+    overlay![
+        label(tag.to_owned())
+            .font(Font::SMALL.bold())
+            .margin(Insets {
+                top: 1.0,
+                right: 5.0,
+                bottom: 1.0,
+                left: 5.0,
+            })
+    ]
+    .radius(4.0)
+    .background(paint::WINDOW)
+    .border(1.0, Paint::Foreground(meridian_style::LINE))
+    .align(Align::Center, Align::Center)
+    .inert()
+    .into()
+}
+
 /// How large a grid's cell is for icons `zoom` large over a name of two
 /// lines and `captions` lines under it.
 pub(crate) fn grid_cell(zoom: f32, captions: f32) -> (f32, f32) {
@@ -830,6 +880,8 @@ pub(crate) struct GridTiles {
     /// Whether the tiles' files are shown by their thumbnails where they
     /// have them.
     pub(crate) thumbnails: bool,
+    /// Protocol stickers overlap the icon's bottom-right corner strictly on `network:///`.
+    pub(crate) is_network_page: bool,
 }
 
 pub(crate) type DragPreviewFn = Rc<dyn Fn(&DragPreview) -> View<Message>>;
@@ -872,6 +924,15 @@ impl GridTiles {
                 check(chosen)
                     .align(Align::Start, Align::Start)
                     .margin(Insets::all(4.0)),
+            );
+        }
+        if self.is_network_page
+            && let Some(tag) = entry.protocol_tag.as_deref()
+        {
+            badges.push(
+                protocol_sticker(tag)
+                    .align(Align::End, Align::End)
+                    .margin(Insets::all(2.0)),
             );
         }
 
@@ -1026,20 +1087,14 @@ impl GridTiles {
             .draggable_files(drag_paths, drag_icon)
             .accessible_name(entry.display_name.clone());
 
-        if entry.is_dir {
-            let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
+        if let Some(target) = entry.target_location() {
             if !self.on_wallpaper {
-                tile = tile.on_middle_press(Message::NewTab(
-                    win_id,
-                    Some(Location::Path(entry.path.clone())),
-                ));
+                tile = tile.on_middle_press(Message::NewTab(win_id, Some(target.clone())));
             }
-            tile = drop_highlight(takes_files(
-                tile,
-                win_id,
-                Location::Path(entry.path.clone()),
-                Some(opens),
-            ));
+            if entry.target_uri.is_none() {
+                let opens = Message::Navigate(win_id, pane_idx, target.clone());
+                tile = drop_highlight(takes_files(tile, win_id, target, Some(opens)));
+            }
         }
         if self.cut.contains(&entry.uri()) {
             tile = tile.opacity(CUT);
@@ -1199,6 +1254,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
         wallpaper_light: false,
         alone: (key.selection.chosen().next()).filter(|_| key.selection.len() == 1),
         thumbnails: crate::prefs::thumbnails_for(&key.location),
+        is_network_page: key.location == Location::Network,
     };
     let alone = tiles.alone;
     let grid_view = lazy_grid(4, count, (cell_w, cell_h), move |idx| tiles.tile(idx))
@@ -1464,6 +1520,7 @@ struct ListCellCtx {
     icon_size: f32,
     expander_w: f32,
     col_ids: Rc<[&'static str]>,
+    is_network_page: bool,
 }
 
 impl ListCellCtx {
@@ -1513,6 +1570,11 @@ impl ListCellCtx {
         let thumb_or_icon =
             file_icon(entry, self.icon_size, 4.0).align(Align::Center, Align::Center);
         let tag_dots = self.show_tags.then(|| tag_dot_row(entry, 3)).flatten();
+        let proto_tag = self
+            .is_network_page
+            .then_some(entry.protocol_tag.as_deref())
+            .flatten()
+            .map(protocol_sticker);
         row![
             ..indent,
             ..expander,
@@ -1521,6 +1583,7 @@ impl ListCellCtx {
             label(entry.display_name.clone())
                 .ellipsize_in_middle()
                 .align(Align::Start, Align::Center),
+            ..proto_tag,
             ..emblems(entry)
                 .into_iter()
                 .map(|emblem| emblem.align(Align::Center, Align::Center)),
@@ -1626,18 +1689,12 @@ fn decorate_file_row(
             )
         })
         .accessible_name(entry.display_name.clone());
-    if entry.is_dir {
-        let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
-        row = row.on_middle_press(Message::NewTab(
-            win_id,
-            Some(Location::Path(entry.path.clone())),
-        ));
-        row = drop_highlight(takes_files(
-            row,
-            win_id,
-            Location::Path(entry.path.clone()),
-            Some(opens),
-        ));
+    if let Some(target) = entry.target_location() {
+        row = row.on_middle_press(Message::NewTab(win_id, Some(target.clone())));
+        if entry.target_uri.is_none() {
+            let opens = Message::Navigate(win_id, pane_idx, target.clone());
+            row = drop_highlight(takes_files(row, win_id, target, Some(opens)));
+        }
     }
     if ctx.cut.contains(&entry.uri()) {
         row = row.opacity(CUT);
@@ -1749,6 +1806,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         icon_size: key.list_zoom.clamp(16, 64) as f32,
         expander_w: density_sized(EXPANDER, 40.0),
         col_ids: Rc::clone(&cols.ids),
+        is_network_page: key.location == Location::Network,
     };
     let row_ctx = RowInteractionCtx {
         win_id,
@@ -1904,29 +1962,36 @@ fn emblems(entry: &FileEntry) -> Vec<View<Message>> {
 /// A row of the Columns view: the icon at `icon_size`, or the thumbnail
 /// asked for as row `at` where `thumbnails`, the name, the lock, the
 /// link mark, and any tag dots.
-fn strip_row(
-    entry: &FileEntry,
+#[derive(Clone, Copy)]
+struct StripRowStyle {
     icon_size: f32,
-    at: usize,
     thumbnails: bool,
     show_tags: bool,
     sel_mode: bool,
-    chosen: bool,
-) -> View<Message> {
-    if thumbnails {
+    is_network_page: bool,
+}
+
+fn strip_row(entry: &FileEntry, at: usize, chosen: bool, style: StripRowStyle) -> View<Message> {
+    if style.thumbnails {
         crate::thumbnails::want(entry, at);
     }
-    let check_box = sel_mode.then(|| check(chosen));
-    let shown: View<Message> = file_icon(entry, icon_size, 4.0);
-    let tag_dots = show_tags.then(|| tag_dot_row(entry, 3)).flatten();
+    let check_box = style.sel_mode.then(|| check(chosen));
+    let shown: View<Message> = file_icon(entry, style.icon_size, 4.0);
+    let tag_dots = style.show_tags.then(|| tag_dot_row(entry, 3)).flatten();
+    let proto_tag = style
+        .is_network_page
+        .then_some(entry.protocol_tag.as_deref())
+        .flatten()
+        .map(protocol_sticker);
     overlay![
         row![
             ..check_box,
             shown.align(Align::Center, Align::Center),
             label(entry.display_name.clone())
                 .ellipsize_in_middle()
-                .align(Align::Start, Align::Center)
-                .expand_width(),
+                .align(Align::Start, Align::Center),
+            ..proto_tag,
+            empty().expand_width(),
             ..emblems(entry)
                 .into_iter()
                 .map(|emblem| emblem.align(Align::Center, Align::Center)),
@@ -1992,7 +2057,14 @@ fn strip_column(
             let menu_path = entry.path.clone();
             let finger_dir = dir.clone();
             let finger_path = entry.path.clone();
-            let mut row = strip_row(entry, icon_size, at, thumbnails, show_tags, false, chosen)
+            let style = StripRowStyle {
+                icon_size,
+                thumbnails,
+                show_tags,
+                sel_mode: false,
+                is_network_page: false,
+            };
+            let mut row = strip_row(entry, at, chosen, style)
                 .selected(chosen)
                 .washed_item(chosen)
                 .on_press(pressed)
@@ -2083,27 +2155,27 @@ fn here_column_key(
 
 fn here_column_rows(
     row_ctx: RowInteractionCtx,
-    icon_size: f32,
-    thumbnails: bool,
-    show_tags: bool,
-    sel_mode: bool,
+    style: StripRowStyle,
 ) -> meridian_toolkit::LazyGrid<Message> {
     let win_id = row_ctx.win_id;
     let pane_idx = row_ctx.pane_idx;
     let count = row_ctx.entries.len();
-    lazy_grid(1, count, (0.0, strip_row_height(icon_size)), move |at| {
-        let Some(entry) = row_ctx.entries.get(at) else {
-            return empty();
-        };
-        let chosen = row_ctx.selection.is_chosen(at);
-        let row: View<Message> = strip_row(
-            entry, icon_size, at, thumbnails, show_tags, sel_mode, chosen,
-        )
-        .selected(chosen)
-        .washed_item(chosen)
-        .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
-        decorate_file_row(row, &row_ctx, at, entry)
-    })
+    lazy_grid(
+        1,
+        count,
+        (0.0, strip_row_height(style.icon_size)),
+        move |at| {
+            let Some(entry) = row_ctx.entries.get(at) else {
+                return empty();
+            };
+            let chosen = row_ctx.selection.is_chosen(at);
+            let row: View<Message> = strip_row(entry, at, chosen, style)
+                .selected(chosen)
+                .washed_item(chosen)
+                .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
+            decorate_file_row(row, &row_ctx, at, entry)
+        },
+    )
     .spacing(2.0)
     .fit_columns(1, 1)
 }
@@ -2137,10 +2209,13 @@ fn here_column(
     };
     let rows = here_column_rows(
         row_ctx,
-        list_icon_size(pane),
-        crate::prefs::thumbnails_for(&pane.location),
-        crate::prefs::use_tags(),
-        pane.selection_mode,
+        StripRowStyle {
+            icon_size: list_icon_size(pane),
+            thumbnails: crate::prefs::thumbnails_for(&pane.location),
+            show_tags: crate::prefs::use_tags(),
+            sel_mode: pane.selection_mode,
+            is_network_page: pane.location == Location::Network,
+        },
     )
     .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
     .on_step(cursor, move |to, keys| {
@@ -2178,6 +2253,7 @@ pub(crate) struct ComputerActions<M> {
     pub show_hidden: Option<(bool, M)>,
     pub on_drop: Option<DeviceDrop<M>>,
     pub ask_drop: bool,
+    pub connect_server: Option<M>,
 }
 
 impl<M> Clone for ComputerActions<M>
@@ -2192,6 +2268,7 @@ where
             show_hidden: self.show_hidden.clone(),
             on_drop: self.on_drop.clone(),
             ask_drop: self.ask_drop,
+            connect_server: self.connect_server.clone(),
         }
     }
 }
@@ -2269,17 +2346,48 @@ pub(crate) fn computer_page<M: Clone + 'static>(
         (DeviceGroup::Network, tr!("network")),
     ];
 
+    let use_network = crate::prefs::use_network();
     for (group, heading) in groups {
+        if group == DeviceGroup::Network && !use_network {
+            continue;
+        }
         let group_devs: Vec<&DiskDevice> = devices
             .iter()
             .filter(|d| d.group == group && (!is_hidden(&d.id) || show_hidden))
             .collect();
-        if group_devs.is_empty() {
+        let connect_btn = (group == DeviceGroup::Network)
+            .then(|| actions.connect_server.clone())
+            .flatten()
+            .map(|msg| {
+                button(tr!("connect-to-server-ellipsis"))
+                    .flat()
+                    .on_press(msg)
+                    .key("computer-connect-to-server")
+            });
+        if group_devs.is_empty() && connect_btn.is_none() {
             continue;
         }
-        let heading_view = label(heading)
-            .font(Font::HEADING)
-            .align(Align::Start, Align::Center);
+        let heading_view: View<M> = if let Some(btn) = connect_btn {
+            row![
+                label(heading)
+                    .font(Font::HEADING)
+                    .align(Align::Start, Align::Center)
+                    .expand_width(),
+                btn,
+            ]
+            .spacing(8.0)
+            .into()
+        } else {
+            label(heading)
+                .font(Font::HEADING)
+                .align(Align::Start, Align::Center)
+                .into()
+        };
+
+        if group_devs.is_empty() {
+            sections_views.push(column![heading_view].spacing(10.0).into());
+            continue;
+        }
 
         let tiles: Vec<(DiskDevice, bool)> = group_devs
             .into_iter()
@@ -2370,16 +2478,23 @@ fn device_tile<M: Clone + 'static>(
         Some((Some(frac), subtitle))
     } else if dev.is_encrypted && !dev.is_mounted {
         Some((None, tr!("locked-click-to-unlock")))
+    } else if dev.is_saved_server && !dev.is_mounted {
+        Some((None, tr!("not-connected")))
     } else if !dev.is_mounted {
         Some((None, tr!("not-mounted-click-to-mount")))
     } else {
-        None
+        dev.subtitle.as_ref().map(|sub| (None, sub.clone()))
     };
 
+    let eject_label = if dev.group == DeviceGroup::Network {
+        tr!("disconnect")
+    } else {
+        tr!("eject")
+    };
     let eject = (actions.eject.as_ref())
         .filter(|_| dev.is_mounted && dev.can_eject)
         .map(|eject| {
-            icon_button("media-eject-symbolic", tr!("eject"))
+            icon_button("media-eject-symbolic", eject_label.clone())
                 .flat()
                 .small()
                 .on_press(eject(dev))
@@ -2399,10 +2514,15 @@ fn device_tile<M: Clone + 'static>(
         )
         .align(Align::Center, Align::Center),
         column![
-            label(dev.name.clone())
-                .font(Font::HEADING)
-                .ellipsize()
-                .align(Align::Start, Align::Center),
+            row![
+                label(dev.name.clone())
+                    .font(Font::HEADING)
+                    .ellipsize()
+                    .align(Align::Start, Align::Center),
+                ..dev.protocol_tag.as_deref().map(protocol_sticker),
+            ]
+            .spacing(6.0)
+            .align(Align::Start, Align::Center),
             ..bar,
             ..sub.map(|sub| sub.align(Align::Start, Align::Center)),
         ]
@@ -2555,6 +2675,10 @@ mod tests {
             protocol_tag: None,
             free_bytes: free,
             total_bytes: total,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
         }
     }
 

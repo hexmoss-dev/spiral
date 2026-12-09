@@ -140,6 +140,8 @@ fn dialog_tag(dlg: &WindowDialog) -> &'static str {
         WindowDialog::Captions => "captions",
         WindowDialog::SelectPattern { .. } => "select-pattern",
         WindowDialog::NewTag { .. } | WindowDialog::TagColour { .. } => "tag",
+        WindowDialog::ConnectServer(_) => "connect-server",
+        WindowDialog::VfsPrompt(_) => "vfs-prompt",
     }
 }
 
@@ -173,6 +175,8 @@ fn dialog_title(dlg: &WindowDialog) -> String {
         | WindowDialog::TagColour { .. } => tr!("tag-colour"),
         WindowDialog::NewTag { custom: None, .. } => tr!("new-tag"),
         WindowDialog::RemoveTag { name, .. } => tr!("remove-tag-name", name = name.as_str()),
+        WindowDialog::ConnectServer(_) => tr!("connect-to-server"),
+        WindowDialog::VfsPrompt(prompt) => prompt.title(),
     }
 }
 
@@ -334,6 +338,12 @@ fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
             t = t.action(
                 tr!("show"),
                 Message::ShowFiles(win_id, folder.clone(), files.clone()),
+            );
+        }
+        Some(ToastAction::ForceDisconnect(mount_id, name)) => {
+            t = t.action(
+                tr!("force-disconnect"),
+                Message::ForceDisconnect(win_id, mount_id.clone(), name.clone()),
             );
         }
         None => {}
@@ -507,6 +517,17 @@ fn build_dialog(
                 )
                 .no_scrim()
                 .into()
+        }
+        WindowDialog::ConnectServer(state) => {
+            let recent = crate::vfs::saved_servers();
+            crate::ui::vfs_dialogs::connect_server_dialog(state, &recent, move |action| {
+                Message::ConnectServerAction(win_id, action)
+            })
+        }
+        WindowDialog::VfsPrompt(state) => {
+            crate::ui::vfs_dialogs::vfs_prompt_dialog(state, move |action| {
+                Message::VfsPromptAction(win_id, action)
+            })
         }
     }
 }
@@ -1300,6 +1321,11 @@ fn build_preferences(
                 },
             )),
             View::from(switch_row(
+                tr!("network"),
+                views.use_network,
+                Message::PrefUseNetwork,
+            )),
+            View::from(switch_row(
                 tr!("colour-tags"),
                 views.use_tags,
                 Message::PrefUseTags,
@@ -2062,7 +2088,10 @@ fn push_folder_open_items(ctx: &ItemMenuCtx<'_>, open: &mut Vec<MenuItem<Message
             Message::OpenInNewWindows(win_id),
         ));
     }
-    if ctx.single_folder && crate::terminal::available() {
+    if ctx.single_folder
+        && ctx.entries.first().is_some_and(|e| e.target_uri.is_none())
+        && crate::terminal::available()
+    {
         open.push(MenuItem::new(
             tr!("open-in-terminal"),
             Message::OpenTerminal(win_id, ctx.paths.first().cloned()),
@@ -2100,6 +2129,7 @@ fn item_open_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
         ));
     }
     if let [entry] = ctx.entries.as_slice()
+        && crate::disks::is_local_path(&entry.path)
         && (entry.is_launchable_program() || (entry.is_script() && entry.is_executable))
     {
         open.push(MenuItem::new(
@@ -2281,11 +2311,23 @@ fn item_remove_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
         MenuItem::new(tr!("rename-2"), Message::OpenRename(win_id))
             .enabled(n > 0 && !ctx.in_trash && ctx.can_delete),
     );
-    remove.push(
-        MenuItem::new(tr!("move-to-trash"), Message::TrashSelected(win_id))
-            .enabled(n > 0 && !ctx.in_trash && ctx.can_delete),
-    );
-    if n > 0 && ctx.can_delete && !ctx.in_trash && ctx.general.show_delete_permanently {
+    let managed_only = n > 0
+        && !ctx.in_trash
+        && ctx
+            .paths
+            .iter()
+            .all(|path| crate::disks::is_managed_path(path));
+    if !managed_only {
+        remove.push(
+            MenuItem::new(tr!("move-to-trash"), Message::TrashSelected(win_id))
+                .enabled(n > 0 && !ctx.in_trash && ctx.can_delete),
+        );
+    }
+    if n > 0
+        && ctx.can_delete
+        && !ctx.in_trash
+        && (managed_only || ctx.general.show_delete_permanently)
+    {
         remove.push(
             MenuItem::new(
                 tr!("delete-permanently-3"),
@@ -2569,6 +2611,8 @@ fn sidebar_device_menu_items(
     if !device.is_mounted {
         let label = if device.is_encrypted {
             tr!("unlock")
+        } else if device.is_saved_server {
+            tr!("connect")
         } else {
             tr!("mount")
         };
@@ -2576,8 +2620,21 @@ fn sidebar_device_menu_items(
             label,
             Message::ActivateDevice(win_id, Box::new(device.clone())),
         ));
+        if device.is_saved_server
+            && let Some(uri) = &device.remote_uri
+        {
+            naming.push(
+                MenuItem::new(
+                    tr!("forget-server"),
+                    Message::ForgetServer(win_id, uri.clone()),
+                )
+                .destructive(),
+            );
+        }
     } else if !device.is_system {
-        let label = if device.can_eject {
+        let label = if device.group == crate::disks::DeviceGroup::Network {
+            tr!("disconnect")
+        } else if device.can_eject {
             tr!("eject")
         } else {
             tr!("unmount")
@@ -2776,16 +2833,34 @@ fn computer_tile_menu(
             tr!("open")
         } else if device.is_encrypted {
             tr!("unlock")
+        } else if device.is_saved_server {
+            tr!("connect")
         } else {
             tr!("mount")
         },
         Message::ActivateDevice(win_id, Box::new(device.clone())),
     )];
     if device.is_mounted && device.can_eject {
+        let label = if device.group == crate::disks::DeviceGroup::Network {
+            tr!("disconnect")
+        } else {
+            tr!("eject")
+        };
         primary.push(MenuItem::new(
-            tr!("eject"),
+            label,
             Message::EjectDevice(win_id, Box::new(device.clone())),
         ));
+    }
+    if device.is_saved_server
+        && let Some(uri) = &device.remote_uri
+    {
+        primary.push(
+            MenuItem::new(
+                tr!("forget-server"),
+                Message::ForgetServer(win_id, uri.clone()),
+            )
+            .destructive(),
+        );
     }
     let visibility = vec![MenuItem::new(
         if is_hidden {

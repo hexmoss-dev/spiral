@@ -174,11 +174,24 @@ pub struct FileEntry {
     pub trash_deleted: Option<Timestamp>,
     /// For items in Trash: the `.trashinfo` file path.
     pub trash_info: Option<PathBuf>,
+    /// Target remote URI for entries listed on `network:///` or a remote host share view.
+    pub target_uri: Option<String>,
+    /// Untranslated protocol tag (`SMB`, `NFS`, `SFTP`, `DAV`, `DAVS`) on `network:///`.
+    pub protocol_tag: Option<String>,
 }
 
 impl FileEntry {
     pub fn uri(&self) -> String {
         uri_of_path(&self.path)
+    }
+
+    /// Destination opened when activating a folder, discovered network entry, or share export.
+    pub fn target_location(&self) -> Option<crate::location::Location> {
+        if let Some(uri) = &self.target_uri {
+            return crate::location::Location::from_uri(uri);
+        }
+        self.is_dir
+            .then(|| crate::location::Location::Path(self.path.clone()))
     }
 
     /// Icon name fallback chain from most specific to generic for themed icon lookup.
@@ -257,7 +270,7 @@ impl FileEntry {
     /// Whether this file is a local program that can be launched on click
     /// (AppImage, ELF executable, or Type=Application `.desktop` entry).
     pub fn is_launchable_program(&self) -> bool {
-        if self.is_dir || self.is_broken_symlink {
+        if self.is_dir || self.is_broken_symlink || !crate::disks::is_local_path(&self.path) {
             return false;
         }
         matches!(
@@ -287,6 +300,26 @@ pub fn inspect_path(path: &Path, read_tags: bool) -> Option<FileEntry> {
 /// Inspect `path`, reusing `parent_writable` when listing a directory so
 /// `access(parent, W_OK)` is checked once per folder rather than per entry.
 pub fn inspect_path_in_dir(
+    path: &Path,
+    parent_writable: Option<bool>,
+    read_tags: bool,
+) -> Option<FileEntry> {
+    inspect_path_inner(
+        path,
+        parent_writable,
+        read_tags && crate::disks::supports_xattrs(path),
+    )
+}
+
+pub(crate) fn inspect_dir_entry(
+    path: &Path,
+    parent_writable: bool,
+    read_tags: bool,
+) -> Option<FileEntry> {
+    inspect_path_inner(path, Some(parent_writable), read_tags)
+}
+
+fn inspect_path_inner(
     path: &Path,
     parent_writable: Option<bool>,
     read_tags: bool,
@@ -333,7 +366,7 @@ pub fn inspect_path_in_dir(
     };
     let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, &db);
     let tags = if read_tags {
-        crate::tags::read_xattr(path)
+        crate::tags::read_xattr_unchecked(path)
     } else {
         Vec::new()
     };
@@ -371,6 +404,8 @@ pub fn inspect_path_in_dir(
         trash_original: None,
         trash_deleted: None,
         trash_info: None,
+        target_uri: None,
+        protocol_tag: None,
     })
 }
 
@@ -872,6 +907,9 @@ pub fn open_with_entry(app: DesktopEntry, paths: Vec<PathBuf>) {
 
 /// Execute a local binary/AppImage directly, or launch a `.desktop` entry.
 pub fn run_program(path: &Path) -> Result<(), String> {
+    if !crate::disks::is_local_path(path) {
+        return Err(tr!("cannot-run-remote-program"));
+    }
     if path.extension().is_some_and(|e| e == "desktop") {
         let id = path
             .file_name()

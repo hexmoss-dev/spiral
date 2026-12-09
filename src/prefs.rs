@@ -120,6 +120,10 @@ pub struct Views {
     pub show_computer: bool,
     /// Show the summary on the Computer page.
     pub show_computer_summary: bool,
+    /// Show network browsing, shares, and saved servers.
+    pub use_network: bool,
+    /// Saved remote server URIs, most recent first.
+    pub network_servers: Vec<String>,
     /// Where windows opened without a location start.
     pub start_location: StartLocation,
     /// Offer colour tags.
@@ -170,6 +174,8 @@ impl Default for Views {
             show_favorites: true,
             show_computer: false,
             show_computer_summary: true,
+            use_network: true,
+            network_servers: Vec::new(),
             start_location: StartLocation::Home,
             use_tags: false,
             tags: Vec::new(),
@@ -487,6 +493,10 @@ pub fn relocate_hidden_places(from: &Path, to: &Path) {
 
 pub fn use_tags() -> bool {
     with_views(|v| v.use_tags)
+}
+
+pub fn use_network() -> bool {
+    with_views(|v| v.use_network)
 }
 
 pub fn column_view() -> bool {

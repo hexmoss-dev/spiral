@@ -49,7 +49,11 @@ pub fn load(
                 .collect();
             (list, None)
         }
-        Location::Computer => (Vec::new(), None),
+        Location::Network => (
+            crate::vfs::discovered_file_entries(&crate::vfs::cached_discovered()),
+            None,
+        ),
+        Location::Computer | Location::RemoteHost(_) | Location::Remote(_) => (Vec::new(), None),
     };
 
     let folders_first = crate::prefs::folders_first();
@@ -97,6 +101,7 @@ pub fn read_directory(
         Ok(r) => r,
         Err(e) => return Some(crate::ops::walk::describe(&e)),
     };
+    let read_tags = read_tags && crate::disks::supports_xattrs(dir);
     let parent_writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
     let mut read = read.flatten().peekable();
     while read.peek().is_some() && !cancel.load(Ordering::Relaxed) {
@@ -124,7 +129,7 @@ fn entry_of(
         return None;
     }
     let path = item.path();
-    let mut entry = file_utils::inspect_path_in_dir(&path, Some(parent_writable), read_tags)?;
+    let mut entry = file_utils::inspect_dir_entry(&path, parent_writable, read_tags)?;
     if count_items
         && entry.is_dir
         && let Ok(sub) = fs::read_dir(&path)
