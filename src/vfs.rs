@@ -449,17 +449,26 @@ pub fn friendly_crumbs_in(
     Some(crumbs)
 }
 
+fn discovered_icon_name(entry: &DiscoveredEntry) -> String {
+    let base = entry
+        .icon_name
+        .strip_suffix("-symbolic")
+        .unwrap_or(&entry.icon_name);
+    let is_root = RemoteUri::parse(&entry.uri).is_ok_and(|uri| uri.path() == "/");
+    if base.is_empty() || (is_root && base == "folder-remote") {
+        "network-server".to_owned()
+    } else {
+        base.to_owned()
+    }
+}
+
 pub fn discovered_file_entries(entries: &[DiscoveredEntry]) -> Vec<crate::file_utils::FileEntry> {
     entries
         .iter()
         .filter(|entry| !entry.is_removable)
         .filter_map(|entry| {
             let tag = network_protocol_tag(&entry.protocol_tag)?;
-            let icon = if entry.icon_name.is_empty() {
-                "network-server".to_owned()
-            } else {
-                entry.icon_name.clone()
-            };
+            let icon = discovered_icon_name(entry);
             Some(crate::file_utils::FileEntry {
                 path: PathBuf::from(format!("/network/{}", entry.id)),
                 name: entry.display_name.clone(),
@@ -1094,5 +1103,68 @@ mod tests {
         assert_eq!(entries[0].display_name, "NAS");
         assert_eq!(entries[0].protocol_tag.as_deref(), Some("SMB"));
         assert_eq!(entries[0].target_uri.as_deref(), Some("smb://nas.local/"));
+    }
+
+    #[test]
+    fn discovered_file_entries_use_full_color_host_and_share_icons() {
+        let entry = |id: &str, uri: &str, icon_name: &str, protocol_tag: &str| DiscoveredEntry {
+            id: id.into(),
+            uri: uri.into(),
+            display_name: id.into(),
+            icon_name: icon_name.into(),
+            protocol_tag: protocol_tag.into(),
+            is_removable: false,
+            bus_device: String::new(),
+        };
+        let raw = vec![
+            entry(
+                "smb-host",
+                "smb://thinkcentre/",
+                "folder-remote-symbolic",
+                "SMB",
+            ),
+            entry(
+                "sftp-host",
+                "sftp://box.local/",
+                "folder-remote-symbolic",
+                "SFTP",
+            ),
+            entry(
+                "nfs-export",
+                "nfs://thinkcentre/bak",
+                "folder-remote-symbolic",
+                "NFS",
+            ),
+            entry("empty-icon", "dav://files.local/share", "", "DAV"),
+            entry("symbolic-only", "davs://files.local/", "-symbolic", "DAVS"),
+            entry(
+                "custom-icon",
+                "smb://workgroup/",
+                "network-workgroup-symbolic",
+                "SMB",
+            ),
+        ];
+        let entries = discovered_file_entries(&raw);
+        let icons: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|item| {
+                assert!(
+                    !item.icon_name.ends_with("-symbolic"),
+                    "{} kept symbolic suffix: {}",
+                    item.name,
+                    item.icon_name
+                );
+                (item.name.as_str(), item.icon_name.as_str())
+            })
+            .collect();
+        let expected = vec![
+            ("smb-host", "network-server"),
+            ("sftp-host", "network-server"),
+            ("nfs-export", "folder-remote"),
+            ("empty-icon", "network-server"),
+            ("symbolic-only", "network-server"),
+            ("custom-icon", "network-workgroup"),
+        ];
+        assert_eq!(icons, expected);
     }
 }
