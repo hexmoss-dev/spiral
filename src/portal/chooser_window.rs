@@ -2,11 +2,13 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Instant;
 
 use crate::tr;
@@ -97,7 +99,8 @@ struct ChooserSession {
     save_name: String,
     error: Option<String>,
     last_click: Option<(usize, Instant)>,
-    reply: Option<oneshot::Sender<ashpd::backend::Result<SelectedFiles>>>,
+    reply: Arc<Mutex<Option<oneshot::Sender<ashpd::backend::Result<SelectedFiles>>>>>,
+    _cancel_watch: Option<meridian_loop::Task>,
     chrome: AppWindow,
     /// The location typed in place of the path, while it is.
     location_input: Option<String>,
@@ -431,7 +434,16 @@ impl PortalApp {
     fn finish_session(&mut self, id: u64, res: ashpd::backend::Result<SelectedFiles>) {
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
             let mut sess = self.sessions.remove(pos);
-            if let Some(reply) = sess.reply.take() {
+            sess.search_cancel.store(true, Ordering::Relaxed);
+            if let Some(prompt) = sess.vfs_prompt.take() {
+                prompt.cancel();
+            }
+            if let Some(reply) = sess
+                .reply
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
                 let _ = reply.send(res);
             }
         }
@@ -450,7 +462,12 @@ impl PortalApp {
             &self.sender,
             move |told| Message::Chrome(id, told),
         );
-        let sess = build_session(id, req, chrome);
+        let mut sess = build_session(id, req, chrome);
+        sess._cancel_watch = Some(watch_reply_cancellation(
+            id,
+            Arc::clone(&sess.reply),
+            self.sender.clone(),
+        ));
         let (loc, show_hidden, sort, rev) = (
             sess.location.clone(),
             sess.show_hidden,
@@ -946,7 +963,19 @@ impl PortalApp {
     fn confirm_new_folder(&mut self, id: u64) {
         let made = self.session_mut(id).and_then(|s| {
             let name = s.new_folder.take()?;
-            let path = s.location.as_path()?.join(name.trim());
+            let trimmed = name.trim();
+            let dir = s.location.as_path()?;
+            if let Verdict::Error(error) =
+                crate::naming::validate(trimmed, None, true, crate::naming::name_max(dir))
+            {
+                s.error = Some(if error.is_empty() {
+                    tr!("enter-a-valid-file-name")
+                } else {
+                    error
+                });
+                return None;
+            }
+            let path = dir.join(trimmed);
             match std::fs::create_dir(&path) {
                 Ok(()) => {
                     s.select_after = Some(path);
@@ -1080,8 +1109,19 @@ impl PortalApp {
                 }
             }
             Message::SelectFilter(id, idx) => {
-                if let Some(s) = self.session_mut(id) {
+                if let Some(s) = self.session_mut(id)
+                    && idx < s.filters.len()
+                    && s.active_filter != idx
+                {
                     s.active_filter = idx;
+                    s.selection.clear();
+                    s.band_base = None;
+                    s.last_click = None;
+                    if let Some(cursor) = &s.cursor
+                        && !s.visible_entries().iter().any(|e| &e.path == cursor)
+                    {
+                        s.cursor = None;
+                    }
                 }
             }
             Message::SetChoice(id, key, value) => {
@@ -1342,12 +1382,16 @@ fn open_accept_paths(
     Ok(list)
 }
 
-fn build_selected_files(s: &ChooserSession, paths: Vec<PathBuf>) -> SelectedFiles {
+fn build_selected_files(
+    s: &ChooserSession,
+    paths: Vec<PathBuf>,
+) -> ashpd::backend::Result<SelectedFiles> {
     let mut sel = SelectedFiles::default();
     for p in paths {
-        if let Ok(uri) = Uri::parse(&uri_of_path(&p)) {
-            sel = sel.uri(uri);
-        }
+        let raw = uri_of_path(&p);
+        let uri = Uri::parse(&raw)
+            .map_err(|err| PortalError::Failed(format!("invalid file URI {raw}: {err}")))?;
+        sel = sel.uri(uri);
     }
     for (k, v) in &s.choice_values {
         sel = sel.choice(k, v);
@@ -1355,7 +1399,7 @@ fn build_selected_files(s: &ChooserSession, paths: Vec<PathBuf>) -> SelectedFile
     if let Some(f) = s.filters.get(s.active_filter) {
         sel = sel.current_filter(Some(f.clone()));
     }
-    sel
+    Ok(sel)
 }
 
 fn check_save_overwrite(s: &mut ChooserSession, paths: &[PathBuf]) -> bool {
@@ -1410,7 +1454,7 @@ fn resolve_accept_outcome(s: &mut ChooserSession) -> AcceptOutcome {
         },
         Mode::Save => {
             let name = s.save_name.trim();
-            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            if !valid_single_name(name) {
                 s.error = Some(tr!("enter-a-valid-file-name"));
                 return AcceptOutcome::Stay;
             }
@@ -1423,17 +1467,22 @@ fn resolve_accept_outcome(s: &mut ChooserSession) -> AcceptOutcome {
             let Some(dir) = s.location.as_path() else {
                 return AcceptOutcome::Stay;
             };
-            names
+            let list: Vec<PathBuf> = names
                 .iter()
-                .filter_map(|n| n.file_name())
+                .filter_map(|n| safe_save_file_name(n))
                 .map(|n| dir.join(n))
-                .collect()
+                .collect();
+            if list.is_empty() {
+                s.error = Some(tr!("enter-a-valid-file-name"));
+                return AcceptOutcome::Stay;
+            }
+            list
         }
     };
     if matches!(s.mode, Mode::Save | Mode::SaveFiles(_)) && !check_save_overwrite(s, &paths) {
         return AcceptOutcome::Stay;
     }
-    AcceptOutcome::Reply(Ok(build_selected_files(s, paths)))
+    AcceptOutcome::Reply(build_selected_files(s, paths))
 }
 
 impl Component for PortalApp {
@@ -1564,6 +1613,75 @@ fn filter_matches(filter: &FileFilter, entry: &FileEntry) -> bool {
     types.iter().any(|kind| mime.is_a(&entry.mime_type, kind))
 }
 
+fn watch_reply_cancellation(
+    id: u64,
+    reply_slot: Arc<Mutex<Option<oneshot::Sender<ashpd::backend::Result<SelectedFiles>>>>>,
+    sender: Sender<Message>,
+) -> meridian_loop::Task {
+    meridian_loop::Task::start(async move {
+        futures_util::future::poll_fn(|cx| {
+            let mut guard = reply_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_mut() {
+                Some(tx) => tx.poll_canceled(cx),
+                None => Poll::Ready(()),
+            }
+        })
+        .await;
+        let still_open = reply_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if still_open {
+            sender.send(Message::Cancel(id));
+        }
+    })
+}
+
+fn valid_single_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+fn safe_portal_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return None;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn safe_save_file_name(path: &Path) -> Option<OsString> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None)
+            if !name.is_empty() && !name.as_encoded_bytes().contains(&0) =>
+        {
+            Some(name.to_os_string())
+        }
+        _ => None,
+    }
+}
+
+fn unescape_mnemonic(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if chars.peek() == Some(&'_') {
+                chars.next();
+                out.push('_');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
     let vp = crate::prefs::views();
     let parent = req.parent.as_ref().and_then(|p| match p {
@@ -1582,19 +1700,30 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
                 o.filters().to_vec(),
                 o.current_filter().cloned(),
                 o.choices().to_vec(),
-                o.current_folder().map(|p| p.as_ref().to_path_buf()),
+                o.current_folder()
+                    .and_then(|p| safe_portal_path(p.as_ref())),
                 String::new(),
             ),
             Kind::Save(o) => {
-                let start = o
-                    .current_file()
-                    .and_then(|f| f.as_ref().parent().map(Path::to_path_buf))
-                    .or_else(|| o.current_folder().map(|p| p.as_ref().to_path_buf()));
+                let safe_file = o.current_file().and_then(|f| safe_portal_path(f.as_ref()));
+                let start = safe_file
+                    .as_deref()
+                    .and_then(|f| f.parent().map(Path::to_path_buf))
+                    .or_else(|| {
+                        o.current_folder()
+                            .and_then(|p| safe_portal_path(p.as_ref()))
+                    });
                 let name = o
                     .current_name()
-                    .and_then(|n| Path::new(n).file_name())
-                    .or_else(|| o.current_file().and_then(|f| f.as_ref().file_name()))
-                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| valid_single_name(n))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        safe_file
+                            .as_deref()
+                            .and_then(|f| f.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|n| valid_single_name(n))
+                    })
                     .unwrap_or_default();
                 (
                     Mode::Save,
@@ -1608,13 +1737,19 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
                 )
             }
             Kind::SaveFiles(o) => (
-                Mode::SaveFiles(o.files().iter().map(|f| f.as_ref().to_path_buf()).collect()),
+                Mode::SaveFiles(
+                    o.files()
+                        .iter()
+                        .filter_map(|f| safe_save_file_name(f.as_ref()).map(PathBuf::from))
+                        .collect(),
+                ),
                 o.accept_label().map(str::to_owned),
                 o.modal().unwrap_or(true),
                 Vec::new(),
                 None,
                 o.choices().to_vec(),
-                o.current_folder().map(|p| p.as_ref().to_path_buf()),
+                o.current_folder()
+                    .and_then(|p| safe_portal_path(p.as_ref())),
                 String::new(),
             ),
         };
@@ -1636,11 +1771,23 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
 
     let mut choice_values = HashMap::new();
     for c in &choices {
-        choice_values.insert(c.id().to_owned(), c.initial_selection().to_owned());
+        let initial = c.initial_selection();
+        let value = if c.pairs().is_empty() {
+            if initial == "true" { "true" } else { "false" }.to_owned()
+        } else if c.pairs().iter().any(|(k, _)| *k == initial) {
+            initial.to_owned()
+        } else {
+            c.pairs()
+                .first()
+                .map(|(k, _)| (*k).to_owned())
+                .unwrap_or_default()
+        };
+        choice_values.insert(c.id().to_owned(), value);
     }
 
     let accept = accept_label
-        .map(|s| s.replace('_', ""))
+        .map(|s| unescape_mnemonic(&s))
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| match mode {
             Mode::Open {
                 directory: true, ..
@@ -1700,7 +1847,8 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
         connect_server: None,
         vfs_prompt: None,
         last_click: None,
-        reply: Some(req.reply),
+        reply: Arc::new(Mutex::new(Some(req.reply))),
+        _cancel_watch: None,
     }
 }
 
@@ -2251,7 +2399,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             directory: true, ..
         } => s.location.as_path().is_some() || !s.selection.is_empty(),
         Mode::Save => !s.save_name.trim().is_empty() && s.location.as_path().is_some(),
-        Mode::SaveFiles(_) => s.location.as_path().is_some(),
+        Mode::SaveFiles(names) => s.location.as_path().is_some() && !names.is_empty(),
     };
 
     let footer = column![
@@ -2471,7 +2619,9 @@ fn new_folder_dialog(s: &ChooserSession, name: &str) -> View<Message> {
         Verdict::Warning(warning) => (true, Some((warning, false))),
         Verdict::Error(error) => (false, (!error.is_empty()).then_some((error, true))),
     };
-    let (valid, note) = if valid && dir.is_some_and(|dir| dir.join(name.trim()).exists()) {
+    let (valid, note) = if valid
+        && dir.is_some_and(|dir| std::fs::symlink_metadata(dir.join(name.trim())).is_ok())
+    {
         (false, Some((tr!("a-folder-with-this-name-already"), true)))
     } else {
         (valid, note)
@@ -2738,5 +2888,26 @@ mod tests {
         driver.send(Message::ItemClick(id, 1, Modifiers::default()));
         assert!(driver.with(|app| app.sessions.is_empty()));
         assert!(reply_rx.try_recv().unwrap().is_some());
+    }
+
+    #[test]
+    fn dropping_reply_receiver_cancels_and_closes_chooser_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "hello").unwrap();
+        let (mut driver, _id, reply_rx) = spawn_open_chooser(dir.path(), 1);
+        assert_eq!(driver.with(|app| app.sessions.len()), 1);
+
+        drop(reply_rx);
+        driver.run_until("session closed on reply cancellation", |d| {
+            d.with(|app| app.sessions.is_empty())
+        });
+    }
+
+    #[test]
+    fn mnemonic_unescape_preserves_doubled_underscores() {
+        assert_eq!(unescape_mnemonic("_Save"), "Save");
+        assert_eq!(unescape_mnemonic("Save _As"), "Save As");
+        assert_eq!(unescape_mnemonic("my__file"), "my_file");
+        assert_eq!(unescape_mnemonic("_"), "");
     }
 }
