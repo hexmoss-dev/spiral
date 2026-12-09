@@ -2,7 +2,7 @@
 
 ## What you need
 
-To build: Rust 1.92 or newer, `just`, the toolkit's `meridian-*` crates, and the
+To build: Rust 1.95 or newer, `just`, the toolkit's `meridian-*` crates, and the
 development packages of fontconfig, xkbcommon and libseccomp. On Fedora that is
 `fontconfig-devel libxkbcommon-devel libseccomp-devel just`; on Debian
 `libfontconfig-dev libxkbcommon-dev libseccomp-dev just`. `just check` also wants
