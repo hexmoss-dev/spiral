@@ -689,13 +689,13 @@ tag-colour = Цвет тега
 remove = Удалить
 remove-2 = Удалить…
 remove-tag-name = Удалить тег «{ $name }»?
-no-file-carries-it = Её нет ни на одном файле.
+no-file-carries-it = Его нет ни на одном файле.
 it-will-be-taken-off-the =
     { $count ->
-        [one] Она будет снята с { $count } файла, на котором стоит.
-        [few] Она будет снята с { $count } файлов, на которых стоит.
-        [many] Она будет снята с { $count } файлов, на которых стоит.
-       *[other] Она будет снята с { $count } файлов, на которых стоит.
+        [one] Он будет снят с { $count } файла, на котором стоит.
+        [few] Он будет снят с { $count } файлов, на которых стоит.
+        [many] Он будет снят с { $count } файлов, на которых стоит.
+       *[other] Он будет снят с { $count } файлов, на которых стоит.
     }
 could-not-tag-name = Не удалось добавить тег к «{ $name }»
 change-icon = Сменить значок…
@@ -742,3 +742,53 @@ open-parent-folder = Открыть родительскую папку
 open-original-folder = Открыть исходную папку
 open-link-target-location = Открыть расположение цели ссылки
 mixed = Смешанные
+unsupported-server-scheme = Адреса «{ $scheme }://» не поддерживаются.
+server-address-cannot-include-password = Адрес сервера не может содержать пароль.
+server-address-needs-host = Введите имя сервера или IP-адрес.
+invalid-server-address = Недопустимый адрес сервера: { $detail }
+user-on-host = { $user } на { $host }
+vfs-service-unavailable = Служба удалённого монтирования недоступна.
+supported-server-addresses = Поддерживаемые адреса: { $schemes }
+dav-cleartext-notice = Обычный WebDAV передаёт пароли и файлы без шифрования. По возможности используйте davs://.
+forget-this-server = Забыть этот сервер
+recent-servers = Недавние серверы
+server-address = Адрес сервера
+connecting = Подключение…
+connect = Подключиться
+connect-to-server = Подключиться к серверу
+connect-to-server-ellipsis = Подключиться к серверу…
+authentication-required = Требуется аутентификация
+unknown-host-key-title = Неизвестный ключ узла
+unknown-host-key-body = Подлинность узла «{ $host }» (порт { $port }) не удалось проверить. Проверьте его отпечаток перед подключением.
+changed-host-key-title = Ключ узла изменился
+changed-host-key-body = Ключ узла «{ $host }» (порт { $port }) не совпадает с сохранённым. Кто-то может перехватывать соединение, или ключ сервера был заменён.
+key-algorithm = Алгоритм
+sha256-fingerprint = Отпечаток SHA-256
+remember-host-key = Запомнить ключ узла
+connect-anyway = Подключиться всё равно
+untrusted-certificate-title = Недоверенный сертификат
+untrusted-certificate-body = Сертификату для «{ $host }» (порт { $port }) не удалось доверять: { $reason }
+certificate-subject = Субъект
+certificate-issuer = Издатель
+remember-certificate = Запомнить сертификат
+unlock-device-title = Разблокируйте «{ $name }»
+unlock-device-default-body = Разблокируйте устройство и переключите его USB-подключение в режим передачи файлов, затем попробуйте снова.
+try-again = Попробовать снова
+connect-to-uri = Введите учётные данные для { $uri }.
+connect-anonymously = Подключиться анонимно
+username = Имя пользователя
+domain = Домен
+password = Пароль
+remember-password = Хранение пароля
+forget-immediately = Забыть сразу
+remember-until-logout = Запомнить до выхода из сеанса
+remember-forever = Запомнить навсегда
+disconnect = Отключить
+force-disconnect = Отключить принудительно
+forget-server = Забыть сервер
+not-connected = Не подключено
+no-servers-found = Серверы не найдены
+no-servers-found-description = Здесь отображаются устройства, объявляющие себя в сети. К остальным можно подключиться через «Подключиться к серверу…».
+no-shared-folders = Нет общих папок
+connection-lost-reason = Соединение потеряно: { $reason }
+cannot-run-remote-program = Программы в удалённых расположениях нельзя запускать.
