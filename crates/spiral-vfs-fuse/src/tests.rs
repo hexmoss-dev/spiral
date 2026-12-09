@@ -1,0 +1,1291 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use rfuse3::raw::{Filesystem, Request, Session};
+use spiral_vfs_common::{
+    BootstrapPayload, ExportEntry, PromptReply, PromptRequest, RemoteUri, Scheme,
+    SupervisorToWorker, WorkerMode, WorkerToSupervisor, create_bootstrap_socketpair, read_frame,
+    write_frame,
+};
+
+use crate::backend::{
+    BackendCapabilities, BackendEvent, DirEntry, FsStats, NodeAttr, NodeKind, OpenHandle,
+    ReadHandle, RemoteId, SetAttr, Timestamp, VfsBackend, WriteHandle,
+};
+use crate::cache::MetadataCache;
+use crate::error::{VfsError, VfsResult};
+use crate::fs::{FuseAdapter, FuseConfig, build_mount_options};
+use crate::inode::{InodeTable, ROOT_INO};
+use crate::name::validate_entry_name;
+use crate::retry::{BackoffConfig, reconnect_with_backoff};
+use crate::sandbox::{SandboxPaths, SandboxProfile, apply_sandbox};
+use crate::spool::{SpoolConfig, SpoolFile};
+use crate::worker::{ConnectRequest, ConnectedBackend, PromptChannel, WorkerFactory};
+
+#[derive(Clone)]
+struct MemNode {
+    id: u64,
+    kind: NodeKind,
+    perm: u16,
+    data: Vec<u8>,
+    children: BTreeMap<String, u64>,
+}
+
+impl MemNode {
+    fn attr(&self) -> NodeAttr {
+        let size = u64::try_from(self.data.len()).expect("len fits in u64");
+        NodeAttr {
+            id: RemoteId::from_u64(self.id),
+            kind: self.kind,
+            size,
+            perm: self.perm,
+            nlink: if self.kind == NodeKind::Directory {
+                2
+            } else {
+                1
+            },
+            uid: 0,
+            gid: 0,
+            atime: Timestamp::default(),
+            mtime: Timestamp::default(),
+            ctime: Timestamp::default(),
+        }
+    }
+}
+
+struct MemState {
+    next_id: u64,
+    next_handle: u64,
+    nodes: BTreeMap<u64, MemNode>,
+    read_handles: BTreeMap<u64, u64>,
+    write_handles: BTreeMap<u64, u64>,
+    injected_entries: Vec<String>,
+    lookup_error: Option<VfsError>,
+    lookup_delay: Duration,
+    flush_error: Option<VfsError>,
+}
+
+impl Default for MemState {
+    fn default() -> Self {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1,
+            MemNode {
+                id: 1,
+                kind: NodeKind::Directory,
+                perm: 0o755,
+                data: Vec::new(),
+                children: BTreeMap::new(),
+            },
+        );
+        Self {
+            next_id: 2,
+            next_handle: 1,
+            nodes,
+            read_handles: BTreeMap::new(),
+            write_handles: BTreeMap::new(),
+            injected_entries: Vec::new(),
+            lookup_error: None,
+            lookup_delay: Duration::ZERO,
+            flush_error: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct InMemoryBackend {
+    state: Arc<Mutex<MemState>>,
+    caps: BackendCapabilities,
+    lookup_calls: Arc<AtomicUsize>,
+    getattr_calls: Arc<AtomicUsize>,
+    released_handles: Arc<AtomicUsize>,
+}
+
+impl InMemoryBackend {
+    fn new(caps: BackendCapabilities) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MemState::default())),
+            caps,
+            lookup_calls: Arc::new(AtomicUsize::new(0)),
+            getattr_calls: Arc::new(AtomicUsize::new(0)),
+            released_handles: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn decode_id(id: &RemoteId) -> VfsResult<u64> {
+        let bytes: [u8; 8] = id.as_bytes().try_into().map_err(|_| VfsError::Stale)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn insert_file(&self, parent: u64, name: &str, content: &[u8]) -> u64 {
+        let mut state = self.state.lock().expect("lock");
+        let id = state.next_id;
+        state.next_id += 1;
+        state.nodes.insert(
+            id,
+            MemNode {
+                id,
+                kind: NodeKind::File,
+                perm: 0o644,
+                data: content.to_vec(),
+                children: BTreeMap::new(),
+            },
+        );
+        state
+            .nodes
+            .get_mut(&parent)
+            .expect("parent")
+            .children
+            .insert(name.to_owned(), id);
+        id
+    }
+}
+
+#[async_trait]
+impl VfsBackend for InMemoryBackend {
+    fn root_id(&self) -> RemoteId {
+        RemoteId::from_u64(1)
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        self.caps
+    }
+
+    async fn statfs(&self) -> VfsResult<FsStats> {
+        Ok(FsStats {
+            blocks: 1024,
+            bfree: 512,
+            bavail: 512,
+            files: 1024,
+            ffree: 512,
+            bsize: 4096,
+            namelen: 255,
+            frsize: 4096,
+        })
+    }
+
+    async fn lookup(&self, parent: &RemoteId, name: &str) -> VfsResult<NodeAttr> {
+        self.lookup_calls.fetch_add(1, Ordering::SeqCst);
+        let (delay, injected_err) = {
+            let state = self.state.lock().expect("lock");
+            (state.lookup_delay, state.lookup_error.clone())
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(err) = injected_err {
+            return Err(err);
+        }
+        let parent_id = Self::decode_id(parent)?;
+        let state = self.state.lock().expect("lock");
+        let dir = state.nodes.get(&parent_id).ok_or(VfsError::NotFound)?;
+        let child_id = dir.children.get(name).ok_or(VfsError::NotFound)?;
+        Ok(state.nodes.get(child_id).ok_or(VfsError::Stale)?.attr())
+    }
+
+    async fn getattr(&self, id: &RemoteId) -> VfsResult<NodeAttr> {
+        self.getattr_calls.fetch_add(1, Ordering::SeqCst);
+        let node_id = Self::decode_id(id)?;
+        let state = self.state.lock().expect("lock");
+        Ok(state.nodes.get(&node_id).ok_or(VfsError::NotFound)?.attr())
+    }
+
+    async fn readdir(&self, id: &RemoteId) -> VfsResult<Vec<DirEntry>> {
+        let dir_id = Self::decode_id(id)?;
+        let state = self.state.lock().expect("lock");
+        let dir = state.nodes.get(&dir_id).ok_or(VfsError::NotFound)?;
+        let mut out: Vec<DirEntry> = dir
+            .children
+            .iter()
+            .filter_map(|(name, child_id)| {
+                Some(DirEntry {
+                    name: name.clone(),
+                    attr: state.nodes.get(child_id)?.attr(),
+                })
+            })
+            .collect();
+        for (idx, bad) in state.injected_entries.iter().enumerate() {
+            out.push(DirEntry {
+                name: bad.clone(),
+                attr: NodeAttr {
+                    id: RemoteId::from_u64(9000 + idx as u64),
+                    kind: NodeKind::File,
+                    size: 0,
+                    perm: 0o644,
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    atime: Timestamp::default(),
+                    mtime: Timestamp::default(),
+                    ctime: Timestamp::default(),
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    async fn open_read(&self, id: &RemoteId) -> VfsResult<ReadHandle> {
+        let node_id = Self::decode_id(id)?;
+        let mut state = self.state.lock().expect("lock");
+        if !state.nodes.contains_key(&node_id) {
+            return Err(VfsError::NotFound);
+        }
+        let handle = state.next_handle;
+        state.next_handle += 1;
+        state.read_handles.insert(handle, node_id);
+        Ok(ReadHandle(handle))
+    }
+
+    async fn read(&self, handle: ReadHandle, offset: u64, size: u32) -> VfsResult<Bytes> {
+        let state = self.state.lock().expect("lock");
+        let node_id = state.read_handles.get(&handle.0).ok_or(VfsError::Stale)?;
+        let node = state.nodes.get(node_id).ok_or(VfsError::Stale)?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= node.data.len() {
+            return Ok(Bytes::new());
+        }
+        let end = start.saturating_add(size as usize).min(node.data.len());
+        Ok(Bytes::copy_from_slice(&node.data[start..end]))
+    }
+
+    async fn open_write(&self, id: &RemoteId, flags: u32) -> VfsResult<WriteHandle> {
+        let node_id = Self::decode_id(id)?;
+        let mut state = self.state.lock().expect("lock");
+        let node = state.nodes.get_mut(&node_id).ok_or(VfsError::NotFound)?;
+        if flags.cast_signed() & libc::O_TRUNC != 0 {
+            node.data.clear();
+        }
+        let handle = state.next_handle;
+        state.next_handle += 1;
+        state.write_handles.insert(handle, node_id);
+        Ok(WriteHandle(handle))
+    }
+
+    async fn write(&self, handle: WriteHandle, offset: u64, data: Bytes) -> VfsResult<u32> {
+        let mut state = self.state.lock().expect("lock");
+        let node_id = *state.write_handles.get(&handle.0).ok_or(VfsError::Stale)?;
+        let node = state.nodes.get_mut(&node_id).ok_or(VfsError::Stale)?;
+        let start = usize::try_from(offset).map_err(|_| VfsError::NoSpace)?;
+        let end = start.checked_add(data.len()).ok_or(VfsError::NoSpace)?;
+        if node.data.len() < end {
+            node.data.resize(end, 0);
+        }
+        node.data[start..end].copy_from_slice(&data);
+        u32::try_from(data.len()).map_err(|_| VfsError::InvalidInput("write too large".into()))
+    }
+
+    async fn flush(&self, _handle: WriteHandle) -> VfsResult<()> {
+        let state = self.state.lock().expect("lock");
+        match &state.flush_error {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn fsync(&self, _handle: WriteHandle, _datasync: bool) -> VfsResult<()> {
+        Ok(())
+    }
+
+    async fn release(&self, handle: OpenHandle) -> VfsResult<()> {
+        let mut state = self.state.lock().expect("lock");
+        match handle {
+            OpenHandle::Read(rh) => {
+                state.read_handles.remove(&rh.0);
+            }
+            OpenHandle::Write(wh) => {
+                state.write_handles.remove(&wh.0);
+            }
+        }
+        self.released_handles.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn create(
+        &self,
+        parent: &RemoteId,
+        name: &str,
+        mode: u32,
+        _flags: u32,
+    ) -> VfsResult<(NodeAttr, WriteHandle)> {
+        let parent_id = Self::decode_id(parent)?;
+        let mut state = self.state.lock().expect("lock");
+        let id = state.next_id;
+        state.next_id += 1;
+        let perm = u16::try_from(mode & 0o777).unwrap_or(0o644);
+        let node = MemNode {
+            id,
+            kind: NodeKind::File,
+            perm,
+            data: Vec::new(),
+            children: BTreeMap::new(),
+        };
+        let attr = node.attr();
+        state.nodes.insert(id, node);
+        state
+            .nodes
+            .get_mut(&parent_id)
+            .ok_or(VfsError::NotFound)?
+            .children
+            .insert(name.to_owned(), id);
+        let handle = state.next_handle;
+        state.next_handle += 1;
+        state.write_handles.insert(handle, id);
+        Ok((attr, WriteHandle(handle)))
+    }
+
+    async fn setattr(&self, id: &RemoteId, attr: SetAttr) -> VfsResult<NodeAttr> {
+        let node_id = Self::decode_id(id)?;
+        let mut state = self.state.lock().expect("lock");
+        let node = state.nodes.get_mut(&node_id).ok_or(VfsError::NotFound)?;
+        if let Some(size) = attr.size {
+            let len = usize::try_from(size).map_err(|_| VfsError::NoSpace)?;
+            node.data.resize(len, 0);
+        }
+        if let Some(mode) = attr.mode {
+            node.perm = u16::try_from(mode & 0o777).unwrap_or(node.perm);
+        }
+        Ok(node.attr())
+    }
+
+    async fn unlink(&self, parent: &RemoteId, name: &str) -> VfsResult<()> {
+        let parent_id = Self::decode_id(parent)?;
+        let mut state = self.state.lock().expect("lock");
+        state
+            .nodes
+            .get_mut(&parent_id)
+            .ok_or(VfsError::NotFound)?
+            .children
+            .remove(name)
+            .ok_or(VfsError::NotFound)?;
+        Ok(())
+    }
+
+    async fn mkdir(&self, parent: &RemoteId, name: &str, mode: u32) -> VfsResult<NodeAttr> {
+        let parent_id = Self::decode_id(parent)?;
+        let mut state = self.state.lock().expect("lock");
+        if state
+            .nodes
+            .get(&parent_id)
+            .ok_or(VfsError::NotFound)?
+            .children
+            .contains_key(name)
+        {
+            return Err(VfsError::AlreadyExists);
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let node = MemNode {
+            id,
+            kind: NodeKind::Directory,
+            perm: u16::try_from(mode & 0o777).unwrap_or(0o755),
+            data: Vec::new(),
+            children: BTreeMap::new(),
+        };
+        let attr = node.attr();
+        state.nodes.insert(id, node);
+        state
+            .nodes
+            .get_mut(&parent_id)
+            .ok_or(VfsError::NotFound)?
+            .children
+            .insert(name.to_owned(), id);
+        Ok(attr)
+    }
+
+    async fn rmdir(&self, parent: &RemoteId, name: &str) -> VfsResult<()> {
+        let parent_id = Self::decode_id(parent)?;
+        let mut state = self.state.lock().expect("lock");
+        let child_id = *state
+            .nodes
+            .get(&parent_id)
+            .ok_or(VfsError::NotFound)?
+            .children
+            .get(name)
+            .ok_or(VfsError::NotFound)?;
+        let child = state.nodes.get(&child_id).ok_or(VfsError::NotFound)?;
+        if child.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        if !child.children.is_empty() {
+            return Err(VfsError::DirectoryNotEmpty);
+        }
+        state
+            .nodes
+            .get_mut(&parent_id)
+            .expect("parent")
+            .children
+            .remove(name);
+        Ok(())
+    }
+
+    async fn rename(
+        &self,
+        old_parent: &RemoteId,
+        old_name: &str,
+        new_parent: &RemoteId,
+        new_name: &str,
+        _flags: u32,
+    ) -> VfsResult<()> {
+        let old_dir = Self::decode_id(old_parent)?;
+        let new_dir = Self::decode_id(new_parent)?;
+        let mut state = self.state.lock().expect("lock");
+        let child_id = state
+            .nodes
+            .get_mut(&old_dir)
+            .ok_or(VfsError::NotFound)?
+            .children
+            .remove(old_name)
+            .ok_or(VfsError::NotFound)?;
+        state
+            .nodes
+            .get_mut(&new_dir)
+            .ok_or(VfsError::NotFound)?
+            .children
+            .insert(new_name.to_owned(), child_id);
+        Ok(())
+    }
+
+    async fn copy_file_range(
+        &self,
+        src: ReadHandle,
+        src_off: u64,
+        dst: WriteHandle,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
+        let chunk = self.read(src, src_off, len_u32).await?;
+        let written = self.write(dst, dst_off, chunk).await?;
+        Ok(u64::from(written))
+    }
+}
+
+fn next_req() -> Request {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Request {
+        unique: NEXT.fetch_add(1, Ordering::Relaxed),
+        uid: 1000,
+        gid: 1000,
+        pid: 1000,
+    }
+}
+
+fn rw_caps() -> BackendCapabilities {
+    BackendCapabilities {
+        can_copy_range: true,
+        has_random_write: true,
+        has_xattrs: false,
+        is_read_only: false,
+    }
+}
+
+#[tokio::test]
+async fn sanitizer_rejects_and_filters_unsafe_entry_names() {
+    for bad in ["", ".", "..", "dir/file", "bad\0name"] {
+        assert_eq!(
+            validate_entry_name(bad)
+                .expect_err("expected error")
+                .to_errno(),
+            libc::EINVAL
+        );
+    }
+    let backend = InMemoryBackend::new(rw_caps());
+    backend.insert_file(1, "clean.txt", b"ok");
+    backend.state.lock().expect("lock").injected_entries = vec![
+        String::new(),
+        ".".into(),
+        "..".into(),
+        "a/b".into(),
+        "x\0y".into(),
+    ];
+    let adapter = FuseAdapter::new(backend, FuseConfig::default());
+    assert_eq!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("../etc"))
+            .await
+            .expect_err("expected error"),
+        libc::EINVAL.into()
+    );
+    let dir = adapter
+        .opendir(next_req(), ROOT_INO, 0)
+        .await
+        .expect("opendir");
+    let reply = adapter
+        .readdirplus(next_req(), ROOT_INO, dir.fh, 0, 0)
+        .await
+        .expect("readdirplus");
+    let names: Vec<String> = reply
+        .entries
+        .map(|item| item.expect("entry").name.to_string_lossy().into_owned())
+        .collect()
+        .await;
+    assert_eq!(names, vec![".", "..", "clean.txt"]);
+    adapter
+        .releasedir(next_req(), ROOT_INO, dir.fh, 0)
+        .await
+        .expect("releasedir");
+}
+
+#[tokio::test]
+async fn inodes_stay_monotonic_and_valid_across_rename_while_open() {
+    let backend = InMemoryBackend::new(rw_caps());
+    let adapter = FuseAdapter::new(backend, FuseConfig::default());
+
+    let created = adapter
+        .create(
+            next_req(),
+            ROOT_INO,
+            OsStr::new("draft.txt"),
+            0o644,
+            libc::O_RDWR.cast_unsigned(),
+        )
+        .await
+        .expect("create");
+    let original_ino = created.attr.ino;
+    assert!(original_ino > ROOT_INO);
+
+    adapter
+        .write(next_req(), original_ino, created.fh, 0, b"hello", 0, 0)
+        .await
+        .expect("write before rename");
+    adapter
+        .rename(
+            next_req(),
+            ROOT_INO,
+            OsStr::new("draft.txt"),
+            ROOT_INO,
+            OsStr::new("published.txt"),
+        )
+        .await
+        .expect("rename");
+    adapter
+        .write(next_req(), original_ino, created.fh, 5, b" world", 0, 0)
+        .await
+        .expect("write after rename");
+    let read = adapter
+        .read(next_req(), original_ino, created.fh, 0, 32)
+        .await
+        .expect("read after rename");
+    assert_eq!(&read.data[..], b"hello world");
+
+    let looked = adapter
+        .lookup(next_req(), ROOT_INO, OsStr::new("published.txt"))
+        .await
+        .expect("lookup renamed");
+    assert_eq!(looked.attr.ino, original_ino);
+    assert!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("draft.txt"))
+            .await
+            .is_err()
+    );
+
+    adapter
+        .release(next_req(), original_ino, created.fh, 0, 0, true)
+        .await
+        .expect("release");
+    adapter
+        .unlink(next_req(), ROOT_INO, OsStr::new("published.txt"))
+        .await
+        .expect("unlink");
+    let recreated = adapter
+        .create(
+            next_req(),
+            ROOT_INO,
+            OsStr::new("published.txt"),
+            0o644,
+            libc::O_WRONLY.cast_unsigned(),
+        )
+        .await
+        .expect("recreate");
+    assert!(recreated.attr.ino > original_ino);
+}
+
+#[tokio::test]
+async fn negative_cache_deduplicates_misses_and_invalidates_on_mutation() {
+    let backend = InMemoryBackend::new(rw_caps());
+    let adapter = FuseAdapter::new(backend.clone(), FuseConfig::default());
+
+    assert_eq!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("absent"))
+            .await
+            .expect_err("expected error"),
+        libc::ENOENT.into()
+    );
+    assert_eq!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("absent"))
+            .await
+            .expect_err("expected error"),
+        libc::ENOENT.into()
+    );
+    assert_eq!(backend.lookup_calls.load(Ordering::SeqCst), 1);
+
+    backend.state.lock().expect("lock").lookup_error = Some(VfsError::Io("transient".into()));
+    assert_eq!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("flaky"))
+            .await
+            .expect_err("expected error"),
+        libc::EIO.into()
+    );
+    backend.state.lock().expect("lock").lookup_error = None;
+    assert_eq!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("flaky"))
+            .await
+            .expect_err("expected error"),
+        libc::ENOENT.into()
+    );
+    assert_eq!(backend.lookup_calls.load(Ordering::SeqCst), 3);
+
+    let created = adapter
+        .create(
+            next_req(),
+            ROOT_INO,
+            OsStr::new("absent"),
+            0o644,
+            libc::O_WRONLY.cast_unsigned(),
+        )
+        .await
+        .expect("create clears negative entry");
+    let found = adapter
+        .lookup(next_req(), ROOT_INO, OsStr::new("absent"))
+        .await
+        .expect("lookup after create");
+    assert_eq!(found.attr.ino, created.attr.ino);
+
+    adapter
+        .unlink(next_req(), ROOT_INO, OsStr::new("absent"))
+        .await
+        .expect("unlink");
+    assert_eq!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("absent"))
+            .await
+            .expect_err("expected error"),
+        libc::ENOENT.into()
+    );
+
+    assert_eq!(
+        adapter.apply_event(BackendEvent::FatalDisconnect {
+            reason: "peer reset".into()
+        }),
+        Some("peer reset".into())
+    );
+}
+
+#[tokio::test]
+async fn metadata_cache_respects_entry_cap() {
+    let mut cache = MetadataCache::new(Duration::from_secs(10), 2);
+    cache.insert_negative(ROOT_INO, "one");
+    cache.insert_negative(ROOT_INO, "two");
+    cache.insert_negative(ROOT_INO, "three");
+    assert_eq!(cache.lookup_len(), 2);
+}
+
+#[test]
+fn spool_file_supports_random_write_truncate_and_enforces_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spool_dir = dir.path().join("spool");
+    let mut spool = SpoolFile::open(
+        &spool_dir,
+        SpoolConfig {
+            max_bytes: 16,
+            min_free_bytes: 0,
+        },
+    )
+    .expect("open spool");
+    assert!(
+        std::fs::read_dir(&spool_dir)
+            .expect("read dir")
+            .next()
+            .is_none()
+    );
+
+    assert_eq!(spool.write_at(4, b"rust").expect("write"), 4);
+    assert_eq!(spool.len(), 8);
+    assert_eq!(spool.read_at(0, 8).expect("read"), b"\0\0\0\0rust");
+
+    assert_eq!(spool.write_at(0, b"hi").expect("overwrite prefix"), 2);
+    spool.truncate(6).expect("shrink");
+    assert_eq!(spool.len(), 6);
+    assert_eq!(spool.read_at(0, 10).expect("read shrunk"), b"hi\0\0ru");
+
+    let mut streamed = Vec::new();
+    spool
+        .reader()
+        .expect("reader")
+        .read_to_end(&mut streamed)
+        .expect("read all");
+    assert_eq!(streamed, b"hi\0\0ru");
+
+    assert_eq!(spool.write_at(12, b"12345"), Err(VfsError::NoSpace));
+    assert_eq!(spool.truncate(17), Err(VfsError::NoSpace));
+    assert_eq!(spool.len(), 6);
+
+    let mut strict_free = SpoolFile::open(
+        &spool_dir,
+        SpoolConfig {
+            max_bytes: 1024,
+            min_free_bytes: u64::MAX,
+        },
+    )
+    .expect("open strict free spool");
+    assert_eq!(strict_free.write_at(0, b"a"), Err(VfsError::NoSpace));
+}
+
+#[tokio::test]
+async fn flush_propagates_commit_error_and_release_closes_handles() {
+    let backend = InMemoryBackend::new(rw_caps());
+    backend.state.lock().expect("lock").flush_error = Some(VfsError::NoSpace);
+    let adapter = FuseAdapter::new(backend.clone(), FuseConfig::default());
+
+    let created = adapter
+        .create(
+            next_req(),
+            ROOT_INO,
+            OsStr::new("upload.bin"),
+            0o644,
+            libc::O_WRONLY.cast_unsigned(),
+        )
+        .await
+        .expect("create");
+    adapter
+        .write(
+            next_req(),
+            created.attr.ino,
+            created.fh,
+            0,
+            b"payload",
+            0,
+            0,
+        )
+        .await
+        .expect("write");
+    assert_eq!(
+        adapter
+            .read(next_req(), created.attr.ino, created.fh, 0, 4)
+            .await
+            .expect_err("write-only handle denies reads"),
+        libc::EACCES.into()
+    );
+    assert_eq!(
+        adapter
+            .flush(next_req(), created.attr.ino, created.fh, 0)
+            .await
+            .expect_err("expected error"),
+        libc::ENOSPC.into()
+    );
+    adapter
+        .release(next_req(), created.attr.ino, created.fh, 0, 0, true)
+        .await
+        .expect("release");
+    assert_eq!(backend.released_handles.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn metadata_timeout_and_interrupt_return_expected_errnos() {
+    let backend = InMemoryBackend::new(rw_caps());
+    backend.state.lock().expect("lock").lookup_delay = Duration::from_secs(5);
+    let config = FuseConfig {
+        metadata_timeout: Duration::from_millis(40),
+        ..FuseConfig::default()
+    };
+    let adapter = FuseAdapter::new(backend, config);
+    assert_eq!(
+        adapter
+            .lookup(next_req(), ROOT_INO, OsStr::new("slow"))
+            .await
+            .expect_err("expected error"),
+        libc::ETIMEDOUT.into()
+    );
+
+    let cancel_adapter = adapter.clone();
+    let req = next_req();
+    let unique = req.unique;
+    let task = tokio::spawn(async move {
+        cancel_adapter
+            .lookup(req, ROOT_INO, OsStr::new("cancel-me"))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    adapter
+        .interrupt(next_req(), unique)
+        .await
+        .expect("interrupt");
+    assert_eq!(
+        task.await.expect("join").expect_err("expected error"),
+        libc::ECANCELED.into()
+    );
+}
+
+#[tokio::test]
+async fn copy_file_range_copies_bytes_and_honors_capability() {
+    let backend = InMemoryBackend::new(rw_caps());
+    backend.insert_file(1, "src.bin", b"0123456789");
+    let adapter = FuseAdapter::new(backend, FuseConfig::default());
+    let src_entry = adapter
+        .lookup(next_req(), ROOT_INO, OsStr::new("src.bin"))
+        .await
+        .expect("src lookup");
+    let src_open = adapter
+        .open(
+            next_req(),
+            src_entry.attr.ino,
+            libc::O_RDONLY.cast_unsigned(),
+        )
+        .await
+        .expect("src open");
+    let dst = adapter
+        .create(
+            next_req(),
+            ROOT_INO,
+            OsStr::new("dst.bin"),
+            0o644,
+            libc::O_RDWR.cast_unsigned(),
+        )
+        .await
+        .expect("dst create");
+    let copied = adapter
+        .copy_file_range(
+            next_req(),
+            src_entry.attr.ino,
+            src_open.fh,
+            2,
+            dst.attr.ino,
+            dst.fh,
+            0,
+            5,
+            0,
+        )
+        .await
+        .expect("copy_file_range");
+    assert_eq!(copied.copied, 5);
+    let read = adapter
+        .read(next_req(), dst.attr.ino, dst.fh, 0, 10)
+        .await
+        .expect("read dst");
+    assert_eq!(&read.data[..], b"23456");
+
+    let no_copy = FuseAdapter::new(
+        InMemoryBackend::new(BackendCapabilities::default()),
+        FuseConfig::default(),
+    );
+    assert_eq!(
+        no_copy
+            .copy_file_range(next_req(), 1, 1, 0, 2, 2, 0, 4, 0)
+            .await
+            .expect_err("expected error"),
+        libc::EOPNOTSUPP.into()
+    );
+}
+
+#[tokio::test]
+async fn reconnect_backoff_retries_until_success_or_fatal_error() {
+    let config = BackoffConfig {
+        initial: Duration::from_millis(1),
+        max: Duration::from_millis(4),
+        max_attempts: 4,
+    };
+    let attempts = AtomicUsize::new(0);
+    let value = reconnect_with_backoff(
+        config,
+        |err: &VfsError| *err == VfsError::TimedOut,
+        |_| async {
+            if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(VfsError::TimedOut)
+            } else {
+                Ok("connected")
+            }
+        },
+    )
+    .await
+    .expect("eventually succeeds");
+    assert_eq!(value, "connected");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    let fatal_attempts = AtomicUsize::new(0);
+    let err = reconnect_with_backoff(
+        config,
+        |err: &VfsError| *err == VfsError::TimedOut,
+        |_| async {
+            fatal_attempts.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(VfsError::PermissionDenied)
+        },
+    )
+    .await
+    .expect_err("expected error");
+    assert_eq!(err, VfsError::PermissionDenied);
+    assert_eq!(fatal_attempts.load(Ordering::SeqCst), 1);
+}
+
+struct ExportStubFactory;
+
+#[async_trait]
+impl WorkerFactory for ExportStubFactory {
+    type Backend = InMemoryBackend;
+
+    async fn connect(
+        &self,
+        _request: ConnectRequest,
+        _prompts: &mut PromptChannel,
+    ) -> Result<ConnectedBackend<Self::Backend>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    async fn list_exports(
+        &self,
+        request: ConnectRequest,
+        prompts: &mut PromptChannel,
+    ) -> Result<Vec<ExportEntry>, VfsError> {
+        let exec_err = std::process::Command::new("/bin/true")
+            .status()
+            .expect_err("sandbox blocks execve during list_exports");
+        assert_eq!(exec_err.raw_os_error(), Some(libc::EPERM));
+        let reply = prompts
+            .prompt(PromptRequest::DeviceTrust {
+                uri: request.uri.as_str().to_owned(),
+                device_name: "nas".to_owned(),
+                message: "Confirm share list".to_owned(),
+            })
+            .await
+            .map_err(|err| VfsError::Io(err.to_string()))?;
+        match reply {
+            PromptReply::Accept { .. } => Ok(vec![ExportEntry {
+                name: "media".to_owned(),
+                uri: "smb://nas.local/media".to_owned(),
+                comment: String::new(),
+            }]),
+            _ => Err(VfsError::Canceled),
+        }
+    }
+}
+
+fn run_in_subprocess(env_guard: &str, test_name: &str) -> bool {
+    if std::env::var_os(env_guard).is_some() {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
+        .args(["--exact", test_name, "--test-threads=1"])
+        .env(env_guard, "1")
+        .status()
+        .expect("spawn sandbox subprocess");
+    assert!(status.success(), "sandbox subprocess exited with {status}");
+    true
+}
+
+#[tokio::test]
+async fn worker_list_exports_handles_interactive_prompt() {
+    if run_in_subprocess(
+        "SPIRAL_VFS_TEST_LIST_EXPORTS",
+        "tests::worker_list_exports_handles_interactive_prompt",
+    ) {
+        return;
+    }
+    let (mut supervisor, worker_std) = create_bootstrap_socketpair().expect("socketpair");
+    worker_std.set_nonblocking(true).expect("nonblocking");
+    let worker_stream = tokio::net::UnixStream::from_std(worker_std).expect("tokio stream");
+
+    let handle = tokio::spawn(crate::worker::run_worker_with_stream(
+        worker_stream,
+        SandboxProfile::Network,
+        ExportStubFactory,
+    ));
+
+    let supervisor_task = tokio::task::spawn_blocking(move || {
+        write_frame(
+            &mut supervisor,
+            &SupervisorToWorker::Bootstrap(BootstrapPayload {
+                uri: RemoteUri::parse("smb://nas.local/").expect("uri"),
+                mode: WorkerMode::ListExports,
+                credentials: None,
+                options: BTreeMap::new(),
+            }),
+        )
+        .expect("send bootstrap");
+        let prompt: WorkerToSupervisor = read_frame(&mut supervisor).expect("read prompt");
+        assert!(matches!(prompt, WorkerToSupervisor::Prompt { .. }));
+        write_frame(
+            &mut supervisor,
+            &SupervisorToWorker::PromptReply {
+                reply: PromptReply::Accept { remember: false },
+            },
+        )
+        .expect("send reply");
+        let exports: WorkerToSupervisor = read_frame(&mut supervisor).expect("read exports");
+        assert_eq!(
+            exports,
+            WorkerToSupervisor::Exports {
+                entries: vec![ExportEntry {
+                    name: "media".to_owned(),
+                    uri: "smb://nas.local/media".to_owned(),
+                    comment: String::new(),
+                }],
+            }
+        );
+    });
+
+    supervisor_task.await.expect("supervisor thread");
+    handle.await.expect("worker join").expect("worker ok");
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "probing blocked AF_INET and AF_INET6 syscalls under seccomp"
+)]
+fn usb_sandbox_blocks_inet_sockets_and_exec_while_allowing_spool() {
+    if run_in_subprocess(
+        "SPIRAL_VFS_TEST_USB_SANDBOX",
+        "tests::usb_sandbox_blocks_inet_sockets_and_exec_while_allowing_spool",
+    ) {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spool_dir = dir.path().join("spool");
+    let outside_file = dir.path().join("outside.txt");
+    std::fs::write(&outside_file, b"secret").expect("write outside");
+    spiral_vfs_common::ensure_private_dir(&spool_dir).expect("spool dir");
+
+    let ready = Arc::new(std::sync::Barrier::new(2));
+    let applied = Arc::new(std::sync::Barrier::new(2));
+    let sibling_ready = Arc::clone(&ready);
+    let sibling_applied = Arc::clone(&applied);
+    let sibling_path = outside_file.clone();
+    let sibling = std::thread::spawn(move || {
+        sibling_ready.wait();
+        sibling_applied.wait();
+        std::fs::read(&sibling_path)
+    });
+    ready.wait();
+
+    let paths = SandboxPaths {
+        spool_dir: Some(spool_dir.clone()),
+        ssh_dir: None,
+        ssh_auth_sock: None,
+    };
+    let status = apply_sandbox(SandboxProfile::Usb, &paths).expect("apply usb sandbox");
+    applied.wait();
+    let sibling_read = sibling.join().expect("sibling thread");
+    if status.landlock_enforced && status.landlock_all_threads {
+        assert_eq!(
+            sibling_read
+                .expect_err("sibling thread blocked by landlock")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    let mut spool = SpoolFile::open(
+        &spool_dir,
+        SpoolConfig {
+            max_bytes: 64,
+            min_free_bytes: 0,
+        },
+    )
+    .expect("spool allowed under sandbox");
+    assert_eq!(spool.write_at(0, b"mtp").expect("write spool"), 3);
+
+    // SAFETY: socket(2) with invalid/denied domain reads no pointers and returns -1 on refusal.
+    let v4 = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert_eq!(v4, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+
+    // SAFETY: same as above for AF_INET6.
+    let v6 = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
+    assert_eq!(v6, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+
+    let exec_err = std::process::Command::new("/bin/true")
+        .status()
+        .expect_err("expected error");
+    assert_eq!(exec_err.raw_os_error(), Some(libc::EPERM));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fuse_mount_smoke_test_round_trips_io_and_flush_errno() {
+    let mount_dir = tempfile::tempdir().expect("mount tempdir");
+    let mount_path = mount_dir.path().to_path_buf();
+    let backend = InMemoryBackend::new(rw_caps());
+    let config = FuseConfig::default();
+    let options = build_mount_options(Scheme::Smb, "smb://nas.local/a,b", &config, false);
+    let adapter = FuseAdapter::new(backend.clone(), config);
+    let handle = Session::new(options)
+        .mount_with_unprivileged(adapter, &mount_path)
+        .await
+        .expect("mount unprivileged fuse3");
+
+    let check_path = mount_path.clone();
+    let backend_ref = backend.clone();
+    tokio::task::spawn_blocking(move || {
+        let mounts = std::fs::read_to_string("/proc/self/mounts").expect("read mounts");
+        let target = check_path.to_string_lossy();
+        let line = mounts
+            .lines()
+            .find(|row| row.contains(target.as_ref()))
+            .expect("mount entry present");
+        assert!(
+            line.contains("fuse.spiral-smb"),
+            "unexpected mount line: {line}"
+        );
+        assert!(line.contains("nosuid"), "missing nosuid: {line}");
+        assert!(line.contains("nodev"), "missing nodev: {line}");
+        assert!(line.contains("noexec"), "missing noexec: {line}");
+        assert!(
+            !line.contains("allow_other"),
+            "unexpected allow_other: {line}"
+        );
+
+        let file_path = check_path.join("hello.txt");
+        std::fs::write(&file_path, b"spiral-fuse").expect("write");
+        assert_eq!(std::fs::read(&file_path).expect("read"), b"spiral-fuse");
+
+        let renamed = check_path.join("moved.txt");
+        std::fs::rename(&file_path, &renamed).expect("rename");
+        assert_eq!(
+            std::fs::read(&renamed).expect("read renamed"),
+            b"spiral-fuse"
+        );
+
+        backend_ref.state.lock().expect("lock").flush_error = Some(VfsError::NoSpace);
+        let file = std::fs::File::create(check_path.join("fail.bin")).expect("create fail.bin");
+        let raw_fd = file.as_raw_fd();
+        std::mem::forget(file);
+        let close_errno = rustix_close_errno(raw_fd);
+        assert_eq!(close_errno, Some(libc::ENOSPC));
+        backend_ref.state.lock().expect("lock").flush_error = None;
+
+        std::fs::remove_file(&renamed).expect("unlink");
+    })
+    .await
+    .expect("blocking fs checks");
+
+    handle.unmount().await.expect("unmount fuse3");
+}
+
+#[test]
+fn upsert_existing_remote_detaches_displaced_parent_name() {
+    let mut table = InodeTable::new(RemoteId::from_u64(1));
+    let first = RemoteId::from_u64(10);
+    let second = RemoteId::from_u64(20);
+    let first_ino = table
+        .upsert(ROOT_INO, "target", first.clone())
+        .expect("first");
+    let second_ino = table
+        .upsert(ROOT_INO, "other", second.clone())
+        .expect("second");
+    assert_ne!(first_ino, second_ino);
+
+    let moved_ino = table
+        .upsert(ROOT_INO, "target", second)
+        .expect("move second over target");
+    assert_eq!(moved_ino, second_ino);
+    assert_eq!(table.ino_for_remote(&first), None);
+}
+
+#[tokio::test]
+async fn interrupt_unknown_request_returns_eagain() {
+    let adapter = FuseAdapter::new(InMemoryBackend::new(rw_caps()), FuseConfig::default());
+    assert_eq!(
+        adapter
+            .interrupt(next_req(), 999_999)
+            .await
+            .expect_err("unknown unique returns EAGAIN"),
+        libc::EAGAIN.into()
+    );
+}
+
+#[tokio::test]
+async fn readdir_handles_nonzero_initial_offset_negative_offset_and_uncached_parent() {
+    let backend = InMemoryBackend::new(rw_caps());
+    let adapter = FuseAdapter::new(backend.clone(), FuseConfig::default());
+    let sub = adapter
+        .mkdir(next_req(), ROOT_INO, OsStr::new("sub"), 0o700, 0)
+        .await
+        .expect("mkdir sub");
+    backend.insert_file(
+        InMemoryBackend::decode_id(&RemoteId::from_u64(2)).expect("id"),
+        "item",
+        b"x",
+    );
+
+    let dir = adapter
+        .opendir(next_req(), sub.attr.ino, 0)
+        .await
+        .expect("opendir");
+    assert_eq!(
+        adapter
+            .readdir(next_req(), sub.attr.ino, dir.fh, -1)
+            .await
+            .err(),
+        Some(libc::EINVAL.into())
+    );
+    let reply = adapter
+        .readdirplus(next_req(), sub.attr.ino, dir.fh, 1, 0)
+        .await
+        .expect("readdirplus from offset 1");
+    let entries: Vec<_> = reply
+        .entries
+        .map(|item| item.expect("entry"))
+        .collect()
+        .await;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "..");
+    assert_eq!(entries[0].inode, ROOT_INO);
+    assert_eq!(entries[0].attr.perm, 0o755);
+    assert_eq!(entries[1].name, "item");
+}
+
+#[tokio::test]
+async fn open_with_trunc_invalidates_cached_attr() {
+    let backend = InMemoryBackend::new(rw_caps());
+    backend.insert_file(1, "doc.txt", b"abcdef");
+    let adapter = FuseAdapter::new(backend, FuseConfig::default());
+    let entry = adapter
+        .lookup(next_req(), ROOT_INO, OsStr::new("doc.txt"))
+        .await
+        .expect("lookup");
+    assert_eq!(entry.attr.size, 6);
+
+    let flags = (libc::O_WRONLY | libc::O_TRUNC).cast_unsigned();
+    let opened = adapter
+        .open(next_req(), entry.attr.ino, flags)
+        .await
+        .expect("open trunc");
+    let after = adapter
+        .getattr(next_req(), entry.attr.ino, Some(opened.fh), 0)
+        .await
+        .expect("getattr after trunc");
+    assert_eq!(after.attr.size, 0);
+}
+
+#[expect(
+    unsafe_code,
+    reason = "reading close(2) return errno directly to verify FUSE flush propagation"
+)]
+fn rustix_close_errno(fd: libc::c_int) -> Option<libc::c_int> {
+    // SAFETY: caller relinquished File ownership via mem::forget so fd is closed exactly once.
+    let rc = unsafe { libc::close(fd) };
+    if rc == 0 {
+        None
+    } else {
+        std::io::Error::last_os_error().raw_os_error()
+    }
+}
