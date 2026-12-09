@@ -1,0 +1,873 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::{self, File, Permissions};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use spiral_vfs_common::{
+    AuthScope, BootstrapPayload, Credentials, DiscoveredEntry, HostKeyStatus, MountRecord,
+    PromptReply, PromptRequest, RemoteUri, Scheme, WorkerCapabilities, WorkerMode,
+    ensure_private_dir, list_mount_records, process_start_ticks, write_mount_record,
+};
+
+use crate::discovery::{
+    DiscoveryHub, DiscoveryRecord, LeaseTracker, PRIORITY_MDNS, PRIORITY_WSDD, deduplicate_records,
+};
+use crate::error::VfsdError;
+use crate::known_hosts::{
+    format_hashed_entry, format_host_pattern, hmac_sha1, record_accepted_host_key,
+    sha256_fingerprint,
+};
+use crate::manager::{
+    SupervisorState, build_mount_info, load_valid_or_prune_records, parse_mountable_uri,
+};
+use crate::proc_mount::{
+    cleanup_mount_artifacts, is_record_process_alive, parse_mountinfo_has_path,
+};
+use crate::usb_mtp::{InterfaceSummary, format_mtp_uri, is_probable_mtp_interface};
+use crate::worker_spawn::{
+    BootstrapOutcome, reap_or_kill_child, resolve_worker_binary_from, run_bootstrap_session,
+    spawn_worker_process,
+};
+use crate::wsdd::{
+    MAX_MEX_BODY_BYTES, MAX_XADDRS_PER_MATCH, is_allowed_lan_ip, parse_mex_computer_name,
+    parse_probe_matches, read_capped_utf8, validate_xaddr,
+};
+
+const TEST_KEY_B64: &str = "AAAAC3NzaC1lZDI1NTE5AAAA";
+const TEST_KEY_BYTES: &[u8] = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00";
+
+const FAKE_WORKER_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, socket, struct, sys
+
+assert len(sys.argv) == 3 and sys.argv[1] == "--bootstrap-fd", sys.argv
+fd = int(sys.argv[2])
+assert "initial-secret" not in " ".join(sys.argv)
+assert all("initial-secret" not in v for v in os.environ.values())
+open_fds = {int(name) for name in os.listdir("/proc/self/fd")}
+extra_fds = open_fds - {0, 1, 2, fd}
+assert len(extra_fds) == 1, f"leaked fds: {open_fds}"
+try:
+    os.fstat(next(iter(extra_fds)))
+    raise AssertionError(f"unexpected persistent fd: {extra_fds}")
+except OSError:
+    pass
+
+sock = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)
+os.close(fd)
+
+def recv_frame():
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = sock.recv(4 - len(hdr))
+        assert chunk, "eof header"
+        hdr += chunk
+    (length,) = struct.unpack(">I", hdr)
+    body = b""
+    while len(body) < length:
+        chunk = sock.recv(length - len(body))
+        assert chunk, "eof body"
+        body += chunk
+    return json.loads(body.decode("utf-8"))
+
+def send_frame(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+boot = recv_frame()
+assert boot["type"] == "bootstrap"
+assert boot["credentials"]["password"] == "initial-secret"
+
+send_frame({
+    "type": "prompt",
+    "request": {
+        "kind": "credentials",
+        "uri": boot["uri"],
+        "message": "Password?",
+        "username": "alice",
+        "domain": "",
+        "host": "",
+        "port": 0,
+        "host_key_status": "unknown",
+        "algorithm": "",
+        "public_key": "",
+        "sha256_fingerprint": "",
+        "subject": "",
+        "issuer": "",
+        "device_name": "",
+        "allow_anonymous": False,
+        "show_domain": False,
+        "default_scope": "session",
+    },
+})
+reply = recv_frame()
+assert reply["type"] == "prompt_reply"
+assert reply["reply"]["password"] == "prompted-secret"
+
+send_frame({
+    "type": "ready",
+    "capabilities": {
+        "can_copy_range": True,
+        "has_random_write": True,
+        "has_xattrs": False,
+        "is_read_only": False,
+    },
+})
+"#;
+
+fn fake_record(
+    scheme: Scheme,
+    host: &str,
+    ips: Vec<IpAddr>,
+    port: u16,
+    path: &str,
+    display_name: &str,
+    priority: u8,
+) -> DiscoveryRecord {
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let uri =
+        RemoteUri::parse(&format!("{}://{authority}{path}", scheme.as_str())).expect("valid uri");
+    DiscoveryRecord {
+        scheme,
+        canonical_host: uri.host().to_owned(),
+        resolved_ips: ips,
+        effective_port: uri.effective_port(),
+        path: uri.path().to_owned(),
+        entry: DiscoveredEntry {
+            id: uri.mount_id(),
+            uri: uri.as_str().to_owned(),
+            display_name: display_name.to_owned(),
+            icon_name: scheme.icon_name().to_owned(),
+            protocol_tag: scheme.protocol_tag().to_owned(),
+            is_removable: false,
+            bus_device: String::new(),
+        },
+        priority,
+    }
+}
+
+#[test]
+fn parses_wsdd_probe_matches_and_mex_name_while_rejecting_dtd() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+                xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+                xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery">
+      <s:Body>
+        <d:ProbeMatches>
+          <d:ProbeMatch>
+            <a:EndpointReference><a:Address>urn:uuid:1111</a:Address></a:EndpointReference>
+            <d:XAddrs>http://192.168.1.42:5357/wsdd http://[fe80::1]:5357/wsdd</d:XAddrs>
+          </d:ProbeMatch>
+          <d:ProbeMatch>
+            <a:EndpointReference><a:Address>urn:uuid:empty</a:Address></a:EndpointReference>
+            <d:XAddrs>   </d:XAddrs>
+          </d:ProbeMatch>
+        </d:ProbeMatches>
+      </s:Body>
+    </s:Envelope>"#;
+    let matches = parse_probe_matches(xml);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].endpoint_id, "urn:uuid:1111");
+    assert_eq!(
+        matches[0].xaddrs,
+        vec![
+            "http://192.168.1.42:5357/wsdd",
+            "http://[fe80::1]:5357/wsdd",
+        ]
+    );
+
+    let with_dtd = r#"<!DOCTYPE foo [<!ENTITY xxe "bad">]><ProbeMatch><EndpointReference><Address>a</Address></EndpointReference><XAddrs>http://10.0.0.1/</XAddrs></ProbeMatch>"#;
+    assert!(parse_probe_matches(with_dtd).is_empty());
+
+    let mex = r"<Envelope><Body><Metadata><MetadataSection><Host>
+        <Computer>WORKSTATION/Workgroup:HOME</Computer>
+        <FriendlyName>Fallback Name</FriendlyName>
+    </Host></MetadataSection></Metadata></Body></Envelope>";
+    assert_eq!(parse_mex_computer_name(mex).as_deref(), Some("WORKSTATION"));
+
+    let mex_friendly = r"<Envelope><FriendlyName>NAS Box</FriendlyName></Envelope>";
+    assert_eq!(
+        parse_mex_computer_name(mex_friendly).as_deref(),
+        Some("NAS Box")
+    );
+}
+
+#[test]
+fn wsdd_ssrf_filter_rejects_loopback_public_mixed_dns_and_bad_schemes() {
+    assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+    assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 4, 2))));
+    assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9))));
+    assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 8, 1))));
+    assert!(is_allowed_lan_ip(IpAddr::V6(
+        "fe80::1234".parse().expect("ipv6 link-local")
+    )));
+    assert!(is_allowed_lan_ip(IpAddr::V6(
+        "fd12:3456::1".parse().expect("ipv6 ula")
+    )));
+
+    for forbidden in [
+        "127.0.0.1",
+        "127.0.1.1",
+        "0.0.0.0",
+        "8.8.8.8",
+        "100.64.0.1",
+        "239.255.255.250",
+        "::1",
+        "::",
+        "ff02::c",
+        "::ffff:127.0.0.1",
+        "::ffff:192.168.1.1",
+        "2606:4700:4700::1111",
+    ] {
+        let ip: IpAddr = forbidden.parse().expect("ip literal");
+        assert!(!is_allowed_lan_ip(ip), "expected rejection for {forbidden}");
+    }
+
+    let ok_resolve = |_: &str, port: u16| {
+        Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            port,
+        )])
+    };
+    assert!(validate_xaddr("http://192.168.1.20:5357/dev", 0, ok_resolve).is_some());
+    assert!(validate_xaddr("https://nas.local/dev", 0, ok_resolve).is_some());
+    assert!(validate_xaddr("file:///etc/passwd", 0, ok_resolve).is_none());
+    assert!(validate_xaddr("ftp://192.168.1.20/dev", 0, ok_resolve).is_none());
+    assert!(validate_xaddr("http://user:pw@192.168.1.20/dev", 0, ok_resolve).is_none());
+
+    let loopback =
+        |_: &str, port: u16| Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]);
+    assert!(validate_xaddr("http://127.0.0.1:5357/", 0, loopback).is_none());
+
+    let public = |_: &str, port: u16| {
+        Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            port,
+        )])
+    };
+    assert!(validate_xaddr("http://example.com/", 0, public).is_none());
+
+    let mixed = |_: &str, port: u16| {
+        Ok(vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), port),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), port),
+        ])
+    };
+    assert!(validate_xaddr("http://dual.local/", 0, mixed).is_none());
+
+    let link_local = |_: &str, port: u16| {
+        Ok(vec![SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x42)),
+            port,
+        )])
+    };
+    let scoped = validate_xaddr("http://[fe80::42]:5357/dev", 7, link_local).expect("scoped ipv6");
+    assert!(matches!(scoped.addrs[0], SocketAddr::V6(v6) if v6.scope_id() == 7));
+}
+
+#[test]
+fn wsdd_body_reader_rejects_oversized_response() {
+    let exact = vec![b'a'; MAX_MEX_BODY_BYTES];
+    assert_eq!(
+        read_capped_utf8(exact.as_slice(), MAX_MEX_BODY_BYTES).map(|s| s.len()),
+        Some(MAX_MEX_BODY_BYTES)
+    );
+    let oversized = vec![b'a'; MAX_MEX_BODY_BYTES + 1];
+    assert!(read_capped_utf8(oversized.as_slice(), MAX_MEX_BODY_BYTES).is_none());
+}
+
+#[test]
+fn discovery_deduplicates_mdns_and_wsdd_by_resolved_ip_port_and_path() {
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 10, 50));
+    let mdns = fake_record(
+        Scheme::Smb,
+        "files.local",
+        vec![ip],
+        445,
+        "/",
+        "Files NAS",
+        PRIORITY_MDNS,
+    );
+    let wsdd = fake_record(
+        Scheme::Smb,
+        "192.168.10.50",
+        vec![ip],
+        445,
+        "/",
+        "FILES",
+        PRIORITY_WSDD,
+    );
+    let sftp = fake_record(
+        Scheme::Sftp,
+        "files.local",
+        vec![ip],
+        22,
+        "/",
+        "Files SSH",
+        PRIORITY_MDNS,
+    );
+    let alt_port = fake_record(
+        Scheme::Smb,
+        "files.local",
+        vec![ip],
+        1445,
+        "/",
+        "Files Alt",
+        PRIORITY_MDNS,
+    );
+    let dav_a = fake_record(
+        Scheme::Davs,
+        "files.local",
+        vec![ip],
+        443,
+        "/a",
+        "DAV A",
+        PRIORITY_MDNS,
+    );
+    let dav_b = fake_record(
+        Scheme::Davs,
+        "files.local",
+        vec![ip],
+        443,
+        "/b",
+        "DAV B",
+        PRIORITY_MDNS,
+    );
+
+    let deduped = deduplicate_records(&[wsdd, mdns, sftp, alt_port, dav_b, dav_a]);
+    assert_eq!(deduped.len(), 5);
+    assert!(
+        deduped
+            .iter()
+            .any(|entry| entry.uri == "smb://files.local/" && entry.display_name == "Files NAS")
+    );
+    assert!(
+        !deduped
+            .iter()
+            .any(|entry| entry.uri == "smb://192.168.10.50/")
+    );
+}
+
+#[test]
+fn lease_tracker_transitions_only_at_zero_boundary_and_clears_on_vanish() {
+    let mut tracker = LeaseTracker::default();
+    assert!(tracker.acquire(":1.10"));
+    assert!(!tracker.acquire(":1.10"));
+    assert!(!tracker.acquire(":1.20"));
+    assert_eq!(tracker.len(), 2);
+    assert!(!tracker.release(":1.99"));
+    assert!(!tracker.release(":1.10"));
+    assert_eq!(tracker.len(), 1);
+    assert!(tracker.release(":1.20"));
+    assert_eq!(tracker.len(), 0);
+    assert!(!tracker.release(":1.20"));
+
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&changes);
+    let hub = DiscoveryHub::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    hub.replace_mtp(HashMap::from([(
+        "phone".to_owned(),
+        fake_record(Scheme::Mtp, "usb-001-002", Vec::new(), 1, "/", "Phone", 3),
+    )]));
+    assert_eq!(hub.list().len(), 1);
+    assert_eq!(changes.load(Ordering::Relaxed), 1);
+    hub.release_vanished(":1.44");
+    assert_eq!(hub.list().len(), 1);
+}
+
+#[test]
+fn stale_mount_record_detection_and_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mount_root = dir.path().join("spiral-vfs");
+    let state_dir = mount_root.join(".state");
+    ensure_private_dir(&state_dir).expect("state dir");
+
+    let uri = RemoteUri::parse("smb://nas.local/media").expect("valid uri");
+    let mount_path = mount_root.join(uri.mount_dir_name());
+    ensure_private_dir(&mount_path).expect("mount dir");
+    let sock_path = state_dir.join(format!("{}.sock", uri.mount_id()));
+    drop(UnixListener::bind(&sock_path).expect("bind test socket"));
+
+    let my_pid = std::process::id();
+    let real_ticks = process_start_ticks(my_pid).expect("self start ticks");
+    let live_record = MountRecord {
+        id: uri.mount_id(),
+        pid: my_pid,
+        start_ticks: real_ticks,
+        uri,
+        mount_path: mount_path.clone(),
+        control_socket: sock_path.clone(),
+    };
+    assert!(is_record_process_alive(&live_record));
+
+    let stale_record = MountRecord {
+        start_ticks: real_ticks.wrapping_add(1),
+        ..live_record
+    };
+    assert!(!is_record_process_alive(&stale_record));
+    write_mount_record(&state_dir, &stale_record).expect("write record");
+    fs::write(state_dir.join("corrupt.toml"), "not valid = [").expect("write corrupt record");
+    assert_eq!(
+        load_valid_or_prune_records(&state_dir),
+        vec![stale_record.clone()]
+    );
+    assert!(!state_dir.join("corrupt.toml").exists());
+
+    async_io::block_on(cleanup_mount_artifacts(
+        &mount_root,
+        &state_dir,
+        &stale_record,
+        false,
+    ));
+    assert!(!mount_path.exists());
+    assert!(!sock_path.exists());
+    assert!(list_mount_records(&state_dir).expect("list").is_empty());
+
+    let outside = dir.path().join("do-not-delete");
+    ensure_private_dir(&outside).expect("outside dir");
+    let escape_record = MountRecord {
+        mount_path: outside.clone(),
+        ..stale_record
+    };
+    async_io::block_on(cleanup_mount_artifacts(
+        &mount_root,
+        &state_dir,
+        &escape_record,
+        false,
+    ));
+    assert!(outside.exists());
+}
+
+#[test]
+fn parses_mountinfo_with_octal_spaces() {
+    let sample = "42 29 0:38 / /run/user/1000/spiral-vfs/my\\040share rw,nosuid,nodev,noexec - fuse.spiral-smb smb://nas/my%20share rw\n";
+    assert!(parse_mountinfo_has_path(
+        sample,
+        Path::new("/run/user/1000/spiral-vfs/my share")
+    ));
+    assert!(!parse_mountinfo_has_path(
+        sample,
+        Path::new("/run/user/1000/spiral-vfs/other")
+    ));
+}
+
+#[test]
+fn formats_hashed_known_hosts_patterns_and_hmac() {
+    // RFC 2202 test case 2.
+    let mac = hmac_sha1(b"Jefe", b"what do ya want for nothing?");
+    let mut hex = String::with_capacity(40);
+    for byte in mac {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    assert_eq!(hex, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+
+    assert_eq!(
+        format_host_pattern("Example.COM", 22).expect("default port"),
+        "example.com"
+    );
+    assert_eq!(
+        format_host_pattern("Example.COM", 2222).expect("custom port"),
+        "[example.com]:2222"
+    );
+    assert_eq!(
+        format_host_pattern("[2001:DB8::1]", 22).expect("ipv6 default"),
+        "2001:db8::1"
+    );
+    assert_eq!(
+        format_host_pattern("[2001:DB8::1]", 2200).expect("ipv6 custom"),
+        "[2001:db8::1]:2200"
+    );
+    assert!(format_host_pattern("bad host", 22).is_err());
+    assert!(format_host_pattern("host", 0).is_err());
+
+    let line = format_hashed_entry("example.com", &[1_u8; 20], "ssh-ed25519", TEST_KEY_B64);
+    assert!(line.starts_with("|1|"));
+    assert!(line.ends_with(&format!(" ssh-ed25519 {TEST_KEY_B64}\n")));
+}
+
+#[test]
+fn persists_unknown_host_key_and_rejects_changed_mismatch_and_symlink() {
+    let fp = sha256_fingerprint(TEST_KEY_BYTES);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ssh_dir = dir.path().join(".ssh");
+
+    assert!(matches!(
+        record_accepted_host_key(
+            &ssh_dir,
+            "git.example.org",
+            2222,
+            HostKeyStatus::Changed,
+            "ssh-ed25519",
+            TEST_KEY_B64,
+            &fp,
+        ),
+        Err(VfsdError::ChangedHostKey)
+    ));
+    assert!(!ssh_dir.exists());
+
+    assert!(matches!(
+        record_accepted_host_key(
+            &ssh_dir,
+            "git.example.org",
+            2222,
+            HostKeyStatus::Unknown,
+            "ssh-ed25519",
+            TEST_KEY_B64,
+            "SHA256:wrong",
+        ),
+        Err(VfsdError::InvalidHostKey(_))
+    ));
+    assert!(matches!(
+        record_accepted_host_key(
+            &ssh_dir,
+            "git.example.org",
+            2222,
+            HostKeyStatus::Unknown,
+            "ssh-ed25519",
+            &format!("ssh-ed25519 {TEST_KEY_B64}"),
+            &fp,
+        ),
+        Err(VfsdError::InvalidHostKey(_))
+    ));
+
+    record_accepted_host_key(
+        &ssh_dir,
+        "git.example.org",
+        2222,
+        HostKeyStatus::Unknown,
+        "ssh-ed25519",
+        TEST_KEY_B64,
+        &fp,
+    )
+    .expect("write known_hosts");
+    let kh_path = ssh_dir.join("known_hosts");
+    assert_eq!(
+        fs::metadata(&ssh_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&kh_path)
+            .expect("file meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let written = fs::read_to_string(&kh_path).expect("read known_hosts");
+    let parts: Vec<&str> = written.trim_end().split(' ').collect();
+    assert_eq!(parts.len(), 3);
+    assert!(parts[0].starts_with("|1|"));
+    assert_eq!(parts[1], "ssh-ed25519");
+    assert_eq!(parts[2], TEST_KEY_B64);
+
+    let link_dir = dir.path().join("symlink-ssh");
+    ensure_private_dir(&link_dir).expect("link dir");
+    symlink(dir.path().join("target"), link_dir.join("known_hosts")).expect("symlink");
+    assert!(
+        record_accepted_host_key(
+            &link_dir,
+            "git.example.org",
+            22,
+            HostKeyStatus::Unknown,
+            "ssh-ed25519",
+            TEST_KEY_B64,
+            &fp,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn validates_mountable_uris_worker_resolution_and_mtp_descriptors() {
+    assert!(matches!(
+        parse_mountable_uri("smb://nas.local/"),
+        Err(VfsdError::HostOnlyMount { scheme: "smb" })
+    ));
+    assert!(matches!(
+        parse_mountable_uri("nfs://nas.local"),
+        Err(VfsdError::HostOnlyMount { scheme: "nfs" })
+    ));
+    assert!(matches!(
+        parse_mountable_uri("ftp://example.com/pub"),
+        Err(VfsdError::Uri(_))
+    ));
+    assert!(parse_mountable_uri("smb://nas.local/media").is_ok());
+    assert!(parse_mountable_uri("sftp://box.local/").is_ok());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe_path = dir.path().join("spiral-vfsd");
+    let sibling = dir.path().join("spiral-vfs-smb");
+    File::create(&sibling).expect("sibling file");
+    assert_eq!(
+        resolve_worker_binary_from(Some(&exe_path), Path::new("/usr/libexec"), "spiral-vfs-smb"),
+        sibling
+    );
+    assert_eq!(
+        resolve_worker_binary_from(Some(&exe_path), Path::new("/usr/libexec"), "spiral-vfs-nfs"),
+        Path::new("/usr/libexec/spiral-vfs-nfs")
+    );
+
+    assert!(is_probable_mtp_interface(InterfaceSummary {
+        class: 6,
+        subclass: 1,
+        protocol: 1,
+        name: None,
+    }));
+    assert!(is_probable_mtp_interface(InterfaceSummary {
+        class: 0xff,
+        subclass: 0xff,
+        protocol: 0,
+        name: Some("Mobile MTP"),
+    }));
+    assert!(!is_probable_mtp_interface(InterfaceSummary {
+        class: 8,
+        subclass: 6,
+        protocol: 80,
+        name: Some("Mass Storage"),
+    }));
+    assert_eq!(
+        format_mtp_uri(1, 2, Some("R58M123ABC"))
+            .expect("serial mtp uri")
+            .as_str(),
+        "mtp://r58m123abc/"
+    );
+    assert_eq!(
+        format_mtp_uri(1, 2, None).expect("bus mtp uri").as_str(),
+        "mtp://usb-001-002/"
+    );
+    assert_eq!(
+        format_mtp_uri(1, 2, Some("usb-spoof"))
+            .expect("fallback mtp uri")
+            .as_str(),
+        "mtp://usb-001-002/"
+    );
+    assert!(format_mtp_uri(0, 2, None).is_none());
+}
+
+#[test]
+fn bootstrap_spawn_passes_only_socketpair_fd_and_relays_prompt() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script_path = dir.path().join("fake-worker");
+    fs::write(&script_path, FAKE_WORKER_SCRIPT)?;
+    fs::set_permissions(&script_path, Permissions::from_mode(0o700))?;
+
+    let extra_fd = File::open("/dev/null")?;
+    let (mut child, mut stream) = spawn_worker_process(&script_path).expect("spawn worker");
+    drop(extra_fd);
+
+    let payload = BootstrapPayload {
+        uri: RemoteUri::parse("smb://nas.local/media").expect("valid uri"),
+        mode: WorkerMode::Mount {
+            mount_path: dir.path().join("mnt"),
+            control_socket: dir.path().join("ctl.sock"),
+            spool_dir: dir.path().join("spool"),
+        },
+        credentials: Some(Credentials {
+            username: "alice".to_owned(),
+            domain: String::new(),
+            password: "initial-secret".to_owned(),
+            anonymous: false,
+        }),
+        options: BTreeMap::new(),
+    };
+    let report = async_io::block_on(async {
+        let outcome = run_bootstrap_session(
+            &mut stream,
+            payload,
+            Duration::from_secs(5),
+            |req| async move {
+                assert!(matches!(req, PromptRequest::Credentials { .. }));
+                PromptReply::Credentials {
+                    username: "alice".to_owned(),
+                    domain: "HOME".to_owned(),
+                    password: "prompted-secret".to_owned(),
+                    anonymous: false,
+                    scope: AuthScope::Session,
+                }
+            },
+        )
+        .await;
+        reap_or_kill_child(&mut child, Duration::from_secs(2)).await;
+        outcome
+    })
+    .expect("bootstrap succeeded");
+
+    assert!(report.saw_credentials_prompt);
+    let prompted = report
+        .prompted_credentials
+        .as_ref()
+        .expect("captured creds");
+    assert_eq!(prompted.scope, AuthScope::Session);
+    assert_eq!(prompted.credentials.password, "prompted-secret");
+    assert!(matches!(
+        report.outcome,
+        BootstrapOutcome::Ready {
+            capabilities: WorkerCapabilities {
+                can_copy_range: true,
+                has_random_write: true,
+                has_xattrs: false,
+                is_read_only: false,
+            }
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn unmounting_blocks_concurrent_mount_and_remove_checks_pid_instance() {
+    let uri = RemoteUri::parse("smb://nas.local/media").expect("valid uri");
+    let mount_id = uri.mount_id();
+    let mount_path = PathBuf::from("/run/user/1000/spiral-vfs/smb-nas-media");
+    let original = MountRecord {
+        id: mount_id.clone(),
+        pid: 100,
+        start_ticks: 11,
+        uri: uri.clone(),
+        mount_path: mount_path.clone(),
+        control_socket: PathBuf::from("/run/user/1000/spiral-vfs/.state/ctl.sock"),
+    };
+    let replacement = MountRecord {
+        pid: 200,
+        start_ticks: 22,
+        ..original.clone()
+    };
+    let info = build_mount_info(&uri, &mount_path, WorkerCapabilities::default());
+    let mut state = SupervisorState::default();
+    state.insert_mount_for_test(original.clone(), info.clone());
+    state.mark_unmounting_for_test(&mount_id);
+
+    let err = state
+        .begin_or_join_mount(&mount_id)
+        .err()
+        .expect("mount blocked while unmounting");
+    assert!(err.message.contains("unmount already in progress"));
+
+    state.insert_mount_for_test(replacement.clone(), info);
+    assert!(!state.remove_matching_mount(&original));
+    assert!(state.remove_matching_mount(&replacement));
+}
+
+#[test]
+fn concurrent_known_hosts_appends_preserve_every_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ssh_dir = Arc::new(dir.path().join(".ssh"));
+    let fp = Arc::new(sha256_fingerprint(TEST_KEY_BYTES));
+    let handles: Vec<_> = (0..8_u16)
+        .map(|idx| {
+            let ssh_ref = Arc::clone(&ssh_dir);
+            let fp_ref = Arc::clone(&fp);
+            thread::spawn(move || {
+                record_accepted_host_key(
+                    &ssh_ref,
+                    &format!("host-{idx}.example.org"),
+                    2200 + idx,
+                    HostKeyStatus::Unknown,
+                    "ssh-ed25519",
+                    TEST_KEY_B64,
+                    &fp_ref,
+                )
+                .expect("concurrent known_hosts write");
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("writer thread joined");
+    }
+    let contents = fs::read_to_string(ssh_dir.join("known_hosts")).expect("read known_hosts");
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(lines.len(), 8);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.starts_with("|1|") && line.ends_with(TEST_KEY_B64))
+    );
+}
+
+#[test]
+fn wsdd_parse_caps_xaddrs_and_hub_retains_active_cycle_only() {
+    let urls: Vec<String> = (0..(MAX_XADDRS_PER_MATCH + 5))
+        .map(|idx| format!("http://192.168.1.{idx}:5357/dev"))
+        .collect();
+    let xml = format!(
+        "<ProbeMatch><EndpointReference><Address>urn:uuid:many</Address></EndpointReference><XAddrs>{}</XAddrs></ProbeMatch>",
+        urls.join(" ")
+    );
+    let matches = parse_probe_matches(&xml);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].xaddrs.len(), MAX_XADDRS_PER_MATCH);
+
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&changes);
+    let hub = DiscoveryHub::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    let generation = hub.seed_lease_for_test(":1.55");
+    let ip_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+    hub.upsert_wsdd(
+        generation,
+        "ep-a".to_owned(),
+        fake_record(
+            Scheme::Smb,
+            "192.168.1.10",
+            vec![ip_a],
+            445,
+            "/",
+            "A",
+            PRIORITY_WSDD,
+        ),
+    );
+    hub.upsert_wsdd(
+        generation,
+        "ep-b".to_owned(),
+        fake_record(
+            Scheme::Smb,
+            "192.168.1.11",
+            vec![ip_b],
+            445,
+            "/",
+            "B",
+            PRIORITY_WSDD,
+        ),
+    );
+    hub.upsert_wsdd(
+        generation.wrapping_sub(1),
+        "ep-stale".to_owned(),
+        fake_record(
+            Scheme::Smb,
+            "192.168.1.12",
+            Vec::new(),
+            445,
+            "/",
+            "Stale",
+            PRIORITY_WSDD,
+        ),
+    );
+    assert_eq!(hub.list().len(), 2);
+
+    let active = HashSet::from(["ep-b".to_owned()]);
+    hub.retain_wsdd(generation.wrapping_sub(1), &HashSet::new());
+    assert_eq!(hub.list().len(), 2);
+    hub.retain_wsdd(generation, &active);
+    let remaining = hub.list();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].display_name, "B");
+    assert_eq!(changes.load(Ordering::Relaxed), 3);
+}

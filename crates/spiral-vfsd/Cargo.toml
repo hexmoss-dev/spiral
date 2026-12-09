@@ -1,0 +1,60 @@
+[package]
+name = "spiral-vfsd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Session supervisor daemon for Spiral remote and device mounts"
+publish = false
+
+[[bin]]
+name = "spiral-vfsd"
+path = "src/main.rs"
+
+[dependencies]
+spiral-vfs-common.workspace = true
+async-channel.workspace = true
+async-io.workspace = true
+async-process.workspace = true
+calloop = { workspace = true, features = ["signals"] }
+futures-channel.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+mdns-sd.workspace = true
+nusb.workspace = true
+oo7.workspace = true
+roxmltree.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+rustls.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+url.workspace = true
+zbus.workspace = true
+zeroize.workspace = true
+zvariant.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
