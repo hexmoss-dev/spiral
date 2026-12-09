@@ -15,6 +15,8 @@ libexec := prefix + "/libexec"
 bindir := destdir + prefix + "/bin"
 libexecdir := destdir + libexec
 datadir := destdir + prefix + "/share"
+udevdir := destdir + prefix + "/lib/udev/rules.d"
+vfs_bins := "spiral-vfsd spiral-vfs-smb spiral-vfs-sftp spiral-vfs-dav spiral-vfs-mtp spiral-vfs-nfs"
 autostartdir := if prefix == "/usr" { destdir + "/etc/xdg/autostart" } else if prefix == "/usr/local" { destdir + "/etc/xdg/autostart" } else { destdir + env("XDG_CONFIG_HOME", env("HOME") + "/.config") + "/autostart" }
 release := "target/release"
 check_dir := "target/check"
@@ -29,11 +31,11 @@ default:
 
 # Release build of all the binaries.
 build:
-    cargo build --release
+    SPIRAL_LIBEXECDIR={{libexec}} cargo build --release --workspace
 
 # Debug build.
 build-debug:
-    cargo build
+    SPIRAL_LIBEXECDIR={{libexec}} cargo build --workspace
 
 # Run the debug build uninstalled: just run [PATH]
 run *args: build-debug
@@ -59,10 +61,12 @@ test:
 # Install the release build. Does not build: run `just build` first.
 install:
     @test -x {{release}}/spiral -a -x {{release}}/spiral-desktop -a -x {{release}}/xdg-desktop-portal-spiral -a -x {{release}}/spiral-thumbnailer || { echo "error: {{release}}/spiral missing; run 'just build' first" >&2; exit 1; }
+    @for bin in {{vfs_bins}}; do test -x {{release}}/$bin || { echo "error: {{release}}/$bin missing; run 'just build' first" >&2; exit 1; }; done
     install -Dm755 {{release}}/spiral {{bindir}}/spiral
     install -Dm755 {{release}}/spiral-desktop {{bindir}}/spiral-desktop
     install -Dm755 {{release}}/xdg-desktop-portal-spiral {{libexecdir}}/xdg-desktop-portal-spiral
     install -Dm755 {{release}}/spiral-thumbnailer {{libexecdir}}/spiral-thumbnailer
+    for bin in {{vfs_bins}}; do install -Dm755 {{release}}/$bin {{libexecdir}}/$bin; done
     install -Dm644 data/{{app_id}}.desktop {{datadir}}/applications/{{app_id}}.desktop
     install -Dm644 data/{{app_id}}.Desktop.desktop {{datadir}}/applications/{{app_id}}.Desktop.desktop
     install -Dm644 data/autostart/{{app_id}}.Desktop.desktop {{autostartdir}}/{{app_id}}.Desktop.desktop
@@ -75,6 +79,8 @@ install:
     mkdir -p {{datadir}}/dbus-1/services
     sed 's|@bindir@|{{prefix}}/bin|' data/io.github.sachesi.spiral.FileManager1.service.in > {{datadir}}/dbus-1/services/io.github.sachesi.spiral.FileManager1.service
     sed 's|@libexecdir@|{{libexec}}|' data/org.freedesktop.impl.portal.desktop.spiral.service.in > {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
+    sed 's|@libexecdir@|{{libexec}}|' data/io.github.sachesi.Spiral.Vfs1.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/io.github.sachesi.Spiral.Vfs1.service
+    install -Dm644 data/60-spiral-mtp.rules {{udevdir}}/60-spiral-mtp.rules
     sed 's|@libexecdir@|{{libexec}}|' data/xdg-desktop-portal-spiral.desktop.in > {{datadir}}/applications/xdg-desktop-portal-spiral.desktop
     for file in {{translations}}; do install -Dm644 $file {{datadir}}/$file; done
     # A staged install (DESTDIR) leaves the caches to the package manager's triggers.
@@ -84,13 +90,15 @@ install:
 
 uninstall:
     rm -f {{bindir}}/spiral {{bindir}}/spiral-desktop {{libexecdir}}/xdg-desktop-portal-spiral {{libexecdir}}/spiral-thumbnailer
+    for bin in {{vfs_bins}}; do rm -f {{libexecdir}}/$bin; done
     rm -f {{datadir}}/applications/{{app_id}}.desktop {{datadir}}/applications/{{app_id}}.Desktop.desktop {{datadir}}/applications/xdg-desktop-portal-spiral.desktop {{datadir}}/metainfo/{{app_id}}.metainfo.xml
     rm -f {{autostartdir}}/{{app_id}}.Desktop.desktop
     rm -f {{datadir}}/icons/hicolor/scalable/apps/{{app_id}}.svg {{datadir}}/icons/hicolor/symbolic/apps/{{app_id}}-symbolic.svg
     for icon in {{action_icons}}; do rm -f {{datadir}}/icons/hicolor/scalable/actions/$icon.svg; done
     rm -f {{datadir}}/xdg-desktop-portal/portals/spiral.portal
     rm -f {{datadir}}/thumbnailers/spiral-odf.thumbnailer
-    rm -f {{datadir}}/dbus-1/services/io.github.sachesi.spiral.FileManager1.service {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
+    rm -f {{datadir}}/dbus-1/services/io.github.sachesi.spiral.FileManager1.service {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service {{datadir}}/dbus-1/services/io.github.sachesi.Spiral.Vfs1.service
+    rm -f {{udevdir}}/60-spiral-mtp.rules
     for file in {{translations}}; do rm -f {{datadir}}/$file; done
     update-desktop-database -q {{datadir}}/applications || true
     # A cache that still lists the removed icons hides the same icons installed elsewhere.
