@@ -457,8 +457,15 @@ fn remember_failure(uri: &str, mtime: u64) {
     if encoded.is_ok()
         && let Some(note) = with_text(&blank, uri, mtime)
     {
-        let _ = fs::remove_file(&png);
-        let _ = write_new(&png, &note);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = png.with_extension(format!("{}-{seq}.fail.png", std::process::id()));
+        if write_new(&tmp, &note) {
+            if fs::rename(&tmp, &png).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -597,9 +604,11 @@ fn stamp(png: &Path, uri: &str, mtime: u64) -> bool {
 /// `bytes` with the two text chunks put in after the header, or None if it does not begin
 /// like a PNG whose header is where the format says it is.
 fn with_text(bytes: &[u8], uri: &str, mtime: u64) -> Option<Vec<u8>> {
-    // Signature, then IHDR: length, type, thirteen bytes of it, and the checksum.
+    // Signature, then IHDR: length (13), type, thirteen bytes of it, and the checksum.
     const AFTER_HEADER: usize = 8 + 4 + 4 + 13 + 4;
-    if bytes.len() < AFTER_HEADER || !bytes.starts_with(PNG_SIGNATURE) || &bytes[12..16] != b"IHDR"
+    if bytes.len() < AFTER_HEADER
+        || !bytes.starts_with(PNG_SIGNATURE)
+        || &bytes[8..16] != b"\x00\x00\x00\x0dIHDR"
     {
         return None;
     }
@@ -1173,5 +1182,14 @@ mod tests {
         let dir = scratch("missing-video");
         let err = render_video_thumbnail(&dir.join("absent.mp4"), &dir.join("out.png"), 256);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn with_text_rejects_png_with_unexpected_ihdr_length() {
+        let mut bad = Vec::from(PNG_SIGNATURE);
+        bad.extend_from_slice(&99u32.to_be_bytes());
+        bad.extend_from_slice(b"IHDR");
+        bad.extend_from_slice(&[0u8; 32]);
+        assert!(with_text(&bad, "file:///x.png", 10).is_none());
     }
 }

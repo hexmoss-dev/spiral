@@ -6,7 +6,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use jiff::{Timestamp, ZonedDateTime, civil, tz::TimeZone};
 use meridian_files::trash as mtrash;
@@ -258,8 +258,14 @@ fn parse_trashinfo(
     let mut deleted = None;
     for line in text.lines() {
         if let Some(raw) = line.strip_prefix("Path=") {
-            let decoded = percent_decode_str(raw.trim()).decode_utf8_lossy();
-            let p = PathBuf::from(decoded.as_ref());
+            let decoded: Vec<u8> = percent_decode_str(raw.trim()).collect();
+            if decoded.is_empty() || decoded.contains(&0) {
+                continue;
+            }
+            let p = PathBuf::from(OsString::from_vec(decoded));
+            if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                continue;
+            }
             original = Some(if p.is_absolute() {
                 p
             } else if let Some(top) = drive_top {
@@ -288,12 +294,18 @@ pub fn restore(entry: &FileEntry) -> Result<PathBuf, std::io::Error> {
     if let Some(parent) = original.parent() {
         fs::create_dir_all(parent)?;
     }
-    let target = if original.exists() {
-        crate::naming::unique_path(original)
-    } else {
-        original.clone()
+    let target = loop {
+        let candidate = if fs::symlink_metadata(original).is_ok() {
+            crate::naming::unique_path(original)
+        } else {
+            original.clone()
+        };
+        match crate::ops::walk::rename_noreplace(&entry.path, &candidate) {
+            Ok(()) => break candidate,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     };
-    fs::rename(&entry.path, &target)?;
     if let Some(info) = &entry.trash_info {
         let _ = fs::remove_file(info);
     }
@@ -403,5 +415,46 @@ mod tests {
 
         let err = mount_trash_dir(top.path(), uid).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn parse_trashinfo_rejects_traversal_and_nul_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let traversal = dir.path().join("escape.trashinfo");
+        fs::write(
+            &traversal,
+            "[Trash Info]\nPath=../../etc/passwd\nDeletionDate=2026-10-15T14:30:00\n",
+        )
+        .unwrap();
+        assert_eq!(parse_trashinfo(&traversal, Some(dir.path())).0, None);
+
+        let nul = dir.path().join("nul.trashinfo");
+        fs::write(
+            &nul,
+            "[Trash Info]\nPath=/tmp/a%00b\nDeletionDate=2026-10-15T14:30:00\n",
+        )
+        .unwrap();
+        assert_eq!(parse_trashinfo(&nul, None).0, None);
+    }
+
+    #[test]
+    fn restore_does_not_overwrite_dangling_symlink_at_original_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let trashed_file = dir.path().join("trashed.txt");
+        fs::write(&trashed_file, "restored").unwrap();
+        let original = dir.path().join("target.txt");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &original).unwrap();
+
+        let mut entry = file_utils::inspect_path(&trashed_file, false).unwrap();
+        entry.trash_original = Some(original.clone());
+        let landed = restore(&entry).unwrap();
+        assert_ne!(landed, original);
+        assert!(
+            fs::symlink_metadata(&original)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&landed).unwrap(), "restored");
     }
 }

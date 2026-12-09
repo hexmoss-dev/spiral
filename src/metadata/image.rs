@@ -192,7 +192,13 @@ pub(super) fn header_size(head: &[u8]) -> Option<(i32, i32, bool)> {
             }
             0xd9 => return None,
             0x01 | 0xd0..=0xd8 => {}
-            _ => at += int(at, 2, true)? as usize,
+            _ => {
+                let len = usize::try_from(int(at, 2, true)?).ok()?;
+                if len < 2 {
+                    return None;
+                }
+                at = at.checked_add(len)?;
+            }
         }
     }
 }
@@ -274,6 +280,9 @@ pub(super) fn read_exif(path: &Path, raw: bool) -> Vec<exif::Exif> {
             return Vec::new();
         };
         if let Some(magic) = magic {
+            if head.len() < 4 {
+                return Vec::new();
+            }
             head[2..4].copy_from_slice(&magic);
         }
         if let Ok(exif) = reader.read_raw(head) {

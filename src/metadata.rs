@@ -239,4 +239,10 @@ mod tests {
         assert_eq!(facts.aperture, Some(2.8));
         assert!(!facts.rows().is_empty());
     }
+
+    #[test]
+    fn header_size_rejects_short_jpeg_segment_length() {
+        let malformed = [0xff, 0xd8, 0xff, 0xe1, 0x00, 0x01, 0xff, 0xc0];
+        assert_eq!(image::header_size(&malformed), None);
+    }
 }

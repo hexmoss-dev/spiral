@@ -22,7 +22,7 @@ pub fn validate(
     if name.is_empty() {
         return Verdict::Error(String::new());
     }
-    if name.contains('/') {
+    if name.contains('/') || name.contains('\0') {
         return Verdict::Error(if is_folder {
             tr!("folder-names-cannot-contain")
         } else {
@@ -62,7 +62,7 @@ pub fn name_max(dir: &Path) -> Option<usize> {
 
 /// Produce a path beside `target` that does not exist yet (`foo (copy).txt`, `foo (copy 2).txt`).
 pub fn unique_path(target: &Path) -> PathBuf {
-    if !target.exists() {
+    if std::fs::symlink_metadata(target).is_err() {
         return target.to_path_buf();
     }
     let parent = target.parent().unwrap_or_else(|| Path::new("/"));
@@ -79,7 +79,7 @@ pub fn unique_path(target: &Path) -> PathBuf {
             format!("{stem} ({} {n}){ext}", tr!("copy"))
         };
         let path = parent.join(candidate);
-        if !path.exists() {
+        if std::fs::symlink_metadata(&path).is_err() {
             return path;
         }
     }
@@ -209,6 +209,10 @@ mod tests {
     fn validates_slashes_dots_and_hidden_warning() {
         assert!(matches!(
             validate("a/b", None, false, None),
+            Verdict::Error(_)
+        ));
+        assert!(matches!(
+            validate("a\0b", None, false, None),
             Verdict::Error(_)
         ));
         assert!(matches!(

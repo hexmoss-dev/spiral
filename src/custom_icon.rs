@@ -570,12 +570,18 @@ impl Kept {
         let written = self
             .file
             .with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = std::fs::File::create(&written)?;
-        for (folder, picture) in &state.icons {
-            writeln!(file, "{folder}\t{picture}")?;
+        let saved = (|| {
+            let mut file = std::fs::File::create(&written)?;
+            for (folder, picture) in &state.icons {
+                writeln!(file, "{folder}\t{picture}")?;
+            }
+            file.sync_all()?;
+            std::fs::rename(&written, &self.file)
+        })();
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&written);
         }
-        file.sync_all()?;
-        std::fs::rename(&written, &self.file)?;
+        saved?;
         state.read_at = std::fs::metadata(&self.file)
             .and_then(|meta| meta.modified())
             .ok();
@@ -612,8 +618,13 @@ pub fn pick() -> Result<Option<PathBuf>, ashpd::Error> {
 mod tests {
     use super::*;
 
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_folder_shows_the_picture_set_as_its_icon_until_it_is_taken_away_or_gone() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("folder");
         let picture = dir.path().join("picture.png");
@@ -633,6 +644,9 @@ mod tests {
     #[test]
     fn a_folder_that_cannot_hold_the_attribute_keeps_its_icon_in_the_list() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let kept = Kept::new(dir.path().join("data/folder-icons"));
         let picture = dir.path().join("picture.png");
@@ -741,6 +755,9 @@ mod tests {
 
     #[test]
     fn active_theme_custom_icon_resolves_to_themed_name_and_other_themes_stay_pictures() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("icons");
         let theme_dir = base.join("TestTheme");
@@ -770,6 +787,9 @@ mod tests {
 
     #[test]
     fn active_theme_match_uses_themed_icon_when_theme_is_installed() {
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // Pick any real icon from an installed theme in the environment if available.
         let bases = crate::icon_themes::bases();
         let theme = active_theme();
@@ -784,8 +804,6 @@ mod tests {
             );
         }
     }
-
-    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn finish_raster_updates_cache_bumps_generation_and_notifies_redraw() {

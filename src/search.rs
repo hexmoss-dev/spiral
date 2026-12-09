@@ -254,9 +254,18 @@ fn readable(entry: &FileEntry) -> bool {
 }
 
 fn content_contains(path: &Path, needle_lower: &str) -> bool {
-    let Ok(file) = fs::File::open(path) else {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
         return false;
     };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
     let mut buf = Vec::new();
     if file.take(CONTENT_LIMIT).read_to_end(&mut buf).is_err() {
         return false;
@@ -356,5 +365,15 @@ mod tests {
             ..SearchQuery::default()
         };
         assert_eq!(found(inside), ["notes.txt", "table.csv"]);
+    }
+
+    #[test]
+    fn content_search_skips_named_pipes_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("stream.txt");
+        let cname = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `cname` is a valid NUL-terminated path in our temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(cname.as_ptr(), 0o600) }, 0);
+        assert!(!content_contains(&fifo, "needle"));
     }
 }

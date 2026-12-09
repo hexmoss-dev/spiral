@@ -84,9 +84,10 @@ pub fn render_icon_to_png(bytes: &[u8], output: &Path, size: u32) -> Result<(), 
         let opt = resvg::usvg::Options::default();
         let tree = resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| e.to_string())?;
         let svg_size = tree.size();
-        let scale = (size as f32 / svg_size.width().max(svg_size.height()).max(1.0)).max(0.01);
-        let w = (svg_size.width() * scale).round().max(1.0) as u32;
-        let h = (svg_size.height() * scale).round().max(1.0) as u32;
+        let max_dim = svg_size.width().max(svg_size.height()).max(1.0);
+        let scale = size as f32 / max_dim;
+        let w = ((svg_size.width() * scale).round() as u32).clamp(1, size);
+        let h = ((svg_size.height() * scale).round() as u32).clamp(1, size);
         let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).ok_or("pixmap allocation failed")?;
         let transform = resvg::tiny_skia::Transform::from_scale(
             w as f32 / svg_size.width().max(1.0),
@@ -124,5 +125,15 @@ mod tests {
     fn a_program_ends_where_its_section_headers_do() {
         let program = std::fs::read("/proc/self/exe").unwrap();
         assert_eq!(image_offset(&program), Some(program.len() as u64));
+    }
+
+    #[test]
+    fn huge_svg_viewbox_is_bounded_to_requested_thumbnail_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("icon.png");
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000000" height="500000"><rect width="1000000" height="500000" fill="red"/></svg>"#;
+        render_icon_to_png(svg, &out, 64).unwrap();
+        let (w, h) = image::image_dimensions(&out).unwrap();
+        assert!(w <= 64 && h <= 64 && w >= 1 && h >= 1);
     }
 }

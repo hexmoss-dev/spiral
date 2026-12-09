@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::tr;
 use jiff::{Timestamp, tz::TimeZone};
@@ -410,13 +410,7 @@ fn inspect_path_inner(
 }
 
 fn system_time_to_timestamp(t: SystemTime) -> Option<Timestamp> {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => Timestamp::new(d.as_secs() as i64, d.subsec_nanos() as i32).ok(),
-        Err(e) => {
-            let d = e.duration();
-            Timestamp::new(-(d.as_secs() as i64), -(d.subsec_nanos() as i32)).ok()
-        }
-    }
+    Timestamp::try_from(t).ok()
 }
 
 pub fn icon_for(
@@ -674,9 +668,9 @@ pub fn access_level(mode: u32, shift: u32, is_dir: bool) -> usize {
 pub fn with_access_level(mode: u32, shift: u32, level: usize, is_dir: bool) -> u32 {
     let class = (mode >> shift) & 7;
     let bits = if is_dir {
-        DIR_LEVELS[level]
+        DIR_LEVELS[level.min(DIR_LEVELS.len() - 1)]
     } else {
-        FILE_LEVELS[level] | (class & 1)
+        FILE_LEVELS[level.min(FILE_LEVELS.len() - 1)] | (class & 1)
     };
     (mode & !(7 << shift)) | (bits << shift)
 }
@@ -686,6 +680,8 @@ static USER_NAMES: LazyLock<Mutex<HashMap<u32, Option<String>>>> =
 static GROUP_NAMES: LazyLock<Mutex<HashMap<u32, Option<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+const ID_LOOKUP_MAX_BUF: usize = 64 * 1024;
+
 pub fn username(uid: u32) -> Option<String> {
     if let Some(cached) = USER_NAMES
         .lock()
@@ -694,23 +690,39 @@ pub fn username(uid: u32) -> Option<String> {
     {
         return cached.clone();
     }
-    // SAFETY: libc::getpwuid_r writes into our stack-allocated passwd and buffer.
-    let found = unsafe {
-        let mut pwd = std::mem::zeroed::<libc::passwd>();
-        let mut buf = vec![0u8; 1024];
+    let mut size = 1024usize;
+    let found = loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut buf = vec![0u8; size];
         let mut result = std::ptr::null_mut();
-        let rc = libc::getpwuid_r(
-            uid,
-            &mut pwd,
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut result,
-        );
-        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned())
+        // SAFETY: libc::getpwuid_r writes into our stack-allocated passwd and buffer.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && size < ID_LOOKUP_MAX_BUF {
+            size *= 2;
+            continue;
         }
+        if rc != 0 || result.is_null() {
+            break None;
+        }
+        // SAFETY: rc == 0 and result is non-null, so pwd is initialized and pw_name lives in buf.
+        let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_name.is_null() {
+            break None;
+        }
+        // SAFETY: pw_name is a valid NUL-terminated C string inside buf.
+        break Some(
+            unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
     };
     USER_NAMES
         .lock()
@@ -727,23 +739,39 @@ pub fn groupname(gid: u32) -> Option<String> {
     {
         return cached.clone();
     }
-    // SAFETY: libc::getgrgid_r writes into our stack-allocated group and buffer.
-    let found = unsafe {
-        let mut grp = std::mem::zeroed::<libc::group>();
-        let mut buf = vec![0u8; 1024];
+    let mut size = 1024usize;
+    let found = loop {
+        let mut grp = std::mem::MaybeUninit::<libc::group>::zeroed();
+        let mut buf = vec![0u8; size];
         let mut result = std::ptr::null_mut();
-        let rc = libc::getgrgid_r(
-            gid,
-            &mut grp,
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut result,
-        );
-        if rc != 0 || result.is_null() || grp.gr_name.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(grp.gr_name).to_string_lossy().into_owned())
+        // SAFETY: libc::getgrgid_r writes into our stack-allocated group and buffer.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && size < ID_LOOKUP_MAX_BUF {
+            size *= 2;
+            continue;
         }
+        if rc != 0 || result.is_null() {
+            break None;
+        }
+        // SAFETY: rc == 0 and result is non-null, so grp is initialized and gr_name lives in buf.
+        let grp = unsafe { grp.assume_init() };
+        if grp.gr_name.is_null() {
+            break None;
+        }
+        // SAFETY: gr_name is a valid NUL-terminated C string inside buf.
+        break Some(
+            unsafe { CStr::from_ptr(grp.gr_name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
     };
     GROUP_NAMES
         .lock()
@@ -890,10 +918,13 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
 
 /// Open files with a specific desktop entry.
 pub fn open_with_entry(app: DesktopEntry, paths: Vec<PathBuf>) {
-    let (all_apps, _) = load_apps();
-    let term = terminal::preferred(&all_apps, &[]).cloned();
     let targets: Vec<Target> = paths.into_iter().map(Target::Path).collect();
     meridian_loop::Task::start(async move {
+        let term = blocking::unblock(|| {
+            let (all_apps, _) = load_apps();
+            terminal::preferred(&all_apps, &[]).cloned()
+        })
+        .await;
         let opts = Launch {
             terminal: term.as_ref(),
             ..Launch::default()
@@ -1017,5 +1048,25 @@ mod tests {
         assert_eq!(format_permissions(0o755, true, false), "drwxr-xr-x");
         assert_eq!(format_permissions(0o644, false, false), "-rw-r--r--");
         assert_eq!(format_permissions(0o777, false, true), "lrwxrwxrwx");
+    }
+
+    #[test]
+    fn pre_epoch_system_time_converts_without_error() {
+        let pre = SystemTime::UNIX_EPOCH - Duration::new(1, 500_000_000);
+        let ts = system_time_to_timestamp(pre).expect("pre-epoch timestamp");
+        assert_eq!(ts.as_second(), -1);
+        assert_eq!(ts.subsec_nanosecond(), -500_000_000);
+    }
+
+    #[test]
+    fn with_access_level_clamps_out_of_bounds_level() {
+        assert_eq!(
+            with_access_level(0o600, 6, 99, false),
+            with_access_level(0o600, 6, FILE_LEVELS.len() - 1, false)
+        );
+        assert_eq!(
+            with_access_level(0o700, 6, 99, true),
+            with_access_level(0o700, 6, DIR_LEVELS.len() - 1, true)
+        );
     }
 }

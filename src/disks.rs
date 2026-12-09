@@ -808,14 +808,17 @@ fn unescape_mount(s: &str) -> PathBuf {
                 .iter()
                 .all(|b| (b'0'..=b'7').contains(b))
         {
-            let val =
-                (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+            let val = u16::from(bytes[i + 1] - b'0') * 64
+                + u16::from(bytes[i + 2] - b'0') * 8
+                + u16::from(bytes[i + 3] - b'0');
+            if let Ok(byte) = u8::try_from(val) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
         }
+        out.push(bytes[i]);
+        i += 1;
     }
     PathBuf::from(String::from_utf8_lossy(&out).into_owned())
 }
@@ -1398,10 +1401,14 @@ pub async fn unmount_device(device: &DiskDevice) -> Result<(), String> {
     if let Some(target) = managed_unmount_target(device) {
         return crate::vfs::unmount(&target?, false).await;
     }
-    if should_empty_trash_on_unmount(device)
-        && let Some(mp) = &device.mount_point
-    {
-        crate::trash::empty_drive(mp);
+    if let Some(mp) = device.mount_point.clone() {
+        let dev_snapshot = device.clone();
+        blocking::unblock(move || {
+            if should_empty_trash_on_unmount(&dev_snapshot) {
+                crate::trash::empty_drive(&mp);
+            }
+        })
+        .await;
     }
     if let Some(obj) = &device.object_path {
         let conn = zbus::Connection::system()
@@ -1421,12 +1428,20 @@ pub async fn unmount_device(device: &DiskDevice) -> Result<(), String> {
     }
     if let Some(mp) = &device.mount_point {
         let mp = mp.clone();
+        let is_fuse = device.fs_type.starts_with("fuse.");
         blocking::unblock(move || {
-            let status = std::process::Command::new("fusermount3")
-                .arg("-u")
+            let fuse_ok = is_fuse
+                && std::process::Command::new("fusermount3")
+                    .arg("-u")
+                    .arg(&mp)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if fuse_ok {
+                return Ok(());
+            }
+            let status = std::process::Command::new("umount")
                 .arg(&mp)
                 .status()
-                .or_else(|_| std::process::Command::new("umount").arg(&mp).status())
                 .map_err(|e| e.to_string())?;
             if status.success() {
                 Ok(())
@@ -1807,5 +1822,17 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
         assert!(!probe("/home/ada/rel-link"));
         assert!(!probe("/home/ada/loop-a"));
         assert!(probe("/home/ada/ok-link"));
+    }
+
+    #[test]
+    fn unescape_mount_handles_valid_and_out_of_range_octal_escapes() {
+        assert_eq!(
+            unescape_mount("/mnt/my\\040drive"),
+            PathBuf::from("/mnt/my drive")
+        );
+        assert_eq!(
+            unescape_mount("/mnt/bad\\777esc"),
+            PathBuf::from("/mnt/bad\\777esc")
+        );
     }
 }
