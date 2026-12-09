@@ -290,6 +290,9 @@ pub enum Resolution {
 #[derive(Debug, Clone, Default)]
 pub struct Outcome {
     pub created: Vec<PathBuf>,
+    /// Existing top-level items replaced or merged into by a copy: shown as landed,
+    /// never deleted by undo.
+    pub replaced: Vec<PathBuf>,
     /// (where it was, where it is now), for each top-level item moved or restored.
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// (where it was, where it went in a trash).
@@ -308,6 +311,7 @@ impl Outcome {
         self.created
             .iter()
             .cloned()
+            .chain(self.replaced.iter().cloned())
             .chain(self.moved.iter().map(|(_, dest)| dest.clone()))
             .chain(self.renamed.iter().map(|(file, _)| file.clone()))
             .collect()

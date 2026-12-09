@@ -12,6 +12,7 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -210,6 +211,25 @@ fn unique_name(dir: &Path, name: &str, ext: &str) -> String {
 /// A folder the tool works in, removed with whatever is left in it once it goes.
 struct WorkDir(PathBuf);
 
+impl WorkDir {
+    fn create(dest: &Path, prefix: &str) -> std::io::Result<Self> {
+        static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..64 {
+            let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dest.join(format!("{prefix}{}-{seq}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate work directory",
+        ))
+    }
+}
+
 impl Drop for WorkDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -233,7 +253,12 @@ const RECORD: u64 = 10240;
 
 /// A 7-Zip style "NN%" progress line.
 fn percent(line: &str) -> Option<f64> {
-    line.split_once('%')?.0.trim().parse().ok()
+    line.split_once('%')?
+        .0
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|p| p.is_finite() && (0.0..=100.0).contains(p))
 }
 
 /// The number of records in one of tar's checkpoint lines, "tar: #100".
@@ -465,8 +490,7 @@ pub(super) fn extract(job: &mut Run, archives: &[PathBuf], dest: &Path) -> Resul
         // tar reads the archive on its standard input, a file of ours, and where that file
         // stands is how far tar is.
         let filter = (tool == Tool::Tar).then(|| tar_filter(&mime)).flatten();
-        let work = WorkDir(dest.join(format!("{EXTRACT_WORK}{}-{at}", std::process::id())));
-        fs::create_dir(&work.0).map_err(|e| Fail::Failed(describe(&e)))?;
+        let work = WorkDir::create(dest, EXTRACT_WORK).map_err(|e| Fail::Failed(describe(&e)))?;
         let file_name = name(archive);
         let input = PathBuf::from("/tmp/in").join(&file_name);
         let out = PathBuf::from("/tmp/out");
@@ -566,6 +590,21 @@ pub(super) fn extract(job: &mut Run, archives: &[PathBuf], dest: &Path) -> Resul
     Ok(())
 }
 
+fn move_unique(from: &Path, dest: &Path, base: &str, ext: &str) -> std::io::Result<PathBuf> {
+    for _ in 0..64 {
+        let target = dest.join(unique_name(dest, base, ext));
+        match crate::ops::walk::rename_noreplace(from, &target) {
+            Ok(()) => return Ok(target),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not find a free target name",
+    ))
+}
+
 /// Moves what an archive left in `work` to its final name in `dest`: a single entry
 /// keeps its own name, anything else is a folder named after the archive.
 fn place(work: &Path, dest: &Path, file_name: &str) -> std::io::Result<PathBuf> {
@@ -579,15 +618,9 @@ fn place(work: &Path, dest: &Path, file_name: &str) -> std::io::Result<PathBuf> 
                 Some(i) => (&entry_name[..i], &entry_name[i..]),
                 None => (entry_name.as_str(), ""),
             };
-            let target = dest.join(unique_name(dest, base, ext));
-            fs::rename(single, &target)?;
-            Ok(target)
+            move_unique(single, dest, base, ext)
         }
-        _ => {
-            let target = dest.join(unique_name(dest, stem(file_name), ""));
-            fs::rename(work, &target)?;
-            Ok(target)
-        }
+        _ => move_unique(work, dest, stem(file_name), ""),
     }
 }
 
@@ -664,12 +697,10 @@ pub(super) fn compress(
     job.set_detail(None);
     job.start_clock();
 
-    let work = WorkDir(dest.join(format!("{COMPRESS_WORK}{}", std::process::id())));
-    fs::create_dir(&work.0).map_err(|e| Fail::Failed(describe(&e)))?;
-    let final_name = {
-        let stem = stem(file_name);
-        unique_name(dest, stem, &file_name[stem.len()..])
-    };
+    let work = WorkDir::create(dest, COMPRESS_WORK).map_err(|e| Fail::Failed(describe(&e)))?;
+    let archive_stem = stem(file_name);
+    let archive_ext = &file_name[archive_stem.len()..];
+    let final_name = unique_name(dest, archive_stem, archive_ext);
     let (src_root, out_dir) = (PathBuf::from("/tmp/src"), PathBuf::from("/tmp/out"));
     let out = out_dir.join(&final_name).to_string_lossy().into_owned();
     let exe = exe.to_string_lossy().into_owned();
@@ -739,7 +770,7 @@ pub(super) fn compress(
         )]
         let at = match tool {
             Tool::SevenZip => percent(line).map(|p| (total as f64 * p / 100.0) as u64),
-            Tool::Tar => checkpoint(line).map(|records| records * RECORD),
+            Tool::Tar => checkpoint(line).map(|records| records.saturating_mul(RECORD)),
             _ => line
                 .strip_prefix("adding: ")
                 .and_then(|r| r.rsplit_once(" ("))
@@ -760,8 +791,8 @@ pub(super) fn compress(
         }
     };
     run_tool(job, cmd, &mut progress, &mut read)?;
-    let target = dest.join(&final_name);
-    fs::rename(work.0.join(&final_name), &target).map_err(|e| Fail::Failed(describe(&e)))?;
+    let target = move_unique(&work.0.join(&final_name), dest, archive_stem, archive_ext)
+        .map_err(|e| Fail::Failed(describe(&e)))?;
     job.outcome.created.push(target);
     job.bytes_done = total;
     Ok(())
@@ -811,5 +842,18 @@ mod tests {
         ));
         let got: Vec<String> = lines.iter().collect();
         assert_eq!(got, ["10%", "20%", "done", "last"]);
+    }
+
+    #[test]
+    fn work_dirs_are_distinct_and_percent_rejects_out_of_range_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = WorkDir::create(dir.path(), COMPRESS_WORK).unwrap();
+        let b = WorkDir::create(dir.path(), COMPRESS_WORK).unwrap();
+        assert_ne!(a.0, b.0);
+        assert!(a.0.is_dir() && b.0.is_dir());
+        assert_eq!(percent("42%"), Some(42.0));
+        assert_eq!(percent("-5%"), None);
+        assert_eq!(percent("150%"), None);
+        assert_eq!(percent("NaN%"), None);
     }
 }

@@ -327,6 +327,7 @@ impl Run {
             }
             JobKind::Rename { renames } => self.rename_all(renames)?,
             JobKind::CreateFolder { parent, name } => {
+                valid_entry_name(name).map_err(|e| Fail::Failed(describe(&e)))?;
                 let dir = parent.join(name);
                 fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
                 self.outcome.created.push(dir);
@@ -336,13 +337,14 @@ impl Run {
                 name: folder,
                 files,
             } => {
+                valid_entry_name(folder).map_err(|e| Fail::Failed(describe(&e)))?;
                 let dir = parent.join(folder);
                 fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
                 self.outcome.created.push(dir.clone());
                 self.count(files);
                 for src in files {
-                    if let Some(dest) = self.transfer_one(src, &dir, &name(src), true)? {
-                        self.outcome.moved.push((src.clone(), dest));
+                    if let Some(went) = self.transfer_one(src, &dir, &name(src), true)? {
+                        self.outcome.moved.push((src.clone(), went.path));
                     }
                 }
             }
@@ -350,8 +352,8 @@ impl Run {
                 let items: Vec<PathBuf> = pairs.iter().map(|(item, _)| item.clone()).collect();
                 self.count(&items);
                 for (item, to) in pairs {
-                    if let Some(dest) = self.transfer_one(item, to, &name(item), true)? {
-                        self.outcome.moved.push((item.clone(), dest));
+                    if let Some(went) = self.transfer_one(item, to, &name(item), true)? {
+                        self.outcome.moved.push((item.clone(), went.path));
                     }
                 }
                 // Only an empty folder goes; one given something else since stays, with
@@ -380,6 +382,7 @@ impl Run {
                 name,
                 template,
             } => {
+                valid_entry_name(name).map_err(|e| Fail::Failed(describe(&e)))?;
                 let file = parent.join(name);
                 create_file(&file, template.as_deref()).map_err(|e| Fail::Failed(describe(&e)))?;
                 self.outcome.created.push(file);
@@ -390,7 +393,10 @@ impl Run {
                 extension,
             } => {
                 let file = parent.join(unique_image_name(parent, extension));
-                let written = File::create_new(&file).and_then(|mut out| out.write_all(image));
+                let written = File::create_new(&file).and_then(|mut out| {
+                    out.write_all(image)?;
+                    close_checked(out)
+                });
                 if let Err(e) = written {
                     let _ = fs::remove_file(&file);
                     return Err(Fail::Failed(describe(&e)));
@@ -438,11 +444,11 @@ impl Run {
         let mut warned = false;
         for (src, dest_dir) in pairs {
             self.check()?;
-            let same_parent = src.parent() == Some(dest_dir.as_path());
+            let same_parent = same_dir(src.parent(), dest_dir);
             if same_parent && is_move {
                 continue;
             }
-            if dest_dir.starts_with(src) {
+            if into_itself(src, dest_dir) {
                 if !warned {
                     warned = true;
                     self.ask(|reply| Question::IntoItself { is_move, reply });
@@ -454,11 +460,13 @@ impl Run {
             } else {
                 name(src)
             };
-            if let Some(dest) = self.transfer_one(src, dest_dir, &dest_name, is_move)? {
+            if let Some(went) = self.transfer_one(src, dest_dir, &dest_name, is_move)? {
                 if is_move {
-                    self.outcome.moved.push((src.clone(), dest));
+                    self.outcome.moved.push((src.clone(), went.path));
+                } else if went.replaced {
+                    self.outcome.replaced.push(went.path);
                 } else {
-                    self.outcome.created.push(dest);
+                    self.outcome.created.push(went.path);
                 }
             }
         }
@@ -528,9 +536,9 @@ impl Run {
             }
             // Where it lands: the original place, or beside it under another name when
             // something has taken that one since.
-            if let Some(dest) = self.transfer_one(item, parent, &name(original), true)? {
+            if let Some(went) = self.transfer_one(item, parent, &name(original), true)? {
                 forget_trash_info(item);
-                self.outcome.moved.push((item.clone(), dest));
+                self.outcome.moved.push((item.clone(), went.path));
             }
         }
         Ok(())
@@ -613,7 +621,7 @@ impl Run {
         dest_dir: &Path,
         dest_name: &str,
         is_move: bool,
-    ) -> Res<Option<PathBuf>> {
+    ) -> Res<Option<Transferred>> {
         let verb = if is_move { Verb::Moving } else { Verb::Copying };
         let Some((src_parent, src_name)) = self.parent_or_ask(verb, src)? else {
             return Ok(None);
@@ -644,7 +652,7 @@ impl Run {
         dest_dir: &Path,
         dest_name: &OsStr,
         is_move: bool,
-    ) -> Res<Option<PathBuf>> {
+    ) -> Res<Option<Transferred>> {
         let mut dest_name_os = dest_name.to_owned();
         let mut dest_path = dest_dir.join(&dest_name_os);
         let mut overwrite = false;
@@ -724,8 +732,16 @@ impl Run {
             );
         }
         if is_move && !(is_dir && taken_is_dir) {
-            let renamed =
-                self.try_rename_move_at(src, dest, taken.is_some(), is_dir, before, &mut weight)?;
+            let renamed = self.try_rename_move_at(
+                src,
+                dest,
+                &stat,
+                taken.is_some(),
+                is_dir,
+                taken_is_dir,
+                before,
+                &mut weight,
+            )?;
             if !matches!(renamed, Attempt::Fallthrough) {
                 return Ok(renamed.into());
             }
@@ -766,37 +782,69 @@ impl Run {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "move state and device check needed before replacing destination"
+    )]
     fn try_rename_move_at(
         &mut self,
         src: &Anchored<'_>,
         dest: &Anchored<'_>,
+        src_stat: &Stat,
         taken: bool,
         is_dir: bool,
+        taken_is_dir: bool,
         before: (u64, u64),
         weight: &mut (u64, u64),
     ) -> Res<Attempt> {
-        if taken && !self.remove_tree_at(Verb::Moving, dest.parent, dest.name, dest.path)? {
-            self.settle(before, *weight);
-            return Ok(Attempt::Done(None));
+        // Avoid deleting an existing destination before confirming the move stays on one
+        // filesystem; cross-device moves replace atomically after copying succeeds.
+        let cross_dev = rustix::fs::fstat(dest.parent)
+            .is_ok_and(|dest_stat| dest_stat.st_dev != src_stat.st_dev);
+        if cross_dev {
+            self.count_cross_device_dir(src, is_dir, weight);
+            return Ok(Attempt::Fallthrough);
         }
-        match rename_noreplace_at(src.parent, src.name, dest.parent, dest.name) {
+        let renamed = if taken && !is_dir && !taken_is_dir {
+            rustix::fs::renameat(src.parent, src.name, dest.parent, dest.name)
+                .map_err(io::Error::from)
+        } else {
+            if taken && !self.remove_tree_at(Verb::Moving, dest.parent, dest.name, dest.path)? {
+                self.settle(before, *weight);
+                return Ok(Attempt::Done(None));
+            }
+            rename_noreplace_at(src.parent, src.name, dest.parent, dest.name)
+        };
+        match renamed {
             Ok(()) => {
                 self.settle(before, *weight);
-                Ok(Attempt::Done(Some(dest.path.to_path_buf())))
+                Ok(Attempt::Done(Some(Transferred {
+                    path: dest.path.to_path_buf(),
+                    replaced: taken,
+                })))
             }
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                if is_dir && !self.counted && !self.weights.contains_key(src.path) {
-                    let (mut items, mut bytes) = (0, 0);
-                    self.count_at(src.parent, src.name, src.path, &mut items, &mut bytes);
-                    self.files_total += items.saturating_sub(1);
-                    *weight = (items, 0);
-                }
+                self.count_cross_device_dir(src, is_dir, weight);
                 Ok(Attempt::Fallthrough)
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Attempt::Retry {
                 reset_overwrite: true,
             }),
             Err(e) => self.ask_or_settle(Verb::Moving, src.path, &e, before, *weight),
+        }
+    }
+
+    fn count_cross_device_dir(
+        &mut self,
+        src: &Anchored<'_>,
+        is_dir: bool,
+        weight: &mut (u64, u64),
+    ) {
+        if is_dir && !self.counted && !self.weights.contains_key(src.path) {
+            let (mut items, mut bytes) = (0, 0);
+            self.count_at(src.parent, src.name, src.path, &mut items, &mut bytes);
+            self.files_total += items.saturating_sub(1);
+            *weight = (items, 0);
         }
     }
 
@@ -874,6 +922,12 @@ impl Run {
                 return self.ask_or_settle(verb, src.path, &e.into(), ctx.before, ctx.weight);
             }
         };
+        let children = match read_dir_names(&src_dir) {
+            Ok(children) => children,
+            Err(e) => {
+                return self.ask_or_settle(verb, src.path, &e, ctx.before, ctx.weight);
+            }
+        };
         let dest_dir_fd = match self.open_dest_dir_at(src, dest, verb, ctx)? {
             Ok(dir) => dir,
             Err(attempt) => return Ok(attempt),
@@ -881,7 +935,7 @@ impl Run {
         self.files_done += 1;
         self.report(false);
         let mut all_moved = true;
-        for child in names_in(&src_dir) {
+        for child in children {
             let child_src = src.path.join(&child);
             let went = self.transfer_at(
                 Anchored {
@@ -897,10 +951,15 @@ impl Run {
             all_moved &= went.is_some();
         }
         keep_metadata_fd(ctx.stat, dest_dir_fd.as_fd());
-        if ctx.is_move && all_moved {
-            self.remove_at_or_ask(verb, src.parent, src.name, src.path)?;
+        if ctx.is_move
+            && (!all_moved || !self.remove_at_or_ask(verb, src.parent, src.name, src.path)?)
+        {
+            return Ok(Attempt::Done(None));
         }
-        Ok(Attempt::Done(Some(dest.path.to_path_buf())))
+        Ok(Attempt::Done(Some(Transferred {
+            path: dest.path.to_path_buf(),
+            replaced: ctx.taken,
+        })))
     }
 
     fn transfer_non_dir_at(
@@ -944,7 +1003,10 @@ impl Run {
                 if ctx.is_move && !self.remove_at_or_ask(verb, src.parent, src.name, src.path)? {
                     return Ok(Attempt::Done(None));
                 }
-                Ok(Attempt::Done(Some(dest.path.to_path_buf())))
+                Ok(Attempt::Done(Some(Transferred {
+                    path: dest.path.to_path_buf(),
+                    replaced: ctx.taken,
+                })))
             }
             Err(_) if self.is_cancelled() => Err(Fail::Cancelled),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Attempt::Retry {
@@ -1009,10 +1071,22 @@ impl Run {
 
         let written = (|| {
             self.copy_contents(&mut input, &mut out, bytes_before)?;
-            rustix::fs::fchmod(&out, Mode::from_raw_mode(stat.st_mode & 0o7777))?;
-            let _ = rustix::fs::futimens(&out, &timestamps_of(stat));
+            // Copy user xattrs while the output fd is still writable (0o600), before
+            // applying a possibly read-only source mode.
             copy_xattrs(&input, &out);
-            drop(out);
+            match rustix::fs::fchmod(&out, Mode::from_raw_mode(input_stat.st_mode & 0o7777)) {
+                Ok(())
+                | Err(
+                    rustix::io::Errno::PERM
+                    | rustix::io::Errno::OPNOTSUPP
+                    | rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::INVAL,
+                ) => {}
+                Err(err) => return Err(err.into()),
+            }
+            let _ = rustix::fs::futimens(&out, &timestamps_of(&input_stat));
+            let _ = stat;
+            close_checked(out)?;
             if replaces {
                 rustix::fs::renameat(dest_parent, &target_name, dest_parent, dest_name)?;
             }
@@ -1042,7 +1116,14 @@ impl Run {
             }
             let moved = if in_kernel {
                 match rustix::fs::copy_file_range(&*input, None, &*out, None, COPY_CHUNK) {
+                    Ok(0) if done == 0 => {
+                        // Some pseudo-filesystems report 0 bytes from copy_file_range even
+                        // when read() yields data; probe once through the buffer path.
+                        in_kernel = false;
+                        continue;
+                    }
                     Ok(moved) => moved,
+                    Err(rustix::io::Errno::INTR) => continue,
                     // Nothing has been copied yet where these come: the filesystems
                     // cannot do it between them, and the buffer takes over.
                     Err(
@@ -1223,7 +1304,9 @@ impl Run {
     /// steps aside first, under a name of its own, so names can be swapped and a run of
     /// numbers shifted along; one left there by a skip or a stop gets its old name back.
     fn rename_all(&mut self, renames: &[(PathBuf, String)]) -> Res<()> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let single = renames.len() == 1;
+        let run_seq = SEQ.fetch_add(1, Ordering::Relaxed);
         self.files_total = renames.len() as u64;
         let mut aside = Aside::default();
         let mut current = Vec::with_capacity(renames.len());
@@ -1236,7 +1319,10 @@ impl Run {
                 });
             let stepped = taken
                 .then(|| {
-                    file.with_file_name(format!(".spiral-renaming-{}-{at}", std::process::id()))
+                    file.with_file_name(format!(
+                        ".spiral-renaming-{}-{run_seq}-{at}",
+                        std::process::id()
+                    ))
                 })
                 .filter(|temporary| rename_noreplace(file, temporary).is_ok());
             if let Some(temporary) = &stepped {
@@ -1247,9 +1333,24 @@ impl Run {
         let result = (|| {
             for ((file, new_name), now) in renames.iter().zip(current) {
                 let old = name(file);
+                if let Err(e) = valid_entry_name(new_name) {
+                    if single {
+                        return Err(Fail::Failed(describe(&e)));
+                    }
+                    match self.ask_about(Verb::Renaming, file, &e) {
+                        ErrorChoice::Skip => {
+                            self.files_done += 1;
+                            self.report(true);
+                            continue;
+                        }
+                        ErrorChoice::Retry | ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                    }
+                }
                 let target = file.with_file_name(new_name);
                 // A rule that leaves a name as it is has nothing to do.
                 if old == *new_name && now == *file {
+                    self.files_done += 1;
+                    self.report(true);
                     continue;
                 }
                 loop {
@@ -1394,14 +1495,19 @@ struct TransferContext<'a> {
     weight: (u64, u64),
 }
 
+struct Transferred {
+    path: PathBuf,
+    replaced: bool,
+}
+
 enum Attempt {
-    Done(Option<PathBuf>),
+    Done(Option<Transferred>),
     Retry { reset_overwrite: bool },
     Fallthrough,
 }
 
 enum StepOutcome {
-    Done(Option<PathBuf>),
+    Done(Option<Transferred>),
     Retry { reset_overwrite: bool },
     Overwrite,
     Rename(String),
@@ -1474,16 +1580,57 @@ fn opened_folder(parent: BorrowedFd<'_>, name: &OsStr) -> Option<OwnedFd> {
     .ok()
 }
 
+fn valid_entry_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid file name",
+        ));
+    }
+    Ok(())
+}
+
+fn same_dir(a: Option<&Path>, b: &Path) -> bool {
+    let Some(a) = a else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+fn into_itself(src: &Path, dest_dir: &Path) -> bool {
+    if dest_dir.starts_with(src) {
+        return true;
+    }
+    if fs::symlink_metadata(src).is_ok_and(|meta| meta.is_dir())
+        && let (Ok(canon_src), Ok(canon_dest)) = (fs::canonicalize(src), fs::canonicalize(dest_dir))
+    {
+        return canon_dest.starts_with(&canon_src);
+    }
+    false
+}
+
 /// The names in the folder `dir` is open on.
 fn names_in(dir: &OwnedFd) -> Vec<OsString> {
-    let Ok(listing) = rustix::fs::Dir::read_from(dir) else {
-        return Vec::new();
-    };
-    listing
-        .filter_map(Result::ok)
-        .map(|entry| OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())
-        .filter(|name| name != "." && name != "..")
-        .collect()
+    read_dir_names(dir).unwrap_or_default()
+}
+
+fn read_dir_names(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
+    let listing = rustix::fs::Dir::read_from(dir).map_err(io::Error::from)?;
+    let mut out = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(io::Error::from)?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes()).to_owned();
+        if name != "." && name != ".." {
+            out.push(name);
+        }
+    }
+    Ok(out)
 }
 
 /// Removes `name` in the folder `parent` is open on: a file, a link, or an empty folder.
@@ -1534,7 +1681,7 @@ fn rename_noreplace_at(
     use rustix::fs::{RenameFlags, renameat, renameat_with};
     match renameat_with(from_dir, from_name, to_dir, to_name, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
-        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
             if rustix::fs::statat(to_dir, to_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
                 Err(io::Error::from(io::ErrorKind::AlreadyExists))
             } else {
@@ -1605,24 +1752,75 @@ fn keep_metadata_fd(stat: &Stat, dir: BorrowedFd<'_>) {
 /// The user's extended attributes of `from` given to `to`: tags, and where a download
 /// came from. Those of the system's namespaces are not the user's to copy.
 fn copy_xattrs(from: &File, to: &File) {
-    let mut names = vec![0u8; 4096];
-    let Ok(len) = rustix::fs::flistxattr(from, &mut names) else {
+    let Some(names) = list_xattr_names(from) else {
         return;
     };
     let mut value = vec![0u8; 4096];
-    for attr in names[..len]
-        .split(|b| *b == 0)
-        .filter(|n| n.starts_with(b"user."))
-    {
+    for attr in names.split(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
         let Ok(attr) =
             std::ffi::CStr::from_bytes_with_nul(&[attr, b"\0"].concat()).map(ToOwned::to_owned)
         else {
             continue;
         };
-        if let Ok(read) = rustix::fs::fgetxattr(from, &attr, &mut value) {
+        if let Some(read) = get_xattr_value(from, &attr, &mut value) {
             let _ =
                 rustix::fs::fsetxattr(to, &attr, &value[..read], rustix::fs::XattrFlags::empty());
         }
+    }
+}
+
+fn list_xattr_names(from: &File) -> Option<Vec<u8>> {
+    let mut names = vec![0u8; 4096];
+    match rustix::fs::flistxattr(from, &mut names) {
+        Ok(len) => {
+            names.truncate(len);
+            Some(names)
+        }
+        Err(rustix::io::Errno::RANGE) => {
+            let needed = rustix::fs::flistxattr(from, &mut [0u8; 0][..]).ok()?;
+            let mut grown = vec![0u8; needed];
+            let len = rustix::fs::flistxattr(from, &mut grown).ok()?;
+            grown.truncate(len);
+            Some(grown)
+        }
+        Err(_) => None,
+    }
+}
+
+fn get_xattr_value(from: &File, attr: &std::ffi::CStr, buf: &mut Vec<u8>) -> Option<usize> {
+    match rustix::fs::fgetxattr(from, attr, buf.as_mut_slice()) {
+        Ok(read) => Some(read),
+        Err(rustix::io::Errno::RANGE) => {
+            let needed = rustix::fs::fgetxattr(from, attr, &mut [0u8; 0][..]).ok()?;
+            buf.resize(needed, 0);
+            rustix::fs::fgetxattr(from, attr, buf.as_mut_slice()).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Closes an owned file descriptor and surfaces any `close(2)` error (such as
+/// FUSE `flush` failures on remote mounts) that `File::drop` would discard.
+fn close_checked(file: File) -> io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    // SAFETY: `into_raw_fd` transfers exclusive ownership of the open descriptor
+    // to `close_raw_checked`, which closes it once.
+    unsafe { close_raw_checked(file.into_raw_fd()) }
+}
+
+/// Closes `fd` once and returns any OS error without retrying on `EINTR`.
+///
+/// # Safety
+/// `fd` must either be an invalid descriptor or an exclusively owned open
+/// descriptor that will not be used again after this call.
+unsafe fn close_raw_checked(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: caller upholds exclusive ownership of `fd`. On Linux `close(2)`
+    // releases the descriptor even on `EINTR`, so retrying risks closing a reused fd.
+    let rc = unsafe { libc::close(fd) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -1631,13 +1829,17 @@ fn copy_xattrs(from: &File, to: &File) {
 /// or permissions follow it.
 fn create_file(file: &Path, template: Option<&Path>) -> io::Result<()> {
     let mut out = File::create_new(file)?;
-    if let Some(template) = template
-        && let Err(e) = File::open(template).and_then(|mut input| io::copy(&mut input, &mut out))
-    {
+    let written = (|| {
+        if let Some(template) = template {
+            let mut input = File::open(template)?;
+            io::copy(&mut input, &mut out)?;
+        }
+        close_checked(out)
+    })();
+    if written.is_err() {
         let _ = fs::remove_file(file);
-        return Err(e);
     }
-    Ok(())
+    written
 }
 
 /// Removes the trash's note of where `item`, now out of the trash, came from.
@@ -1793,7 +1995,8 @@ mod tests {
             .transfer_one(&src, &dest_parent, "src", false)
             .ok()
             .flatten()
-            .unwrap();
+            .unwrap()
+            .path;
 
         assert_eq!(
             fs::read_to_string(copied.join("plain.txt")).unwrap(),
@@ -1873,8 +2076,80 @@ mod tests {
             .transfer_one(&src, &dest_dir, "note.txt", false)
             .ok()
             .flatten()
-            .unwrap();
+            .unwrap()
+            .path;
         assert!(written.is_file());
         assert_eq!(fs::read_to_string(&written).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn copying_a_read_only_file_preserves_user_xattrs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("readonly.txt");
+        fs::write(&src, "content").unwrap();
+        if rustix::fs::setxattr(
+            &src,
+            "user.spiral.test",
+            b"tagged",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .is_err()
+        {
+            return;
+        }
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o444)).unwrap();
+        let dest_dir = root.path().join("dest");
+        fs::create_dir(&dest_dir).unwrap();
+
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(JobId(4), String::new(), CancelToken::default(), tx);
+        let copied = run
+            .transfer_one(&src, &dest_dir, "readonly.txt", false)
+            .ok()
+            .flatten()
+            .unwrap()
+            .path;
+        let mut buf = [0u8; 32];
+        let len = rustix::fs::getxattr(&copied, "user.spiral.test", &mut buf).unwrap();
+        assert_eq!(&buf[..len], b"tagged");
+    }
+
+    #[test]
+    fn symlink_destination_inside_source_is_detected_and_same_dir_symlink_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tree");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let link_into = root.path().join("link-into");
+        std::os::unix::fs::symlink(&sub, &link_into).unwrap();
+        let link_parent = root.path().join("link-root");
+        std::os::unix::fs::symlink(root.path(), &link_parent).unwrap();
+
+        assert!(into_itself(&dir, &link_into));
+        assert!(same_dir(dir.parent(), &link_parent));
+    }
+
+    #[test]
+    fn invalid_entry_names_are_rejected_for_create_and_rename() {
+        assert!(valid_entry_name("ok.txt").is_ok());
+        for bad in ["", ".", "..", "a/b", "../x", "a\0b"] {
+            assert!(valid_entry_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn close_checked_succeeds_on_valid_file_and_close_raw_checked_surfaces_ebadf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checked.txt");
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"payload").unwrap();
+        close_checked(file).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "payload");
+
+        // SAFETY: `-1` is a guaranteed invalid file descriptor and cannot collide with live fds.
+        let err = unsafe { close_raw_checked(-1) }.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 }

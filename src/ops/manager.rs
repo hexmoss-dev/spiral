@@ -290,7 +290,7 @@ pub fn changed_folders(kind: &JobKind, out: &Outcome) -> Vec<PathBuf> {
         parent_of(from);
         parent_of(to);
     }
-    for path in out.created.iter().chain(&out.deleted) {
+    for path in out.created.iter().chain(&out.replaced).chain(&out.deleted) {
         parent_of(path);
     }
     match kind {
@@ -767,5 +767,49 @@ mod tests {
             changed_folders(&kind, &out),
             [PathBuf::from("/a"), PathBuf::from("/b")]
         );
+    }
+
+    #[test]
+    fn replacing_or_merging_on_copy_is_not_undone_by_deleting_existing_target() {
+        let s = tempfile::tempdir().unwrap();
+        tree(&s.path().join("from/tree"));
+        tree(&s.path().join("to/tree"));
+        fs::write(s.path().join("to/tree/existing.txt"), "keep").unwrap();
+        let mut jobs = Jobs::answering(|question| match question {
+            Question::Conflict { reply, .. } => {
+                reply
+                    .send((crate::ops::job::Resolution::Replace, true))
+                    .unwrap();
+            }
+            other => panic!("asked {other:?}"),
+        });
+        let ended = jobs.run(JobKind::Transfer {
+            pairs: vec![(s.path().join("from/tree"), s.path().join("to"))],
+            is_move: false,
+        });
+        assert!(
+            !ended.undoable,
+            "merging into existing folder must not delete it on undo"
+        );
+        assert!(ended.outcome.created.is_empty());
+        assert_eq!(ended.outcome.replaced, [s.path().join("to/tree")]);
+        assert!(s.path().join("to/tree/existing.txt").exists());
+    }
+
+    #[test]
+    fn moving_a_file_into_a_symlink_to_its_own_parent_keeps_the_file() {
+        let s = tempfile::tempdir().unwrap();
+        let real = s.path().join("real");
+        let link = s.path().join("link");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("keep.txt"), "safe").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut jobs = Jobs::new();
+        jobs.run(JobKind::Transfer {
+            pairs: vec![(real.join("keep.txt"), link)],
+            is_move: true,
+        });
+        assert_eq!(fs::read_to_string(real.join("keep.txt")).unwrap(), "safe");
     }
 }
