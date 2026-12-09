@@ -1,0 +1,11 @@
+# Grant seat-local unprivileged access to Still Image and MTP USB devices via uaccess ACLs.
+ACTION!="add|change|bind", GOTO="spiral_mtp_rules_end"
+SUBSYSTEM!="usb", GOTO="spiral_mtp_rules_end"
+
+# Populate ID_USB_INTERFACES on usb_device events so composite devices tag their USB device node.
+ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="", IMPORT{builtin}="usb_id"
+ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:060101:*", TAG+="uaccess", GOTO="spiral_mtp_rules_end"
+ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}=="06", ATTR{bDeviceSubClass}=="01", ATTR{bDeviceProtocol}=="01", TAG+="uaccess", GOTO="spiral_mtp_rules_end"
+ATTR{bInterfaceClass}=="06", ATTR{bInterfaceSubClass}=="01", ATTR{bInterfaceProtocol}=="01", TAG+="uaccess"
+
+LABEL="spiral_mtp_rules_end"
