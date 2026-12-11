@@ -910,7 +910,7 @@ pub fn render_image_thumbnail(input: &Path, output: &Path, size: u32) -> Result<
 pub fn render_video_thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
     use meridian_toolkit::Transform;
     let size = size.clamp(16, 1024);
-    let poster = meridian_toolkit::extract_poster(input).map_err(|e| e.to_string())?;
+    let poster = meridian_toolkit::video::extract_poster(input).map_err(|e| e.to_string())?;
     let rgba = image::RgbaImage::from_raw(poster.width, poster.height, poster.rgba)
         .ok_or_else(|| "invalid video poster frame dimensions".to_owned())?;
     let img = image::DynamicImage::ImageRgba8(rgba);

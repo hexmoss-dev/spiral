@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meridian_style::DIM;
+use meridian_toolkit::video::{VideoEvent, VideoPlayer};
 use meridian_toolkit::{
     Align, Axis, Display, Drag, DragPhase, Font, Insets, KeptPicture, Phase, Pinch, ScrollDelta,
-    Transform, VideoEvent, VideoPlayer, View, WidgetInput, WidgetLayout, WidgetLook, capsule,
-    column, dialog, fitted_picture, icon_button, label, lazy_grid, overlay, row, scroll, spinner,
-    themed_icon,
+    Transform, View, WidgetInput, WidgetLayout, WidgetLook, capsule, column, dialog,
+    fitted_picture, icon_button, label, lazy_grid, overlay, row, scroll, spinner, themed_icon,
 };
 
 use crate::file_utils::{self, FileEntry};
 use crate::tr;
-use crate::ui::state::{Message, WindowId};
+use crate::ui::state::{DragStep, Message, WindowId};
 
 /// How much of a text file is read; a log of any size still opens at once.
 const TEXT_LIMIT: usize = 256 * 1024;
@@ -398,6 +398,17 @@ impl Preview {
     /// Updates zoom continuously during a touchpad or touchscreen pinch gesture,
     /// anchoring the picture under the pinch midpoint.
     pub(crate) fn pinch(&mut self, pinch: Pinch, shape: (f32, f32), window: Option<(f32, f32)>) {
+        self.pinch_step(pinch.phase, pinch.scale, (pinch.x, pinch.y), shape, window);
+    }
+
+    fn pinch_step(
+        &mut self,
+        phase: Phase,
+        scale: f32,
+        focal: (f32, f32),
+        shape: (f32, f32),
+        window: Option<(f32, f32)>,
+    ) {
         let Some((_, size)) = self.picture() else {
             self.pinch_start = None;
             return;
@@ -406,28 +417,28 @@ impl Preview {
         let center = window.map_or((shape.0 / 2.0, shape.1 / 2.0), |(w, h)| {
             (w / 2.0, (h + DIALOG_HEADER) / 2.0)
         });
-        match pinch.phase {
+        match phase {
             Phase::Down => {
                 self.pinch_start = Some(PinchStart {
                     zoom: self.zoom.unwrap_or(fit),
                     pan: self.pan,
-                    focal: (pinch.x, pinch.y),
+                    focal,
                 });
             }
             Phase::Moved => {
                 let start = *self.pinch_start.get_or_insert(PinchStart {
                     zoom: self.zoom.unwrap_or(fit),
                     pan: self.pan,
-                    focal: (pinch.x, pinch.y),
+                    focal,
                 });
-                let wanted = (start.zoom * pinch.scale).clamp(ZOOM_MIN, ZOOM_MAX * fit.max(1.0));
+                let wanted = (start.zoom * scale).clamp(ZOOM_MIN, ZOOM_MAX * fit.max(1.0));
                 self.zoom = (wanted > fit).then_some(wanted);
                 self.pan = match self.zoom {
                     Some(to) if start.zoom > 0.0 => {
                         let ratio = to / start.zoom;
                         let drawn = (size.0 * to, size.1 * to);
                         let f0 = (start.focal.0 - center.0, start.focal.1 - center.1);
-                        let f1 = (pinch.x - center.0, pinch.y - center.1);
+                        let f1 = (focal.0 - center.0, focal.1 - center.1);
                         let pan = (
                             start.pan.0 * ratio + f1.0 - f0.0 * ratio,
                             start.pan.1 * ratio + f1.1 - f0.1 * ratio,
@@ -437,7 +448,7 @@ impl Preview {
                     _ => (0.0, 0.0),
                 };
             }
-            Phase::Up | Phase::Cancelled => {
+            Phase::Up | Phase::Canceled => {
                 self.pinch_start = None;
             }
         }
@@ -445,14 +456,18 @@ impl Preview {
 
     /// Zooms on Ctrl+scroll (wheel notches or smooth touchpad pixels) or pans while zoomed.
     pub(crate) fn scroll(&mut self, delta: ScrollDelta, shape: (f32, f32)) {
+        self.scroll_step(delta.dx, delta.dy, delta.notches, delta.keys.control, shape);
+    }
+
+    fn scroll_step(&mut self, dx: f32, dy: f32, notches: bool, control: bool, shape: (f32, f32)) {
         let Some((_, size)) = self.picture() else {
             return;
         };
-        if delta.keys.control {
-            let factor = if delta.notches {
-                ZOOM_STEP.powf(-delta.dy)
+        if control {
+            let factor = if notches {
+                ZOOM_STEP.powf(-dy)
             } else {
-                1.005_f32.powf(-delta.dy)
+                1.005_f32.powf(-dy)
             };
             let before = self.zoom;
             self.zoom = self.zoomed(factor, shape);
@@ -466,7 +481,7 @@ impl Preview {
             };
         } else if let Some(zoom) = self.zoom {
             let drawn = (size.0 * zoom, size.1 * zoom);
-            self.pan = placed(drawn, shape, (self.pan.0 - delta.dx, self.pan.1 - delta.dy));
+            self.pan = placed(drawn, shape, (self.pan.0 - dx, self.pan.1 - dy));
         }
     }
 }
@@ -858,7 +873,7 @@ fn picture_page(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<
         .on_scroll(move |delta| Message::PreviewScroll(win_id, delta))
         .on_double_tap(Message::PreviewZoomToggle(win_id));
     let frame = if preview.zoom.is_some() {
-        frame.on_drag(move |drag: Drag| Message::PreviewPan(win_id, drag))
+        frame.on_drag(move |drag: Drag| Message::PreviewPan(win_id, drag.into()))
     } else {
         frame
     };
@@ -998,7 +1013,7 @@ pub(crate) fn quick_card<M: Clone + 'static>(
 }
 
 /// Where a drag of the zoomed picture leaves it.
-pub(crate) fn panned(preview: &mut Preview, drag: Drag) {
+pub(crate) fn panned(preview: &mut Preview, drag: DragStep) {
     if drag.phase == DragPhase::Began {
         preview.panned_from = preview.pan;
     }
@@ -1150,72 +1165,19 @@ mod tests {
 
     #[test]
     fn continuous_pinch_and_scroll_zoom_and_pan_preview() {
-        use meridian_toolkit::{Modifiers, ScrollSource};
         let shape = (1000.0, 500.0);
         let mut preview = picture(2000.0, 1000.0);
 
-        preview.pinch(
-            Pinch {
-                phase: Phase::Down,
-                scale: 1.0,
-                x: 500.0,
-                y: 250.0,
-            },
-            shape,
-            None,
-        );
-        preview.pinch(
-            Pinch {
-                phase: Phase::Moved,
-                scale: 2.0,
-                x: 500.0,
-                y: 250.0,
-            },
-            shape,
-            None,
-        );
+        preview.pinch_step(Phase::Down, 1.0, (500.0, 250.0), shape, None);
+        preview.pinch_step(Phase::Moved, 2.0, (500.0, 250.0), shape, None);
         assert_eq!(preview.zoom, Some(1.0));
-        preview.pinch(
-            Pinch {
-                phase: Phase::Up,
-                scale: 2.0,
-                x: 500.0,
-                y: 250.0,
-            },
-            shape,
-            None,
-        );
+        preview.pinch_step(Phase::Up, 2.0, (500.0, 250.0), shape, None);
         assert!(preview.pinch_start.is_none());
 
-        preview.scroll(
-            ScrollDelta {
-                dx: 40.0,
-                dy: -25.0,
-                notches: false,
-                keys: Modifiers::default(),
-                x: 500.0,
-                y: 250.0,
-                source: ScrollSource::Finger,
-            },
-            shape,
-        );
+        preview.scroll_step(40.0, -25.0, false, false, shape);
         assert_eq!(preview.pan, (-40.0, 25.0));
 
-        preview.scroll(
-            ScrollDelta {
-                dx: 0.0,
-                dy: -1.0,
-                notches: true,
-                keys: Modifiers {
-                    control: true,
-                    ..Modifiers::default()
-                },
-                x: 500.0,
-                y: 250.0,
-                source: ScrollSource::Wheel,
-            },
-            shape,
-        );
+        preview.scroll_step(0.0, -1.0, true, true, shape);
         assert_eq!(preview.zoom, Some(ZOOM_STEP));
     }
 
@@ -1226,40 +1188,13 @@ mod tests {
 
         // Pinching at (600, 250) — 100 px right of frame center (500, 250) —
         // at 2x zoom shifts pan by -100 px so that image point stays under (600, 250).
-        preview.pinch(
-            Pinch {
-                phase: Phase::Down,
-                scale: 1.0,
-                x: 600.0,
-                y: 250.0,
-            },
-            shape,
-            None,
-        );
-        preview.pinch(
-            Pinch {
-                phase: Phase::Moved,
-                scale: 2.0,
-                x: 600.0,
-                y: 250.0,
-            },
-            shape,
-            None,
-        );
+        preview.pinch_step(Phase::Down, 1.0, (600.0, 250.0), shape, None);
+        preview.pinch_step(Phase::Moved, 2.0, (600.0, 250.0), shape, None);
         assert_eq!(preview.zoom, Some(1.0));
         assert_eq!(preview.pan, (-100.0, 0.0));
 
         // Translating the two-finger midpoint +25 px right pans with the fingers.
-        preview.pinch(
-            Pinch {
-                phase: Phase::Moved,
-                scale: 2.0,
-                x: 625.0,
-                y: 260.0,
-            },
-            shape,
-            None,
-        );
+        preview.pinch_step(Phase::Moved, 2.0, (625.0, 260.0), shape, None);
         assert_eq!(preview.pan, (-75.0, 10.0));
     }
 }

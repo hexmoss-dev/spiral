@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use meridian_desktop::exec::uri_of_path;
 use meridian_style::DIM;
 use meridian_toolkit::meridian::LayerEvents;
+use meridian_toolkit::surface::{
+    Anchor, KeyboardInteractivity, Layer, LayerOptions, Surface, WindowOptions, layer, window,
+};
 use meridian_toolkit::{
-    Align, Anchor, DIALOG_RADIUS, DragData, DragPreview, DropData, DropPhase, Font, Insets,
-    KeyboardInteractivity, Keystroke, Keysym, Layer, LayerOptions, Output, Spring, Surface, View,
-    Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, WidgetMotion,
-    WindowOptions, accelerator, column, empty, label, layer, overlay, paint, row, themed_icon,
-    window,
+    Align, DIALOG_RADIUS, DragData, DragPreview, DropData, DropPhase, Font, Insets, Keystroke,
+    Keysym, Spring, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook,
+    WidgetMotion, accelerator, column, empty, label, overlay, paint, row, themed_icon,
 };
 
 use crate::config::DESKTOP_APP_ID;
@@ -29,7 +30,7 @@ use crate::location::Location;
 use crate::prefs::DesktopPrefs;
 use crate::tr;
 use crate::ui::dialogs::DesktopCard;
-use crate::ui::state::{Message, WindowId, WindowState};
+use crate::ui::state::{DesktopOutput, Message, WindowId, WindowState};
 use crate::ui::views::{
     DragPreviewFn, EMBLEM, GridTiles, PileFellow, build_pile, chosen_tile, drop_highlight,
     dropped_files, file_icon, grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
@@ -49,7 +50,7 @@ const EDGE: f64 = 16.0;
 /// places shown with its files, and where its icons were left.
 pub(crate) struct Desktop {
     pub(crate) win: WindowId,
-    pub(crate) outputs: Vec<Output>,
+    pub(crate) outputs: Vec<DesktopOutput>,
     pub(crate) displays: Displays,
     /// What `displays` knows each of `outputs` as, in their order.
     keys: Vec<String>,
@@ -171,7 +172,7 @@ impl Item<'_> {
 impl Desktop {
     pub(crate) fn new(
         win: WindowId,
-        outputs: Vec<Output>,
+        outputs: Vec<DesktopOutput>,
         displays: Displays,
         positions: Positions,
     ) -> Self {
@@ -243,21 +244,17 @@ impl Desktop {
             .clone()
             .filter(|name| self.outputs.iter().any(|o| o.name == *name))
             .or_else(|| self.outputs.first().map(|o| o.name.clone()))?;
-        let options = LayerOptions {
-            layer: Layer::Overlay,
-            anchor: Anchor::Bottom,
-            size: (0, 0),
-            exclusive_zone: 0,
-            margins: [0, 0, 12, 0],
-            keyboard: KeyboardInteractivity::None,
-            output: Some(output.clone()),
-            namespace: "spiral-desktop-toast".to_owned(),
-            passive: false,
-        };
+        let options = LayerOptions::new()
+            .layer(Layer::Overlay)
+            .anchor(Anchor::Bottom)
+            .margins([0, 0, 12, 0])
+            .keyboard(KeyboardInteractivity::None)
+            .output(output.clone())
+            .namespace("spiral-desktop-toast");
         Some(layer(("desktop-toast", output), options, toast))
     }
 
-    pub(crate) fn set_outputs(&mut self, outputs: Vec<Output>) {
+    pub(crate) fn set_outputs(&mut self, outputs: Vec<DesktopOutput>) {
         self.outputs = outputs;
         let monitors = self.monitors();
         self.keys = self.displays.recognise(&monitors);
@@ -476,7 +473,7 @@ impl Desktop {
             let dir = pane.location.clone();
             let background = empty()
                 .expand()
-                .on_drag(move |drag| Message::DesktopBand(win_id, drag))
+                .on_drag(move |drag| Message::DesktopBand(win_id, drag.into()))
                 .on_press(Message::ClearSelection(win_id))
                 .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, 0, (x, y)))
                 .on_drop(move |ev| match (&ev.phase, &ev.carried) {
@@ -503,17 +500,12 @@ impl Desktop {
                 .expand()
                 .on_key(move |keystroke| desktop_key(win_id, keystroke))
                 .map(move |message| Message::DesktopOn(name.clone(), Box::new(message)));
-            let options = LayerOptions {
-                layer: Layer::Bottom,
-                anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
-                size: (0, 0),
-                exclusive_zone: 0,
-                margins: [0; 4],
-                keyboard: KeyboardInteractivity::OnDemand,
-                output: Some(output.name.clone()),
-                namespace: "spiral-desktop".to_owned(),
-                passive: false,
-            };
+            let options = LayerOptions::new()
+                .layer(Layer::Bottom)
+                .anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right)
+                .keyboard(KeyboardInteractivity::OnDemand)
+                .output(output.name.clone())
+                .namespace("spiral-desktop");
             let behind_name = output.name.clone();
             surfaces.push(
                 layer(("desktop", output.name.clone()), options, root)
@@ -626,7 +618,7 @@ impl Desktop {
     /// them from where they were left: the room, its grid and each place.
     fn arranged(
         &self,
-        output: &Output,
+        output: &DesktopOutput,
         items: &[Item<'_>],
         cell: (f32, f32),
         prefs: &DesktopPrefs,
@@ -802,7 +794,7 @@ impl Desktop {
 
     fn kept_on(
         &self,
-        output: &Output,
+        output: &DesktopOutput,
         area: Point,
         grid: &placement::Grid,
     ) -> HashMap<Place, Point> {
@@ -912,7 +904,11 @@ fn captions(prefs: &DesktopPrefs) -> Rc<[String]> {
 
 /// The room icons have on `output`, and the grid of cells of `cell` size
 /// on it.
-fn grid_on(output: &Output, cell: (f32, f32), prefs: &DesktopPrefs) -> (Point, placement::Grid) {
+fn grid_on(
+    output: &DesktopOutput,
+    cell: (f32, f32),
+    prefs: &DesktopPrefs,
+) -> (Point, placement::Grid) {
     let area = Point::new(
         f64::from(output.width).max(f64::from(cell.0)),
         f64::from(output.height).max(f64::from(cell.1)),
@@ -1156,7 +1152,7 @@ fn special_tile(
             .on_finger_menu(move |x, y| {
                 Message::DesktopSpecialMenu(win_id, finger_menu_id.clone(), (x, y))
             })
-            .on_drag(move |drag| Message::DesktopPlaceDrag(win_id, drag_id.clone(), drag))
+            .on_drag(move |drag| Message::DesktopPlaceDrag(win_id, drag_id.clone(), drag.into()))
             .draggable_internal(PLACES_CARRIED, move |preview| {
                 if let Some(pile) = &drag_pile {
                     pile.view(
@@ -1210,16 +1206,14 @@ const PLACES_CARRIED: &str = "spiral-desktop-places";
 /// A dialog or question of the desktop's, the card as a window of its own.
 pub(crate) fn card_window(win: WindowId, at: usize, card: DesktopCard) -> Surface<Message> {
     let resizable = card.min_size != (0, 0);
-    let options = WindowOptions {
-        title: card.title,
-        app_id: DESKTOP_APP_ID.to_owned(),
-        tag: Some(card.tag.to_owned()),
-        size: card.size,
-        min_size: card.min_size,
-        modal: !resizable,
-        corners: DIALOG_RADIUS as u32,
-        ..WindowOptions::default()
-    };
+    let options = WindowOptions::new()
+        .title(card.title)
+        .app_id(DESKTOP_APP_ID)
+        .tag(card.tag)
+        .size(card.size.0, card.size.1)
+        .min_size(card.min_size.0, card.min_size.1)
+        .modal(!resizable)
+        .corners(DIALOG_RADIUS as u32);
     window(
         ("desktop-card", resizable, at),
         options,
@@ -1258,16 +1252,14 @@ pub(crate) fn open_in_files(location: &Location) {
 mod tests {
     use super::*;
 
-    fn test_output(name: &str, x: i32) -> Output {
-        Output {
+    fn test_output(name: &str, x: i32) -> DesktopOutput {
+        DesktopOutput {
             name: name.to_owned(),
             description: String::new(),
             x,
             y: 0,
             width: 1280,
             height: 800,
-            transform: meridian_toolkit::Transform::Normal,
-            mode: None,
         }
     }
 

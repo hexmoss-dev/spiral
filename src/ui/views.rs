@@ -6,13 +6,14 @@ use std::rc::Rc;
 
 use crate::tr;
 use meridian_style::{DIM, DISABLED, Tier};
+use meridian_toolkit::surface::WidgetMaterial;
 use meridian_toolkit::{
     Align, Axis, Cursor, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font,
     Insets, IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
-    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial,
-    WidgetMotion, banner, button, check, column, density_sized, empty, empty_state, fitted_picture,
-    icon, icon_button, label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row,
-    scroll, spinner, table, themed_icon, touch_density,
+    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
+    banner, button, check, column, density_sized, empty, empty_state, fitted_picture, icon,
+    icon_button, label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row, scroll,
+    spinner, table, themed_icon, touch_density,
 };
 
 use crate::disks::{DeviceGroup, DiskDevice};
@@ -22,7 +23,7 @@ use crate::location::Location;
 use crate::search::{SearchDate, SearchKind, SearchMatch};
 use crate::tags;
 use crate::ui::state::{
-    Dropped, Message, PaneState, StripColumn, StripMenuTarget, WindowId, WindowState,
+    BandPick, Dropped, Message, PaneState, StripColumn, StripMenuTarget, WindowId, WindowState,
 };
 
 /// How much of a file cut to the clipboard shows: fainter than a hidden one.
@@ -118,7 +119,7 @@ fn split_divider(win_id: WindowId, divider_w: f32) -> View<Message> {
         .min_size(divider_w, 0.0)
         .expand_height()
         .cursor(Cursor::ColumnResize)
-        .on_drag(move |drag| Message::DragSplit(win_id, drag))
+        .on_drag(move |drag| Message::DragSplit(win_id, drag.into()))
         .key("split-divider")
         .into()
 }
@@ -574,23 +575,35 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
 /// the chosen file, before the file the focus is on takes it as a press,
 /// and text goes on to search.
 pub(crate) fn files_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
-    let keys = keystroke.modifiers;
-    if keystroke.keysym == Keysym::space
-        && keystroke.pressed
-        && !keys.control
-        && !keys.alt
-        && !keys.logo
-        && !keys.shift
+    files_key_parts(
+        win_id,
+        keystroke.keysym,
+        &keystroke.text,
+        keystroke.modifiers,
+        keystroke.pressed,
+        keystroke.repeat,
+    )
+}
+
+pub(crate) fn files_key_parts(
+    win_id: WindowId,
+    keysym: Keysym,
+    text: &str,
+    keys: Modifiers,
+    pressed: bool,
+    repeat: bool,
+) -> Option<Message> {
+    if keysym == Keysym::space && pressed && !keys.control && !keys.alt && !keys.logo && !keys.shift
     {
-        return (!keystroke.repeat).then_some(Message::OpenPreview(win_id));
+        return (!repeat).then_some(Message::OpenPreview(win_id));
     }
-    let typed = keystroke.pressed
+    let typed = pressed
         && !keys.control
         && !keys.alt
         && !keys.logo
-        && !keystroke.text.trim().is_empty()
-        && !keystroke.text.chars().any(char::is_control);
-    typed.then(|| Message::TypeToSearch(win_id, keystroke.text.clone()))
+        && !text.trim().is_empty()
+        && !text.chars().any(char::is_control);
+    typed.then(|| Message::TypeToSearch(win_id, text.to_owned()))
 }
 
 /// A file's icon `size` large: its thumbnail or the picture set as its
@@ -1269,7 +1282,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
         .raise(alone)
         .spacing(8.0)
         .fit_columns(1, 16)
-        .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
+        .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
         .on_step(cursor, move |to, keys| {
             Message::Step(win_id, pane_idx, to, keys)
         })
@@ -1773,7 +1786,7 @@ fn build_list_table(
             })
     })
     .on_press(move |at, keys| Message::ItemClick(win_id, pane_idx, at, keys))
-    .selected(move |at| chosen.is_chosen(at))
+    .row_selected(move |at| chosen.is_chosen(at))
     .each_row(move |at, row| match row_ctx.entries.get(at) {
         Some(entry) => decorate_file_row(row, &row_ctx, at, entry),
         None => row,
@@ -1784,9 +1797,16 @@ fn build_list_table(
     .fill_min_width(NAME_LEAST)
     .on_resize(move |resize| {
         let at = resize.column;
-        Message::ColumnResize(win_id, pane_idx, resized_ids[at], widths[at], resize)
+        Message::ColumnResize(
+            win_id,
+            pane_idx,
+            resized_ids[at],
+            widths[at],
+            resize.wider,
+            resize.ended,
+        )
     })
-    .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
+    .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
     .on_step(cursor, move |to, keys| {
         Message::Step(win_id, pane_idx, to, keys)
     });
@@ -1836,10 +1856,8 @@ fn render_list(key: &ListKey) -> View<Message> {
     let tbl = build_list_table(key, cols, cell_ctx, row_ctx, cursor)
         .on_key(move |keystroke| list_key_message(win_id, pane_idx, unfolds, keystroke))
         .margin(Insets {
-            top: 0.0,
-            right: 6.0,
             bottom: 8.0,
-            left: 6.0,
+            ..Insets::default()
         });
     overlay![tbl]
         .expand()
@@ -1914,7 +1932,7 @@ fn build_strip(
             Message::BandSelect(
                 win_id,
                 pane_idx,
-                meridian_toolkit::Band {
+                BandPick {
                     cells: Vec::new(),
                     keys,
                     ended: true,
@@ -2235,7 +2253,7 @@ fn here_column(
             is_network_page: pane.location == Location::Network,
         },
     )
-    .on_band(move |band| Message::BandSelect(win_id, pane_idx, band))
+    .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
     .on_step(cursor, move |to, keys| {
         Message::Step(win_id, pane_idx, to, keys)
     })

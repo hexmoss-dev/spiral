@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use meridian_desktop::DesktopEntry;
-use meridian_toolkit::{
-    AppWindow, AppWindowMessage, Band, ColumnResize, DragPhase, Modifiers, Secret, Selection,
-};
+use meridian_toolkit::surface::Output;
+use meridian_toolkit::video::VideoEvent;
+use meridian_toolkit::{Band, Drag, DragPhase, Modifiers, Secret, Selection};
 
 use crate::dbus::file_manager1::FileManager1Request;
 use crate::disks::DiskDevice;
@@ -778,10 +778,75 @@ pub struct TabDrag {
     pub detached: Option<WindowId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandPick {
+    pub cells: Vec<usize>,
+    pub keys: Modifiers,
+    pub ended: bool,
+}
+
+impl From<Band> for BandPick {
+    fn from(band: Band) -> Self {
+        Self {
+            cells: band.cells,
+            keys: band.keys,
+            ended: band.ended,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragStep {
+    pub phase: DragPhase,
+    pub dx: f32,
+    pub dy: f32,
+    pub x: f32,
+    pub y: f32,
+    pub keys: Modifiers,
+}
+
+impl From<Drag> for DragStep {
+    fn from(drag: Drag) -> Self {
+        Self {
+            phase: drag.phase,
+            dx: drag.dx,
+            dy: drag.dy,
+            x: drag.x,
+            y: drag.y,
+            keys: drag.keys,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopOutput {
+    pub name: String,
+    pub description: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl From<Output> for DesktopOutput {
+    fn from(output: Output) -> Self {
+        Self {
+            name: output.name,
+            description: output.description,
+            x: output.x,
+            y: output.y,
+            width: output.width,
+            height: output.height,
+        }
+    }
+}
+
 pub struct WindowState {
     pub id: WindowId,
     pub kind: WindowKind,
-    pub chrome: AppWindow,
+    pub details_visible: bool,
+    pub window_size: Option<(f32, f32)>,
+    pub narrow: bool,
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
     pub closed_tabs: Vec<Location>,
@@ -896,7 +961,13 @@ pub struct StripMenuTarget {
 #[derive(Debug, Clone)]
 pub enum Message {
     // Window chrome and lifecycle
-    Chrome(WindowId, AppWindowMessage),
+    WindowChanged {
+        win: WindowId,
+        width: f32,
+        height: f32,
+        maximized: bool,
+    },
+    ToggleDetails(WindowId),
     CloseWindow(WindowId),
     Quit,
     NewWindow(Option<Location>),
@@ -924,7 +995,7 @@ pub enum Message {
     ToggleSplitPane(WindowId),
     FocusPane(WindowId, usize),
     SplitSized(WindowId, f32),
-    DragSplit(WindowId, meridian_toolkit::Drag),
+    DragSplit(WindowId, DragStep),
 
     // Navigation and toolbar
     Navigate(WindowId, usize, Location),
@@ -1026,10 +1097,10 @@ pub enum Message {
 
     // Selection and activation
     ItemClick(WindowId, usize, usize, Modifiers),
-    BandSelect(WindowId, usize, Band),
+    BandSelect(WindowId, usize, BandPick),
     /// The edge of the list's column with this key dragged, the width it
-    /// was drawn at.
-    ColumnResize(WindowId, usize, &'static str, f32, ColumnResize),
+    /// was drawn at, the delta width, and whether the drag ended.
+    ColumnResize(WindowId, usize, &'static str, f32, f32, bool),
     Step(WindowId, usize, usize, Modifiers),
     /// Ctrl+Space: the file the keys came to chosen or let go of.
     ToggleCursor(WindowId),
@@ -1125,7 +1196,7 @@ pub enum Message {
     /// are bookmarked.
     BookmarkFolders(WindowId, Vec<PathBuf>),
     /// The displays the desktop may be shown on.
-    DesktopOutputs(Vec<meridian_toolkit::Output>),
+    DesktopOutputs(Vec<DesktopOutput>),
     /// Asks the file chooser for a picture to set as a folder's icon.
     PickIcon(WindowId, PathBuf),
     /// Sets a picture as a folder's icon, or with none gives it back the
@@ -1149,9 +1220,9 @@ pub enum Message {
     /// surface; the menu goes.
     DragBegan(WindowId, (f32, f32)),
     /// The pointer dragged over the empty desktop, drawing a band.
-    DesktopBand(WindowId, meridian_toolkit::Drag),
+    DesktopBand(WindowId, DragStep),
     /// Home, the trash or a drive on the desktop dragged by the pointer.
-    DesktopPlaceDrag(WindowId, String, meridian_toolkit::Drag),
+    DesktopPlaceDrag(WindowId, String, DragStep),
     /// The desktop's places chosen, and its files with them, let go at a
     /// point of the display it was let go on.
     DesktopPlacesDropped(WindowId, (f32, f32)),
@@ -1265,8 +1336,8 @@ pub enum Message {
     PreviewZoomToggle(WindowId),
     PreviewPinch(WindowId, meridian_toolkit::Pinch),
     PreviewScroll(WindowId, meridian_toolkit::ScrollDelta),
-    PreviewPan(WindowId, meridian_toolkit::Drag),
-    PreviewVideo(WindowId, meridian_toolkit::VideoEvent),
+    PreviewPan(WindowId, DragStep),
+    PreviewVideo(WindowId, VideoEvent),
     PreviewVideoTick(WindowId, u64),
     OpenNewFolder(WindowId),
     NewFolderInput(WindowId, String),

@@ -57,9 +57,9 @@ The same packages are attached to each [release](https://github.com/sachesi/spir
     just set-default         # folders open in Spiral
     just setup-portal        # file dialogs of other apps use Spiral
 
-Build needs Rust 1.95, `just`, the `meridian` sources beside this checkout as
-`../meridian`, and the development packages for fontconfig, xkbcommon and libseccomp.
-Details, other prefixes and removal are in [docs/installing.md](docs/installing.md).
+Build needs Rust 1.95, `just`, and the development packages for fontconfig,
+xkbcommon and libseccomp. Details, other prefixes and removal are in
+[docs/installing.md](docs/installing.md).
 
 After an update, quit the old processes:
 `pkill -x spiral; pkill -x spiral-desktop; pkill -f xdg-desktop-portal-spiral`. The session

@@ -8,11 +8,11 @@ use meridian_desktop::DesktopEntry;
 use meridian_style::DIM;
 use meridian_toolkit::{
     Align, Answer, Axis, Font, Insets, MenuItem, Paint, Role, Spring, Steps, View, Widget,
-    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMaterial, WidgetMotion, alert,
-    button, card_list, color_chooser, column, combo_row, desktop_icon, dialog, empty, entry,
-    entry_row, form_dialog, grid, icon, icon_button, label, level_bar, list_row, menu, menu_at,
-    overlay, paint, parse_hex, password_entry, row, scrim, scroll, search_entry, section, sections,
-    settings_dialog, spin_row, stack, switch_row, themed_icon, view_switcher,
+    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, alert, button, card_list,
+    color_chooser, column, combo_row, desktop_icon, dialog, empty, entry, entry_row, form_dialog,
+    grid, icon, icon_button, label, level_bar, list_row, menu, menu_at, overlay, paint, parse_hex,
+    password_entry, row, scrim, scroll, search_entry, section, sections, settings_dialog, spin_row,
+    stack, switch_row, themed_icon, view_switcher,
 };
 
 use crate::disks::DiskDevice;
@@ -85,7 +85,7 @@ pub fn overlays(
         if !bundles_scrim {
             out.push(scrim(Some(Message::DismissDialog(win_id))).key("dlg-scrim"));
         }
-        out.push(build_dialog(win, dlg, win.chrome.size()).key("dlg-sheet"));
+        out.push(build_dialog(win, dlg, win.window_size).key("dlg-sheet"));
         if let WindowDialog::Properties {
             entry,
             enclosed: Some(picked),
@@ -2445,7 +2445,7 @@ pub(super) fn item_menu(
 
 fn desktop_arrange_menu(win_id: WindowId) -> Vec<MenuItem<Message>> {
     let prefs = crate::prefs::desktop();
-    let arrange_items = [
+    let arrange_items: Vec<_> = [
         (tr!("in-a-grid"), Arrangement::Grid),
         (tr!("by-sort-order"), Arrangement::Auto),
         (tr!("anywhere"), Arrangement::Free),

@@ -475,7 +475,7 @@ fn conflict_view(asking: &Asking, destination: &Path, merge: bool) -> View<Messa
             .rows([
                 View::from(
                     expander_row(tr!("select-a-new-name-for-the"), [rename_child])
-                        .expanded(expanded, toggle_rename),
+                        .on_expand(expanded, toggle_rename),
                 ),
                 View::from(
                     switch_row(

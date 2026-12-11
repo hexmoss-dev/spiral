@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
-use meridian_toolkit::testing::Driver;
-use meridian_toolkit::{AppWindowMessage, ClipboardFiles, Modifiers, Role};
+use meridian_toolkit::testing::AppDriver;
+use meridian_toolkit::{ClipboardFiles, Modifiers, Role};
 use spiral_core::enums::SortKey;
 use spiral_core::location::Location;
 use spiral_core::ops::{ErrorChoice, Question, Verb};
@@ -42,15 +42,16 @@ fn is_root_uid() -> bool {
     rustix::process::getuid().is_root()
 }
 
-fn spawn_browser(root: &Path) -> (Driver<SpiralApp>, WindowId) {
+fn spawn_browser(root: &Path) -> (AppDriver<SpiralApp>, WindowId) {
     let start = root.to_path_buf();
-    let mut driver = Driver::new(move |sender| SpiralApp::headless(sender, Location::Path(start)));
+    let mut driver =
+        AppDriver::new(move |sender| SpiralApp::headless(sender, Location::Path(start)));
     let wid = driver.with(|app| app.windows()[0].id);
     wait_loaded(&mut driver, &Location::Path(root.to_path_buf()));
     (driver, wid)
 }
 
-fn wait_loaded(driver: &mut Driver<SpiralApp>, expected: &Location) {
+fn wait_loaded(driver: &mut AppDriver<SpiralApp>, expected: &Location) {
     driver.run_until("pane folder loaded", |d| {
         d.with(|app| {
             let pane = app.windows()[0].pane();
@@ -59,7 +60,7 @@ fn wait_loaded(driver: &mut Driver<SpiralApp>, expected: &Location) {
     });
 }
 
-fn wait_search_done(driver: &mut Driver<SpiralApp>) {
+fn wait_search_done(driver: &mut AppDriver<SpiralApp>) {
     driver.run_until("search completed", |d| {
         d.with(|app| {
             let pane = app.windows()[0].pane();
@@ -68,21 +69,21 @@ fn wait_search_done(driver: &mut Driver<SpiralApp>) {
     });
 }
 
-fn wait_jobs_idle(driver: &mut Driver<SpiralApp>) {
+fn wait_jobs_idle(driver: &mut AppDriver<SpiralApp>) {
     driver.run_until("background jobs idle", |d| {
         d.with(|app| app.jobs().running() == 0 && app.pending_question().is_none())
     });
 }
 
-fn visible_names(driver: &Driver<SpiralApp>) -> Vec<String> {
+fn visible_names(driver: &AppDriver<SpiralApp>) -> Vec<String> {
     driver.with(|app| entry_names(app.windows()[0].pane().visible_entries()))
 }
 
-fn selected_indices(driver: &Driver<SpiralApp>) -> Vec<usize> {
+fn selected_indices(driver: &AppDriver<SpiralApp>) -> Vec<usize> {
     driver.with(|app| app.windows()[0].pane().selection.chosen().collect())
 }
 
-fn index_of(driver: &Driver<SpiralApp>, name: &str) -> usize {
+fn index_of(driver: &AppDriver<SpiralApp>, name: &str) -> usize {
     visible_names(driver)
         .iter()
         .position(|n| n == name)
@@ -418,7 +419,7 @@ fn escape_dismissal_chain_clears_overlays_in_order() {
 }
 
 fn transfer_files(
-    driver: &mut Driver<SpiralApp>,
+    driver: &mut AppDriver<SpiralApp>,
     wid: WindowId,
     pasting: Pasting,
     sources: &[PathBuf],
@@ -534,7 +535,7 @@ fn file_ops_trash_undo_and_permanent_delete() {
 }
 
 fn expect_copy_error_and_cancel(
-    driver: &mut Driver<SpiralApp>,
+    driver: &mut AppDriver<SpiralApp>,
     wid: WindowId,
     pasting: Pasting,
     source: PathBuf,
@@ -611,11 +612,11 @@ fn layout_invariants_across_desktop_and_narrow_viewports() {
     // Desktop viewport (1280x800).
     driver.resize(1280.0, 800.0);
     driver.run_until("desktop chrome sized", |d| {
-        d.with(|app| app.windows()[0].chrome.size() == Some((1280.0, 800.0)))
+        d.with(|app| app.windows()[0].window_size == Some((1280.0, 800.0)))
     });
     assert!(driver.with(|app| {
         let win = &app.windows()[0];
-        !win.chrome.narrow() && !win.edit_left_out
+        !win.narrow && !win.edit_left_out
     }));
     assert!(driver.shows(&tr!("home")));
     assert!(driver.shows("document.txt"));
@@ -632,20 +633,20 @@ fn layout_invariants_across_desktop_and_narrow_viewports() {
     // Narrow viewport (420x720).
     driver.resize(420.0, 720.0);
     driver.run_until("narrow chrome sized", |d| {
-        d.with(|app| app.windows()[0].chrome.size() == Some((420.0, 720.0)))
+        d.with(|app| app.windows()[0].window_size == Some((420.0, 720.0)))
     });
-    assert!(driver.with(|app| app.windows()[0].chrome.narrow()));
+    assert!(driver.with(|app| app.windows()[0].narrow));
     assert!(driver.shows("document.txt"));
 
     // Sidebar overlay opens and dismisses cleanly in narrow mode.
-    driver.send(Message::Chrome(wid, AppWindowMessage::Sidebar));
+    driver.shortcut("F9");
     assert!(driver.shows(&tr!("home")));
-    driver.send(Message::Chrome(wid, AppWindowMessage::SidebarAway));
+    driver.shortcut("Escape");
     assert!(driver.shows("document.txt"));
 }
 
 fn verify_dialog_cycle(
-    driver: &mut Driver<SpiralApp>,
+    driver: &mut AppDriver<SpiralApp>,
     open_msg: Message,
     expected_title: &str,
     expected_selected: &[usize],
@@ -673,7 +674,7 @@ fn dialog_open_close_invariants_across_desktop_and_narrow_viewports() {
     for (width, height) in [(1280.0, 800.0), (420.0, 720.0)] {
         driver.resize(width, height);
         driver.run_until("viewport sized for dialog check", |d| {
-            d.with(|app| app.windows()[0].chrome.size() == Some((width, height)))
+            d.with(|app| app.windows()[0].window_size == Some((width, height)))
         });
 
         verify_dialog_cycle(

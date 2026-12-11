@@ -162,10 +162,12 @@ pub fn decorate(
         let targets: Vec<Location> = steps.iter().map(|(_, _, target)| target.clone()).collect();
         let crumbs: Vec<Crumb<Message>> = steps
             .into_iter()
-            .map(|(ic, name, target)| Crumb {
-                icon: ic,
-                name,
-                open: Message::Navigate(win_id, pane_idx, target),
+            .map(|(ic, name, target)| {
+                let crumb = Crumb::new(name, Message::Navigate(win_id, pane_idx, target));
+                match ic {
+                    Some(ic) => crumb.icon(ic),
+                    None => crumb,
+                }
             })
             .collect();
         let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
@@ -302,7 +304,7 @@ pub fn decorate(
             ViewMode::Columns => {}
         }
     }
-    let sorts = [
+    let sorts: Vec<_> = [
         (tr!("a-z"), SortKey::Name, false),
         (tr!("z-a"), SortKey::Name, true),
         (tr!("last-modified"), SortKey::Modified, true),
@@ -391,8 +393,8 @@ pub fn tabs_strip(
         move |idx| Message::SelectTab(win_id, idx),
         move |idx| Message::CloseTab(win_id, idx),
     )
-    .menu(move |idx, x, y| Message::OpenTabMenu(win_id, idx, (x, y)))
-    .new_tab(Message::NewTab(win_id, None))
+    .on_context_menu(move |idx, x, y| Message::OpenTabMenu(win_id, idx, (x, y)))
+    .on_new_tab(Message::NewTab(win_id, None))
     .on_wheel(move |dx, dy| {
         if count <= 1 {
             return Message::Noop;
@@ -406,12 +408,12 @@ pub fn tabs_strip(
             Message::Noop
         }
     })
-    .movable(
+    .on_move(
         move |idx, phase| Message::DragTab(win_id, idx, phase),
         move |idx| Message::TabOver(win_id, idx),
     )
     .dragged(dragged)
-    .detach(|_| Message::DetachTab);
+    .on_detach(|_| Message::DetachTab);
     Some(View::from(bar.margin(Insets {
         top: 0.0,
         right: 4.0,

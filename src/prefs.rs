@@ -1,6 +1,6 @@
 //! User preferences stored in typed TOML groups via `meridian_toolkit::settings`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -292,6 +292,7 @@ static PREFS_GEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static SETTINGS: RefCell<Settings> = RefCell::new(new_settings());
+    static RELOAD_GEN: Cell<u64> = const { Cell::new(0) };
     static GENERAL_CACHE: RefCell<(u64, Option<General>)> = const { RefCell::new((0, None)) };
     static VIEWS_CACHE: RefCell<(u64, Option<Views>)> = const { RefCell::new((0, None)) };
     static DESKTOP_CACHE: RefCell<(u64, Option<DesktopPrefs>)> = const { RefCell::new((0, None)) };
@@ -305,9 +306,10 @@ pub fn use_folder(dir: &Path) {
     invalidate();
 }
 
-/// Drops cached preference snapshots across all threads so the next read
-/// reloads from disk.
+/// Drops this thread's cached preference snapshots so the next read reloads
+/// from disk.
 pub fn invalidate() {
+    RELOAD_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     PREFS_GEN.fetch_add(1, Ordering::Release);
 }
 
@@ -341,7 +343,7 @@ macro_rules! cached_group {
     ($fn_name:ident, $cell:ident, $ty:ty) => {
         pub fn $fn_name<R>(f: impl FnOnce(&$ty) -> R) -> R {
             $cell.with(|cache| {
-                let current = PREFS_GEN.load(Ordering::Acquire);
+                let current = RELOAD_GEN.with(Cell::get);
                 let ready = {
                     let c = cache.borrow();
                     c.0 == current && c.1.is_some()
@@ -380,25 +382,33 @@ pub fn window() -> WindowPrefs {
     with_window(Clone::clone)
 }
 
-pub fn change_general(f: impl FnOnce(&mut General)) {
-    settings().change(f);
-    invalidate();
+macro_rules! change_cached_group {
+    ($fn_name:ident, $cell:ident, $ty:ty) => {
+        pub fn $fn_name(f: impl FnOnce(&mut $ty)) {
+            let updated = $cell.with(|cache| {
+                let current = RELOAD_GEN.with(Cell::get);
+                let mut value = {
+                    let c = cache.borrow();
+                    if c.0 == current { c.1.clone() } else { None }
+                }
+                .unwrap_or_else(|| settings().get::<$ty>());
+                f(&mut value);
+                if let Ok(mut c) = cache.try_borrow_mut() {
+                    c.0 = current;
+                    c.1 = Some(value.clone());
+                }
+                value
+            });
+            PREFS_GEN.fetch_add(1, Ordering::Release);
+            settings().change(move |slot: &mut $ty| *slot = updated);
+        }
+    };
 }
 
-pub fn change_views(f: impl FnOnce(&mut Views)) {
-    settings().change(f);
-    invalidate();
-}
-
-pub fn change_desktop(f: impl FnOnce(&mut DesktopPrefs)) {
-    settings().change(f);
-    invalidate();
-}
-
-pub fn change_window(f: impl FnOnce(&mut WindowPrefs)) {
-    settings().change(f);
-    invalidate();
-}
+change_cached_group!(change_general, GENERAL_CACHE, General);
+change_cached_group!(change_views, VIEWS_CACHE, Views);
+change_cached_group!(change_desktop, DESKTOP_CACHE, DesktopPrefs);
+change_cached_group!(change_window, WINDOW_CACHE, WindowPrefs);
 
 /// Human size in the unit system the user chose.
 pub fn size(bytes: u64) -> String {

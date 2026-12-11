@@ -18,7 +18,7 @@ use ashpd::desktop::file_chooser::{
 };
 use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
-use meridian_toolkit::testing::Driver;
+use meridian_toolkit::testing::AppDriver;
 use meridian_toolkit::{Modifiers, Role};
 use spiral_core::location::Location;
 use spiral_core::portal::backend::SpiralChooser;
@@ -30,7 +30,7 @@ type PortalResult = ashpd::backend::Result<SelectedFiles>;
 
 struct PortalHarness {
     chooser: Arc<SpiralChooser>,
-    driver: Driver<PortalApp>,
+    driver: AppDriver<PortalApp>,
 }
 
 struct PendingRequest {
@@ -43,7 +43,7 @@ impl PortalHarness {
     fn new() -> Self {
         let (tx, rx) = async_channel::unbounded();
         let chooser = Arc::new(SpiralChooser::new(tx));
-        let driver = Driver::new(move |sender| PortalApp::headless(sender, Some(rx)));
+        let driver = AppDriver::new(move |sender| PortalApp::headless(sender, Some(rx)));
         Self { chooser, driver }
     }
 

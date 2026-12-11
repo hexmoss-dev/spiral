@@ -18,14 +18,14 @@ use ashpd::{Uri, WindowIdentifierType};
 use futures_channel::oneshot;
 use meridian_desktop::exec::uri_of_path;
 use meridian_style::{DIM, DISABLED};
+use meridian_toolkit::surface::WindowOptions;
 use meridian_toolkit::{
-    Align, Answer, AppWindow, AppWindowMessage, Axis, Band, Body, Component, Context, Crumb,
-    Display, Font, Insets, Keystroke, Keysym, MenuItem, Modifiers, Page, Paint, Running, Selection,
-    Sender, Sorted, Surface, TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout,
-    WidgetLook, WidgetMaterial, WindowOptions, alert, button, capsule, check, column, combo_row,
-    density_sized, empty, empty_state, entry, entry_row, first_fitting, form_dialog, icon_button,
-    label, lazy_grid, overlay, paint, path_bar, pill, row, scroll, search_entry, sidebar,
-    sidebar_item, sidebar_title, spinner, switch_row, table,
+    Align, Answer, App, Axis, Body, Context, Crumb, Display, ExtraWindow, Font, Insets, Keystroke,
+    Keysym, MenuItem, Modifiers, Page, Paint, Program, Selection, Sender, Sorted, TableColumn,
+    View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, alert, button, capsule,
+    check, column, combo_row, density_sized, empty, empty_state, entry, entry_row, first_fitting,
+    form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar, pill, row, scroll,
+    search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row, table,
 };
 
 use crate::config::APP_ID;
@@ -34,6 +34,7 @@ use crate::enums::{SortKey, ViewMode};
 use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::naming::Verdict;
+use crate::ui::state::BandPick;
 
 use super::{Kind, Request};
 
@@ -101,7 +102,8 @@ struct ChooserSession {
     last_click: Option<(usize, Instant)>,
     reply: Arc<Mutex<Option<oneshot::Sender<ashpd::backend::Result<SelectedFiles>>>>>,
     _cancel_watch: Option<meridian_loop::Task>,
-    chrome: AppWindow,
+    window_size: Option<(f32, f32)>,
+    narrow: bool,
     /// The location typed in place of the path, while it is.
     location_input: Option<String>,
     /// What completes `location_input`, as it was when it was typed.
@@ -143,7 +145,7 @@ pub enum Message {
     EnterSelectionMode(u64, usize),
     ExitSelectionMode(u64),
     Step(u64, usize, Modifiers),
-    BandSelect(u64, Band),
+    BandSelect(u64, BandPick),
     SelectAll(u64),
     ActivateSelection(u64),
     Reload(u64),
@@ -154,7 +156,11 @@ pub enum Message {
     Accept(u64),
     Cancel(u64),
     FolderLoaded(u64, u64, Vec<FileEntry>),
-    Chrome(u64, AppWindowMessage),
+    WindowChanged {
+        id: u64,
+        width: f32,
+        height: f32,
+    },
     GoUp(u64),
     StartEditLocation(u64),
     EditLocationInput(u64, String),
@@ -244,42 +250,45 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
         meridian_loop::quit();
     });
     let shown_on = display.clone();
-    let _running = Running::new(&display, move |sender| {
-        let thumbnails = sender.clone();
-        crate::thumbnails::serve(Box::new(move |batch| {
-            thumbnails.send(Message::ThumbnailsReady(batch));
-        }));
-        let redraw_icons = sender.clone();
-        crate::custom_icon::serve_redraw(Box::new(move || {
-            redraw_icons.send(Message::Redraw);
-        }));
-        let theme_sender = sender.clone();
-        let theme_watch = crate::custom_icon::watch_theme(move || {
-            theme_sender.send(Message::Redraw);
-        });
-        let s = sender.clone();
-        let rx_task = meridian_loop::Task::start(async move {
-            while let Ok(req) = rx.recv().await {
-                s.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+    let _running = Program::new(format!("{APP_ID}.Chooser"))
+        .about(crate::ui::SpiralApp::about())
+        .keeps_running()
+        .show_on(&display, move |sender, _display| {
+            let thumbnails = sender.clone();
+            crate::thumbnails::serve(Box::new(move |batch| {
+                thumbnails.send(Message::ThumbnailsReady(batch));
+            }));
+            let redraw_icons = sender.clone();
+            crate::custom_icon::serve_redraw(Box::new(move || {
+                redraw_icons.send(Message::Redraw);
+            }));
+            let theme_sender = sender.clone();
+            let theme_watch = crate::custom_icon::watch_theme(move || {
+                theme_sender.send(Message::Redraw);
+            });
+            let s = sender.clone();
+            let rx_task = meridian_loop::Task::start(async move {
+                while let Ok(req) = rx.recv().await {
+                    s.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+                }
+                meridian_loop::quit();
+            });
+            let vfs_sender = sender.clone();
+            let vfs_watch = crate::vfs::watch_signals(move |event| {
+                vfs_sender.send(Message::VfsEvent(event));
+            });
+            PortalApp {
+                display: Some(shown_on),
+                sender,
+                next_id: 1,
+                sessions: Vec::new(),
+                devices: Vec::new(),
+                _rx_task: Some(rx_task),
+                _theme_watch: theme_watch,
+                _vfs_watch: Some(vfs_watch),
+                discovery_lease: None,
             }
-            meridian_loop::quit();
         });
-        let vfs_sender = sender.clone();
-        let vfs_watch = crate::vfs::watch_signals(move |event| {
-            vfs_sender.send(Message::VfsEvent(event));
-        });
-        PortalApp {
-            display: Some(shown_on),
-            sender,
-            next_id: 1,
-            sessions: Vec::new(),
-            devices: Vec::new(),
-            _rx_task: Some(rx_task),
-            _theme_watch: theme_watch,
-            _vfs_watch: Some(vfs_watch),
-            discovery_lease: None,
-        }
-    });
     let _ = event_loop.run();
     if failed.get() {
         ExitCode::FAILURE
@@ -330,8 +339,8 @@ impl PortalApp {
             save_name: s.save_name.clone(),
             error: s.error.clone(),
             replacing: s.replacing.clone(),
-            chrome_size: s.chrome.size(),
-            narrow: s.chrome.narrow(),
+            chrome_size: s.window_size,
+            narrow: s.narrow,
         })
     }
 
@@ -518,13 +527,7 @@ impl PortalApp {
         crate::prefs::invalidate();
         let id = self.next_id;
         self.next_id += 1;
-        let chrome = AppWindow::new(
-            self.display.as_ref(),
-            crate::ui::SpiralApp::about(),
-            &self.sender,
-            move |told| Message::Chrome(id, told),
-        );
-        let mut sess = build_session(id, req, chrome);
+        let mut sess = build_session(id, req);
         sess._cancel_watch = Some(watch_reply_cancellation(
             id,
             Arc::clone(&sess.reply),
@@ -822,7 +825,7 @@ impl PortalApp {
         }
     }
 
-    fn band_select(&mut self, id: u64, band: Band) {
+    fn band_select(&mut self, id: u64, band: BandPick) {
         let Some(s) = self.session_mut(id) else {
             return;
         };
@@ -1114,9 +1117,10 @@ impl PortalApp {
                     .detach();
                 }
             }
-            Message::Chrome(id, told) => {
+            Message::WindowChanged { id, width, height } => {
                 if let Some(s) = self.session_mut(id) {
-                    s.chrome.update(told);
+                    s.window_size = Some((width, height));
+                    s.narrow = width < 600.0;
                 }
             }
             Message::Cancel(id) => {
@@ -1547,19 +1551,11 @@ fn resolve_accept_outcome(s: &mut ChooserSession) -> AcceptOutcome {
     AcceptOutcome::Reply(build_selected_files(s, paths))
 }
 
-impl Component for PortalApp {
+impl App for PortalApp {
     type Message = Message;
 
-    /// Glass is the shell's alone: Spiral's windows, menus and dialogs are
-    /// opaque, told apart by shade.
-    fn choices(
-        &self,
-        session: meridian_toolkit::style::Choices,
-    ) -> meridian_toolkit::style::Choices {
-        meridian_toolkit::style::Choices {
-            app: true,
-            ..session
-        }
+    fn shows(&self) -> bool {
+        false
     }
 
     fn update(&mut self, message: Message) {
@@ -1573,29 +1569,48 @@ impl Component for PortalApp {
         debug_assert!(remaining.is_none(), "unhandled chooser message");
     }
 
-    fn view(&self, cx: &Context) -> Vec<Surface<Message>> {
-        let corner_scale = cx.style().corner_scale;
+    fn update_changed(&mut self, message: Message) -> bool {
+        if let Message::WindowChanged { id, width, height } = message {
+            if let Some(s) = self.session_mut(id) {
+                let prev_narrow = s.narrow;
+                s.window_size = Some((width, height));
+                s.narrow = width < 600.0;
+                return s.narrow != prev_narrow || s.preview.is_some();
+            }
+            return false;
+        }
+        self.update(message);
+        true
+    }
+
+    fn body(&self, _cx: &Context) -> Body<Message> {
+        Body::page(Page::new(empty()))
+    }
+
+    fn windows(&self) -> Vec<ExtraWindow<Message>> {
         self.sessions
             .iter()
             .map(|s| {
                 let id = s.id;
-                let opts = WindowOptions {
-                    title: s.title.clone(),
-                    app_id: format!("{APP_ID}.Chooser"),
-                    size: (920, 620),
-                    min_size: (420, 360),
-                    parent: s.parent.clone(),
-                    modal: s.modal,
-                    ..WindowOptions::default()
-                };
-                s.chrome.window(
-                    ("portal-chooser", id),
-                    opts,
-                    chooser_body(s, &self.devices),
-                    move |told| Message::Chrome(id, told),
-                    Message::Cancel(id),
-                    corner_scale,
-                )
+                let mut opts = WindowOptions::new()
+                    .title(&s.title)
+                    .app_id(format!("{APP_ID}.Chooser"))
+                    .size(920, 620)
+                    .min_size(420, 360)
+                    .modal(s.modal);
+                if let Some(parent) = &s.parent {
+                    opts = opts.parent(parent);
+                }
+                let body = chooser_body(s, &self.devices)
+                    .on_close(Message::Cancel(id))
+                    .on_window_change(move |geom| Message::WindowChanged {
+                        id,
+                        width: geom.width,
+                        height: geom.height,
+                    });
+                ExtraWindow::new(("portal-chooser", id), s.title.clone(), move |_cx| body)
+                    .independent()
+                    .options(opts)
             })
             .collect()
     }
@@ -1744,7 +1759,7 @@ fn unescape_mnemonic(label: &str) -> String {
     out
 }
 
-fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
+fn build_session(id: u64, req: Request) -> ChooserSession {
     let vp = crate::prefs::views();
     let parent = req.parent.as_ref().and_then(|p| match p {
         WindowIdentifierType::Wayland(handle) => Some(handle.clone()),
@@ -1894,7 +1909,8 @@ fn build_session(id: u64, req: Request, chrome: AppWindow) -> ChooserSession {
         search_gen: 0,
         save_name,
         error: None,
-        chrome,
+        window_size: None,
+        narrow: false,
         location_input: None,
         location_completion: None,
         grid_zoom: vp.chooser_grid_zoom,
@@ -1920,10 +1936,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .location
         .crumbs()
         .into_iter()
-        .map(|(ic, name, target)| Crumb {
-            icon: ic,
-            name,
-            open: Message::Navigate(id, target),
+        .map(|(ic, name, target)| {
+            let crumb = Crumb::new(name, Message::Navigate(id, target));
+            match ic {
+                Some(ic) => crumb.icon(ic),
+                None => crumb,
+            }
         })
         .collect();
 
@@ -2021,7 +2039,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             }
     );
 
-    let sorts = [
+    let sorts: Vec<_> = [
         (tr!("a-z"), SortKey::Name, false),
         (tr!("z-a"), SortKey::Name, true),
         (tr!("last-modified"), SortKey::Modified, true),
@@ -2247,7 +2265,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         })
         .spacing(6.0)
         .fit_columns(2, 8)
-        .on_band(move |band| Message::BandSelect(id, band))
+        .on_band(move |band| Message::BandSelect(id, band.into()))
         .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
         .on_key(move |keystroke| chooser_files_key(id, keystroke))
         .autofocus();
@@ -2299,56 +2317,60 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         let kinds: Rc<[Shown]> = kinds.into();
         let sorting = Rc::clone(&kinds);
         let is_network = s.location == Location::Network;
-        let tbl = table(cols, visible.len(), move |row_idx, col_idx| {
-            let e = &vis_cell[row_idx];
-            match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
-                Shown::Name => row![
-                    ..sel_mode.then(|| check(row_sel.is_chosen(row_idx))),
-                    {
-                        if thumbnails {
-                            crate::thumbnails::want(e, row_idx);
-                        }
-                        crate::ui::views::file_icon(e, icon_size, 4.0)
-                            .align(Align::Center, Align::Center)
-                    },
-                    label(e.display_name.clone()).ellipsize_in_middle(),
-                    ..is_network
-                        .then_some(e.protocol_tag.as_deref())
-                        .flatten()
-                        .map(crate::ui::views::protocol_sticker),
-                    empty().expand_width(),
-                ]
-                .spacing(8.0)
-                .into(),
-                Shown::Location => label(
-                    e.path
-                        .parent()
-                        .map(crate::file_utils::folder_shown)
-                        .unwrap_or_default(),
-                )
-                .font(Font::SMALL)
-                .opacity(DIM)
-                .ellipsize()
-                .into(),
-                Shown::Size => label(if e.is_dir {
-                    "—".into()
-                } else {
-                    crate::prefs::size(e.size)
-                })
-                .font(Font::SMALL)
-                .opacity(DIM)
-                .into(),
-                Shown::Modified => label(
-                    e.modified
-                        .as_ref()
-                        .map(crate::prefs::date)
-                        .unwrap_or_default(),
-                )
-                .font(Font::SMALL)
-                .opacity(DIM)
-                .into(),
-            }
-        })
+        let tbl = table(
+            cols,
+            visible.len(),
+            move |row_idx, col_idx| -> View<Message> {
+                let e = &vis_cell[row_idx];
+                match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
+                    Shown::Name => row![
+                        ..sel_mode.then(|| check(row_sel.is_chosen(row_idx))),
+                        {
+                            if thumbnails {
+                                crate::thumbnails::want(e, row_idx);
+                            }
+                            crate::ui::views::file_icon(e, icon_size, 4.0)
+                                .align(Align::Center, Align::Center)
+                        },
+                        label(e.display_name.clone()).ellipsize_in_middle(),
+                        ..is_network
+                            .then_some(e.protocol_tag.as_deref())
+                            .flatten()
+                            .map(crate::ui::views::protocol_sticker::<Message>),
+                        empty().expand_width(),
+                    ]
+                    .spacing(8.0)
+                    .into(),
+                    Shown::Location => label(
+                        e.path
+                            .parent()
+                            .map(crate::file_utils::folder_shown)
+                            .unwrap_or_default(),
+                    )
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .ellipsize()
+                    .into(),
+                    Shown::Size => label(if e.is_dir {
+                        "—".into()
+                    } else {
+                        crate::prefs::size(e.size)
+                    })
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .into(),
+                    Shown::Modified => label(
+                        e.modified
+                            .as_ref()
+                            .map(crate::prefs::date)
+                            .unwrap_or_default(),
+                    )
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .into(),
+                }
+            },
+        )
         .sorted(sorted, move |st| {
             let key = match sorting.get(st.column) {
                 Some(Shown::Size) => SortKey::Size,
@@ -2358,7 +2380,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             Message::SetSort(id, key, !st.ascending)
         })
         .on_press(move |idx, keys| Message::ItemClick(id, idx, keys))
-        .selected(move |idx| sel.is_chosen(idx))
+        .row_selected(move |idx| sel.is_chosen(idx))
         .each_row(move |idx, row| {
             if multiple {
                 row.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
@@ -2369,7 +2391,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .row_height((icon_size + 12.0).max(density_sized(0.0, 48.0)))
         .row_spacing(8.0)
         .washed()
-        .on_band(move |band| Message::BandSelect(id, band))
+        .on_band(move |band| Message::BandSelect(id, band.into()))
         .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
         .autofocus();
         let tbl = match cursor {
@@ -2379,10 +2401,8 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         View::from(tbl)
             .on_key(move |keystroke| chooser_files_key(id, keystroke))
             .margin(Insets {
-                top: 0.0,
-                right: 6.0,
                 bottom: 8.0,
-                left: 6.0,
+                ..Insets::default()
             })
     };
 
@@ -2551,7 +2571,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             &preview.entry,
             &preview.shown,
             preview.loading,
-            s.chrome.size(),
+            s.window_size,
             Message::DismissPreview(id),
         ));
     }
@@ -2770,7 +2790,7 @@ mod tests {
         dir: &Path,
         expected: usize,
     ) -> (
-        meridian_toolkit::testing::Driver<PortalApp>,
+        meridian_toolkit::testing::AppDriver<PortalApp>,
         u64,
         oneshot::Receiver<Result<SelectedFiles, ashpd::PortalError>>,
     ) {
@@ -2783,7 +2803,7 @@ mod tests {
             parent: None,
             reply: reply_tx,
         };
-        let mut driver = meridian_toolkit::testing::Driver::new(|sender| PortalApp {
+        let mut driver = meridian_toolkit::testing::AppDriver::new(|sender| PortalApp {
             display: None,
             sender,
             next_id: 1,
@@ -2840,7 +2860,7 @@ mod tests {
         // Rubber-band and SelectAll select across visible items.
         driver.send(Message::BandSelect(
             id,
-            Band {
+            BandPick {
                 cells: vec![0, 1],
                 keys: Modifiers::default(),
                 ended: true,
@@ -2987,7 +3007,7 @@ mod tests {
             reply: reply_tx,
         };
         let mut driver =
-            meridian_toolkit::testing::Driver::new(|sender| PortalApp::headless(sender, None));
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
         let id = driver.with(|app| app.session_ids()[0]);
         driver.run_until("chooser entries loaded", |d| {
@@ -3036,7 +3056,7 @@ mod tests {
             reply: reply_tx,
         };
         let mut driver =
-            meridian_toolkit::testing::Driver::new(|sender| PortalApp::headless(sender, None));
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
         let id = driver.with(|app| app.session_ids()[0]);
         assert_eq!(
@@ -3100,7 +3120,7 @@ mod tests {
             reply: reply_tx,
         };
         let mut driver =
-            meridian_toolkit::testing::Driver::new(|sender| PortalApp::headless(sender, None));
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
         let id = driver.with(|app| app.session_ids()[0]);
         driver.run_until("chooser loaded", |d| {

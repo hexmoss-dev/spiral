@@ -25,10 +25,11 @@ use std::time::{Duration, Instant};
 use crate::tr;
 use meridian_desktop::DesktopEntry;
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
+use meridian_toolkit::surface::{Component, Surface, WindowOptions};
+use meridian_toolkit::video::VideoEvent;
 use meridian_toolkit::{
-    About, AppWindow, AppWindowMessage, Band, Body, ColumnResize, Component, Context, Display,
-    DragPhase, DropAction, MenuItem, Modifiers, Page, Program, Secret, Sender, ShortcutSection,
-    Subscription, Surface, WindowOptions,
+    About, App, Body, Context, Display, DragPhase, DropAction, ExtraWindow, MenuItem, Modifiers,
+    Page, Program, Secret, Sender, ShortcutSection, Subscription,
 };
 
 use crate::config::{APP_ID, DESKTOP_APP_ID, VERSION};
@@ -45,9 +46,10 @@ use crate::prefs::{DesktopPrefs, General, Views};
 use crate::search::{SearchDate, SearchKind, SearchMatch};
 use crate::ui::desktop::Desktop;
 use crate::ui::state::{
-    Choosing, ContextMenu, DiskPage, DropChoice, Dropped, Message, NamedPlace, PaneState, Pasting,
-    SidebarDrag, SidebarMenuTarget, SidebarSection, StripColumn, StripMenuTarget, TabDrag,
-    TabState, ToastAction, ToastNotice, WindowDialog, WindowId, WindowKind, WindowState,
+    BandPick, Choosing, ContextMenu, DiskPage, DragStep, DropChoice, Dropped, Message, NamedPlace,
+    PaneState, Pasting, SidebarDrag, SidebarMenuTarget, SidebarSection, StripColumn,
+    StripMenuTarget, TabDrag, TabState, ToastAction, ToastNotice, WindowDialog, WindowId,
+    WindowKind, WindowState,
 };
 
 const DOUBLE_CLICK_MS: u128 = 450;
@@ -105,8 +107,10 @@ pub struct SpiralApp {
 pub fn run() -> ExitCode {
     Program::new(APP_ID)
         .name("Spiral")
+        .about(SpiralApp::about())
+        .shortcuts(SpiralApp::shortcut_sections())
         .on_arguments(|args| vec![Message::OpenArguments(args.to_vec())])
-        .run_component(|sender, display| SpiralApp::new(sender, Some(display.clone())))
+        .run_on(|sender, display| SpiralApp::new(sender, Some(display.clone())))
 }
 
 /// Entry point for the `spiral-desktop` binary: the desktop's icons on
@@ -133,10 +137,14 @@ impl SpiralApp {
             WindowKind::Desktop,
         );
         let told = app.sender.clone();
-        display.on_outputs(move |outputs| told.send(Message::DesktopOutputs(outputs.to_vec())));
+        display.on_outputs(move |outputs| {
+            told.send(Message::DesktopOutputs(
+                outputs.iter().cloned().map(Into::into).collect(),
+            ));
+        });
         app.desktop = Some(desktop::Desktop::new(
             id,
-            display.outputs(),
+            display.outputs().into_iter().map(Into::into).collect(),
             crate::desktop::displays::Displays::open(
                 &crate::desktop::displays::Displays::default_path(),
             ),
@@ -319,18 +327,14 @@ impl SpiralApp {
     }
 
     pub(crate) fn about() -> About {
-        About {
-            icon: APP_ID.to_owned(),
-            name: "Spiral".to_owned(),
-            version: VERSION.to_owned(),
-            developer: "sachesi".to_owned(),
-            website: Some("https://github.com/sachesi/spiral".to_owned()),
-            issues: Some("https://github.com/sachesi/spiral/issues".to_owned()),
-            license: "GPL-3.0-or-later".to_owned(),
-            copyright: String::new(),
-            comments: String::new(),
-            translators: String::new(),
-        }
+        About::default()
+            .icon(APP_ID)
+            .name("Spiral")
+            .version(VERSION)
+            .developer("sachesi")
+            .website("https://github.com/sachesi/spiral")
+            .issues("https://github.com/sachesi/spiral/issues")
+            .license("GPL-3.0-or-later")
     }
 
     fn shortcut_sections() -> Vec<ShortcutSection> {
@@ -430,19 +434,12 @@ impl SpiralApp {
         let id = WindowId(self.next_win_id);
         self.next_win_id += 1;
         let wp = crate::prefs::window();
-        let chrome = AppWindow::new(
-            self.display.as_ref(),
-            Self::about(),
-            &self.sender,
-            move |msg| Message::Chrome(id, msg),
-        )
-        .shortcuts(Self::shortcut_sections())
-        .sidebar_hidden(!wp.sidebar_visible)
-        .info_hidden(!wp.details_visible);
         let win = WindowState {
             id,
             kind,
-            chrome,
+            details_visible: wp.details_visible,
+            window_size: None,
+            narrow: false,
             tabs: vec![tab],
             active_tab: 0,
             closed_tabs: Vec::new(),
@@ -611,7 +608,7 @@ impl SpiralApp {
 
     /// A drag over the empty desktop: the icons its band touches are
     /// chosen, and nothing else, until it is let go.
-    fn band_desktop(&mut self, wid: WindowId, drag: meridian_toolkit::Drag) {
+    fn band_desktop(&mut self, wid: WindowId, drag: DragStep) {
         use meridian_toolkit::DragPhase;
         let Some(mut desktop) = self.desktop.take() else {
             return;
@@ -666,7 +663,7 @@ impl SpiralApp {
     /// Home, the trash or a drive dragged on the desktop: chosen as it is
     /// taken up, unless it was, and moved with what is chosen beside it
     /// as it is let go.
-    fn drag_desktop_place(&mut self, wid: WindowId, id: String, drag: meridian_toolkit::Drag) {
+    fn drag_desktop_place(&mut self, wid: WindowId, id: String, drag: DragStep) {
         use meridian_toolkit::DragPhase;
         match drag.phase {
             DragPhase::Began => {
@@ -1161,7 +1158,7 @@ impl SpiralApp {
             let Some(win) = self.win(win_id) else {
                 return;
             };
-            if win.chrome.is_info_hidden() {
+            if !win.details_visible {
                 return;
             }
             let sel = win.pane().selected_entries();
@@ -1855,6 +1852,7 @@ impl SpiralApp {
                             w.context_menu = Some(ContextMenu::Drop { at, dest, sources });
                         }
                     }
+                    _ => {}
                 }
             }
             _ => {}
@@ -2179,13 +2177,8 @@ impl SpiralApp {
         ]
     }
 
-    fn file_window_surface(
-        &self,
-        win: &WindowState,
-        wp: (u32, u32, bool),
-        corner_scale: f32,
-    ) -> Surface<Message> {
-        let (wid, narrow) = (win.id, win.chrome.narrow());
+    fn file_window_body(&self, win: &WindowState) -> Body<Message> {
+        let (wid, narrow) = (win.id, win.narrow);
         let taking_tab = self.tab_drag.is_some_and(|drag| drag.detached != Some(wid));
         let dragged_tab = self
             .tab_drag
@@ -2213,72 +2206,79 @@ impl SpiralApp {
             self.trash_full,
             sidebar_drag,
         );
-        let body = window_shortcuts(
+        window_shortcuts(
             Body::sidebar(sidebar_view, page)
                 .info(details::build(win))
-                .menu(self.window_app_menu(win)),
+                .info_open(win.details_visible, Message::ToggleDetails(wid))
+                .menu(self.window_app_menu(win))
+                .on_close(Message::CloseWindow(wid))
+                .on_window_change(move |geom| Message::WindowChanged {
+                    win: wid,
+                    width: geom.width,
+                    height: geom.height,
+                    maximized: geom.state.maximized,
+                }),
             win,
         )
-        .over(overlays);
-        let options = WindowOptions {
-            title: format!("{} — Spiral", win.pane().location.display_name()),
-            app_id: APP_ID.to_owned(),
-            size: (wp.0, wp.1),
-            min_size: (360, 348),
-            maximized: wp.2,
-            ..WindowOptions::default()
-        };
-        win.chrome.window(
-            ("spiral-win", wid.0),
-            options,
-            body,
-            move |msg| Message::Chrome(wid, msg),
-            Message::CloseWindow(wid),
-            corner_scale,
-        )
+        .over(overlays)
     }
 
-    fn on_chrome(&mut self, wid: WindowId, msg: AppWindowMessage) {
-        let mut save_panels = false;
+    fn file_extra_window(&self, win: &WindowState, wp: (u32, u32, bool)) -> ExtraWindow<Message> {
+        let wid = win.id;
+        let title = format!("{} — Spiral", win.pane().location.display_name());
+        let body = self.file_window_body(win);
+        let options = WindowOptions::new()
+            .title(&title)
+            .app_id(APP_ID)
+            .size(wp.0, wp.1)
+            .min_size(360, 348)
+            .maximized(wp.2);
+        ExtraWindow::new(("spiral-win", wid.0), title, move |_cx| body)
+            .independent()
+            .options(options)
+    }
+
+    fn on_window_changed(
+        &mut self,
+        wid: WindowId,
+        width: f32,
+        height: f32,
+        maximized: bool,
+    ) -> bool {
         let mut save_maximized = None;
+        let mut needs_redraw = false;
         if let Some(w) = self.win_mut(wid) {
-            match &msg {
-                AppWindowMessage::Sidebar | AppWindowMessage::Info => {
-                    save_panels = true;
+            let prev_narrow = w.narrow;
+            w.window_size = Some((width, height));
+            w.narrow = width < 600.0;
+            needs_redraw = w.narrow != prev_narrow || w.dialog.is_some();
+            if w.kind == WindowKind::Window {
+                if w.maximized != maximized {
+                    w.maximized = maximized;
+                    save_maximized = Some(maximized);
                 }
-                AppWindowMessage::State(state) if w.kind == WindowKind::Window => {
-                    if w.maximized != state.maximized {
-                        w.maximized = state.maximized;
-                        save_maximized = Some(state.maximized);
+                if !w.maximized {
+                    let w_px = width.round().max(0.0) as u32;
+                    let h_px = height.round().max(0.0) as u32;
+                    if w_px >= 360 && h_px >= 348 {
+                        w.last_size = Some((w_px, h_px));
                     }
                 }
-                AppWindowMessage::Sized(width, height)
-                    if w.kind == WindowKind::Window && !w.maximized =>
-                {
-                    let width = width.round().max(0.0) as u32;
-                    let height = height.round().max(0.0) as u32;
-                    if width >= 360 && height >= 348 {
-                        w.last_size = Some((width, height));
-                    }
-                }
-                _ => {}
-            }
-            w.chrome.update(msg);
-            if save_panels {
-                let sb = !w.chrome.is_sidebar_hidden();
-                let info = !w.chrome.is_info_hidden();
-                crate::prefs::change_window(|wp| {
-                    wp.sidebar_visible = sb;
-                    wp.details_visible = info;
-                });
             }
         }
         if let Some(maximized) = save_maximized {
-            crate::prefs::change_window(|wp| wp.maximized = maximized);
+            crate::prefs::change_window(move |wp| wp.maximized = maximized);
         }
-        if save_panels {
-            self.refresh_details_metadata(wid);
+        needs_redraw
+    }
+
+    fn on_toggle_details(&mut self, wid: WindowId) {
+        if let Some(w) = self.win_mut(wid) {
+            w.details_visible = !w.details_visible;
+            let info = w.details_visible;
+            crate::prefs::change_window(move |wp| wp.details_visible = info);
         }
+        self.refresh_details_metadata(wid);
     }
 
     fn on_quit(&mut self) {
@@ -2558,7 +2558,7 @@ impl SpiralApp {
         self.refresh_details_metadata(wid);
     }
 
-    fn on_drag_split(&mut self, wid: WindowId, drag: meridian_toolkit::Drag) {
+    fn on_drag_split(&mut self, wid: WindowId, drag: DragStep) {
         let Some(w) = self.win_mut(wid) else {
             return;
         };
@@ -2629,11 +2629,14 @@ impl SpiralApp {
 
     fn on_back_or_up(&mut self, wid: WindowId) {
         let back = self.win(wid).is_some_and(|w| w.pane().opened_from_search());
-        self.update(if back {
-            Message::GoBack(wid)
-        } else {
-            Message::GoUp(wid)
-        });
+        App::update(
+            self,
+            if back {
+                Message::GoBack(wid)
+            } else {
+                Message::GoUp(wid)
+            },
+        );
     }
 
     fn on_go_up(&mut self, wid: WindowId) {
@@ -3021,7 +3024,7 @@ impl SpiralApp {
         } else {
             return;
         };
-        self.update(next);
+        App::update(self, next);
     }
 
     fn on_tree_dir_loaded(
@@ -3124,7 +3127,7 @@ impl SpiralApp {
         }
     }
 
-    fn on_band_select(&mut self, wid: WindowId, pane_idx: usize, band: Band) {
+    fn on_band_select(&mut self, wid: WindowId, pane_idx: usize, band: BandPick) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
             let tab = w.tab_mut();
@@ -3147,7 +3150,8 @@ impl SpiralApp {
         pane_idx: usize,
         key: &'static str,
         width: f32,
-        resize: ColumnResize,
+        wider: f32,
+        ended: bool,
     ) {
         if let Some(w) = self.win_mut(wid) {
             let tab = w.tab_mut();
@@ -3155,8 +3159,8 @@ impl SpiralApp {
             let pane = tab.pane_mut();
             let from = *pane.resized_from.get_or_insert(width);
             pane.column_widths
-                .insert(key, (from + resize.wider).max(COLUMN_LEAST));
-            if resize.ended {
+                .insert(key, (from + wider).max(COLUMN_LEAST));
+            if ended {
                 pane.resized_from = None;
             }
         }
@@ -4286,7 +4290,7 @@ impl SpiralApp {
                 entry, generation,
             )));
         }
-        self.update(Message::PreviewSettled(wid, generation));
+        App::update(self, Message::PreviewSettled(wid, generation));
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             meridian_loop::sleep(preview::REVEAL_DELAY).await;
@@ -4473,7 +4477,7 @@ impl SpiralApp {
 
     fn on_preview_zoom(&mut self, wid: WindowId, step: f32) {
         if let Some(w) = self.win_mut(wid) {
-            let room = preview::room(w.chrome.size());
+            let room = preview::room(w.window_size);
             if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
                 let shape = preview.shape(room);
                 let before = preview.zoom;
@@ -4492,7 +4496,7 @@ impl SpiralApp {
 
     fn on_preview_zoom_toggle(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
-            let room = preview::room(w.chrome.size());
+            let room = preview::room(w.window_size);
             if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
                 preview.zoom = preview.toggled(preview.shape(room));
                 preview.pan = (0.0, 0.0);
@@ -4502,7 +4506,7 @@ impl SpiralApp {
 
     fn on_preview_pinch(&mut self, wid: WindowId, pinch: meridian_toolkit::Pinch) {
         if let Some(w) = self.win_mut(wid) {
-            let size = w.chrome.size();
+            let size = w.window_size;
             let room = preview::room(size);
             if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
                 let shape = preview.shape(room);
@@ -4513,7 +4517,7 @@ impl SpiralApp {
 
     fn on_preview_scroll(&mut self, wid: WindowId, delta: meridian_toolkit::ScrollDelta) {
         if let Some(w) = self.win_mut(wid) {
-            let room = preview::room(w.chrome.size());
+            let room = preview::room(w.window_size);
             if let Some(WindowDialog::Preview(preview)) = &mut w.dialog {
                 let shape = preview.shape(room);
                 preview.scroll(delta, shape);
@@ -4521,7 +4525,7 @@ impl SpiralApp {
         }
     }
 
-    fn on_preview_pan(&mut self, wid: WindowId, drag: meridian_toolkit::Drag) {
+    fn on_preview_pan(&mut self, wid: WindowId, drag: DragStep) {
         if let Some(w) = self.win_mut(wid)
             && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
         {
@@ -4529,7 +4533,7 @@ impl SpiralApp {
         }
     }
 
-    fn on_preview_video(&mut self, wid: WindowId, event: meridian_toolkit::VideoEvent) {
+    fn on_preview_video(&mut self, wid: WindowId, event: VideoEvent) {
         if let Some(w) = self.win(wid)
             && let Some(WindowDialog::Preview(preview)) = &w.dialog
             && let Some(video) = &preview.video
@@ -5390,7 +5394,7 @@ impl SpiralApp {
                         .first()
                         .map(|w| w.id)
                         .unwrap_or_else(|| self.open_window(Self::default_start_location()));
-                    self.update(Message::OpenProperties(wid, Some(Box::new(entry))));
+                    App::update(self, Message::OpenProperties(wid, Some(Box::new(entry))));
                 }
             }
         }
@@ -5399,7 +5403,15 @@ impl SpiralApp {
     fn route_window_and_tabs(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::Noop => {}
-            Message::Chrome(wid, msg) => self.on_chrome(wid, msg),
+            Message::WindowChanged {
+                win,
+                width,
+                height,
+                maximized,
+            } => {
+                let _ = self.on_window_changed(win, width, height, maximized);
+            }
+            Message::ToggleDetails(wid) => self.on_toggle_details(wid),
             Message::CloseWindow(wid) => {
                 self.persist_window_geometry(wid);
                 self.windows.retain(|w| w.id != wid);
@@ -5437,12 +5449,12 @@ impl SpiralApp {
             Message::CloseOtherTabs(wid, index) => self.on_close_other_tabs(wid, index),
             Message::CloseActiveTab(wid) => {
                 if let Some(active) = self.win(wid).map(|w| w.active_tab) {
-                    self.update(Message::CloseTab(wid, active));
+                    App::update(self, Message::CloseTab(wid, active));
                 }
             }
             Message::RestoreClosedTab(wid) => {
                 if let Some(loc) = self.win_mut(wid).and_then(|w| w.closed_tabs.pop()) {
-                    self.update(Message::NewTab(wid, Some(loc)));
+                    App::update(self, Message::NewTab(wid, Some(loc)));
                 }
             }
             Message::ToggleSplitPane(wid) => self.on_toggle_split_pane(wid),
@@ -5464,7 +5476,7 @@ impl SpiralApp {
                 self.navigate_pane(wid, pane_idx, loc);
             }
             Message::GoBack(wid) if self.win(wid).is_some_and(|w| w.pane().search_open) => {
-                self.update(Message::ClearSearch(wid));
+                App::update(self, Message::ClearSearch(wid));
             }
             Message::GoBack(wid) => self.on_go_back(wid),
             Message::GoForward(wid) => self.on_go_forward(wid),
@@ -5598,8 +5610,8 @@ impl SpiralApp {
                 self.on_item_click(wid, pane_idx, idx, mods)
             }
             Message::BandSelect(wid, pane_idx, band) => self.on_band_select(wid, pane_idx, band),
-            Message::ColumnResize(wid, pane_idx, key, width, resize) => {
-                self.on_column_resize(wid, pane_idx, key, width, resize)
+            Message::ColumnResize(wid, pane_idx, key, width, wider, ended) => {
+                self.on_column_resize(wid, pane_idx, key, width, wider, ended)
             }
             Message::Step(wid, pane_idx, to, keys) => self.on_step(wid, pane_idx, to, keys),
             Message::ToggleCursor(wid) => self.on_toggle_cursor(wid),
@@ -6235,13 +6247,73 @@ impl SpiralApp {
         let remaining = self.route_settings_and_desktop_messages(message);
         debug_assert!(remaining.is_none(), "unhandled spiral message");
     }
+    fn build_subscriptions(&self) -> Vec<Subscription<Message>> {
+        let s = crate::prefs::settings();
+        let mut subs = vec![
+            s.followed::<General>().map(|_| Message::SettingsReloaded),
+            s.followed::<Views>().map(|_| Message::SettingsReloaded),
+            s.followed::<DesktopPrefs>()
+                .map(|_| Message::SettingsReloaded),
+        ];
+        let dirs = self.watched_dirs();
+        if !dirs.is_empty() {
+            subs.push(Subscription::new(dirs, watch_dirs));
+        }
+        subs
+    }
+}
+
+impl App for SpiralApp {
+    type Message = Message;
+
+    fn shows(&self) -> bool {
+        false
+    }
+
+    fn update(&mut self, message: Message) {
+        self.handle(message);
+        self.sync_discovery_lease();
+        self.follow_strips();
+        self.keep_desktop_places();
+    }
+
+    fn update_changed(&mut self, message: Message) -> bool {
+        match message {
+            Message::Noop => false,
+            Message::WindowChanged {
+                win,
+                width,
+                height,
+                maximized,
+            } => self.on_window_changed(win, width, height, maximized),
+            other => {
+                App::update(self, other);
+                true
+            }
+        }
+    }
+
+    fn subscriptions(&self, _cx: &Context) -> Vec<Subscription<Message>> {
+        self.build_subscriptions()
+    }
+
+    fn body(&self, _cx: &Context) -> Body<Message> {
+        Body::page(Page::new(meridian_toolkit::empty()))
+    }
+
+    fn windows(&self) -> Vec<ExtraWindow<Message>> {
+        let wp = crate::prefs::with_window(|wp| (wp.width, wp.height, wp.maximized));
+        self.windows
+            .iter()
+            .filter(|win| win.kind == WindowKind::Window)
+            .map(|win| self.file_extra_window(win, wp))
+            .collect()
+    }
 }
 
 impl Component for SpiralApp {
     type Message = Message;
 
-    /// Glass is the shell's alone: Spiral's windows, menus and dialogs are
-    /// opaque, told apart by shade.
     fn choices(
         &self,
         session: meridian_toolkit::style::Choices,
@@ -6257,39 +6329,22 @@ impl Component for SpiralApp {
     }
 
     fn update(&mut self, message: Message) {
-        self.handle(message);
-        self.sync_discovery_lease();
-        self.follow_strips();
-        self.keep_desktop_places();
+        App::update(self, message);
+    }
+
+    fn update_changed(&mut self, message: Message) -> bool {
+        App::update_changed(self, message)
     }
 
     fn subscriptions(&self, _cx: &Context) -> Vec<Subscription<Message>> {
-        let s = crate::prefs::settings();
-        let mut subs = vec![
-            s.followed::<General>().map(|_| Message::SettingsReloaded),
-            s.followed::<Views>().map(|_| Message::SettingsReloaded),
-            s.followed::<DesktopPrefs>()
-                .map(|_| Message::SettingsReloaded),
-        ];
-        let dirs = self.watched_dirs();
-        if !dirs.is_empty() {
-            subs.push(Subscription::new(dirs, watch_dirs));
-        }
-        subs
+        self.build_subscriptions()
     }
 
-    fn view(&self, cx: &Context) -> Vec<Surface<Message>> {
-        let wp = crate::prefs::with_window(|wp| (wp.width, wp.height, wp.maximized));
-        let corner_scale = cx.style().corner_scale;
+    fn view(&self, _cx: &Context) -> Vec<Surface<Message>> {
         self.windows
             .iter()
-            .flat_map(|win| {
-                if win.kind == WindowKind::Desktop {
-                    self.desktop_window_surfaces(win)
-                } else {
-                    vec![self.file_window_surface(win, wp, corner_scale)]
-                }
-            })
+            .filter(|win| win.kind == WindowKind::Desktop)
+            .flat_map(|win| self.desktop_window_surfaces(win))
             .collect()
     }
 }
@@ -6515,10 +6570,12 @@ fn dir_size(dir: &Path) -> (u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meridian_toolkit::ColumnResize;
+    use crate::ui::state::DesktopOutput;
 
     /// Each window's tabs, by the folder each shows, and the tab shown.
-    fn tabs_of(driver: &meridian_toolkit::testing::Driver<SpiralApp>) -> Vec<(Vec<String>, usize)> {
+    fn tabs_of(
+        driver: &meridian_toolkit::testing::AppDriver<SpiralApp>,
+    ) -> Vec<(Vec<String>, usize)> {
         driver.with(|app| {
             (app.windows.iter())
                 .map(|w| {
@@ -6536,7 +6593,7 @@ mod tests {
     fn tabbed(
         dir: &Path,
     ) -> (
-        meridian_toolkit::testing::Driver<SpiralApp>,
+        meridian_toolkit::testing::AppDriver<SpiralApp>,
         WindowId,
         WindowId,
     ) {
@@ -6717,11 +6774,35 @@ mod tests {
     fn driven(
         dir: &Path,
         names: &[&str],
-    ) -> (meridian_toolkit::testing::Driver<SpiralApp>, WindowId) {
-        driven_as(dir, names, |_| {})
+    ) -> (meridian_toolkit::testing::AppDriver<SpiralApp>, WindowId) {
+        for name in names {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let root = dir.to_path_buf();
+        let mut driver = meridian_toolkit::testing::AppDriver::new(move |sender| {
+            SpiralApp::for_test(sender, Location::Path(root))
+        });
+        let wid = driver.with(|app| app.windows[0].id);
+        let listing = crate::folder::load(
+            &Location::Path(dir.to_path_buf()),
+            false,
+            SortKey::Name,
+            false,
+        );
+        let generation = driver.with(|app| app.windows[0].pane().load_gen);
+        driver.send(Message::FolderLoaded {
+            win: wid,
+            tab: 0,
+            pane: 0,
+            generation,
+            entries: listing.entries,
+            error: None,
+            finished: true,
+        });
+        (driver, wid)
     }
 
-    /// As `driven`, with `setup` run on the program before it starts.
+    /// As `driven`, running `SpiralApp` as a `Component` (for desktop surfaces) with `setup`.
     fn driven_as(
         dir: &Path,
         names: &[&str],
@@ -6756,7 +6837,7 @@ mod tests {
         (driver, wid)
     }
 
-    fn chosen(driver: &mut meridian_toolkit::testing::Driver<SpiralApp>) -> Vec<usize> {
+    fn chosen(driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>) -> Vec<usize> {
         driver.with(|app| app.windows[0].pane().selection.chosen().collect())
     }
 
@@ -6764,7 +6845,7 @@ mod tests {
     fn the_tab_overview_goes_to_a_tab_and_opens_another() {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &["notes.txt"]);
-        let state = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let state = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let win = &app.windows[0];
                 (
@@ -6793,14 +6874,14 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("inner.txt"), "").unwrap();
         let (mut driver, wid) = driven(dir.path(), &["inner-top.txt"]);
-        let search = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let search = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.send(Message::ToggleSearch(wid));
             driver.send(Message::SearchInput(wid, "inner".into()));
             driver.run_until("the search ended", |driver| {
                 driver.with(|app| !app.windows[0].pane().searching)
             });
         };
-        let chosen_paths = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let chosen_paths = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| app.windows[0].pane().selected_paths())
         };
         search(&mut driver);
@@ -6845,7 +6926,7 @@ mod tests {
         fs::write(sub.join("a.txt"), "").unwrap();
         fs::write(sub.join("b.txt"), "").unwrap();
         let (mut driver, wid) = driven(dir.path(), &["top.txt"]);
-        let shown = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let shown = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let pane = app.windows[0].pane();
                 let names: Vec<String> = pane.entries.iter().map(|e| e.name.clone()).collect();
@@ -6953,7 +7034,7 @@ mod tests {
         let generation = driver.with(|app| app.windows[0].pane().search_gen);
         let found =
             |name: &str| crate::file_utils::inspect_path(&dir.path().join(name), false).unwrap();
-        let names = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let names = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let pane = app.windows[0].pane();
                 (pane.search_results.as_deref().into_iter().flatten())
@@ -6992,7 +7073,7 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("inner.txt"), "").unwrap();
         let (mut driver, wid) = driven(dir.path(), &["notes.txt"]);
-        let shown = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let shown = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let pane = app.windows[0].pane();
                 (
@@ -7047,7 +7128,7 @@ mod tests {
         fs::create_dir(dir.path().join("b-folder")).unwrap();
         let (mut driver, wid) = driven(dir.path(), &["a.txt", "c.txt"]);
         fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
-        let previewed = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let previewed = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| match &app.windows[0].dialog {
                 Some(WindowDialog::Preview(preview)) => Some((
                     preview.entry.name.clone(),
@@ -7071,7 +7152,7 @@ mod tests {
             previewed(&driver).map(|(name, _, shown)| (name, shown)),
             Some(("a.txt".into(), text.clone()))
         );
-        let card = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let card = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| match &app.windows[0].dialog {
                 Some(WindowDialog::Preview(preview)) => (preview.revealed, preview.held.clone()),
                 _ => (false, None),
@@ -7107,7 +7188,7 @@ mod tests {
         let (mut driver, wid) = driven(dir.path(), &["picture.png"]);
         let shown = {
             let folder = folder.clone();
-            move |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+            move |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
                 driver.with(|app| {
                     let pane = app.windows[0].pane();
                     let listed = (pane.visible_entries().iter())
@@ -7145,7 +7226,7 @@ mod tests {
     fn a_file_chosen_alone_is_drawn_over_the_files_beside_it() {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &["a", "b", "c"]);
-        let names = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let names = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             (driver.texts().into_iter())
                 .filter(|text| ["a", "b", "c"].contains(&text.as_str()))
                 .collect::<Vec<_>>()
@@ -7167,15 +7248,14 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let kept = state.path().to_path_buf();
         let (mut driver, wid) = driven_as(dir.path(), &["a"], move |app| {
-            let output = meridian_toolkit::Output {
+            app.windows[0].kind = WindowKind::Desktop;
+            let output = DesktopOutput {
                 name: "HEADLESS-1".to_owned(),
                 description: String::new(),
                 x: 0,
                 y: 0,
                 width: 1280,
                 height: 800,
-                transform: meridian_toolkit::Transform::Normal,
-                mode: None,
             };
             let mut desktop = desktop::Desktop::new(
                 app.windows[0].id,
@@ -7198,6 +7278,9 @@ mod tests {
             app.desktop = Some(desktop);
         });
         let on = |message| Message::DesktopOn("HEADLESS-1".to_owned(), Box::new(message));
+        let chosen = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| -> Vec<usize> {
+            driver.with(|app| app.windows[0].pane().selection.chosen().collect())
+        };
         let places = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
             let mut chosen: Vec<String> = driver.with(|app| {
                 app.desktop
@@ -7290,13 +7373,10 @@ mod tests {
         let band = |phase, keys| {
             on(Message::DesktopBand(
                 wid,
-                meridian_toolkit::Drag {
-                    finger: meridian_toolkit::Finger::Pointer,
+                DragStep {
                     phase,
                     dx: 10.0,
                     dy: 10.0,
-                    vx: 0.0,
-                    vy: 0.0,
                     x: 12.0,
                     y: 12.0,
                     keys,
@@ -7328,13 +7408,10 @@ mod tests {
             on(Message::DesktopPlaceDrag(
                 wid,
                 "trash".to_owned(),
-                meridian_toolkit::Drag {
-                    finger: meridian_toolkit::Finger::Pointer,
+                DragStep {
                     phase,
                     dx: x - 1200.0,
                     dy: y - 200.0,
-                    vx: 0.0,
-                    vy: 0.0,
                     x,
                     y,
                     keys: Modifiers::default(),
@@ -7374,7 +7451,7 @@ mod tests {
         let listing =
             crate::folder::load(&Location::Path(sub.clone()), false, SortKey::Name, false);
         driver.send(Message::TreeDirLoaded(wid, 0, sub.clone(), listing.entries));
-        let shown = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let shown = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let pane = app.windows[0].pane();
                 pane.visible_entries()
@@ -7404,7 +7481,7 @@ mod tests {
             crate::folder::load(&Location::Path(sub.clone()), false, SortKey::Name, false);
         driver.send(Message::TreeDirLoaded(wid, 0, sub.clone(), listing.entries));
         driver.send(Message::Step(wid, 0, 3, shift));
-        let chosen_paths = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let chosen_paths = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| app.windows[0].pane().selected_paths())
         };
         assert_eq!(
@@ -7427,10 +7504,12 @@ mod tests {
     #[test]
     fn the_columns_view_lists_the_path_and_the_one_folder_chosen() {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("inner")).unwrap();
-        let (mut driver, wid) = driven(dir.path(), &["a", "b"]);
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(work.join("inner")).unwrap();
+        let (mut driver, wid) = driven(&work, &["a", "b"]);
         driver.send(Message::SetViewMode(wid, ViewMode::Columns));
-        let strip = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let strip = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let pane = app.windows[0].pane();
                 let dirs: Vec<PathBuf> = pane.strip.iter().map(|c| c.dir.clone()).collect();
@@ -7438,11 +7517,11 @@ mod tests {
                 (dirs, next)
             })
         };
-        let path: Vec<PathBuf> = dir.path().ancestors().skip(1).map(PathBuf::from).collect();
+        let path: Vec<PathBuf> = work.ancestors().skip(1).map(PathBuf::from).collect();
         let path: Vec<PathBuf> = path.into_iter().rev().collect();
         assert_eq!(strip(&mut driver), (path.clone(), None));
 
-        let parent = dir.path().parent().unwrap().to_path_buf();
+        let parent = dir.path().to_path_buf();
         driver.run_until("initial strip load", |d| {
             d.with(|app| {
                 app.windows[0]
@@ -7472,12 +7551,18 @@ mod tests {
                 .last()
                 .and_then(|c| c.entries.as_deref().cloned())
         });
-        assert_eq!(kept, Some(Vec::new()), "kept while it is read again");
+        assert!(
+            kept.as_deref() == Some(&[])
+                || kept
+                    .as_ref()
+                    .is_some_and(|e| e.len() == 1 && e[0].name == "work"),
+            "kept while it is read again, or refreshed: {kept:?}"
+        );
 
         driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
         assert_eq!(
             strip(&mut driver),
-            (path.clone(), Some(dir.path().join("inner"))),
+            (path.clone(), Some(work.join("inner"))),
             "the one folder chosen"
         );
         let shift = Modifiers {
@@ -7491,21 +7576,17 @@ mod tests {
             wid,
             0,
             Location::Path(parent.clone()),
-            dir.path().to_path_buf(),
+            work.clone(),
         ));
         let (location, pending) = driver.with(|app| {
             let pane = app.windows[0].pane();
             (pane.location.clone(), pane.pending_select.clone())
         });
         assert_eq!(location, Location::Path(parent));
-        assert_eq!(pending, [dir.path().to_path_buf()]);
+        assert_eq!(pending, [work]);
         assert_eq!(
             strip(&mut driver).0.last(),
-            dir.path()
-                .parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-                .as_ref(),
+            dir.path().parent().map(Path::to_path_buf).as_ref(),
             "one folder shorter"
         );
     }
@@ -7571,7 +7652,7 @@ mod tests {
     fn a_menu_a_finger_opens_offers_selection_mode_with_the_file_chosen() {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &["a", "b", "c"]);
-        let offers_select = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let offers_select = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let win = &app.windows[0];
                 let Some(ContextMenu::Item {
@@ -7703,7 +7784,7 @@ mod tests {
             Message::BandSelect(
                 wid,
                 0,
-                meridian_toolkit::Band {
+                BandPick {
                     cells: cells.to_vec(),
                     keys: Modifiers {
                         control,
@@ -7739,7 +7820,7 @@ mod tests {
                 at: (10.0, 20.0),
             }))
         };
-        let jobs = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let jobs = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 app.jobs
                     .jobs()
@@ -7804,7 +7885,7 @@ mod tests {
         let pasted = away.path().join("zz");
         fs::write(&pasted, "").unwrap();
         let landed = dir.path().join("zz");
-        let shown = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        let shown = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| {
                 let pane = app.windows[0].pane();
                 (pane.cursor.clone(), pane.stepped, pane.selected_paths())
@@ -7847,7 +7928,7 @@ mod tests {
         let (mut driver, wid) = driven(dir.path(), &["a", "b"]);
         driver.send(Message::ItemClick(wid, 0, 1, Modifiers::default()));
         driver.send(Message::CutSelected(wid));
-        let cut = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let cut = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| app.cut.iter().cloned().collect::<Vec<_>>())
         };
         assert_eq!(cut(&mut driver), [uri_of_path(&dir.path().join("b"))]);
@@ -7990,27 +8071,19 @@ mod tests {
     fn space_on_the_files_previews_and_text_goes_on_to_search() {
         use meridian_toolkit::Keysym;
         let wid = WindowId(7);
-        let struck = |keysym, text: &str, repeat| meridian_toolkit::Keystroke {
-            keysym,
-            plain: keysym,
-            latin_keysym: Some(keysym),
-            keycode: 0,
-            text: text.to_owned(),
-            modifiers: Modifiers::default(),
-            pressed: true,
-            repeat,
+        let struck = |keysym, text: &str, repeat| {
+            crate::ui::views::files_key_parts(wid, keysym, text, Modifiers::default(), true, repeat)
         };
-        let space = struck(Keysym::space, " ", false);
         assert!(matches!(
-            crate::ui::views::files_key(wid, &space),
+            struck(Keysym::space, " ", false),
             Some(Message::OpenPreview(w)) if w == wid
         ));
         assert!(
-            crate::ui::views::files_key(wid, &struck(Keysym::space, " ", true)).is_none(),
+            struck(Keysym::space, " ", true).is_none(),
             "held, it does not open and close the preview over and over"
         );
         assert!(matches!(
-            crate::ui::views::files_key(wid, &struck(Keysym::a, "a", false)),
+            struck(Keysym::a, "a", false),
             Some(Message::TypeToSearch(w, typed)) if w == wid && typed == "a"
         ));
     }
@@ -8053,12 +8126,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &[]);
         let mut drag = |drawn: f32, wider: f32, ended: bool| {
-            let resize = ColumnResize {
-                column: 1,
-                wider,
-                ended,
-            };
-            driver.send(Message::ColumnResize(wid, 0, "size", drawn, resize));
+            driver.send(Message::ColumnResize(wid, 0, "size", drawn, wider, ended));
             driver.with(|app| app.windows[0].tab().pane().column_widths["size"])
         };
         drag(88.0, 4.0, false);
@@ -8136,7 +8204,7 @@ mod tests {
                 .find(|(l, _)| *l == place)
                 .and_then(|(_, label)| label)
         };
-        let rename = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>, to: &str| {
+        let rename = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>, to: &str| {
             driver.send(Message::OpenRenamePlace(
                 wid,
                 NamedPlace::Bookmark(place.clone()),
@@ -8179,7 +8247,7 @@ mod tests {
         crate::prefs::change_views(|v| v.use_tree_view = true);
         let (mut driver, wid) = driven(dir.path(), &["a"]);
         driver.send(Message::SetViewMode(wid, ViewMode::List));
-        let unfolded = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
+        let unfolded = |driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>| {
             driver.with(|app| app.windows[0].pane().expanded_dirs.contains(&sub))
         };
         driver.send(Message::Step(wid, 0, 1, Modifiers::default()));
@@ -8203,19 +8271,25 @@ mod tests {
     fn window_geometry_persists_unmaximized_size_and_maximized_state() {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &[]);
-        driver.send(Message::Chrome(wid, AppWindowMessage::Sized(1240.0, 820.0)));
-        driver.send(Message::Chrome(
-            wid,
-            AppWindowMessage::State(meridian_toolkit::WindowState {
-                maximized: true,
-                ..Default::default()
-            }),
-        ));
+        driver.send(Message::WindowChanged {
+            win: wid,
+            width: 1240.0,
+            height: 820.0,
+            maximized: false,
+        });
+        driver.send(Message::WindowChanged {
+            win: wid,
+            width: 1240.0,
+            height: 820.0,
+            maximized: true,
+        });
         // Maximized resize must not overwrite the restored unmaximized dimensions.
-        driver.send(Message::Chrome(
-            wid,
-            AppWindowMessage::Sized(1920.0, 1080.0),
-        ));
+        driver.send(Message::WindowChanged {
+            win: wid,
+            width: 1920.0,
+            height: 1080.0,
+            maximized: true,
+        });
         driver.send(Message::CloseWindow(wid));
         let wp = crate::prefs::window();
         assert_eq!((wp.width, wp.height, wp.maximized), (1240, 820, true));
@@ -8227,13 +8301,10 @@ mod tests {
         let (mut driver, wid) = driven(dir.path(), &[]);
         driver.send(Message::ToggleSplitPane(wid));
         driver.send(Message::SplitSized(wid, 807.0));
-        let drag = |phase, dx| meridian_toolkit::Drag {
+        let drag = |phase, dx| DragStep {
             phase,
-            finger: meridian_toolkit::Finger::Pointer,
             dx,
             dy: 0.0,
-            vx: 0.0,
-            vy: 0.0,
             x: 400.0 + dx,
             y: 100.0,
             keys: Modifiers::default(),
@@ -8346,7 +8417,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &["note.txt"]);
         driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
-        driver.send(Message::Chrome(wid, AppWindowMessage::Info));
+        driver.send(Message::ToggleDetails(wid));
         assert!(
             driver.shows(&tr!("properties")),
             "details panel must render content on the frame it opens: {:?}",
@@ -8404,7 +8475,7 @@ mod tests {
             ..meridian_toolkit::style::Choices::default()
         };
         let (window_driver, _) = driven(dir.path(), &[]);
-        let window_choices = window_driver.with(|app| app.choices(session));
+        let window_choices = window_driver.with(|app| Component::choices(app, session));
         assert!(window_choices.app);
         assert_eq!(
             window_choices.scheme,
@@ -8422,7 +8493,7 @@ mod tests {
                 crate::desktop::positions::Positions::open(&state_dir.join("positions")),
             ));
         });
-        let desktop_choices = desktop_driver.with(|app| app.choices(session));
+        let desktop_choices = desktop_driver.with(|app| Component::choices(app, session));
         assert!(!desktop_choices.app);
         assert!(desktop_choices.glass);
         assert!((desktop_choices.glass_tint - 1.0).abs() < f32::EPSILON);
@@ -8494,15 +8565,13 @@ mod tests {
     fn desktop_context_menu_key_opens_item_place_or_background_menu() {
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
-        let output = meridian_toolkit::Output {
+        let output = DesktopOutput {
             name: "HEADLESS-1".to_owned(),
             description: String::new(),
             x: 0,
             y: 0,
             width: 1280,
             height: 720,
-            transform: meridian_toolkit::Transform::Normal,
-            mode: None,
         };
         let state_dir = state.path().to_path_buf();
         let home_dir = dir.path().to_path_buf();
