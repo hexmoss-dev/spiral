@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
 use meridian_toolkit::testing::AppDriver;
-use meridian_toolkit::{ClipboardFiles, Modifiers, Role};
+use meridian_toolkit::{App, ClipboardFiles, Modifiers, Role};
 use spiral_core::enums::SortKey;
 use spiral_core::location::Location;
 use spiral_core::ops::{ErrorChoice, Question, Verb};
@@ -703,4 +703,61 @@ fn dialog_open_close_invariants_across_desktop_and_narrow_viewports() {
         driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
         assert_eq!(selected_indices(&driver), vec![0]);
     }
+}
+
+#[test]
+fn noop_message_skips_view_rebuild() {
+    let ws = TestWorkspace::new();
+    let mut captured = None;
+    let start = ws.root().to_path_buf();
+    let _driver = AppDriver::new(|sender| {
+        captured = Some(sender.clone());
+        SpiralApp::headless(sender, Location::Path(start))
+    });
+    let mut app = SpiralApp::headless(
+        captured.expect("captured sender"),
+        Location::Path(ws.root().to_path_buf()),
+    );
+    assert!(!App::update_changed(&mut app, Message::Noop));
+}
+
+#[test]
+fn toolbar_location_and_search_input_flows() {
+    let ws = TestWorkspace::new();
+    let docs = ws.create_dir("Documents");
+    ws.write_file("Documents/quarterly_report.txt", b"q1");
+    ws.write_file("notes.txt", b"top");
+
+    let (mut driver, _wid) = spawn_browser(ws.root());
+
+    driver.shortcut("<Control>l");
+    assert!(driver.with(|app| app.windows()[0].pane().location_editing));
+    let prefix = format!("{}/Doc", ws.root().display());
+    driver.type_into_key("location-bar", &prefix);
+    driver.run_until("location completion resolved", |d| {
+        d.with(|app| app.windows()[0].pane().location_completion.as_deref() == Some("uments/"))
+    });
+    driver.type_into_key("location-bar", &docs.display().to_string());
+    driver.shortcut("Return");
+    wait_loaded(&mut driver, &Location::Path(docs.clone()));
+    assert!(driver.with(|app| !app.windows()[0].pane().location_editing));
+    assert_eq!(visible_names(&driver), vec!["quarterly_report.txt"]);
+
+    driver.shortcut("<Control>l");
+    assert!(driver.with(|app| app.windows()[0].pane().location_editing));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.location_editing && pane.location == Location::Path(docs.clone())
+    }));
+
+    driver.shortcut("<Control>f");
+    assert!(driver.with(|app| app.windows()[0].pane().search_open));
+    driver.type_into_key("search-bar", "quarterly");
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["quarterly_report.txt"]);
+    driver.press_key("clear");
+    assert!(driver.with(|app| app.windows()[0].pane().search.text.is_empty()));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| !app.windows()[0].pane().search_open));
 }

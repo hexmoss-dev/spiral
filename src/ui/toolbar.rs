@@ -17,6 +17,20 @@ use crate::ui::state::{Message, WindowState};
 pub(crate) const LOCATION_ROOMY: f32 = 400.0;
 pub(crate) const LOCATION_WIDE: f32 = 240.0;
 
+/// Keep pointer presses, drags, and secondary clicks inside a toolbar input
+/// pill from falling through to the enclosing toolbar window handle.
+pub(crate) fn toolbar_input<W>(widget: W, noop: W::Message) -> W
+where
+    W: WidgetInput,
+    W::Message: Clone + 'static,
+{
+    let drag_noop = noop.clone();
+    widget
+        .absorbs_presses()
+        .on_drag(move |_| drag_noop.clone())
+        .on_secondary_press(move |_, _| noop.clone())
+}
+
 /// Attach toolbar controls, middle bar, page menu, and selection action pill to `page`.
 pub fn decorate(
     mut page: Page<Message>,
@@ -103,18 +117,21 @@ pub fn decorate(
             ..clear,
         ]
         .spacing(6.0);
-        pill(
-            field,
-            Insets {
-                left: 12.0,
-                right: if pane.search.text.is_empty() {
-                    12.0
-                } else {
-                    3.0
+        toolbar_input(
+            pill(
+                field,
+                Insets {
+                    left: 12.0,
+                    right: if pane.search.text.is_empty() {
+                        12.0
+                    } else {
+                        3.0
+                    },
+                    top: 3.0,
+                    bottom: 3.0,
                 },
-                top: 3.0,
-                bottom: 3.0,
-            },
+            ),
+            Message::Noop,
         )
         .max_width(420.0)
         .min_size(200.0, 34.0)
@@ -135,12 +152,15 @@ pub fn decorate(
                 .focus_on_show()
                 .autofocus()
                 .shortcut("Escape", Message::CancelEditLocation(win_id));
-            pill(
-                typed,
-                Insets {
-                    left: 12.0,
-                    ..Insets::all(3.0)
-                },
+            toolbar_input(
+                pill(
+                    typed,
+                    Insets {
+                        left: 12.0,
+                        ..Insets::all(3.0)
+                    },
+                ),
+                Message::Noop,
             )
             .min_size(least, 0.0)
             .expand_width()

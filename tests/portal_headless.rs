@@ -19,7 +19,7 @@ use ashpd::desktop::file_chooser::{
 use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
 use meridian_toolkit::testing::AppDriver;
-use meridian_toolkit::{Modifiers, Role};
+use meridian_toolkit::{App, Modifiers, Role};
 use spiral_core::location::Location;
 use spiral_core::portal::backend::SpiralChooser;
 use spiral_core::portal::chooser_window::{ChooserSnapshot, Message, PortalApp};
@@ -466,6 +466,78 @@ fn portal_chooser_layout_across_desktop_and_narrow_viewports() {
         harness.driver.press_as(Role::Button, &tr!("cancel"));
         assert!(harness.driver.shows("sample.txt"));
     }
+
+    harness.driver.send(Message::Cancel(req.id));
+    assert!(matches!(
+        harness.await_outcome(req),
+        Err(PortalError::Cancelled(_))
+    ));
+}
+
+#[test]
+fn portal_noop_message_skips_view_rebuild() {
+    let mut captured = None;
+    let _driver = AppDriver::new(|sender| {
+        captured = Some(sender.clone());
+        PortalApp::headless(sender, None)
+    });
+    let mut app = PortalApp::headless(captured.expect("captured sender"), None);
+    assert!(!App::update_changed(&mut app, Message::Noop));
+}
+
+#[test]
+fn portal_toolbar_location_and_search_input_flows() {
+    let ws = TestWorkspace::new();
+    let docs = ws.create_dir("Documents");
+    ws.write_file("Documents/budget.csv", b"1,2");
+    ws.write_file("readme.md", b"hi");
+    let folder = ws.root().to_path_buf();
+
+    let mut harness = PortalHarness::new();
+    let req = harness.dispatch(2, move |c| async move {
+        let opts = OpenFileOptions::default().set_current_folder(file_path(&folder));
+        c.open_file(HandleToken::default(), None, None, "Toolbar Check", opts)
+            .await
+    });
+
+    harness.driver.shortcut("<Control>l");
+    harness
+        .driver
+        .type_into_key("location-bar", &docs.display().to_string());
+    harness.driver.shortcut("Return");
+    harness
+        .driver
+        .run_until("chooser navigated to Documents", |d| {
+            d.with(|app| {
+                app.session_snapshot(req.id).is_some_and(|s| {
+                    s.location == Location::Path(docs.clone()) && s.raw_entry_count == 1
+                })
+            })
+        });
+    assert_eq!(
+        entry_names(&harness.snapshot(req.id).visible_entries),
+        vec!["budget.csv"]
+    );
+
+    harness.driver.shortcut("<Control>l");
+    harness.driver.shortcut("Escape");
+    assert_eq!(harness.snapshot(req.id).location, Location::Path(docs));
+
+    harness.driver.shortcut("<Control>f");
+    harness.driver.type_into_key("search-bar", "budget");
+    harness.driver.run_until("chooser search matched", |d| {
+        d.with(|app| {
+            app.session_snapshot(req.id)
+                .is_some_and(|s| entry_names(&s.visible_entries) == vec!["budget.csv"])
+        })
+    });
+    harness.driver.shortcut("Escape");
+    assert!(
+        harness
+            .driver
+            .with(PortalApp::session_ids)
+            .contains(&req.id)
+    );
 
     harness.driver.send(Message::Cancel(req.id));
     assert!(matches!(
