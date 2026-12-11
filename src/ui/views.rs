@@ -142,7 +142,7 @@ fn split_panes(
             children.push(split_divider(win.id, divider_w));
         }
         let active = idx == tab.active_pane;
-        let mut pane_view = build_pane(win.id, idx, active, pane, devices, cut);
+        let mut pane_view = build_pane(win.id, idx, active, pane, devices, cut).radius(12.0);
         if active {
             pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
         }
@@ -161,6 +161,12 @@ fn split_panes(
     row(children)
         .expand()
         .on_sized(move |w, _| Message::SplitSized(win_id, w))
+        .margin(Insets {
+            top: 4.0,
+            right: 8.0,
+            bottom: 8.0,
+            left: 8.0,
+        })
         .into()
 }
 
@@ -1298,6 +1304,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
     };
 
     scroll(Axis::Down, grid_view.margin(Insets::all(12.0)))
+        .scroll_insets(0.0, 0.0)
         .expand()
         .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
         .into()
@@ -1795,6 +1802,7 @@ fn build_list_table(
     .row_spacing(8.0)
     .washed()
     .fill_min_width(NAME_LEAST)
+    .scroll_insets(0.0, 8.0)
     .on_resize(move |resize| {
         let at = resize.column;
         Message::ColumnResize(

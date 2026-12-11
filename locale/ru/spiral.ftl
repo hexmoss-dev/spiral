@@ -792,3 +792,4 @@ no-servers-found-description = Здесь отображаются устрой�
 no-shared-folders = Нет общих папок
 connection-lost-reason = Соединение потеряно: { $reason }
 cannot-run-remote-program = Программы в удалённых расположениях нельзя запускать.
+about-summary = Просмотр и управление файлами

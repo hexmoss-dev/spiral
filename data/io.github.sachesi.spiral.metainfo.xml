@@ -10,9 +10,9 @@
   <summary xml:lang="uk">Перегляд і керування файлами</summary>
   <summary xml:lang="ru">Просмотр и управление файлами</summary>
   <description>
-    <p>Spiral is a file manager for Wayland, built with GTK 4 and libadwaita. It is also a file chooser portal backend, so applications that open and save files through the portal get the same picker.</p>
-    <p xml:lang="uk">Spiral — менеджер файлів для Wayland на GTK 4 і libadwaita. Він також слугує бекендом порталу вибору файлів, тож застосунки, які відкривають і зберігають файли через портал, отримують те саме вікно.</p>
-    <p xml:lang="ru">Spiral — файловый менеджер для Wayland на GTK 4 и libadwaita. Он также служит бэкендом портала выбора файлов, поэтому приложения, открывающие и сохраняющие файлы через портал, получают тот же диалог.</p>
+    <p>Spiral is a file manager for Wayland, written in Rust. It is also a file chooser portal backend, so applications that open and save files through the portal get the same picker.</p>
+    <p xml:lang="uk">Spiral — менеджер файлів для Wayland, написаний на Rust. Він також слугує бекендом порталу вибору файлів, тож застосунки, які відкривають і зберігають файли через портал, отримують те саме вікно.</p>
+    <p xml:lang="ru">Spiral — файловый менеджер для Wayland, написанный на Rust. Он также служит бэкендом портала выбора файлов, поэтому приложения, открывающие и сохраняющие файлы через портал, получают тот же диалог.</p>
     <ul>
       <li>Grid, list and column views, tabs, and a places sidebar with devices, bookmarks and favorites</li>
       <li xml:lang="uk">Вигляд сітки, списку та стовпчиків, вкладки і бічна панель із пристроями, закладками та улюбленим</li>

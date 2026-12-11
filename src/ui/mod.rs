@@ -331,6 +331,7 @@ impl SpiralApp {
             .icon(APP_ID)
             .name("Spiral")
             .version(VERSION)
+            .comments(tr!("about-summary"))
             .developer("sachesi")
             .website("https://github.com/sachesi/spiral")
             .issues("https://github.com/sachesi/spiral/issues")
@@ -370,6 +371,7 @@ impl SpiralApp {
                     (tr!("grid-view"), vec!["<Control>1".into()]),
                     (tr!("list-view"), vec!["<Control>2".into()]),
                     (tr!("column-view"), vec!["<Control>3".into()]),
+                    (tr!("preferences"), vec!["<Control>comma".into()]),
                 ],
             },
             ShortcutSection {
@@ -4061,6 +4063,7 @@ impl SpiralApp {
             w.context_menu = None;
             w.dialog = Some(WindowDialog::Preferences {
                 page,
+                query: String::new(),
                 terminals,
                 displays,
             });
@@ -4072,6 +4075,14 @@ impl SpiralApp {
             && let Some(WindowDialog::Preferences { page: slot, .. }) = &mut w.dialog
         {
             *slot = page;
+        }
+    }
+
+    fn on_set_preferences_search(&mut self, wid: WindowId, query: String) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::Preferences { query: slot, .. }) = &mut w.dialog
+        {
+            *slot = query;
         }
     }
 
@@ -5829,6 +5840,9 @@ impl SpiralApp {
             Message::OpenPreferences(wid) => self.handle(Message::OpenPreferencesAt(wid, 0)),
             Message::OpenPreferencesAt(wid, page) => self.on_open_preferences_at(wid, page),
             Message::SetPreferencesPage(wid, page) => self.on_set_preferences_page(wid, page),
+            Message::SetPreferencesSearch(wid, query) => {
+                self.on_set_preferences_search(wid, query);
+            }
             other => return Some(other),
         }
         None
@@ -9099,5 +9113,34 @@ mod tests {
             finished: true,
         });
         assert!(driver.shows(&tr!("no-results-found")));
+    }
+
+    #[test]
+    fn about_and_shortcuts_describe_summary_and_preferences() {
+        let about = SpiralApp::about();
+        assert_eq!(about.comments, tr!("about-summary"));
+        let sections = SpiralApp::shortcut_sections();
+        let has_prefs = sections.iter().any(|section| {
+            section.shortcuts.iter().any(|(label, keys)| {
+                label == &tr!("preferences") && keys.iter().any(|k| k == "<Control>comma")
+            })
+        });
+        assert!(has_prefs);
+    }
+
+    #[test]
+    fn preferences_search_filters_rows_across_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::OpenPreferences(wid));
+        driver.send(Message::SetPreferencesSearch(wid, "every display".into()));
+        driver.with(|app| {
+            assert!(matches!(
+                app.win(wid).unwrap().dialog,
+                Some(WindowDialog::Preferences { ref query, .. }) if query == "every display"
+            ));
+        });
+        assert!(driver.shows(&tr!("show-on-every-display")));
+        assert!(!driver.shows(&tr!("file-sizes")));
     }
 }

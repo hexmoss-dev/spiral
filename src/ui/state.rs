@@ -101,6 +101,7 @@ pub enum DropChoice {
 pub enum WindowDialog {
     Preferences {
         page: usize,
+        query: String,
         terminals: Vec<(String, String)>,
         displays: Vec<String>,
     },
@@ -1289,6 +1290,7 @@ pub enum Message {
     // Dialogs
     OpenPreferences(WindowId),
     SetPreferencesPage(WindowId, usize),
+    SetPreferencesSearch(WindowId, String),
     /// The preferences opened at the page of this index.
     OpenPreferencesAt(WindowId, usize),
     OpenProperties(WindowId, Option<Box<FileEntry>>),

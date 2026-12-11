@@ -731,3 +731,4 @@ no-servers-found-description = Machines that announce themselves on the network 
 no-shared-folders = No Shared Folders
 connection-lost-reason = Connection lost: { $reason }
 cannot-run-remote-program = Programs on remote locations cannot be run.
+about-summary = Browse and manage your files

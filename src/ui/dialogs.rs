@@ -362,9 +362,10 @@ fn build_dialog(
         WindowDialog::TabOverview => tab_overview(win, window),
         WindowDialog::Preferences {
             page,
+            query,
             terminals,
             displays,
-        } => build_preferences(win_id, *page, terminals, displays),
+        } => build_preferences(win_id, *page, query, terminals, displays),
         WindowDialog::Properties {
             entry,
             page,
@@ -1244,6 +1245,7 @@ const DESKTOP_PREFERENCES: usize = 2;
 fn build_preferences(
     win_id: WindowId,
     page: usize,
+    query: &str,
     terminals: &[(String, String)],
     displays: &[String],
 ) -> View<Message> {
@@ -1588,6 +1590,7 @@ fn build_preferences(
         .page(tr!("behaviour"), behaviour_sections)
         .page(tr!("desktop"), desktop_sections)
         .shown(page, move |p| Message::SetPreferencesPage(win_id, p))
+        .search(query, move |q| Message::SetPreferencesSearch(win_id, q))
         .no_scrim()
         .into()
 }
