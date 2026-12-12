@@ -780,13 +780,9 @@ async fn empty_storage_prompts_device_trust_and_store_added_refreshes_root() {
 
     let mut harness = build_harness(Vec::new(), true, 64);
     let root = harness.backend.root_id();
-    assert!(
-        harness
-            .backend
-            .readdir(&root)
-            .await
-            .expect("empty root")
-            .is_empty()
+    assert_eq!(
+        harness.backend.readdir(&root).await.expect("empty root"),
+        Vec::new()
     );
 
     harness
@@ -1211,7 +1207,7 @@ async fn device_trust_prompt_handles_cancel_and_accept_while_empty() {
     let empty = ensure_storages_or_prompt(&queue, &uri, &mut accept_prompts)
         .await
         .expect("accept mounts empty root");
-    assert!(empty.is_empty());
+    assert_eq!(empty, Vec::new());
     queue.shutdown();
 }
 

@@ -46,7 +46,7 @@ fn the_catalogue_has_every_message_asked_for_and_no_other() {
             problems.push(format!("{id} is asked for nowhere"));
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(problems, Vec::<String>::new(), "{}", problems.join("\n"));
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn translations_have_only_the_english_messages_and_their_variables() {
             }
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(problems, Vec::<String>::new(), "{}", problems.join("\n"));
 }
 
 fn rust_files(folder: &Path) -> Vec<PathBuf> {

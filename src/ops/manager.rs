@@ -791,7 +791,7 @@ mod tests {
             !ended.undoable,
             "merging into existing folder must not delete it on undo"
         );
-        assert!(ended.outcome.created.is_empty());
+        assert_eq!(ended.outcome.created, Vec::<PathBuf>::new());
         assert_eq!(ended.outcome.replaced, [s.path().join("to/tree")]);
         assert!(s.path().join("to/tree/existing.txt").exists());
     }

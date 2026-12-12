@@ -188,10 +188,9 @@ mod tests {
             vec![record.clone()]
         );
         remove_mount_record(&state, &record.id).expect("remove");
-        assert!(
-            list_mount_records(&state)
-                .expect("list after remove")
-                .is_empty()
+        assert_eq!(
+            list_mount_records(&state).expect("list after remove"),
+            Vec::new()
         );
     }
 

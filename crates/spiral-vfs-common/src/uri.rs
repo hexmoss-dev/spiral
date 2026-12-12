@@ -485,7 +485,7 @@ mod tests {
         let long_uri =
             RemoteUri::parse(&format!("davs://example.org/{long_segment}")).expect("long");
         let dir_name = long_uri.mount_dir_name();
-        assert!(!dir_name.is_empty());
+        assert_ne!(dir_name, "");
         assert_ne!(dir_name, ".");
         assert_ne!(dir_name, "..");
         assert!(!dir_name.contains('/'));

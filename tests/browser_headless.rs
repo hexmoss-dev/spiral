@@ -296,7 +296,7 @@ fn selection_click_shift_range_ctrl_toggle_select_all_and_clear() {
     assert_eq!(selected_indices(&driver), vec![0, 1, 2, 3]);
 
     driver.send(Message::ClearSelection(wid));
-    assert!(selected_indices(&driver).is_empty());
+    assert_eq!(selected_indices(&driver), Vec::<usize>::new());
 }
 
 #[test]

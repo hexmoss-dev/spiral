@@ -7320,7 +7320,11 @@ mod tests {
             Modifiers::default(),
         ));
         assert_eq!(places(&mut driver), ["home"]);
-        assert!(chosen(&mut driver).is_empty(), "a place pressed alone");
+        assert_eq!(
+            chosen(&mut driver),
+            Vec::<usize>::new(),
+            "a place pressed alone"
+        );
         driver.send(Message::DesktopSpecialClick(wid, "trash".to_owned(), ctrl));
         driver.send(Message::DesktopSpecialClick(wid, "home".to_owned(), ctrl));
         assert_eq!(places(&mut driver), ["trash"]);
@@ -7341,7 +7345,11 @@ mod tests {
             "the files' menu while files are chosen too: {menu:?}"
         );
         driver.send(on(Message::ItemClick(wid, 0, 0, Modifiers::default())));
-        assert!(places(&mut driver).is_empty(), "a file pressed alone");
+        assert_eq!(
+            places(&mut driver),
+            Vec::<String>::new(),
+            "a file pressed alone"
+        );
         driver.send(Message::DesktopSpecialMenu(
             wid,
             "trash".to_owned(),
@@ -7352,7 +7360,7 @@ mod tests {
             matches!(menu, Some(ContextMenu::DesktopPlace { ref special, .. }) if special.id == "trash"),
             "{menu:?}"
         );
-        assert!(chosen(&mut driver).is_empty());
+        assert_eq!(chosen(&mut driver), Vec::<usize>::new());
 
         driver.send(on(Message::SelectAll(wid)));
         assert_eq!(
@@ -7360,7 +7368,7 @@ mod tests {
             (vec!["home".to_owned(), "trash".to_owned()], vec![0])
         );
         driver.send(on(Message::ClearSelection(wid)));
-        assert!(places(&mut driver).is_empty());
+        assert_eq!(places(&mut driver), Vec::<String>::new());
 
         driver.send(Message::DesktopSpecialClick(
             wid,
@@ -7849,8 +7857,9 @@ mod tests {
             _ => (Vec::new(), (0.0, 0.0)),
         });
         assert_eq!(asked, (vec![a.clone()], (10.0, 20.0)));
-        assert!(
-            jobs(&mut driver).is_empty(),
+        assert_eq!(
+            jobs(&mut driver),
+            Vec::<String>::new(),
             "nothing done before the answer"
         );
         driver.send(Message::DropAs(
@@ -7947,10 +7956,10 @@ mod tests {
         };
         assert_eq!(cut(&mut driver), [uri_of_path(&dir.path().join("b"))]);
         driver.send(Message::CopySelected(wid));
-        assert!(cut(&mut driver).is_empty(), "copied, not cut");
+        assert_eq!(cut(&mut driver), Vec::<String>::new(), "copied, not cut");
         driver.send(Message::CutSelected(wid));
         driver.send(Message::ClipboardFilesLost);
-        assert!(cut(&mut driver).is_empty());
+        assert_eq!(cut(&mut driver), Vec::<String>::new());
     }
 
     #[test]
@@ -8029,7 +8038,7 @@ mod tests {
             false,
         ));
         driver.run_until("the tag taken off", |_| carrying(&blue).is_empty());
-        assert!(crate::tags::read_xattr(&a).is_empty());
+        assert_eq!(crate::tags::read_xattr(&a), Vec::<String>::new());
         assert_eq!(crate::tags::read_xattr(&b), [red]);
     }
 
@@ -8048,7 +8057,7 @@ mod tests {
         )));
         driver.send(Message::ConfirmRemoveTag(wid));
         driver.run_until("the tag removed", |_| !crate::tags::exists(&red));
-        assert!(crate::tags::read_xattr(&a).is_empty());
+        assert_eq!(crate::tags::read_xattr(&a), Vec::<String>::new());
 
         driver.send(Message::OpenNewTag(wid));
         driver.send(Message::NewTagInput(wid, " Work ".into()));

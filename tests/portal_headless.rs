@@ -394,7 +394,10 @@ fn portal_cancel_escape_and_request_close_handling() {
             .await
     });
     harness.driver.send(Message::Cancel(req.id));
-    assert!(harness.driver.with(PortalApp::session_ids).is_empty());
+    assert_eq!(
+        harness.driver.with(PortalApp::session_ids),
+        Vec::<u64>::new()
+    );
     assert!(matches!(
         harness.await_outcome(req),
         Err(PortalError::Cancelled(_))
@@ -408,7 +411,10 @@ fn portal_cancel_escape_and_request_close_handling() {
             .await
     });
     harness.driver.send(Message::EscapePressed(req.id));
-    assert!(harness.driver.with(PortalApp::session_ids).is_empty());
+    assert_eq!(
+        harness.driver.with(PortalApp::session_ids),
+        Vec::<u64>::new()
+    );
     assert!(matches!(
         harness.await_outcome(req),
         Err(PortalError::Cancelled(_))

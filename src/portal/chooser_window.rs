@@ -3026,7 +3026,7 @@ mod tests {
         driver.send(Message::SelectFilter(id, 1));
         let snap = driver.with(|app| app.session_snapshot(id).unwrap());
         assert_eq!(snap.active_filter, 1);
-        assert!(snap.selected.is_empty());
+        assert_eq!(snap.selected, Vec::<usize>::new());
         assert_eq!(snap.visible_entries.len(), 1);
         assert_eq!(snap.visible_entries[0].name, "photo.png");
 

@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(facts.height, Some(3000));
         assert_eq!(facts.camera.as_deref(), Some("Fujifilm X-T5"));
         assert_eq!(facts.aperture, Some(2.8));
-        assert!(!facts.rows().is_empty());
+        assert_ne!(facts.rows(), Vec::new());
     }
 
     #[test]

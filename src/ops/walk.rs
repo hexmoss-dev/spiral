@@ -1966,7 +1966,7 @@ mod tests {
         let (parent, _) = opened_parent(&s.path().join("link")).unwrap();
         assert!(opened_folder(parent.as_fd(), OsStr::new("link")).is_none());
         let folder = opened_folder(parent.as_fd(), OsStr::new("folder")).unwrap();
-        assert!(names_in(&folder).is_empty());
+        assert_eq!(names_in(&folder), Vec::<OsString>::new());
         remove_at(parent.as_fd(), OsStr::new("link")).unwrap();
         remove_at(parent.as_fd(), OsStr::new("folder")).unwrap();
         assert!(target.join("kept").exists());

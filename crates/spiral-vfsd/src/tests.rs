@@ -188,7 +188,7 @@ fn parses_wsdd_probe_matches_and_mex_name_while_rejecting_dtd() {
     );
 
     let with_dtd = r#"<!DOCTYPE foo [<!ENTITY xxe "bad">]><ProbeMatch><EndpointReference><Address>a</Address></EndpointReference><XAddrs>http://10.0.0.1/</XAddrs></ProbeMatch>"#;
-    assert!(parse_probe_matches(with_dtd).is_empty());
+    assert_eq!(parse_probe_matches(with_dtd), Vec::new());
 
     let mex = r"<Envelope><Body><Metadata><MetadataSection><Host>
         <Computer>WORKSTATION/Workgroup:HOME</Computer>
@@ -434,7 +434,7 @@ fn stale_mount_record_detection_and_cleanup() {
     ));
     assert!(!mount_path.exists());
     assert!(!sock_path.exists());
-    assert!(list_mount_records(&state_dir).expect("list").is_empty());
+    assert_eq!(list_mount_records(&state_dir).expect("list"), Vec::new());
 
     let outside = dir.path().join("do-not-delete");
     ensure_private_dir(&outside).expect("outside dir");

@@ -336,7 +336,7 @@ fn known_hosts_missing_file_and_prompt_wire_format() {
         panic!("expected HostKey prompt");
     };
     assert_eq!(algorithm, "ssh-ed25519");
-    assert!(!public_key.is_empty());
+    assert_ne!(public_key, "");
     assert!(!public_key.contains(char::is_whitespace));
     assert!(!public_key.starts_with("ssh-ed25519"));
     assert_eq!(
@@ -1339,7 +1339,7 @@ async fn loopback_host_key_changed_and_revoked_rejected() {
     .err()
     .expect("revoked host key must be rejected");
     assert_eq!(revoked_err, VfsError::PermissionDenied);
-    assert!(revoked_prompter.seen.is_empty());
+    assert_eq!(revoked_prompter.seen, Vec::new());
     task.abort();
 }
 
@@ -1428,7 +1428,7 @@ async fn loopback_pubkey_file_auth() {
     )
     .await
     .expect("unencrypted key should authenticate");
-    assert!(prompter.seen.is_empty());
+    assert_eq!(prompter.seen, Vec::new());
     task.abort();
 }
 
@@ -2187,7 +2187,7 @@ async fn live_sshd_tofu_pubkey_and_sftp_ops() {
     )
     .await
     .expect("live sshd known_hosts connect");
-    assert!(trusted_prompter.seen.is_empty());
+    assert_eq!(trusted_prompter.seen, Vec::new());
 
     verify_live_sshd_file_ops(&backend, &fixture.root_dir).await;
 }

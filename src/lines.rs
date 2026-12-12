@@ -61,6 +61,6 @@ mod tests {
         lines.replace(vec!["c".into()]);
         assert_eq!(lines.to_vec(), ["c"]);
         lines.remove(0);
-        assert!(lines.to_vec().is_empty());
+        assert_eq!(lines.to_vec(), Vec::<String>::new());
     }
 }
