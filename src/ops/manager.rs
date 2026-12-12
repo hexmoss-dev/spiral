@@ -523,6 +523,7 @@ mod tests {
         tree(&s.path().join("to/tree"));
         fs::write(s.path().join("to/tree/a.txt"), "kept").unwrap();
         fs::write(s.path().join("from/tree/new.txt"), "n").unwrap();
+        fs::write(s.path().join("from/tree/sub/deep/new_nested.txt"), "n").unwrap();
         let mut jobs = Jobs::answering(|question| match question {
             Question::Conflict {
                 merge: true, reply, ..
@@ -553,6 +554,7 @@ mod tests {
             "kept"
         );
         assert!(s.path().join("to/tree/new.txt").exists());
+        assert!(s.path().join("to/tree/sub/deep/new_nested.txt").exists());
     }
 
     #[test]

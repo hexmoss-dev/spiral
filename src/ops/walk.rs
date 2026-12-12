@@ -639,6 +639,7 @@ impl Run {
             dest_dir,
             OsStr::new(dest_name),
             is_move,
+            false,
         )
     }
 
@@ -652,6 +653,7 @@ impl Run {
         dest_dir: &Path,
         dest_name: &OsStr,
         is_move: bool,
+        merging: bool,
     ) -> Res<Option<Transferred>> {
         let mut dest_name_os = dest_name.to_owned();
         let mut dest_path = dest_dir.join(&dest_name_os);
@@ -664,7 +666,7 @@ impl Run {
                 name: &dest_name_os,
                 path: &dest_path,
             };
-            match self.transfer_step(&src, &dest, is_move, overwrite, before)? {
+            match self.transfer_step(&src, &dest, is_move, overwrite, merging, before)? {
                 StepOutcome::Done(res) => return Ok(res),
                 StepOutcome::Retry { reset_overwrite } => overwrite &= !reset_overwrite,
                 StepOutcome::Overwrite => overwrite = true,
@@ -700,6 +702,7 @@ impl Run {
         dest: &Anchored<'_>,
         is_move: bool,
         overwrite: bool,
+        merging: bool,
         before: (u64, u64),
     ) -> Res<StepOutcome> {
         let verb = if is_move { Verb::Moving } else { Verb::Copying };
@@ -722,7 +725,7 @@ impl Run {
         let taken_is_dir = taken
             .as_ref()
             .is_some_and(|t| FileType::from_raw_mode(t.st_mode) == FileType::Directory);
-        if taken.is_some() && !overwrite {
+        if taken.is_some() && !overwrite && !(merging && is_dir && taken_is_dir) {
             return self.conflict_outcome(
                 src.path,
                 dest.path,
@@ -947,6 +950,7 @@ impl Run {
                 dest.path,
                 &child,
                 ctx.is_move,
+                ctx.taken_is_dir,
             )?;
             all_moved &= went.is_some();
         }
