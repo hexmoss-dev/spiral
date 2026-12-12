@@ -469,21 +469,21 @@ fn sha1_digest(data: &[u8]) -> [u8; SHA1_DIGEST_LEN] {
         0x1032_5476_u32,
         0xC3D2_E1F0_u32,
     ];
-    for chunk in padded.chunks_exact(SHA1_BLOCK_LEN) {
+    for chunk in padded.as_chunks::<SHA1_BLOCK_LEN>().0 {
         sha1_compress(&mut state, chunk);
     }
 
     let mut out = [0_u8; SHA1_DIGEST_LEN];
-    for (slot, word) in out.chunks_exact_mut(4).zip(state) {
-        slot.copy_from_slice(&word.to_be_bytes());
+    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *slot = word.to_be_bytes();
     }
     out
 }
 
-fn sha1_compress(state: &mut [u32; 5], chunk: &[u8]) {
+fn sha1_compress(state: &mut [u32; 5], chunk: &[u8; SHA1_BLOCK_LEN]) {
     let mut schedule = [0_u32; 80];
-    for (slot, bytes) in schedule[..16].iter_mut().zip(chunk.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    for (slot, &bytes) in schedule[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(bytes);
     }
     for idx in 16..80 {
         schedule[idx] =

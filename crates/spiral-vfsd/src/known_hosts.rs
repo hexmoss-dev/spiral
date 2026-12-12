@@ -268,20 +268,20 @@ fn sha1_digest(input: &[u8]) -> [u8; 20] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(SHA1_BLOCK_LEN) {
+    for chunk in padded.as_chunks::<SHA1_BLOCK_LEN>().0 {
         sha1_compress(&mut state, chunk);
     }
     let mut out = [0_u8; 20];
-    for (slot, word) in out.chunks_exact_mut(4).zip(state) {
-        slot.copy_from_slice(&word.to_be_bytes());
+    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *slot = word.to_be_bytes();
     }
     out
 }
 
-fn sha1_compress(state: &mut [u32; 5], block: &[u8]) {
+fn sha1_compress(state: &mut [u32; 5], block: &[u8; SHA1_BLOCK_LEN]) {
     let mut words = [0_u32; 80];
-    for (word, raw) in words[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    for (word, &raw) in words[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(raw);
     }
     for index in 16..80 {
         words[index] =
@@ -355,14 +355,14 @@ fn decode_base64_strict(input: &str) -> Result<Vec<u8>, VfsdError> {
     }
     let mut out = Vec::with_capacity((raw.len() / 4) * 3);
     let chunk_count = raw.len() / 4;
-    for (idx, chunk) in raw.chunks_exact(4).enumerate() {
+    for (idx, &chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == chunk_count;
         decode_base64_quad(chunk, is_last, &mut out)?;
     }
     Ok(out)
 }
 
-fn decode_base64_quad(chunk: &[u8], is_last: bool, out: &mut Vec<u8>) -> Result<(), VfsdError> {
+fn decode_base64_quad(chunk: [u8; 4], is_last: bool, out: &mut Vec<u8>) -> Result<(), VfsdError> {
     let err = || VfsdError::InvalidHostKey("public key contains invalid base64 characters");
     let v0 = decode_base64_value(chunk[0]).ok_or_else(err)?;
     let v1 = decode_base64_value(chunk[1]).ok_or_else(err)?;

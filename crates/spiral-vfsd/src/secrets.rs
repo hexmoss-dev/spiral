@@ -215,14 +215,14 @@ fn build_attributes(
 async fn open_collection_for_write(
     service: &Service,
     alias: &str,
-) -> Result<Collection, oo7::Error> {
+) -> Result<Collection, Box<oo7::dbus::Error>> {
     let collection = if alias == Service::SESSION_COLLECTION {
-        service.session_collection().await?
+        service.session_collection().await.map_err(Box::new)?
     } else {
-        service.default_collection().await?
+        service.default_collection().await.map_err(Box::new)?
     };
-    if collection.is_locked().await? {
-        collection.unlock(None).await?;
+    if collection.is_locked().await.map_err(Box::new)? {
+        collection.unlock(None).await.map_err(Box::new)?;
     }
     Ok(collection)
 }
@@ -232,12 +232,13 @@ async fn store_in_collection(
     label: &str,
     attrs: &HashMap<&'static str, String>,
     password: &str,
-) -> Result<(), oo7::Error> {
-    let service = Service::new().await?;
+) -> Result<(), Box<oo7::dbus::Error>> {
+    let service = Service::new().await.map_err(Box::new)?;
     let collection = open_collection_for_write(&service, alias).await?;
     collection
         .create_item(label, attrs, Secret::text(password), true, None)
-        .await?;
+        .await
+        .map_err(Box::new)?;
     Ok(())
 }
 
