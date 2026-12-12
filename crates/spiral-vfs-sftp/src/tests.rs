@@ -615,22 +615,27 @@ impl russh::server::Handler for MockSshSession {
         Ok(self.reject_methods())
     }
 
-    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        match &self.auth {
+    fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        let reply = match &self.auth {
             ServerAuthMode::Password {
                 user: expected_user,
                 password: expected_pass,
             } if user == expected_user && password == expected_pass => Ok(Auth::Accept),
             _ => Ok(self.reject_methods()),
-        }
+        };
+        std::future::ready(reply)
     }
 
-    async fn auth_publickey(
+    fn auth_publickey(
         &mut self,
         user: &str,
         key: VerifiedPublicKey<'_>,
-    ) -> Result<Auth, Self::Error> {
-        match &self.auth {
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        let reply = match &self.auth {
             ServerAuthMode::PublicKey {
                 user: expected_user,
                 key: expected_key,
@@ -638,7 +643,8 @@ impl russh::server::Handler for MockSshSession {
                 Ok(Auth::Accept)
             }
             _ => Ok(self.reject_methods()),
-        }
+        };
+        std::future::ready(reply)
     }
 
     async fn channel_open_session(
@@ -738,11 +744,11 @@ impl russh_sftp::server::Handler for MockSftpHandler {
         StatusCode::OpUnsupported
     }
 
-    async fn init(
+    fn init(
         &mut self,
         _version: u32,
         _extensions: HashMap<String, String>,
-    ) -> Result<Version, Self::Error> {
+    ) -> impl Future<Output = Result<Version, Self::Error>> + Send {
         let mut version = Version::new();
         for (name, val) in [
             (extensions::LIMITS, "1"),
@@ -753,60 +759,81 @@ impl russh_sftp::server::Handler for MockSftpHandler {
         ] {
             version.extensions.insert(name.to_owned(), val.to_owned());
         }
-        Ok(version)
+        std::future::ready(Ok(version))
     }
 
-    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        self.lstat(id, path).await
+    fn stat(
+        &mut self,
+        id: u32,
+        path: SftpString,
+    ) -> impl Future<Output = Result<Attrs, Self::Error>> + Send {
+        self.lstat(id, path)
     }
 
-    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        let fs = self.fs.lock().expect("fs");
-        let node = fs.nodes.get(&path).ok_or(StatusCode::NoSuchFile)?;
-        Ok(Attrs {
-            id,
-            attrs: node.attrs(),
-        })
+    fn lstat(
+        &mut self,
+        id: u32,
+        path: SftpString,
+    ) -> impl Future<Output = Result<Attrs, Self::Error>> + Send {
+        let result = (|| {
+            let fs = self.fs.lock().expect("fs");
+            let node = fs.nodes.get(&path).ok_or(StatusCode::NoSuchFile)?;
+            Ok(Attrs {
+                id,
+                attrs: node.attrs(),
+            })
+        })();
+        std::future::ready(result)
     }
 
-    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
-        let path = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
-        let fs = self.fs.lock().expect("fs");
-        let node = fs.nodes.get(path).ok_or(StatusCode::NoSuchFile)?;
-        Ok(Attrs {
-            id,
-            attrs: node.attrs(),
-        })
+    fn fstat(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+    ) -> impl Future<Output = Result<Attrs, Self::Error>> + Send {
+        let result = (|| {
+            let path = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
+            let fs = self.fs.lock().expect("fs");
+            let node = fs.nodes.get(path).ok_or(StatusCode::NoSuchFile)?;
+            Ok(Attrs {
+                id,
+                attrs: node.attrs(),
+            })
+        })();
+        std::future::ready(result)
     }
 
-    async fn setstat(
+    fn setstat(
         &mut self,
         id: u32,
         path: SftpString,
         attrs: FileAttributes,
-    ) -> Result<Status, Self::Error> {
-        let mut fs = self.fs.lock().expect("fs");
-        let node = fs.nodes.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
-        if let Some(size) = attrs.size {
-            node.data.resize(usize::try_from(size).unwrap_or(0), 0);
-        }
-        if let Some(uid) = attrs.uid {
-            node.uid = uid;
-        }
-        if let Some(gid) = attrs.gid {
-            node.gid = gid;
-        }
-        if let Some(perm) = attrs.permissions {
-            let kind_bits = node.perm & 0o17_0000;
-            node.perm = kind_bits | (perm & 0o7777);
-        }
-        if let Some(atime) = attrs.atime {
-            node.atime = atime;
-        }
-        if let Some(mtime) = attrs.mtime {
-            node.mtime = mtime;
-        }
-        Ok(ok_status(id))
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        let result = (|| {
+            let mut fs = self.fs.lock().expect("fs");
+            let node = fs.nodes.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
+            if let Some(size) = attrs.size {
+                node.data.resize(usize::try_from(size).unwrap_or(0), 0);
+            }
+            if let Some(uid) = attrs.uid {
+                node.uid = uid;
+            }
+            if let Some(gid) = attrs.gid {
+                node.gid = gid;
+            }
+            if let Some(perm) = attrs.permissions {
+                let kind_bits = node.perm & 0o17_0000;
+                node.perm = kind_bits | (perm & 0o7777);
+            }
+            if let Some(atime) = attrs.atime {
+                node.atime = atime;
+            }
+            if let Some(mtime) = attrs.mtime {
+                node.mtime = mtime;
+            }
+            Ok(ok_status(id))
+        })();
+        std::future::ready(result)
     }
 
     async fn open(
@@ -847,244 +874,291 @@ impl russh_sftp::server::Handler for MockSftpHandler {
         Ok(Handle { id, handle })
     }
 
-    async fn read(
+    fn read(
         &mut self,
         id: u32,
         handle: SftpHandle,
         offset: u64,
         len: u32,
-    ) -> Result<Data, Self::Error> {
-        let path = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
-        let mut fs = self.fs.lock().expect("fs");
-        fs.max_read_seen = fs.max_read_seen.max(len);
-        let node = fs.nodes.get(path).ok_or(StatusCode::NoSuchFile)?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if start >= node.data.len() {
-            return Err(StatusCode::Eof);
-        }
-        let end = start.saturating_add(len as usize).min(node.data.len());
-        Ok(Data {
-            id,
-            data: node.data[start..end].to_vec(),
-        })
+    ) -> impl Future<Output = Result<Data, Self::Error>> + Send {
+        let result = (|| {
+            let path = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
+            let mut fs = self.fs.lock().expect("fs");
+            fs.max_read_seen = fs.max_read_seen.max(len);
+            let node = fs.nodes.get(path).ok_or(StatusCode::NoSuchFile)?;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start >= node.data.len() {
+                return Err(StatusCode::Eof);
+            }
+            let end = start.saturating_add(len as usize).min(node.data.len());
+            Ok(Data {
+                id,
+                data: node.data[start..end].to_vec(),
+            })
+        })();
+        std::future::ready(result)
     }
 
-    async fn write(
+    fn write(
         &mut self,
         id: u32,
         handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
-    ) -> Result<Status, Self::Error> {
-        let path = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
-        let mut fs = self.fs.lock().expect("fs");
-        fs.max_write_seen = fs.max_write_seen.max(data.len());
-        let node = fs.nodes.get_mut(path).ok_or(StatusCode::NoSuchFile)?;
-        let start = usize::try_from(offset).map_err(|_| StatusCode::Failure)?;
-        let end = start.saturating_add(data.len());
-        if node.data.len() < end {
-            node.data.resize(end, 0);
-        }
-        node.data[start..end].copy_from_slice(&data);
-        Ok(ok_status(id))
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        let result = (|| {
+            let path = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
+            let mut fs = self.fs.lock().expect("fs");
+            fs.max_write_seen = fs.max_write_seen.max(data.len());
+            let node = fs.nodes.get_mut(path).ok_or(StatusCode::NoSuchFile)?;
+            let start = usize::try_from(offset).map_err(|_| StatusCode::Failure)?;
+            let end = start.saturating_add(data.len());
+            if node.data.len() < end {
+                node.data.resize(end, 0);
+            }
+            node.data[start..end].copy_from_slice(&data);
+            Ok(ok_status(id))
+        })();
+        std::future::ready(result)
     }
 
-    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+    fn close(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
         if self.open_files.remove(&handle).is_some() {
             self.fs.lock().expect("fs").file_closes += 1;
         }
         self.open_dirs.remove(&handle);
-        Ok(ok_status(id))
+        std::future::ready(Ok(ok_status(id)))
     }
 
-    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
-        let dir = path;
-        if !self
+    fn opendir(
+        &mut self,
+        id: u32,
+        path: SftpString,
+    ) -> impl Future<Output = Result<Handle, Self::Error>> + Send {
+        let result = (|| {
+            let dir = path;
+            if !self
+                .fs
+                .lock()
+                .expect("fs")
+                .nodes
+                .get(&dir)
+                .is_some_and(|n| n.is_dir)
+            {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let handle = self.alloc_handle();
+            self.open_dirs.insert(handle.clone(), (dir, false));
+            Ok(Handle { id, handle })
+        })();
+        std::future::ready(result)
+    }
+
+    fn readdir(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+    ) -> impl Future<Output = Result<Name, Self::Error>> + Send {
+        let result = (|| {
+            let entry = self.open_dirs.get_mut(&handle).ok_or(StatusCode::Failure)?;
+            if entry.1 {
+                return Err(StatusCode::Eof);
+            }
+            entry.1 = true;
+            let dir = entry.0.clone();
+            let fs = self.fs.lock().expect("fs");
+            let mut files = vec![
+                File::new(".", MockNode::dir().attrs()),
+                File::new("..", MockNode::dir().attrs()),
+            ];
+            if fs.inject_bad_entries && dir == "/" {
+                files.push(File::new("../evil", MockNode::file(vec![], 0o644).attrs()));
+                files.push(File::new("sub/bad", MockNode::file(vec![], 0o644).attrs()));
+            }
+            for (path, node) in &fs.nodes {
+                if path == &dir {
+                    continue;
+                }
+                let suffix = if dir == "/" {
+                    path.strip_prefix('/')
+                } else {
+                    path.strip_prefix(&dir)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                };
+                if let Some(name) = suffix.filter(|name| !name.contains('/')) {
+                    files.push(File::new(name, node.attrs()));
+                }
+            }
+            Ok(Name { id, files })
+        })();
+        std::future::ready(result)
+    }
+
+    fn remove(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        let result = self
             .fs
             .lock()
             .expect("fs")
             .nodes
-            .get(&dir)
-            .is_some_and(|n| n.is_dir)
-        {
-            return Err(StatusCode::NoSuchFile);
-        }
-        let handle = self.alloc_handle();
-        self.open_dirs.insert(handle.clone(), (dir, false));
-        Ok(Handle { id, handle })
-    }
-
-    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
-        let entry = self.open_dirs.get_mut(&handle).ok_or(StatusCode::Failure)?;
-        if entry.1 {
-            return Err(StatusCode::Eof);
-        }
-        entry.1 = true;
-        let dir = entry.0.clone();
-        let fs = self.fs.lock().expect("fs");
-        let mut files = vec![
-            File::new(".", MockNode::dir().attrs()),
-            File::new("..", MockNode::dir().attrs()),
-        ];
-        if fs.inject_bad_entries && dir == "/" {
-            files.push(File::new("../evil", MockNode::file(vec![], 0o644).attrs()));
-            files.push(File::new("sub/bad", MockNode::file(vec![], 0o644).attrs()));
-        }
-        for (path, node) in &fs.nodes {
-            if path == &dir {
-                continue;
-            }
-            let suffix = if dir == "/" {
-                path.strip_prefix('/')
-            } else {
-                path.strip_prefix(&dir)
-                    .and_then(|rest| rest.strip_prefix('/'))
-            };
-            if let Some(name) = suffix.filter(|name| !name.contains('/')) {
-                files.push(File::new(name, node.attrs()));
-            }
-        }
-        Ok(Name { id, files })
-    }
-
-    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
-        self.fs
-            .lock()
-            .expect("fs")
-            .nodes
             .remove(&filename)
-            .ok_or(StatusCode::NoSuchFile)?;
-        Ok(ok_status(id))
+            .ok_or(StatusCode::NoSuchFile)
+            .map(|_| ok_status(id));
+        std::future::ready(result)
     }
 
-    async fn mkdir(
+    fn mkdir(
         &mut self,
         id: u32,
         path: SftpString,
         _attrs: FileAttributes,
-    ) -> Result<Status, Self::Error> {
-        let key = path;
-        let mut fs = self.fs.lock().expect("fs");
-        if fs.nodes.contains_key(&key) {
-            return Err(StatusCode::Failure);
-        }
-        fs.nodes.insert(key, MockNode::dir());
-        Ok(ok_status(id))
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        let result = (|| {
+            let key = path;
+            let mut fs = self.fs.lock().expect("fs");
+            if fs.nodes.contains_key(&key) {
+                return Err(StatusCode::Failure);
+            }
+            fs.nodes.insert(key, MockNode::dir());
+            Ok(ok_status(id))
+        })();
+        std::future::ready(result)
     }
 
-    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
-        let mut fs = self.fs.lock().expect("fs");
-        let prefix = format!("{path}/");
-        if fs
-            .nodes
-            .keys()
-            .any(|existing| existing.starts_with(&prefix))
-        {
-            return Err(StatusCode::Failure);
-        }
-        fs.nodes.remove(&path).ok_or(StatusCode::NoSuchFile)?;
-        Ok(ok_status(id))
+    fn rmdir(
+        &mut self,
+        id: u32,
+        path: SftpString,
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        let result = (|| {
+            let mut fs = self.fs.lock().expect("fs");
+            let prefix = format!("{path}/");
+            if fs
+                .nodes
+                .keys()
+                .any(|existing| existing.starts_with(&prefix))
+            {
+                return Err(StatusCode::Failure);
+            }
+            fs.nodes.remove(&path).ok_or(StatusCode::NoSuchFile)?;
+            Ok(ok_status(id))
+        })();
+        std::future::ready(result)
     }
 
-    async fn rename(
+    fn rename(
         &mut self,
         id: u32,
         oldpath: SftpString,
         newpath: SftpString,
-    ) -> Result<Status, Self::Error> {
-        let mut fs = self.fs.lock().expect("fs");
-        if fs.nodes.contains_key(&newpath) {
-            return Err(StatusCode::Failure);
-        }
-        let node = fs.nodes.remove(&oldpath).ok_or(StatusCode::NoSuchFile)?;
-        fs.nodes.insert(newpath, node);
-        Ok(ok_status(id))
+    ) -> impl Future<Output = Result<Status, Self::Error>> + Send {
+        let result = (|| {
+            let mut fs = self.fs.lock().expect("fs");
+            if fs.nodes.contains_key(&newpath) {
+                return Err(StatusCode::Failure);
+            }
+            let node = fs.nodes.remove(&oldpath).ok_or(StatusCode::NoSuchFile)?;
+            fs.nodes.insert(newpath, node);
+            Ok(ok_status(id))
+        })();
+        std::future::ready(result)
     }
 
-    async fn extended(
+    fn extended(
         &mut self,
         id: u32,
         request: String,
         data: Vec<u8>,
-    ) -> Result<Packet, Self::Error> {
-        let mut raw = Bytes::from(data);
-        match request.as_str() {
-            extensions::LIMITS => {
-                let payload = ser::to_bytes(&LimitsExtension {
-                    max_packet_len: 65_536,
-                    max_read_len: 4,
-                    max_write_len: 5,
-                    max_open_handles: 32,
-                })
-                .map_err(|_| StatusCode::Failure)?;
-                Ok(Packet::ExtendedReply(ExtendedReply {
-                    id,
-                    data: payload.to_vec(),
-                }))
-            }
-            extensions::STATVFS => {
-                let payload = ser::to_bytes(&Statvfs {
-                    block_size: 4096,
-                    fragment_size: 4096,
-                    blocks: 1000,
-                    blocks_free: 600,
-                    blocks_avail: 500,
-                    inodes: 200,
-                    inodes_free: 150,
-                    inodes_avail: 150,
-                    fs_id: 1,
-                    flags: 0,
-                    name_max: 255,
-                })
-                .map_err(|_| StatusCode::Failure)?;
-                Ok(Packet::ExtendedReply(ExtendedReply {
-                    id,
-                    data: payload.to_vec(),
-                }))
-            }
-            extensions::POSIX_RENAME => {
-                let req: PosixRenameExtension =
-                    de::from_bytes(&mut raw).map_err(|_| StatusCode::BadMessage)?;
-                let mut fs = self.fs.lock().expect("fs");
-                let node = fs
-                    .nodes
-                    .remove(&req.oldpath)
-                    .ok_or(StatusCode::NoSuchFile)?;
-                fs.nodes.insert(req.newpath, node);
-                fs.posix_rename_count += 1;
-                Ok(Packet::Status(ok_status(id)))
-            }
-            extensions::FSYNC => {
-                self.fs.lock().expect("fs").fsync_count += 1;
-                Ok(Packet::Status(ok_status(id)))
-            }
-            COPY_DATA_EXTENSION => {
-                let req: WireCopyData =
-                    de::from_bytes(&mut raw).map_err(|_| StatusCode::BadMessage)?;
-                let src_path = self.open_files.get(&req.src).ok_or(StatusCode::Failure)?;
-                let dst_path = self.open_files.get(&req.dst).ok_or(StatusCode::Failure)?;
-                let mut fs = self.fs.lock().expect("fs");
-                let start = usize::try_from(req.src_off).map_err(|_| StatusCode::Failure)?;
-                let len = usize::try_from(req.len).map_err(|_| StatusCode::Failure)?;
-                let slice = fs
-                    .nodes
-                    .get(src_path)
-                    .ok_or(StatusCode::NoSuchFile)?
-                    .data
-                    .get(start..start + len)
-                    .ok_or(StatusCode::Eof)?
-                    .to_vec();
-                let dst_node = fs.nodes.get_mut(dst_path).ok_or(StatusCode::NoSuchFile)?;
-                let dst_start = usize::try_from(req.dst_off).map_err(|_| StatusCode::Failure)?;
-                let dst_end = dst_start + slice.len();
-                if dst_node.data.len() < dst_end {
-                    dst_node.data.resize(dst_end, 0);
+    ) -> impl Future<Output = Result<Packet, Self::Error>> + Send {
+        let result = (|| {
+            let mut raw = Bytes::from(data);
+            match request.as_str() {
+                extensions::LIMITS => {
+                    let payload = ser::to_bytes(&LimitsExtension {
+                        max_packet_len: 65_536,
+                        max_read_len: 4,
+                        max_write_len: 5,
+                        max_open_handles: 32,
+                    })
+                    .map_err(|_| StatusCode::Failure)?;
+                    Ok(Packet::ExtendedReply(ExtendedReply {
+                        id,
+                        data: payload.to_vec(),
+                    }))
                 }
-                dst_node.data[dst_start..dst_end].copy_from_slice(&slice);
-                Ok(Packet::Status(ok_status(id)))
+                extensions::STATVFS => {
+                    let payload = ser::to_bytes(&Statvfs {
+                        block_size: 4096,
+                        fragment_size: 4096,
+                        blocks: 1000,
+                        blocks_free: 600,
+                        blocks_avail: 500,
+                        inodes: 200,
+                        inodes_free: 150,
+                        inodes_avail: 150,
+                        fs_id: 1,
+                        flags: 0,
+                        name_max: 255,
+                    })
+                    .map_err(|_| StatusCode::Failure)?;
+                    Ok(Packet::ExtendedReply(ExtendedReply {
+                        id,
+                        data: payload.to_vec(),
+                    }))
+                }
+                extensions::POSIX_RENAME => {
+                    let req: PosixRenameExtension =
+                        de::from_bytes(&mut raw).map_err(|_| StatusCode::BadMessage)?;
+                    let mut fs = self.fs.lock().expect("fs");
+                    let node = fs
+                        .nodes
+                        .remove(&req.oldpath)
+                        .ok_or(StatusCode::NoSuchFile)?;
+                    fs.nodes.insert(req.newpath, node);
+                    fs.posix_rename_count += 1;
+                    Ok(Packet::Status(ok_status(id)))
+                }
+                extensions::FSYNC => {
+                    self.fs.lock().expect("fs").fsync_count += 1;
+                    Ok(Packet::Status(ok_status(id)))
+                }
+                COPY_DATA_EXTENSION => {
+                    let req: WireCopyData =
+                        de::from_bytes(&mut raw).map_err(|_| StatusCode::BadMessage)?;
+                    let src_path = self.open_files.get(&req.src).ok_or(StatusCode::Failure)?;
+                    let dst_path = self.open_files.get(&req.dst).ok_or(StatusCode::Failure)?;
+                    let mut fs = self.fs.lock().expect("fs");
+                    let start = usize::try_from(req.src_off).map_err(|_| StatusCode::Failure)?;
+                    let len = usize::try_from(req.len).map_err(|_| StatusCode::Failure)?;
+                    let slice = fs
+                        .nodes
+                        .get(src_path)
+                        .ok_or(StatusCode::NoSuchFile)?
+                        .data
+                        .get(start..start + len)
+                        .ok_or(StatusCode::Eof)?
+                        .to_vec();
+                    let dst_node = fs.nodes.get_mut(dst_path).ok_or(StatusCode::NoSuchFile)?;
+                    let dst_start =
+                        usize::try_from(req.dst_off).map_err(|_| StatusCode::Failure)?;
+                    let dst_end = dst_start + slice.len();
+                    if dst_node.data.len() < dst_end {
+                        dst_node.data.resize(dst_end, 0);
+                    }
+                    dst_node.data[dst_start..dst_end].copy_from_slice(&slice);
+                    Ok(Packet::Status(ok_status(id)))
+                }
+                _ => Err(StatusCode::OpUnsupported),
             }
-            _ => Err(StatusCode::OpUnsupported),
-        }
+        })();
+        std::future::ready(result)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::future::Future;
+use std::future::{Future, ready};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -552,19 +552,20 @@ fn statfs_to_reply(stats: FsStats) -> ReplyStatFs {
 }
 
 impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
-    async fn init(&self, _req: Request) -> rfuse3::Result<ReplyInit> {
+    fn init(&self, _req: Request) -> impl Future<Output = rfuse3::Result<ReplyInit>> + Send {
         let max_write = NonZeroU32::new(self.inner.config.max_write)
             .or_else(|| NonZeroU32::new(DEFAULT_MAX_WRITE))
             .expect("default max_write is non-zero");
-        Ok(ReplyInit { max_write })
+        ready(Ok(ReplyInit { max_write }))
     }
 
-    async fn destroy(&self, _req: Request) {
+    fn destroy(&self, _req: Request) -> impl Future<Output = ()> + Send {
         if let Ok(mut map) = self.inner.inflight.lock() {
             for (_, token) in map.drain() {
                 token.cancel();
             }
         }
+        ready(())
     }
 
     async fn statfs(&self, req: Request, _inode: Inode) -> rfuse3::Result<ReplyStatFs> {
@@ -699,11 +700,18 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             .map_err(Into::into)
     }
 
-    async fn opendir(&self, _req: Request, inode: Inode, _flags: u32) -> rfuse3::Result<ReplyOpen> {
-        let mut state = self.lock_state()?;
-        let _ = state.inodes.get(inode)?;
-        let fh = state.inodes.insert_dir_handle();
-        Ok(ReplyOpen { fh, flags: 0 })
+    fn opendir(
+        &self,
+        _req: Request,
+        inode: Inode,
+        _flags: u32,
+    ) -> impl Future<Output = rfuse3::Result<ReplyOpen>> + Send {
+        let result = self.lock_state().and_then(|mut state| {
+            let _ = state.inodes.get(inode)?;
+            let fh = state.inodes.insert_dir_handle();
+            Ok(ReplyOpen { fh, flags: 0 })
+        });
+        ready(result.map_err(Into::into))
     }
 
     async fn readdir(
@@ -768,15 +776,18 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
         })
     }
 
-    async fn releasedir(
+    fn releasedir(
         &self,
         _req: Request,
         _inode: Inode,
         fh: u64,
         _flags: u32,
-    ) -> rfuse3::Result<()> {
-        self.lock_state()?.inodes.remove_dir_handle(fh);
-        Ok(())
+    ) -> impl Future<Output = rfuse3::Result<()>> + Send {
+        let result = self
+            .lock_state()
+            .map(|mut state| state.inodes.remove_dir_handle(fh))
+            .map_err(Into::into);
+        ready(result)
     }
 
     async fn open(&self, req: Request, inode: Inode, flags: u32) -> rfuse3::Result<ReplyOpen> {
@@ -1024,11 +1035,16 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
         Ok(ReplyCopyFileRange { copied })
     }
 
-    async fn interrupt(&self, _req: Request, unique: u64) -> rfuse3::Result<()> {
-        if self.cancel_request(unique) {
+    fn interrupt(
+        &self,
+        _req: Request,
+        unique: u64,
+    ) -> impl Future<Output = rfuse3::Result<()>> + Send {
+        let result = if self.cancel_request(unique) {
             Ok(())
         } else {
             Err(libc::EAGAIN.into())
-        }
+        };
+        ready(result)
     }
 }

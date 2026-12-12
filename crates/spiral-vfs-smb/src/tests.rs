@@ -53,12 +53,12 @@ impl QueuePrompts {
 }
 
 impl PromptSource for QueuePrompts {
-    async fn request_credentials(
+    fn request_credentials(
         &mut self,
         request: PromptRequest,
-    ) -> Result<PromptReply, spiral_vfs_fuse::WorkerError> {
+    ) -> impl Future<Output = Result<PromptReply, spiral_vfs_fuse::WorkerError>> + Send {
         self.seen.push(request);
-        Ok(self.replies.pop_front().unwrap_or(PromptReply::Cancel))
+        std::future::ready(Ok(self.replies.pop_front().unwrap_or(PromptReply::Cancel)))
     }
 }
 
