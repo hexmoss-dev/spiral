@@ -9071,17 +9071,19 @@ mod tests {
 
         let trashed_path = dir.path().join("alpha.txt");
         let entry = crate::file_utils::inspect_path(&trashed_path, false).unwrap();
-        driver.send(Message::Navigate(wid, 0, Location::Trash));
-        let generation = driver.with(|app| app.win(wid).unwrap().pane().load_gen);
-        driver.send(Message::FolderLoaded {
+        let next = driver.with(|app| app.win(wid).unwrap().pane().load_gen) + 1;
+        let sender = driver.sender();
+        sender.send(Message::Navigate(wid, 0, Location::Trash));
+        sender.send(Message::FolderLoaded {
             win: wid,
             tab: 0,
             pane: 0,
-            generation,
+            generation: next,
             entries: vec![entry],
             error: None,
             finished: true,
         });
+        driver.settle();
         driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
         driver.send(Message::OpenRename(wid));
         driver.with(|app| assert!(app.win(wid).unwrap().dialog.is_none()));
