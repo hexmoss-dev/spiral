@@ -22,33 +22,13 @@ anywhere, and Spiral has no unsandboxed path for them.
 ## Packages
 
 Fedora 44, 45 and Rawhide, from the Copr project
-[sachesi/software](https://copr.fedorainfracloud.org/coprs/sachesi/software/):
+[sachesi/meridian](https://copr.fedorainfracloud.org/coprs/sachesi/meridian/):
 
-    sudo dnf copr enable sachesi/software
+    sudo dnf copr enable sachesi/meridian
     sudo dnf install spiral
 
-openSUSE Tumbleweed and Slowroll, from the OBS project
-[home:sachesi:software](https://build.opensuse.org/project/show/home:sachesi:software); for
-Slowroll the address has `openSUSE_Slowroll` in it, and on aarch64 `openSUSE_Factory_ARM`:
-
-    sudo zypper addrepo https://download.opensuse.org/repositories/home:sachesi:software/openSUSE_Tumbleweed/home:sachesi:software.repo
-    sudo zypper install spiral
-
-Debian testing and Ubuntu 26.04, from the same OBS project; for Ubuntu the addresses
-have `xUbuntu_26.04` in place of `Debian_Testing`:
-
-    sudo install -d /etc/apt/keyrings
-    curl -fsSL https://download.opensuse.org/repositories/home:sachesi:software/Debian_Testing/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/sachesi-software.gpg
-    echo 'deb [signed-by=/etc/apt/keyrings/sachesi-software.gpg] https://download.opensuse.org/repositories/home:sachesi:software/Debian_Testing/ /' | sudo tee /etc/apt/sources.list.d/sachesi-software.list
-    sudo apt update
-    sudo apt install spiral
-
-Debian 13 and Ubuntu 24.04 ship a Rust older than Spiral needs.
-
-Arch Linux: the AUR package `spiral-file-manager`, built from
-[packaging/aur/PKGBUILD](packaging/aur/PKGBUILD), which each release tag updates.
-
-The same packages are attached to each [release](https://github.com/sachesi/spiral/releases).
+Fedora packages and offline crate archives are also attached to each
+[release](https://github.com/sachesi/spiral/releases).
 
 ## Building and installing
 
@@ -57,13 +37,14 @@ The same packages are attached to each [release](https://github.com/sachesi/spir
     just set-default         # folders open in Spiral
     just setup-portal        # file dialogs of other apps use Spiral
 
-Build needs Rust 1.95, `just`, and the development packages for fontconfig,
-xkbcommon and libseccomp. Details, other prefixes and removal are in
-[docs/installing.md](docs/installing.md).
+Build needs Rust 1.95, `just`, `clang-devel`, `cmake` (or `opus-devel`), and the
+development packages for fontconfig, xkbcommon, libseccomp, PipeWire, and Wayland.
+Runtime requires `meridian`, `bubblewrap`, and `fuse3`. Details, other prefixes, and
+removal are in [docs/installing.md](docs/installing.md).
 
 After an update, quit the old processes:
-`pkill -x spiral; pkill -x spiral-desktop; pkill -f xdg-desktop-portal-spiral`. The session
-keeping the desktop icons running starts them again.
+`pkill -x spiral; pkill -x spiral-desktop; pkill -x spiral-vfsd; pkill -f xdg-desktop-portal-spiral`.
+The session keeping the desktop icons running starts them again.
 
 ## Documentation
 
