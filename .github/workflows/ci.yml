@@ -47,8 +47,8 @@ jobs:
         run: just test
       - name: Validate Fedora spec
         run: |
-          rpmspec -P packaging/fedora/spiral.spec > /dev/null
-          rpmlint packaging/fedora/spiral.spec
+          rpmspec -P packaging/fedora/spiral-meridian.spec > /dev/null
+          rpmlint packaging/fedora/spiral-meridian.spec
 
   deny:
     name: Dependencies
@@ -75,5 +75,6 @@ jobs:
     uses: ./.github/workflows/copr.yml
     permissions:
       contents: read
-    secrets:
-      COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
+    # A called workflow sees no secrets, its environment's included, unless the
+    # caller passes them on.
+    secrets: inherit

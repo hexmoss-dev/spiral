@@ -3,7 +3,7 @@
 
 %global app_id io.github.sachesi.spiral
 
-Name:           spiral
+Name:           spiral-meridian
 Version:        0.20.0
 Release:        1%{?dist}
 Summary:        File manager for Wayland with a file chooser portal backend
@@ -12,9 +12,9 @@ Summary:        File manager for Wayland with a file chooser portal backend
 # Statically linked dependency breakdown is installed in LICENSE.dependencies.
 License:        (0BSD OR Apache-2.0 OR MIT) AND Apache-2.0 AND (Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT) AND (Apache-2.0 OR BSD-2-Clause OR MIT) AND (Apache-2.0 OR BSD-3-Clause) AND (Apache-2.0 OR BSD-3-Clause OR MIT) AND (Apache-2.0 OR GPL-2.0-only) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR MIT) AND (Apache-2.0 OR MIT OR Zlib) AND BSD-2-Clause AND BSD-3-Clause AND (BSD-3-Clause OR MIT) AND GPL-3.0-or-later AND ISC AND MIT AND (MIT OR Unlicense) AND Unicode-3.0 AND Unlicense AND Zlib
 URL:            https://github.com/sachesi/spiral
-Source0:        %{url}/archive/refs/tags/meridian-v%{version}.tar.gz#/%{name}-meridian-v%{version}.tar.gz
+Source0:        %{url}/archive/refs/tags/meridian-v%{version}.tar.gz#/spiral-%{version}.tar.gz
 # Offline vendored crate sources produced for each release tag.
-Source1:        %{url}/releases/download/meridian-v%{version}/%{name}-%{version}-vendor.tar.xz
+Source1:        %{url}/releases/download/meridian-v%{version}/spiral-%{version}-vendor.tar.xz
 
 # seccompiler 0.5 supports x86_64, aarch64, and riscv64 on Linux.
 ExclusiveArch:  x86_64 aarch64 riscv64
@@ -59,6 +59,9 @@ Recommends:     squashfs-tools
 Suggests:       7zip
 Suggests:       xdg-terminal-exec
 
+# Ships the same spiral binaries, portal backend, and D-Bus services as spiral.
+Conflicts:      spiral
+
 %description
 Spiral is a file manager for Wayland written in Rust: grid, list, and column
 views, tabs, a places sidebar with devices, network shares, and bookmarks,
@@ -72,7 +75,7 @@ backend so applications that open and save files through xdg-desktop-portal use
 the same dialog.
 
 %prep
-%autosetup -n %{name}-meridian-v%{version} -b 1
+%autosetup -n spiral-meridian-v%{version} -b 1
 %cargo_prep -v vendor
 # Upstream crates occasionally ship executable source files whose #![...]
 # attributes trip brp-mangle-shebangs when copied into debugsource.
@@ -173,11 +176,11 @@ install -Dpm 0644 data/60-spiral-mtp.rules \
 
 # English strings are compiled in; tag runtime Fluent catalogs with %%lang.
 : > %{name}.lang
-for catalog in locale/*/%{name}.ftl; do
+for catalog in locale/*/spiral.ftl; do
   lang=$(basename "$(dirname "$catalog")")
   [ "$lang" = "en-US" ] && continue
-  install -Dpm 0644 "$catalog" "%{buildroot}%{_datadir}/locale/${lang}/%{name}.ftl"
-  echo "%%lang(${lang}) %{_datadir}/locale/${lang}/%{name}.ftl" >> %{name}.lang
+  install -Dpm 0644 "$catalog" "%{buildroot}%{_datadir}/locale/${lang}/spiral.ftl"
+  echo "%%lang(${lang}) %{_datadir}/locale/${lang}/spiral.ftl" >> %{name}.lang
 done
 sort -u -o %{name}.lang %{name}.lang
 # Clear inherited setgid or default ACL bits on staged directories.
@@ -232,4 +235,4 @@ done
 
 %changelog
 * Sat Dec 12 2026 sachesi <xsachesi@pm.me> - 0.20.0-1
-- Package Spiral for Fedora with VFS daemons and offline vendored sources
+- Package Spiral as spiral-meridian conflicting with spiral, keeping spiral executables, VFS daemons, and runtime paths

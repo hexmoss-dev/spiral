@@ -100,7 +100,7 @@ jobs:
         run: |
           printf '%s\n' "$TAG" | grep -qxE 'meridian-v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
           ver="${TAG#meridian-v}"
-          spec=packaging/fedora/spiral.spec
+          spec=packaging/fedora/spiral-meridian.spec
           sed -i "s/^Version:.*/Version:        ${ver}/; s/^Release:.*/Release:        1%{?dist}/" "$spec"
           dnf builddep -y --setopt=install_weak_deps=False "$spec"
           # rpmbuild fetches Source0 from the tag into a directory it does not create itself.
