@@ -19,7 +19,7 @@ use ashpd::desktop::file_chooser::{
 use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
 use meridian_toolkit::testing::AppDriver;
-use meridian_toolkit::{App, Modifiers, Role};
+use meridian_toolkit::{Modifiers, Role};
 use spiral_core::location::Location;
 use spiral_core::portal::backend::SpiralChooser;
 use spiral_core::portal::chooser_window::{ChooserSnapshot, Message, PortalApp};
@@ -472,17 +472,6 @@ fn portal_chooser_layout_across_desktop_and_narrow_viewports() {
         harness.await_outcome(req),
         Err(PortalError::Cancelled(_))
     ));
-}
-
-#[test]
-fn portal_noop_message_skips_view_rebuild() {
-    let mut captured = None;
-    let _driver = AppDriver::new(|sender| {
-        captured = Some(sender.clone());
-        PortalApp::headless(sender, None)
-    });
-    let mut app = PortalApp::headless(captured.expect("captured sender"), None);
-    assert!(!App::update_changed(&mut app, Message::Noop));
 }
 
 #[test]

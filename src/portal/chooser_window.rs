@@ -203,7 +203,6 @@ pub enum Message {
     /// The thumbnail of the file at the path, as it was when last written at the time.
     ThumbnailsReady(Vec<(PathBuf, u64, PathBuf)>),
     Redraw,
-    Noop,
 }
 
 #[doc(hidden)]
@@ -1067,7 +1066,7 @@ impl PortalApp {
         match message {
             Message::Incoming(slot) => self.accept_incoming(slot),
             Message::Devices(devices) => self.devices = devices,
-            Message::Redraw | Message::Noop => {}
+            Message::Redraw => {}
             Message::ThumbnailsReady(batch) => self.apply_thumbnails_ready(batch),
             Message::ActivateDevice(id, dev) => self.activate_device(id, *dev),
             Message::DeviceMounted(id, mounted) => self.finish_device_mount(id, mounted),
@@ -1571,22 +1570,17 @@ impl App for PortalApp {
     }
 
     fn update_changed(&mut self, message: Message) -> bool {
-        match message {
-            Message::Noop => false,
-            Message::WindowChanged { id, width, height } => {
-                if let Some(s) = self.session_mut(id) {
-                    let prev_narrow = s.narrow;
-                    s.window_size = Some((width, height));
-                    s.narrow = width < 600.0;
-                    return s.narrow != prev_narrow || s.preview.is_some();
-                }
-                false
+        if let Message::WindowChanged { id, width, height } = message {
+            if let Some(s) = self.session_mut(id) {
+                let prev_narrow = s.narrow;
+                s.window_size = Some((width, height));
+                s.narrow = width < 600.0;
+                return s.narrow != prev_narrow || s.preview.is_some();
             }
-            other => {
-                self.update(other);
-                true
-            }
+            return false;
         }
+        self.update(message);
+        true
     }
 
     fn body(&self, _cx: &Context) -> Body<Message> {
@@ -1952,12 +1946,9 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .collect();
 
     let middle: View<Message> = if s.search_open {
-        crate::ui::toolbar::toolbar_input(
-            search_entry(&s.search_text, tr!("search-folder"), move |t| {
-                Message::SearchInput(id, t)
-            }),
-            Message::Noop,
-        )
+        search_entry(&s.search_text, tr!("search-folder"), move |t| {
+            Message::SearchInput(id, t)
+        })
         .autofocus()
         .max_width(360.0)
         .min_size(200.0, 34.0)
@@ -1976,15 +1967,12 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                 .align(Align::Fill, Align::Center)
                 .autofocus()
                 .shortcut("Escape", Message::CancelEditLocation(id));
-            crate::ui::toolbar::toolbar_input(
-                pill(
-                    field,
-                    Insets {
-                        left: 12.0,
-                        ..Insets::all(3.0)
-                    },
-                ),
-                Message::Noop,
+            pill(
+                field,
+                Insets {
+                    left: 12.0,
+                    ..Insets::all(3.0)
+                },
             )
             .min_size(least, 0.0)
             .expand_width()
