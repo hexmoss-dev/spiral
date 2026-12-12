@@ -24,18 +24,18 @@ check_dir := "target/check"
 translations := `(ls locale/*/spiral.ftl | grep -v /en-US/ || true) | paste -sd' ' -`
 # Icons the interface draws that icon themes need not have.
 action_icons := "view-columns-symbolic tag-symbolic"
-version := `sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml`
+version := `sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1`
 
 default:
     @just --list
 
 # Release build of all the binaries.
 build:
-    SPIRAL_LIBEXECDIR={{libexec}} cargo build --release --workspace
+    SPIRAL_LIBEXECDIR={{libexec}} cargo build --release --workspace --locked
 
 # Debug build.
 build-debug:
-    SPIRAL_LIBEXECDIR={{libexec}} cargo build --workspace
+    SPIRAL_LIBEXECDIR={{libexec}} cargo build --workspace --locked
 
 # Run the debug build uninstalled: just run [PATH]
 run *args: build-debug
@@ -45,18 +45,24 @@ run *args: build-debug
 run-portal: build-debug
     target/debug/xdg-desktop-portal-spiral
 
-# Lints: rustfmt, clippy, desktop file and metainfo validation.
+# Lints: rustfmt, clippy, desktop entries, D-Bus services, and metainfo validation.
 check:
-    cargo fmt --check
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
     mkdir -p {{check_dir}}
     desktop-file-validate data/{{app_id}}.desktop data/{{app_id}}.Desktop.desktop
+    test -s data/autostart/{{app_id}}.Desktop.desktop
     sed 's|@libexecdir@|/usr/libexec|' data/xdg-desktop-portal-spiral.desktop.in > {{check_dir}}/portal.desktop && desktop-file-validate {{check_dir}}/portal.desktop
+    for svc in data/{{app_id}}.FileManager1.service.in data/org.freedesktop.impl.portal.desktop.spiral.service.in data/io.github.sachesi.Spiral.Vfs1.service.in; do grep -q '^\[D-BUS Service\]$' "$svc" && grep -q '^Exec=' "$svc"; done
     appstreamcli validate --no-net data/{{app_id}}.metainfo.xml
 
 # Unit tests.
 test:
-    cargo test --workspace
+    cargo test --workspace --locked
+
+# Advisories, licenses and sources of the dependencies.
+deny:
+    cargo deny check
 
 # Install the release build. Does not build: run `just build` first.
 install:
@@ -76,18 +82,18 @@ install:
     for icon in {{action_icons}}; do install -Dm644 data/icons/hicolor/scalable/actions/$icon.svg {{datadir}}/icons/hicolor/scalable/actions/$icon.svg; done
     install -Dm644 data/spiral.portal {{datadir}}/xdg-desktop-portal/portals/spiral.portal
     install -Dm644 data/spiral-odf.thumbnailer {{datadir}}/thumbnailers/spiral-odf.thumbnailer
-    mkdir -p {{datadir}}/dbus-1/services
-    sed 's|@bindir@|{{prefix}}/bin|' data/io.github.sachesi.spiral.FileManager1.service.in > {{datadir}}/dbus-1/services/io.github.sachesi.spiral.FileManager1.service
-    sed 's|@libexecdir@|{{libexec}}|' data/org.freedesktop.impl.portal.desktop.spiral.service.in > {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
+    sed 's|@bindir@|{{prefix}}/bin|' data/io.github.sachesi.spiral.FileManager1.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/io.github.sachesi.spiral.FileManager1.service
+    sed 's|@libexecdir@|{{libexec}}|' data/org.freedesktop.impl.portal.desktop.spiral.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
     sed 's|@libexecdir@|{{libexec}}|' data/io.github.sachesi.Spiral.Vfs1.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/io.github.sachesi.Spiral.Vfs1.service
     install -Dm644 data/60-spiral-mtp.rules {{udevdir}}/60-spiral-mtp.rules
-    sed 's|@libexecdir@|{{libexec}}|' data/xdg-desktop-portal-spiral.desktop.in > {{datadir}}/applications/xdg-desktop-portal-spiral.desktop
+    sed 's|@libexecdir@|{{libexec}}|' data/xdg-desktop-portal-spiral.desktop.in | install -Dm644 /dev/stdin {{datadir}}/applications/xdg-desktop-portal-spiral.desktop
     for file in {{translations}}; do install -Dm644 $file {{datadir}}/$file; done
     # A staged install (DESTDIR) leaves the caches to the package manager's triggers.
     [ -n "{{destdir}}" ] || update-desktop-database -q {{datadir}}/applications || true
     [ -n "{{destdir}}" ] || gtk4-update-icon-cache -qtf {{datadir}}/icons/hicolor || gtk-update-icon-cache -qtf {{datadir}}/icons/hicolor || true
     @echo "installed to {{prefix}}"
 
+# Remove what install put in place, with the same prefix.
 uninstall:
     rm -f {{bindir}}/spiral {{bindir}}/spiral-desktop {{libexecdir}}/xdg-desktop-portal-spiral {{libexecdir}}/spiral-thumbnailer
     for bin in {{vfs_bins}}; do rm -f {{libexecdir}}/$bin; done
