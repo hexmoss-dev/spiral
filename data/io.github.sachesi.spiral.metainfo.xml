@@ -74,11 +74,11 @@
     </screenshot>
   </screenshots>
   <releases>
-    <release version="0.20.0" date="2026-10-26">
+    <release version="0.20.0" date="2026-12-12">
       <description>
-        <p>Computer, turned on in Preferences, is a page of every disk of this computer, the drives plugged into it and the servers it reaches, each with a bar of how full it is and the room left on it, as cards or as a list. A tile opens its disk, mounting it first, and ejects it where the user may; servers connected before stay listed, with Connect to Server… beside them. The page can be where new windows open, and it is in the sidebar of file dialogs too.</p>
-        <p>The desktop is on every display, each with icons of its own. New files go to the main display, chosen in Preferences, then to the next with room; icons dragged from one display to another move there; and the icons of an unplugged display wait on the main one until it is back.</p>
-        <p>Eject is offered only for the disks and drives the user can unmount, in the sidebar and on the desktop, and shares that the system mounts over NFS, SMB or rclone count as shares. Plugging in a drive redraws the sidebar and the desktop once, after it settles. An empty desktop opens its menu and takes drops, and screen readers say what the desktop's icons are captioned with.</p>
+        <p>Spiral draws its file manager windows, file chooser portal dialog, and multi-display desktop icons directly on Wayland through the meridian toolkit, using sandboxed image decoding and media playback.</p>
+        <p>Remote shares and portable devices mount through bundled FUSE3 daemons for SMB, SFTP, WebDAV, MTP, and NFS, with network discovery, saved server entries, and authentication prompts in the interface.</p>
+        <p>Computer, turned on in Preferences, lists every disk of this computer, plugged-in drives, and servers with usage bars and free space as cards or a list, opens and mounts disks, and appears in file dialogs alongside the sidebar.</p>
       </description>
     </release>
     <release version="0.19.2" date="2026-10-26">
