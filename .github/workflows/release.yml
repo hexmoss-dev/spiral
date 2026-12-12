@@ -1,17 +1,16 @@
 name: Release
 
-# A release tag gets a GitHub release, once CI has passed (ci.yml calls this). The tag
-# must agree with the version in Cargo.toml and Cargo.lock and with the newest release in
-# the metainfo, whose notes become the release's. The release carries the crates the build
-# needs, for building without a network, and packages for Fedora, Debian, Ubuntu and Arch
-# Linux. Run by hand, it publishes a tag that was pushed before this workflow existed.
+# Builds a deterministic vendored crate archive and a Fedora RPM for a
+# meridian-v* tag once CI passes (ci.yml calls this), or manually via
+# workflow_dispatch, and publishes them as a GitHub prerelease with SHA256SUMS.
 on:
   workflow_call:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to publish, such as v0.17.0
+        description: Release tag to publish, such as meridian-v0.20.0
         required: true
+        type: string
 
 permissions:
   contents: read
@@ -27,6 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
       - name: Check the version and write the notes
         run: |
           mkdir -p notes
@@ -34,16 +34,19 @@ jobs:
           import os, re, sys, tomllib
           import xml.etree.ElementTree as ET
 
-          tag = os.environ["TAG"].removeprefix("v")
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"meridian-v[0-9]+(\.[0-9]+)*", tag):
+              sys.exit(f"not a release tag: {tag}")
+          version = tag.removeprefix("meridian-v")
           with open("Cargo.toml", "rb") as f:
               cargo = tomllib.load(f)["workspace"]["package"]["version"]
           with open("Cargo.lock", "rb") as f:
               lock = next(p["version"] for p in tomllib.load(f)["package"] if p["name"] == "spiral")
           release = ET.parse("data/io.github.sachesi.spiral.metainfo.xml").find("releases/release")
           found = {"Cargo.toml": cargo, "Cargo.lock": lock, "the metainfo": release.get("version")}
-          wrong = [f"{where} says {v}" for where, v in found.items() if v != tag]
+          wrong = [f"{where} says {v}" for where, v in found.items() if v != version]
           if wrong:
-              sys.exit(f"The tag is {tag}, but " + ", ".join(wrong))
+              sys.exit(f"The tag is {version}, but " + ", ".join(wrong))
 
           def text(e):
               return re.sub(r"\s+", " ", "".join(e.itertext())).strip()
@@ -54,18 +57,19 @@ jobs:
                   notes.append(text(e))
               elif e.tag in ("ul", "ol"):
                   notes.append("\n".join(f"- {text(li)}" for li in e))
-          with open("notes/notes.md", "w") as f:
+          with open("notes/notes.md", "w", encoding="utf-8") as f:
               f.write("\n\n".join(notes) + "\n")
           EOF
       - name: Vendor the crates
         run: |
-          dir="spiral-${TAG#v}"
+          ver="${TAG#meridian-v}"
+          dir="spiral-meridian-v${ver}"
           mkdir -p "$dir/.cargo" dist
           cargo vendor --locked --versioned-dirs "$dir/vendor" > "$dir/.cargo/config.toml"
           # Paths relative to the source tree, so the tarball unpacks over it.
           sed -i 's|^directory = .*|directory = "vendor"|' "$dir/.cargo/config.toml"
           tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
-            -cJf "dist/$dir-vendor.tar.xz" "$dir"
+            -cJf "dist/spiral-${ver}-vendor.tar.xz" "$dir"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notes
@@ -73,7 +77,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vendor
-          path: dist/*
+          path: dist/spiral-*-vendor.tar.xz
 
   fedora:
     name: Package for Fedora
@@ -85,6 +89,8 @@ jobs:
         run: dnf install -y --setopt=install_weak_deps=False git-core rpm-build dnf-plugins-core
       # The spec of this workflow's revision, which builds the tag's sources.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The spec's Source1, which the release is not yet there to serve.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -92,128 +98,32 @@ jobs:
           path: rpmbuild/SOURCES
       - name: Build
         run: |
+          printf '%s\n' "$TAG" | grep -qxE 'meridian-v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
+          ver="${TAG#meridian-v}"
           spec=packaging/fedora/spiral.spec
-          sed -i "s/^Version:.*/Version:        ${TAG#v}/; s/^Release:.*/Release:        1%{?dist}/" "$spec"
+          sed -i "s/^Version:.*/Version:        ${ver}/; s/^Release:.*/Release:        1%{?dist}/" "$spec"
           dnf builddep -y --setopt=install_weak_deps=False "$spec"
           # rpmbuild fetches Source0 from the tag into a directory it does not create itself.
           mkdir -p rpmbuild/SOURCES
           rpmbuild -bb --define "_topdir $PWD/rpmbuild" --define "_disable_source_fetch 0" "$spec"
-          mkdir dist && mv rpmbuild/RPMS/*/*.rpm dist/
-          # The dependencies resolve on the release it was built for.
+          mkdir dist
+          for rpm in rpmbuild/RPMS/*/*.rpm; do
+            case "$rpm" in
+              *-debuginfo-*.rpm|*-debugsource-*.rpm) continue ;;
+            esac
+            mv "$rpm" dist/
+          done
+          # Enable sachesi/meridian Copr so runtime dependencies resolve on the target release.
+          dnf copr enable -y sachesi/meridian
           dnf install -y dist/*.rpm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fedora
           path: dist/*
 
-  debian:
-    name: Package for ${{ matrix.name }}
-    needs: source
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Testing: stable's Rust is older than Spiral needs.
-          - name: Debian
-            image: debian:forky
-            artifact: debian
-            revision: "1"
-          # Its Rust is 1.93; a newer rust-version needs one of its rustc-1.xx packages.
-          - name: Ubuntu 26.04
-            image: ubuntu:26.04
-            artifact: ubuntu
-            revision: 1~ubuntu26.04
-    container: ${{ matrix.image }}
-    env:
-      REVISION: ${{ matrix.revision }}
-    steps:
-      - name: Install the build dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git cargo rustc just \
-            dpkg-dev pkg-config libfontconfig-dev libxkbcommon-dev libseccomp-dev
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.TAG }}
-      - name: Build
-        run: |
-          export SPIRAL_LIBEXECDIR=/usr/libexec
-          cargo build --locked --release
-          DESTDIR="$PWD/stage" just prefix=/usr install
-          # Releases up to 0.17.0 build the caches even in a staged install; dpkg's triggers own them.
-          rm -f stage/usr/share/glib-2.0/schemas/gschemas.compiled \
-            stage/usr/share/applications/mimeinfo.cache stage/usr/share/icons/hicolor/icon-theme.cache
-          install -Dm644 LICENSE stage/usr/share/doc/spiral/copyright
-      - name: Package
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          bins="stage/usr/bin/spiral stage/usr/bin/spiral-desktop stage/usr/libexec/xdg-desktop-portal-spiral stage/usr/libexec/spiral-thumbnailer"
-          strip --strip-unneeded $bins
-          # dpkg-shlibdeps wants a source package to belong to.
-          mkdir debian
-          printf 'Source: spiral\n\nPackage: spiral\nArchitecture: any\n' > debian/control
-          shlibs=$(dpkg-shlibdeps -O $(printf -- '-e %s ' $bins) | sed -n 's/^shlibs:Depends=//p')
-          mkdir stage/DEBIAN
-          cat > stage/DEBIAN/control <<EOF
-          Package: spiral
-          Version: ${TAG#v}-$REVISION
-          Architecture: $(dpkg --print-architecture)
-          Maintainer: sachesi <xsachesi@pm.me>
-          Installed-Size: $(du -sk stage | cut -f1)
-          Depends: $shlibs, meridian, hicolor-icon-theme, xdg-desktop-portal, bubblewrap
-          Recommends: squashfs-tools
-          Suggests: 7zip, xdg-terminal-exec
-          Section: utils
-          Priority: optional
-          Homepage: https://github.com/sachesi/spiral
-          Description: File manager for Wayland with a file chooser portal backend
-           Spiral is a file manager for Wayland. It provides the
-           org.freedesktop.FileManager1 service and a FileChooser portal backend, so
-           applications that open and save files through xdg-desktop-portal get the
-           same dialog.
-          EOF
-          mkdir dist
-          deb="dist/spiral_${TAG#v}-${REVISION}_$(dpkg --print-architecture).deb"
-          dpkg-deb --root-owner-group -Zxz --build stage "$deb"
-          # The dependencies resolve on the release it was built for.
-          apt-get install -y "./$deb"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.artifact }}
-          path: dist/*
-
-  arch:
-    name: Package for Arch Linux
-    needs: source
-    runs-on: ubuntu-latest
-    container: archlinux:base-devel
-    steps:
-      # The PKGBUILD of this workflow's revision, which packages every release's layout.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build
-        run: |
-          pacman -Syu --noconfirm --needed git
-          useradd -m builder
-          install -d -o builder pkg
-          cp packaging/aur/PKGBUILD pkg/
-          sed -i "s/^pkgver=.*/pkgver=${TAG#v}/; s/^pkgrel=.*/pkgrel=1/" pkg/PKGBUILD
-          (source pkg/PKGBUILD && pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}")
-          su builder -c 'cd pkg && makepkg --noconfirm'
-          mkdir dist && mv pkg/spiral-file-manager-"${TAG#v}"-1-*.pkg.tar.zst dist/
-          # The dependencies resolve on Arch as it is today.
-          pacman -U --noconfirm dist/*.pkg.tar.zst
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arch
-          path: dist/*
-
   publish:
     name: Publish the release
-    needs: [source, fedora, debian, arch]
+    needs: [source, fedora]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -227,21 +137,17 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-          pattern: "{vendor,fedora,debian,ubuntu,arch}"
+          pattern: "{vendor,fedora}"
           merge-multiple: true
       - name: Publish
         run: |
+          printf '%s\n' "$TAG" | grep -qxE 'meridian-v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
           cd dist
-          # GitHub turns the ~ of the Ubuntu revision into a dot in asset names; rename
-          # first, so the checksums list the names people download.
-          for f in *~*; do
-            if [ -e "$f" ]; then mv "$f" "${f//\~/.}"; fi
-          done
           sha256sum * > SHA256SUMS
           # A release that already exists keeps its notes, which may have been edited by hand.
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber *
           else
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "Spiral ${TAG#v}" \
-              --notes-file ../notes/notes.md *
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+              --title "Spiral ${TAG#meridian-v} (meridian)" --notes-file ../notes/notes.md *
           fi

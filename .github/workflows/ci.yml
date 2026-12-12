@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [spiral-meridian]
+    tags: ["meridian-v*"]
   pull_request:
+    branches: [spiral-meridian]
   # Weekly, for advisories published since the last push, and against Rawhide, for what
   # the next Fedora's libraries and toolchain will break.
   schedule:
@@ -32,53 +33,47 @@ jobs:
       - name: Install the build dependencies
         run: >
           dnf install -y --setopt=install_weak_deps=False
-          git-core rust cargo rustfmt clippy just
+          git-core rust cargo rustfmt clippy just clang-devel cmake
           fontconfig-devel libxkbcommon-devel libseccomp-devel
+          pipewire-devel wayland-devel opus-devel
           desktop-file-utils appstream
+          rpm-build rpmlint cargo-rpm-macros systemd-rpm-macros
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Lint
         run: just check
       - name: Test
         run: just test
+      - name: Validate Fedora spec
+        run: |
+          rpmspec -P packaging/fedora/spiral.spec > /dev/null
+          rpmlint packaging/fedora/spiral.spec
 
   deny:
     name: Dependencies
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   release:
     name: Release
     needs: [check, deny]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/meridian-v')
     uses: ./.github/workflows/release.yml
     permissions:
       contents: write
-
-  aur:
-    name: AUR
-    # After the release, whose job also checks that the tag matches the sources.
-    needs: release
-    uses: ./.github/workflows/aur.yml
-    # A called workflow sees no secrets, its environment's included, unless the
-    # caller passes them on.
-    secrets: inherit
 
   copr:
     name: Copr
     # After the release, whose files the build downloads.
     needs: release
+    if: startsWith(github.ref, 'refs/tags/meridian-v')
     uses: ./.github/workflows/copr.yml
-    # A called workflow sees no secrets unless the caller passes them on.
-    secrets: inherit
-
-  obs:
-    name: OBS
-    # After the release, whose files the build downloads.
-    needs: release
-    uses: ./.github/workflows/obs.yml
     permissions:
-      contents: write
-    # A called workflow sees no secrets unless the caller passes them on.
-    secrets: inherit
+      contents: read
+    secrets:
+      COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
