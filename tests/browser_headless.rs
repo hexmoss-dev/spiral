@@ -523,6 +523,7 @@ fn file_ops_trash_undo_and_permanent_delete() {
         );
     }
 
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
     driver.run_until("delta listed", |d| {
         visible_names(d).iter().any(|n| n == "delta.txt")
     });
