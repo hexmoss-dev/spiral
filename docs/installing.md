@@ -66,6 +66,13 @@ Fedora packages are published in the `sachesi/meridian` Copr repository:
     sudo dnf copr enable sachesi/meridian
     sudo dnf install spiral
 
+Installing `spiral` pulls in the recommended subpackages (`spiral-desktop` for
+desktop icons, `xdg-desktop-portal-spiral` for the file chooser portal, and
+`spiral-vfs` together with its `spiral-vfs-smb`, `spiral-vfs-sftp`,
+`spiral-vfs-dav`, `spiral-vfs-mtp`, and `spiral-vfs-nfs` mount backends). Pass
+`--setopt=install_weak_deps=False` to `dnf install` or remove individual
+subpackages to install only the components you need.
+
 xdg-desktop-portal older than 1.17 only reads portal files from
 `/usr/share/xdg-desktop-portal/portals`; with another prefix, symlink `spiral.portal` there.
 
