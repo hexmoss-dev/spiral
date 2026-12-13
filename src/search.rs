@@ -92,7 +92,7 @@ impl SearchQuery {
                 .date
                 .since()
                 .is_none_or(|since| entry.modified.is_some_and(|m| m >= since))
-            && entry.display_name.to_lowercase().contains(&needle)
+            && (needle.is_empty() || name_matches(entry, &needle))
     }
 }
 
@@ -118,25 +118,31 @@ pub(crate) fn start(
             return;
         }
         let (hits, arrived) = async_channel::bounded::<Vec<FileEntry>>(4);
+        let walk_cancel = Arc::clone(&cancel);
         let walk = blocking::unblock(move || {
             let mut held = Vec::new();
             let mut handed: Option<Instant> = None;
-            run(&root, &query, &cancel, |batch| {
+            run(&root, &query, &walk_cancel, |batch| {
                 held.extend(batch);
                 if handed.is_none_or(|at| at.elapsed() >= SEARCH_HANDOVER) {
                     let _ = hits.send_blocking(std::mem::take(&mut held));
                     handed = Some(Instant::now());
                 }
             });
-            if !held.is_empty() {
+            if !held.is_empty() && !walk_cancel.load(Ordering::Relaxed) {
                 let _ = hits.send_blocking(held);
             }
         });
         while let Ok(entries) = arrived.recv().await {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             found(entries, false);
         }
         walk.await;
-        found(Vec::new(), true);
+        if !cancel.load(Ordering::Relaxed) {
+            found(Vec::new(), true);
+        }
     })
     .detach();
 }
@@ -171,40 +177,64 @@ pub fn run(
             }
             let mut hits = Vec::new();
             for item in read.by_ref().take(BATCH) {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if !query.show_hidden && name.starts_with('.') {
-                    continue;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-                let path = item.path();
-                if query.recursive && item.file_type().is_ok_and(|t| t.is_dir()) {
-                    queue.push_back(path.clone());
-                }
-                if query.match_mode == SearchMatch::Name && !name.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                let Some(entry) = file_utils::inspect_path(&path, read_tags) else {
-                    continue;
-                };
-                if !matches_kind(&entry, query.kind)
-                    || since.is_some_and(|since| entry.modified.is_none_or(|m| m < since))
+                if let Some(entry) =
+                    inspect_hit(&item, query, &needle, since, read_tags, &mut queue)
                 {
-                    continue;
-                }
-                let by_name = query.match_mode != SearchMatch::Content
-                    && entry.display_name.to_lowercase().contains(&needle);
-                let hit = by_name
-                    || (query.match_mode != SearchMatch::Name
-                        && readable(&entry)
-                        && content_contains(&path, &needle));
-                if hit {
                     hits.push(entry);
                 }
             }
-            if !hits.is_empty() {
+            if !hits.is_empty() && !cancel.load(Ordering::Relaxed) {
                 found(hits);
             }
         }
     }
+}
+
+fn inspect_hit(
+    item: &fs::DirEntry,
+    query: &SearchQuery,
+    needle: &str,
+    since: Option<Timestamp>,
+    read_tags: bool,
+    queue: &mut VecDeque<PathBuf>,
+) -> Option<FileEntry> {
+    let name = item.file_name().to_string_lossy().into_owned();
+    if crate::ops::archive::is_work_folder_name(&name)
+        || (!query.show_hidden && name.starts_with('.'))
+    {
+        return None;
+    }
+    let path = item.path();
+    if query.recursive && item.file_type().is_ok_and(|t| t.is_dir()) {
+        queue.push_back(path.clone());
+    }
+    if query.match_mode == SearchMatch::Name
+        && !needle.is_empty()
+        && !name.to_lowercase().contains(needle)
+    {
+        return None;
+    }
+    let entry = file_utils::inspect_path(&path, read_tags)?;
+    if !matches_kind(&entry, query.kind)
+        || since.is_some_and(|since| entry.modified.is_none_or(|m| m < since))
+    {
+        return None;
+    }
+    let by_name = query.match_mode != SearchMatch::Content && name_matches(&entry, needle);
+    let hit = needle.is_empty()
+        || by_name
+        || (query.match_mode != SearchMatch::Name
+            && readable(&entry)
+            && content_contains(&path, needle));
+    hit.then_some(entry)
+}
+
+fn name_matches(entry: &FileEntry, needle_lower: &str) -> bool {
+    entry.display_name.to_lowercase().contains(needle_lower)
+        || entry.name.to_lowercase().contains(needle_lower)
 }
 
 fn matches_kind(entry: &FileEntry, kind: SearchKind) -> bool {
@@ -267,7 +297,7 @@ fn content_contains(path: &Path, needle_lower: &str) -> bool {
         return false;
     }
     let mut buf = Vec::new();
-    if file.take(CONTENT_LIMIT).read_to_end(&mut buf).is_err() {
+    if file.take(CONTENT_LIMIT).read_to_end(&mut buf).is_err() || buf.contains(&0) {
         return false;
     }
     String::from_utf8_lossy(&buf)
@@ -375,5 +405,161 @@ mod tests {
         // SAFETY: `cname` is a valid NUL-terminated path in our temporary directory.
         assert_eq!(unsafe { libc::mkfifo(cname.as_ptr(), 0o600) }, 0);
         assert!(!content_contains(&fifo, "needle"));
+    }
+
+    #[test]
+    fn empty_query_with_kind_filter_in_content_mode_matches_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("projects")).unwrap();
+        fs::write(dir.path().join("note.txt"), "hello").unwrap();
+
+        let query = SearchQuery {
+            text: String::new(),
+            kind: SearchKind::Folders,
+            match_mode: SearchMatch::Content,
+            recursive: true,
+            ..SearchQuery::default()
+        };
+        let mut found = Vec::new();
+        run(dir.path(), &query, &AtomicBool::new(false), |hits| {
+            found.extend(hits.into_iter().map(|e| e.name));
+        });
+        assert_eq!(found, ["projects"]);
+    }
+
+    #[test]
+    fn matches_name_checks_display_name_and_filename_and_empty_needle() {
+        let entry = FileEntry {
+            path: PathBuf::from("/tmp/trash/doc.txt.2"),
+            name: "doc.txt.2".into(),
+            display_name: "Quarterly Summary.txt".into(),
+            mime_type: "text/plain".into(),
+            ..FileEntry::default()
+        };
+        let by_display = SearchQuery {
+            text: "summary".into(),
+            ..SearchQuery::default()
+        };
+        let by_name = SearchQuery {
+            text: "doc.txt.2".into(),
+            ..SearchQuery::default()
+        };
+        let by_kind_only = SearchQuery {
+            kind: SearchKind::Text,
+            ..SearchQuery::default()
+        };
+        assert!(by_display.matches_name(&entry));
+        assert!(by_name.matches_name(&entry));
+        assert!(by_kind_only.matches_name(&entry));
+
+        let recent = FileEntry {
+            modified: Some(Timestamp::now()),
+            ..entry.clone()
+        };
+        let old = FileEntry {
+            modified: Some(Timestamp::from_second(0).unwrap()),
+            ..entry
+        };
+        let today = SearchQuery {
+            date: SearchDate::Today,
+            ..SearchQuery::default()
+        };
+        assert!(today.matches_name(&recent));
+        assert!(!today.matches_name(&old));
+    }
+
+    #[test]
+    fn content_search_skips_binary_file_with_text_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary_txt = dir.path().join("packed.txt");
+        let mut bytes = vec![0u8; 64];
+        bytes.extend_from_slice(b"hidden needle payload");
+        fs::write(&binary_txt, bytes).unwrap();
+        assert!(!content_contains(&binary_txt, "needle"));
+    }
+
+    #[test]
+    fn search_handles_cancellation_symlink_loops_and_unreadable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let locked = dir.path().join("locked");
+        fs::create_dir(&sub).unwrap();
+        fs::create_dir(&locked).unwrap();
+        fs::write(sub.join("target.txt"), "found").unwrap();
+        fs::write(locked.join("target_locked.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop_back")).unwrap();
+
+        let _restore = {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            struct Restore(PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            Restore(locked.clone())
+        };
+
+        let query = SearchQuery {
+            text: "target".into(),
+            recursive: true,
+            ..SearchQuery::default()
+        };
+        let mut found = Vec::new();
+        run(dir.path(), &query, &AtomicBool::new(false), |hits| {
+            found.extend(hits.into_iter().map(|e| e.path));
+        });
+        assert!(found.contains(&sub.join("target.txt")));
+        if !rustix::process::getuid().is_root() {
+            assert!(!found.contains(&locked.join("target_locked.txt")));
+        }
+
+        let canceled = AtomicBool::new(true);
+        let mut after_cancel = Vec::new();
+        run(dir.path(), &query, &canceled, |hits| {
+            after_cancel.extend(hits);
+        });
+        assert!(after_cancel.is_empty());
+    }
+
+    #[test]
+    fn search_handles_hidden_trees_and_unicode_case_folding() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden_dir = dir.path().join(".vault");
+        fs::create_dir(&hidden_dir).unwrap();
+        fs::write(dir.path().join("Café_Notes.txt"), "résumé").unwrap();
+        fs::write(dir.path().join(".hidden_café.txt"), "secret").unwrap();
+        fs::write(hidden_dir.join("inside_café.txt"), "deep").unwrap();
+
+        let search = |show_hidden: bool, text: &str, match_mode: SearchMatch| {
+            let query = SearchQuery {
+                text: text.into(),
+                match_mode,
+                show_hidden,
+                recursive: true,
+                ..SearchQuery::default()
+            };
+            let mut names = Vec::new();
+            run(dir.path(), &query, &AtomicBool::new(false), |hits| {
+                names.extend(hits.into_iter().map(|e| e.name));
+            });
+            names.sort();
+            names
+        };
+
+        assert_eq!(
+            search(false, "  CAFÉ  ", SearchMatch::Name),
+            ["Café_Notes.txt"]
+        );
+        assert_eq!(
+            search(true, "café", SearchMatch::Name),
+            [".hidden_café.txt", "Café_Notes.txt", "inside_café.txt"]
+        );
+        assert_eq!(
+            search(false, "RÉSUMÉ", SearchMatch::Content),
+            ["Café_Notes.txt"]
+        );
     }
 }
