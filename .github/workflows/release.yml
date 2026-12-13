@@ -1,14 +1,14 @@
 name: Release
 
 # Builds a deterministic vendored crate archive and a Fedora RPM for a
-# meridian-v* tag once CI passes (ci.yml calls this), or manually via
-# workflow_dispatch, and publishes them as a GitHub prerelease with SHA256SUMS.
+# v* tag once CI passes (ci.yml calls this), or manually via
+# workflow_dispatch, and publishes them as a GitHub release with SHA256SUMS.
 on:
   workflow_call:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to publish, such as meridian-v0.20.0
+        description: Release tag to publish, such as v0.20.0
         required: true
         type: string
 
@@ -35,9 +35,9 @@ jobs:
           import xml.etree.ElementTree as ET
 
           tag = os.environ["TAG"]
-          if not re.fullmatch(r"meridian-v[0-9]+(\.[0-9]+)*", tag):
+          if not re.fullmatch(r"v[0-9]+(\.[0-9]+)*", tag):
               sys.exit(f"not a release tag: {tag}")
-          version = tag.removeprefix("meridian-v")
+          version = tag.removeprefix("v")
           with open("Cargo.toml", "rb") as f:
               cargo = tomllib.load(f)["workspace"]["package"]["version"]
           with open("Cargo.lock", "rb") as f:
@@ -62,8 +62,8 @@ jobs:
           EOF
       - name: Vendor the crates
         run: |
-          ver="${TAG#meridian-v}"
-          dir="spiral-meridian-v${ver}"
+          ver="${TAG#v}"
+          dir="spiral-${ver}"
           mkdir -p "$dir/.cargo" dist
           cargo vendor --locked --versioned-dirs "$dir/vendor" > "$dir/.cargo/config.toml"
           # Paths relative to the source tree, so the tarball unpacks over it.
@@ -98,9 +98,9 @@ jobs:
           path: rpmbuild/SOURCES
       - name: Build
         run: |
-          printf '%s\n' "$TAG" | grep -qxE 'meridian-v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
-          ver="${TAG#meridian-v}"
-          spec=packaging/fedora/spiral-meridian.spec
+          printf '%s\n' "$TAG" | grep -qxE 'v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
+          ver="${TAG#v}"
+          spec=packaging/fedora/spiral.spec
           sed -i "s/^Version:.*/Version:        ${ver}/; s/^Release:.*/Release:        1%{?dist}/" "$spec"
           dnf builddep -y --setopt=install_weak_deps=False "$spec"
           # rpmbuild fetches Source0 from the tag into a directory it does not create itself.
@@ -141,13 +141,13 @@ jobs:
           merge-multiple: true
       - name: Publish
         run: |
-          printf '%s\n' "$TAG" | grep -qxE 'meridian-v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
+          printf '%s\n' "$TAG" | grep -qxE 'v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
           cd dist
           sha256sum * > SHA256SUMS
           # A release that already exists keeps its notes, which may have been edited by hand.
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber *
           else
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-              --title "Spiral ${TAG#meridian-v} (meridian)" --notes-file ../notes/notes.md *
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Spiral ${TAG#v}" --notes-file ../notes/notes.md *
           fi

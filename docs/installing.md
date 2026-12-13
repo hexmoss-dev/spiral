@@ -61,18 +61,10 @@ as long as its `share` directory is in `XDG_DATA_DIRS` (`/usr/local/share` and
 elsewhere, for distributions without `libexec`; build with the same `SPIRAL_LIBEXECDIR`.
 With `DESTDIR` set, the desktop and icon caches are left to the package manager.
 
-Fedora packages from the `sachesi/meridian` Copr repository are published as
-`spiral-meridian`:
+Fedora packages are published in the `sachesi/meridian` Copr repository:
 
     sudo dnf copr enable sachesi/meridian
-    sudo dnf install spiral-meridian
-
-If the GTK4 `spiral` package is already installed, swap it in one transaction:
-
-    sudo dnf swap spiral spiral-meridian
-
-Both packages install the same `spiral` executable, portal backend, desktop entries,
-and D-Bus services, so the installed command remains `spiral`.
+    sudo dnf install spiral
 
 xdg-desktop-portal older than 1.17 only reads portal files from
 `/usr/share/xdg-desktop-portal/portals`; with another prefix, symlink `spiral.portal` there.

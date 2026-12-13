@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [spiral-meridian]
-    tags: ["meridian-v*"]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
-    branches: [spiral-meridian]
+    branches: [main]
   # Weekly, for advisories published since the last push, and against Rawhide, for what
   # the next Fedora's libraries and toolchain will break.
   schedule:
@@ -54,8 +54,8 @@ jobs:
         run: runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR=/run/user/builder just test
       - name: Validate Fedora spec
         run: |
-          rpmspec -P packaging/fedora/spiral-meridian.spec > /dev/null
-          rpmlint packaging/fedora/spiral-meridian.spec
+          rpmspec -P packaging/fedora/spiral.spec > /dev/null
+          rpmlint packaging/fedora/spiral.spec
 
   deny:
     name: Dependencies
@@ -69,7 +69,7 @@ jobs:
   release:
     name: Release
     needs: [check, deny]
-    if: startsWith(github.ref, 'refs/tags/meridian-v')
+    if: startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/release.yml
     permissions:
       contents: write
@@ -78,7 +78,7 @@ jobs:
     name: Copr
     # After the release, whose files the build downloads.
     needs: release
-    if: startsWith(github.ref, 'refs/tags/meridian-v')
+    if: startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/copr.yml
     permissions:
       contents: read

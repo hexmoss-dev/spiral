@@ -1,14 +1,14 @@
 name: Copr
 
 # Triggers a Fedora Copr build in sachesi/meridian for a release tag once its
-# GitHub prerelease archive is published (ci.yml calls this), or manually via
+# GitHub release archive is published (ci.yml calls this), or manually via
 # workflow_dispatch.
 on:
   workflow_call:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to build, such as meridian-v0.20.0
+        description: Release tag to build, such as v0.20.0
         required: true
         type: string
 
@@ -21,8 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     # Listed with the repository's deployments, linking to the package in Copr.
     environment:
-      name: copr-meridian
-      url: https://copr.fedorainfracloud.org/coprs/sachesi/meridian/package/spiral-meridian/
+      name: copr
+      url: https://copr.fedorainfracloud.org/coprs/sachesi/meridian/package/spiral/
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -32,5 +32,5 @@ jobs:
           COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
         run: |
           [ -n "$COPR_WEBHOOK" ] || { echo "COPR_WEBHOOK is not set" >&2; exit 1; }
-          printf '%s\n' "$TAG" | grep -qxE 'meridian-v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
-          curl -fsS -X POST --data "$TAG" "${COPR_WEBHOOK%/}/spiral-meridian/"
+          printf '%s\n' "$TAG" | grep -qxE 'v[0-9]+(\.[0-9]+)*' || { echo "not a release tag: $TAG" >&2; exit 1; }
+          curl -fsS -X POST --data "$TAG" "${COPR_WEBHOOK%/}/spiral/"
