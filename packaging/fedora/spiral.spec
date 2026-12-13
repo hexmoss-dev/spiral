@@ -6,7 +6,7 @@
 Name:           spiral
 Version:        0.21.0
 Release:        1%{?dist}
-Summary:        File manager of the Meridian desktop with a file chooser portal backend
+Summary:        File manager of the Meridian desktop
 
 # Own crates: GPL-3.0-or-later.
 # Statically linked dependency breakdown is installed in LICENSE.dependencies.
@@ -46,13 +46,13 @@ Requires:       meridian-picture-loader%{?_isa}
 Requires:       vulkan-loader%{?_isa}
 Requires:       dbus-common
 Requires:       hicolor-icon-theme
-Requires:       xdg-desktop-portal
 # Thumbnailers, the PDF previewer, and archive tools only run inside bubblewrap;
 # without it they stay disabled rather than running unconfined.
 Requires:       bubblewrap
-# Remote and device mounts (SMB, SFTP, WebDAV, MTP, NFS) run through FUSE3.
-Requires:       fuse3
 
+Recommends:     %{name}-desktop%{?_isa} = %{version}-%{release}
+Recommends:     xdg-desktop-portal-%{name}%{?_isa} = %{version}-%{release}
+Recommends:     %{name}-vfs%{?_isa} = %{version}-%{release}
 # AppImage icons are extracted with unsquashfs inside the thumbnail sandbox.
 Recommends:     squashfs-tools
 
@@ -64,12 +64,85 @@ Spiral is the file manager of the Meridian desktop, written in Rust: grid, list,
 and column views, tabs, a places sidebar with devices, network shares, and
 bookmarks, background file operations with progress, conflict handling, and
 undo, archives through installed system tools, sandboxed thumbnails, quick
-preview, a details panel, desktop icons, FUSE3 mounts for SMB, SFTP, WebDAV,
-MTP, and NFS, and "Open in Terminal".
+preview, a details panel, "Open in Terminal", and the
+org.freedesktop.FileManager1 service.
 
-It provides the org.freedesktop.FileManager1 service and a FileChooser portal
-backend so applications that open and save files through xdg-desktop-portal use
-the same dialog.
+Optional subpackages provide desktop icons (spiral-desktop), the XDG desktop
+portal file chooser backend (xdg-desktop-portal-spiral), and FUSE3 mounts for
+SMB, SFTP, WebDAV, MTP, and NFS (spiral-vfs and its protocol backends).
+
+%package desktop
+Summary:        Desktop icons daemon for Spiral
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+
+%description desktop
+Layer-shell desktop icons daemon (spiral-desktop) for Spiral, with its
+application entry and XDG autostart configuration.
+
+%package -n xdg-desktop-portal-spiral
+Summary:        XDG desktop portal file chooser backend for Spiral
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       dbus-common
+Requires:       xdg-desktop-portal
+
+%description -n xdg-desktop-portal-spiral
+XDG desktop portal FileChooser backend for Spiral so applications that open and
+save files through xdg-desktop-portal use the same file dialog.
+
+%package vfs
+Summary:        FUSE3 virtual filesystem daemon for Spiral
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       dbus-common
+# Remote and device mounts (SMB, SFTP, WebDAV, MTP, NFS) run through FUSE3.
+Requires:       fuse3
+Recommends:     %{name}-vfs-smb%{?_isa} = %{version}-%{release}
+Recommends:     %{name}-vfs-sftp%{?_isa} = %{version}-%{release}
+Recommends:     %{name}-vfs-dav%{?_isa} = %{version}-%{release}
+Recommends:     %{name}-vfs-mtp%{?_isa} = %{version}-%{release}
+Recommends:     %{name}-vfs-nfs%{?_isa} = %{version}-%{release}
+
+%description vfs
+Session supervisor daemon (spiral-vfsd) and D-Bus service managing FUSE3 remote
+and device mounts for Spiral. Protocol workers are packaged separately as
+spiral-vfs-smb, spiral-vfs-sftp, spiral-vfs-dav, spiral-vfs-mtp, and
+spiral-vfs-nfs.
+
+%package vfs-smb
+Summary:        SMB2/3 mount backend for Spiral VFS
+Requires:       %{name}-vfs%{?_isa} = %{version}-%{release}
+
+%description vfs-smb
+FUSE3 SMB2 and SMB3 share mount worker (spiral-vfs-smb) for Spiral VFS.
+
+%package vfs-sftp
+Summary:        SFTP mount backend for Spiral VFS
+Requires:       %{name}-vfs%{?_isa} = %{version}-%{release}
+
+%description vfs-sftp
+FUSE3 SFTP mount worker (spiral-vfs-sftp) for Spiral VFS.
+
+%package vfs-dav
+Summary:        WebDAV mount backend for Spiral VFS
+Requires:       %{name}-vfs%{?_isa} = %{version}-%{release}
+
+%description vfs-dav
+FUSE3 WebDAV mount worker (spiral-vfs-dav) for Spiral VFS.
+
+%package vfs-mtp
+Summary:        MTP device mount backend for Spiral VFS
+Requires:       %{name}-vfs%{?_isa} = %{version}-%{release}
+Requires:       systemd-udev
+
+%description vfs-mtp
+FUSE3 MTP device mount worker (spiral-vfs-mtp) and udev uaccess rules for
+Spiral VFS.
+
+%package vfs-nfs
+Summary:        NFS mount backend for Spiral VFS
+Requires:       %{name}-vfs%{?_isa} = %{version}-%{release}
+
+%description vfs-nfs
+FUSE3 NFS mount worker (spiral-vfs-nfs) for Spiral VFS.
 
 %prep
 %autosetup -n spiral-%{version} -b 1
@@ -204,31 +277,63 @@ done
 %license cargo-vendor.txt
 %doc README.md docs
 %{_bindir}/spiral
-%{_bindir}/spiral-desktop
-%{_libexecdir}/xdg-desktop-portal-spiral
 %{_libexecdir}/spiral-thumbnailer
-%{_libexecdir}/spiral-vfsd
-%{_libexecdir}/spiral-vfs-smb
-%{_libexecdir}/spiral-vfs-sftp
-%{_libexecdir}/spiral-vfs-dav
-%{_libexecdir}/spiral-vfs-mtp
-%{_libexecdir}/spiral-vfs-nfs
 %{_datadir}/applications/%{app_id}.desktop
-%{_datadir}/applications/%{app_id}.Desktop.desktop
-%config(noreplace) %{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
-%{_datadir}/applications/xdg-desktop-portal-spiral.desktop
 %{_metainfodir}/%{app_id}.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 %{_datadir}/icons/hicolor/scalable/actions/view-columns-symbolic.svg
 %{_datadir}/icons/hicolor/scalable/actions/tag-symbolic.svg
-%{_datadir}/xdg-desktop-portal/portals/spiral.portal
 %dir %{_datadir}/thumbnailers
 %{_datadir}/thumbnailers/spiral-odf.thumbnailer
 %{_datadir}/dbus-1/services/%{app_id}.FileManager1.service
+
+%files desktop
+%license LICENSE
+%license LICENSE.dependencies
+%{_bindir}/spiral-desktop
+%{_datadir}/applications/%{app_id}.Desktop.desktop
+%config(noreplace) %{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
+
+%files -n xdg-desktop-portal-spiral
+%license LICENSE
+%license LICENSE.dependencies
+%{_libexecdir}/xdg-desktop-portal-spiral
+%{_datadir}/xdg-desktop-portal/portals/spiral.portal
+%{_datadir}/applications/xdg-desktop-portal-spiral.desktop
 %{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
+
+%files vfs
+%license LICENSE
+%license LICENSE.dependencies
+%{_libexecdir}/spiral-vfsd
 %{_datadir}/dbus-1/services/io.github.meridian_de.Spiral.Vfs1.service
+
+%files vfs-smb
+%license LICENSE
+%license LICENSE.dependencies
+%{_libexecdir}/spiral-vfs-smb
+
+%files vfs-sftp
+%license LICENSE
+%license LICENSE.dependencies
+%{_libexecdir}/spiral-vfs-sftp
+
+%files vfs-dav
+%license LICENSE
+%license LICENSE.dependencies
+%{_libexecdir}/spiral-vfs-dav
+
+%files vfs-mtp
+%license LICENSE
+%license LICENSE.dependencies
+%{_libexecdir}/spiral-vfs-mtp
 %{_udevrulesdir}/60-spiral-mtp.rules
+
+%files vfs-nfs
+%license LICENSE
+%license LICENSE.dependencies
+%{_libexecdir}/spiral-vfs-nfs
 
 %changelog
 * Sun Dec 13 2026 sachesi <xsachesi@pm.me> - 0.21.0-1
