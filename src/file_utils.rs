@@ -868,7 +868,8 @@ pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, fol
                 .cmp(&b.trash_deleted)
                 .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
         };
-        if reversed { ord.reverse() } else { ord }
+        let ord = if reversed { ord.reverse() } else { ord };
+        ord.then_with(|| a.path.cmp(&b.path))
     });
 }
 
