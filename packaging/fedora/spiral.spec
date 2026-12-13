@@ -6,7 +6,7 @@
 Name:           spiral
 Version:        0.20.0
 Release:        1%{?dist}
-Summary:        File manager for Wayland with a file chooser portal backend
+Summary:        File manager of the Meridian desktop with a file chooser portal backend
 
 # Own crates: GPL-3.0-or-later.
 # Statically linked dependency breakdown is installed in LICENSE.dependencies.
@@ -60,12 +60,12 @@ Suggests:       7zip
 Suggests:       xdg-terminal-exec
 
 %description
-Spiral is a file manager for Wayland written in Rust: grid, list, and column
-views, tabs, a places sidebar with devices, network shares, and bookmarks,
-background file operations with progress, conflict handling, and undo, archives
-through installed system tools, sandboxed thumbnails, quick preview, a details
-panel, desktop icons, FUSE3 mounts for SMB, SFTP, WebDAV, MTP, and NFS, and
-"Open in Terminal".
+Spiral is the file manager of the Meridian desktop, written in Rust: grid, list,
+and column views, tabs, a places sidebar with devices, network shares, and
+bookmarks, background file operations with progress, conflict handling, and
+undo, archives through installed system tools, sandboxed thumbnails, quick
+preview, a details panel, desktop icons, FUSE3 mounts for SMB, SFTP, WebDAV,
+MTP, and NFS, and "Open in Terminal".
 
 It provides the org.freedesktop.FileManager1 service and a FileChooser portal
 backend so applications that open and save files through xdg-desktop-portal use

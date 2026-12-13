@@ -1,10 +1,11 @@
 # Spiral
 
-Spiral is a file manager for Wayland, written in Rust. It is also a file chooser portal
-backend, so other applications open and save files in the same dialog.
+The file manager of the Meridian desktop, written in Rust on `meridian-toolkit`. It is
+also a file chooser portal backend, so other applications open and save files in the same
+dialog.
 
-It runs in a session of the `meridian` compositor, which draws its windows and its
-desktop icons, and needs a session bus.
+Windows and desktop icons are drawn by the `meridian` compositor over Wayland, with a
+session bus for the portal, `org.freedesktop.FileManager1`, and FUSE3 mounts.
 
 ![A folder of photos beside the details panel, which gives the size, the date taken, the camera, the lens and the exposure of the selected picture](data/screenshots/02-details-panel.png)
 
