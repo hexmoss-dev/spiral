@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.sachesi.spiral</id>
+  <id>io.github.meridian_de.spiral</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Spiral</name>
@@ -31,11 +31,14 @@
       <li xml:lang="ru">Служба org.freedesktop.FileManager1, чтобы браузеры и мессенджеры могли показать файл в его папке</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.sachesi.spiral.desktop</launchable>
+  <launchable type="desktop-id">io.github.meridian_de.spiral.desktop</launchable>
+  <replaces>
+    <id>io.github.sachesi.spiral</id>
+  </replaces>
   <url type="homepage">https://github.com/meridian-de/spiral</url>
   <url type="bugtracker">https://github.com/meridian-de/spiral/issues</url>
   <url type="vcs-browser">https://github.com/meridian-de/spiral</url>
-  <developer id="io.github.sachesi">
+  <developer id="io.github.meridian_de">
     <name>sachesi</name>
     <name xml:lang="uk">sachesi</name>
     <name xml:lang="ru">sachesi</name>
@@ -76,9 +79,9 @@
   <releases>
     <release version="0.21.0" date="2026-12-13">
       <description>
-        <p>Spiral ships from meridian-de/spiral as the standalone spiral package for the Meridian desktop, with its meridian-toolkit interface and Fluent translation catalogs in English, Ukrainian, and Russian.</p>
-        <p xml:lang="uk">Spiral постачається з meridian-de/spiral як окремий пакунок spiral для стільниці Meridian з інтерфейсом на meridian-toolkit і каталогами перекладів Fluent англійською, українською та російською мовами.</p>
-        <p xml:lang="ru">Spiral поставляется из meridian-de/spiral как отдельный пакет spiral для рабочего стола Meridian с интерфейсом на meridian-toolkit и каталогами переводов Fluent на английском, украинском и русском языках.</p>
+        <p>Spiral ships from meridian-de/spiral as the standalone spiral package with the io.github.meridian_de.spiral application ID for the Meridian desktop, using meridian-toolkit and Fluent translation catalogs in English, Ukrainian, and Russian.</p>
+        <p xml:lang="uk">Spiral постачається з meridian-de/spiral як окремий пакунок spiral з ідентифікатором застосунку io.github.meridian_de.spiral для стільниці Meridian, використовуючи meridian-toolkit і каталоги перекладів Fluent англійською, українською та російською мовами.</p>
+        <p xml:lang="ru">Spiral поставляется из meridian-de/spiral как отдельный пакет spiral с идентификатором приложения io.github.meridian_de.spiral для рабочего стола Meridian, используя meridian-toolkit и каталоги переводов Fluent на английском, украинском и русском языках.</p>
         <p>Sandboxed thumbnailers, file metadata readers, PDF previews, and archive tools omit the /proc mount when a nested namespace blocks mounting it, so thumbnails and details keep working in confined sessions. Application screenshots and links match the meridian-de/spiral release.</p>
         <p xml:lang="uk">Ізольовані генератори мініатюр, зчитувачі метаданих, перегляд PDF і засоби для архівів пропускають монтування /proc у вкладених просторах імен, які його забороняють, тож мініатюри й подробиці працюють у обмежених сеансах. Знімки екрана й посилання вказують на випуск meridian-de/spiral.</p>
         <p xml:lang="ru">Изолированные генераторы миниатюр, чтение метаданных, просмотр PDF и инструменты для архивов пропускают монтирование /proc во вложенных пространствах имён, которые его запрещают, поэтому миниатюры и сведения продолжают работать в ограниченных сеансах. Снимки экрана и ссылки указывают на выпуск meridian-de/spiral.</p>

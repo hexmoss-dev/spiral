@@ -1,5 +1,5 @@
-pub const APP_ID: &str = "io.github.sachesi.spiral";
-pub const DESKTOP_APP_ID: &str = "io.github.sachesi.spiral.Desktop";
+pub const APP_ID: &str = "io.github.meridian_de.spiral";
+pub const DESKTOP_APP_ID: &str = "io.github.meridian_de.spiral.Desktop";
 pub const VERSION: &str = match option_env!("SPIRAL_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),

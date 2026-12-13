@@ -111,7 +111,7 @@ ignored. Local files, shares the system has mounted, the trash, recent files and
 machine is left out. Started by D-Bus for a call, Spiral shows nothing but the window
 that call asks for, and ends when that window closes.
 
-The service file is installed as `io.github.sachesi.spiral.FileManager1.service`, so it
+The service file is installed as `io.github.meridian_de.spiral.FileManager1.service`, so it
 sits beside the one another file manager installs for the same name instead of replacing
 it. With both installed, which of them D-Bus starts is not defined; whichever is already
 running answers.
@@ -126,5 +126,5 @@ file selected.
         --object-path /org/freedesktop/FileManager1 \
         --method org.freedesktop.FileManager1.ShowItems "['file:///etc/hosts']" ""
 
-The application name on the bus is `io.github.sachesi.spiral`; a second `spiral` forwards
+The application name on the bus is `io.github.meridian_de.spiral`; a second `spiral` forwards
 its command line to the first, which opens the windows (or quits, for `-q`).

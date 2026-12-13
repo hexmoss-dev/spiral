@@ -1,7 +1,7 @@
 # Link against Fedora's shared libopus by dropping opusic-sys's bundled default.
 %bcond system_opus 1
 
-%global app_id io.github.sachesi.spiral
+%global app_id io.github.meridian_de.spiral
 
 Name:           spiral
 Version:        0.21.0
@@ -165,8 +165,8 @@ render_template data/%{app_id}.FileManager1.service.in \
   %{buildroot}%{_datadir}/dbus-1/services/%{app_id}.FileManager1.service
 render_template data/org.freedesktop.impl.portal.desktop.spiral.service.in \
   %{buildroot}%{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
-render_template data/io.github.sachesi.Spiral.Vfs1.service.in \
-  %{buildroot}%{_datadir}/dbus-1/services/io.github.sachesi.Spiral.Vfs1.service
+render_template data/io.github.meridian_de.Spiral.Vfs1.service.in \
+  %{buildroot}%{_datadir}/dbus-1/services/io.github.meridian_de.Spiral.Vfs1.service
 
 install -Dpm 0644 data/60-spiral-mtp.rules \
   %{buildroot}%{_udevrulesdir}/60-spiral-mtp.rules
@@ -227,12 +227,12 @@ done
 %{_datadir}/thumbnailers/spiral-odf.thumbnailer
 %{_datadir}/dbus-1/services/%{app_id}.FileManager1.service
 %{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
-%{_datadir}/dbus-1/services/io.github.sachesi.Spiral.Vfs1.service
+%{_datadir}/dbus-1/services/io.github.meridian_de.Spiral.Vfs1.service
 %{_udevrulesdir}/60-spiral-mtp.rules
 
 %changelog
 * Sun Dec 13 2026 sachesi <xsachesi@pm.me> - 0.21.0-1
-- Release 0.21.0 as the standalone spiral package under meridian-de/spiral
+- Release 0.21.0 as the standalone spiral package under meridian-de/spiral with app ID io.github.meridian_de.spiral
 
 * Sat Dec 12 2026 sachesi <xsachesi@pm.me> - 0.20.0-1
 - Package Spiral for Fedora with VFS daemons and offline vendored sources
