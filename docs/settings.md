@@ -1,12 +1,12 @@
 # Settings
 
-Settings are TOML files in `~/.config/io.github.sachesi.spiral` (`$XDG_CONFIG_HOME`
+Settings are TOML files in `~/.config/io.github.meridian_de.spiral` (`$XDG_CONFIG_HOME`
 where it is set), one per group: `general.toml`, `views.toml` and `desktop.toml`. What
 windows last looked like is state, in `window.toml` under
-`~/.local/state/io.github.sachesi.spiral`. Preferences (Ctrl+,) exposes the settings you
+`~/.local/state/io.github.meridian_de.spiral`. Preferences (Ctrl+,) exposes the settings you
 are likely to change; the rest are written by the interface and can be edited by hand:
 
-    # ~/.config/io.github.sachesi.spiral/views.toml
+    # ~/.config/io.github.meridian_de.spiral/views.toml
     captions = ["size", "date_modified", "none"]
 
 A key left out has its default. Changes, from Preferences or to the files, apply

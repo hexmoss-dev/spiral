@@ -1,4 +1,4 @@
-//! Async session-bus client and presentation cache for `io.github.sachesi.Spiral.Vfs1`.
+//! Async session-bus client and presentation cache for `io.github.meridian_de.Spiral.Vfs1`.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -108,7 +108,7 @@ struct PromptEndpoint {
     requests: async_channel::Sender<(PromptRequest, oneshot::Sender<PromptReply>)>,
 }
 
-#[zbus::interface(name = "io.github.sachesi.Spiral.Vfs1.Prompt")]
+#[zbus::interface(name = "io.github.meridian_de.Spiral.Vfs1.Prompt")]
 impl PromptEndpoint {
     async fn ask(
         &self,
@@ -130,9 +130,9 @@ impl PromptEndpoint {
 }
 
 #[zbus::proxy(
-    interface = "io.github.sachesi.Spiral.Vfs1.Manager",
-    default_service = "io.github.sachesi.Spiral.Vfs1",
-    default_path = "/io/github/sachesi/Spiral/Vfs1"
+    interface = "io.github.meridian_de.Spiral.Vfs1.Manager",
+    default_service = "io.github.meridian_de.Spiral.Vfs1",
+    default_path = "/io/github/meridian_de/Spiral/Vfs1"
 )]
 trait VfsManager {
     fn mount(
@@ -869,7 +869,7 @@ impl CoalescedSignals {
     }
 }
 
-/// Subscribes to `io.github.sachesi.Spiral.Vfs1.Manager` signals, draining all
+/// Subscribes to `io.github.meridian_de.Spiral.Vfs1.Manager` signals, draining all
 /// streams continuously and coalescing bursts before notifying `on_event`.
 pub fn watch_signals(on_event: impl Fn(VfsEvent) + 'static) -> meridian_loop::Task {
     meridian_loop::Task::start(async move {

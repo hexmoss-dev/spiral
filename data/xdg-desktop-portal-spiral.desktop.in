@@ -7,5 +7,5 @@ Comment[ru]=Диалоги выбора файлов, показываемые �
 Comment[uk]=Вікна вибору файлів, показані від імені інших застосунків
 Comment=File chooser dialogs shown on behalf of other applications
 Exec=@libexecdir@/xdg-desktop-portal-spiral
-Icon=io.github.sachesi.spiral
+Icon=io.github.meridian_de.spiral
 NoDisplay=true

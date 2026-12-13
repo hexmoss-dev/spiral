@@ -42,7 +42,7 @@ jobs:
               cargo = tomllib.load(f)["workspace"]["package"]["version"]
           with open("Cargo.lock", "rb") as f:
               lock = next(p["version"] for p in tomllib.load(f)["package"] if p["name"] == "spiral")
-          release = ET.parse("data/io.github.sachesi.spiral.metainfo.xml").find("releases/release")
+          release = ET.parse("data/io.github.meridian_de.spiral.metainfo.xml").find("releases/release")
           found = {"Cargo.toml": cargo, "Cargo.lock": lock, "the metainfo": release.get("version")}
           wrong = [f"{where} says {v}" for where, v in found.items() if v != version]
           if wrong:
