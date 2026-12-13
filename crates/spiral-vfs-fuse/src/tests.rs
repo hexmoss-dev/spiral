@@ -1121,6 +1121,11 @@ fn usb_sandbox_blocks_inet_sockets_and_exec_while_allowing_spool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fuse_mount_smoke_test_round_trips_io_and_flush_errno() {
+    if !std::path::Path::new("/dev/fuse").exists()
+        || !std::path::Path::new("/usr/bin/fusermount3").is_file()
+    {
+        return;
+    }
     let mount_dir = tempfile::tempdir().expect("mount tempdir");
     let mount_path = mount_dir.path().to_path_buf();
     let backend = InMemoryBackend::new(rw_caps());
