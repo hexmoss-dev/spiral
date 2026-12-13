@@ -7600,12 +7600,15 @@ mod tests {
             Location::Path(parent.clone()),
             work.clone(),
         ));
-        let (location, pending) = driver.with(|app| {
+        driver.run_until("parent load", |d| {
+            d.with(|app| !app.windows[0].pane().loading)
+        });
+        let (location, selected) = driver.with(|app| {
             let pane = app.windows[0].pane();
-            (pane.location.clone(), pane.pending_select.clone())
+            (pane.location.clone(), pane.selected_paths())
         });
         assert_eq!(location, Location::Path(parent));
-        assert_eq!(pending, [work]);
+        assert_eq!(selected, [work]);
         assert_eq!(
             strip(&mut driver).0.last(),
             dir.path().parent().map(Path::to_path_buf).as_ref(),
