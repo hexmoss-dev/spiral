@@ -11,9 +11,11 @@ use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
 use meridian_toolkit::testing::AppDriver;
 use meridian_toolkit::{App, ClipboardFiles, Modifiers, Role};
-use spiral_core::enums::SortKey;
+use spiral_core::enums::{Scope, SortKey, ViewMode};
+use spiral_core::file_utils;
 use spiral_core::location::Location;
 use spiral_core::ops::{ErrorChoice, Question, Verb};
+use spiral_core::search::{SearchKind, SearchMatch};
 use spiral_core::tr;
 use spiral_core::ui::SpiralApp;
 use spiral_core::ui::state::{Message, Pasting, Reply, WindowDialog, WindowId};
@@ -761,4 +763,451 @@ fn toolbar_location_and_search_input_flows() {
     assert!(driver.with(|app| app.windows()[0].pane().search.text.is_empty()));
     driver.shortcut("Escape");
     assert!(driver.with(|app| !app.windows()[0].pane().search_open));
+}
+
+fn populate_large_dir(ws: &TestWorkspace, prefix: &str, count: usize) {
+    for i in 0..count {
+        ws.write_file(&format!("{prefix}item_{i:03}.txt"), b"x");
+    }
+}
+
+#[test]
+fn open_item_location_in_current_folder_closes_search_and_reveals_item() {
+    let ws = TestWorkspace::new();
+    populate_large_dir(&ws, "", 80);
+    let target = ws.path("item_075.txt");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    assert!(!driver.shows("item_075.txt"));
+
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "item_075".into()));
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["item_075.txt"]);
+
+    driver.send(Message::OpenItemLocation(wid, false));
+    driver.run_until("search closed and target revealed", |d| {
+        d.with(|app| {
+            let pane = app.windows()[0].pane();
+            !pane.search_open
+                && pane.search_results.is_none()
+                && pane.location == Location::Path(ws.root().to_path_buf())
+                && pane.selected_paths() == [target.clone()]
+                && pane.cursor.as_ref() == Some(&target)
+        })
+    });
+    assert!(
+        driver.shows("item_075.txt"),
+        "target item in same folder must scroll into sight"
+    );
+}
+
+#[test]
+fn open_item_location_scrolls_fresh_folder_and_back_returns_to_search() {
+    let ws = TestWorkspace::new();
+    populate_large_dir(&ws, "", 80);
+    let sub = ws.create_dir("sub");
+    populate_large_dir(&ws, "sub/", 80);
+    let target = sub.join("item_075.txt");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+
+    // Scroll down in root, then navigate into sub; sub must start at the top.
+    driver.scroll(4000.0);
+    assert!(driver.shows("item_079.txt"));
+    driver.send(Message::Navigate(wid, 0, Location::Path(sub.clone())));
+    wait_loaded(&mut driver, &Location::Path(sub.clone()));
+    assert!(
+        driver.shows("item_000.txt"),
+        "opening a folder must start scrolled to its top"
+    );
+
+    // Return to root, search, jump to target location, then Backspace back to search.
+    driver.send(Message::Navigate(
+        wid,
+        0,
+        Location::Path(ws.root().to_path_buf()),
+    ));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "item_075".into()));
+    wait_search_done(&mut driver);
+    let sub_idx = driver.with(|app| {
+        app.windows()[0]
+            .pane()
+            .visible_entries()
+            .iter()
+            .position(|e| e.path == target)
+            .expect("nested item_075 in search results")
+    });
+    driver.send(Message::ItemClick(wid, 0, sub_idx, Modifiers::default()));
+    driver.send(Message::OpenItemLocation(wid, false));
+    wait_loaded(&mut driver, &Location::Path(sub));
+    assert!(driver.shows("item_075.txt"));
+
+    driver.send(Message::BackOrUp(wid));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.search_open
+            && pane.search.text == "item_075"
+            && pane.selected_paths() == [target.clone()]
+    }));
+}
+
+#[test]
+fn search_keyboard_focus_navigation_and_exit_paths() {
+    let ws = TestWorkspace::new();
+    let folder = ws.create_dir("alpha_box");
+    ws.write_file("alpha_box/child.txt", b"child");
+    ws.write_file("alpha_note.txt", b"note");
+    ws.write_file("beta.txt", b"beta");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+
+    // Ctrl+F focuses search bar; Back button is enabled even at history_pos == 0.
+    driver.shortcut("<Control>f");
+    driver.type_into_key("search-bar", "alpha");
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["alpha_box", "alpha_note.txt"]);
+
+    // Down from search box moves focus to results; stepping moves to second hit.
+    driver.shortcut("Down");
+    driver.shortcut("Down");
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![ws.path("alpha_note.txt")]
+    );
+
+    // Navigating to the current folder (e.g. via sidebar) closes active search cleanly.
+    driver.send(Message::Navigate(
+        wid,
+        0,
+        Location::Path(ws.root().to_path_buf()),
+    ));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.search_open
+            && pane.search_results.is_none()
+            && pane.selected_paths() == [ws.path("alpha_note.txt")]
+    }));
+
+    // Opening a searched directory in a separate tab leaves the search tab intact.
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "alpha_box".into()));
+    wait_search_done(&mut driver);
+    driver.send(Message::OpenInNewTabs(wid));
+    wait_loaded(&mut driver, &Location::Path(folder.clone()));
+    assert_eq!(driver.with(|app| app.windows()[0].tabs.len()), 2);
+    assert_eq!(visible_names(&driver), vec!["child.txt"]);
+
+    // Tab 0 still has the search open; pressing Back button closes search.
+    driver.send(Message::SelectTab(wid, 0));
+    assert!(driver.with(|app| app.windows()[0].pane().search_open));
+    driver.press(&tr!("back"));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.search_open && pane.search_results.is_none()
+    }));
+
+    // Opening a searched directory in current tab navigates into it cleanly.
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "alpha_box".into()));
+    wait_search_done(&mut driver);
+    driver.send(Message::OpenSelected(wid));
+    wait_loaded(&mut driver, &Location::Path(folder));
+    assert!(driver.with(|app| !app.windows()[0].pane().search_open));
+    assert_eq!(visible_names(&driver), vec!["child.txt"]);
+
+    // Toggling recursive search preference refreshes an active search.
+    driver.send(Message::Navigate(
+        wid,
+        0,
+        Location::Path(ws.root().to_path_buf()),
+    ));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "child".into()));
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["child.txt"]);
+
+    driver.send(Message::PrefRecursiveSearch(Scope::Never));
+    wait_search_done(&mut driver);
+    assert!(visible_names(&driver).is_empty());
+
+    driver.send(Message::PrefRecursiveSearch(Scope::Local));
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["child.txt"]);
+
+    // Pressing Escape while a search is running stops it; a second Escape closes search.
+    driver.send(Message::SearchInput(wid, "alpha".into()));
+    assert!(driver.with(|app| app.windows()[0].pane().searching));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.search_open && !pane.searching
+    }));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| !app.windows()[0].pane().search_open));
+}
+
+#[test]
+fn open_item_location_reveals_nested_file_and_folder_across_view_modes() {
+    let ws = TestWorkspace::new();
+    let sub = ws.create_dir("nested");
+    populate_large_dir(&ws, "nested/", 80);
+    let target_file = sub.join("item_075.txt");
+    for i in 0..40 {
+        ws.create_dir(&format!("nested/dir_{i:02}"));
+    }
+    let target_dir = sub.join("dir_38");
+    ws.write_file("nested/dir_38/inside.txt", b"ok");
+
+    for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+        let (mut driver, wid) = spawn_browser(ws.root());
+        driver.send(Message::SetViewMode(wid, mode));
+
+        // Reveal a nested file far down in a large directory.
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::SearchInput(wid, "item_075".into()));
+        wait_search_done(&mut driver);
+        driver.send(Message::OpenItemLocation(wid, false));
+        wait_loaded(&mut driver, &Location::Path(sub.clone()));
+        assert!(driver.with(|app| {
+            let pane = app.windows()[0].pane();
+            !pane.search_open
+                && pane.search_results.is_none()
+                && pane.selected_paths() == [target_file.clone()]
+                && pane.cursor.as_ref() == Some(&target_file)
+        }));
+        assert!(
+            driver.shows("item_075.txt"),
+            "revealed file must be visible in {mode:?}"
+        );
+
+        // Shift+Step extends selection from the revealed item's anchor.
+        let at = index_of(&driver, "item_075.txt");
+        driver.send(Message::Step(wid, 0, at + 1, shift()));
+        assert_eq!(
+            selected_indices(&driver),
+            vec![at, at + 1],
+            "revealed item must anchor shift-selection in {mode:?}"
+        );
+
+        // Return to root and reveal a nested subdirectory in its parent.
+        driver.send(Message::Navigate(
+            wid,
+            0,
+            Location::Path(ws.root().to_path_buf()),
+        ));
+        wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::SearchInput(wid, "dir_38".into()));
+        wait_search_done(&mut driver);
+        driver.send(Message::OpenItemLocation(wid, false));
+        wait_loaded(&mut driver, &Location::Path(sub.clone()));
+        assert!(driver.with(|app| {
+            let pane = app.windows()[0].pane();
+            pane.selected_paths() == [target_dir.clone()]
+                && pane.cursor.as_ref() == Some(&target_dir)
+        }));
+        assert!(
+            driver.shows("dir_38"),
+            "revealed directory must be visible in {mode:?}"
+        );
+
+        // Pressing Enter immediately opens the revealed directory.
+        driver.shortcut("Return");
+        wait_loaded(&mut driver, &Location::Path(target_dir.clone()));
+        assert_eq!(visible_names(&driver), vec!["inside.txt"]);
+    }
+}
+
+#[test]
+fn open_item_location_reveals_hidden_target_in_current_and_other_tab() {
+    let ws = TestWorkspace::new();
+    let sub = ws.create_dir("sub");
+    populate_large_dir(&ws, "sub/", 40);
+    let hidden = ws.write_file("sub/.secret_target.txt", b"hidden");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.send(Message::ToggleHidden(wid));
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "secret_target".into()));
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec![".secret_target.txt"]);
+
+    // Turn hidden back off in prefs and pane before revealing in another tab.
+    driver.with(|_| spiral_core::prefs::change_views(|v| v.show_hidden = false));
+    driver.send(Message::OpenItemLocation(wid, true));
+    wait_loaded(&mut driver, &Location::Path(sub.clone()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.show_hidden
+            && pane.selected_paths() == [hidden.clone()]
+            && pane.cursor.as_ref() == Some(&hidden)
+    }));
+    assert!(driver.shows(".secret_target.txt"));
+
+    // Back in tab 0, search results stay intact; reveal in current tab with hidden off.
+    driver.send(Message::SelectTab(wid, 0));
+    driver.send(Message::OpenProperties(
+        wid,
+        Some(Box::new(file_utils::inspect_path(&hidden, false).unwrap())),
+    ));
+    driver.send(Message::ToggleHidden(wid));
+    driver.send(Message::RevealFromProperties(
+        wid,
+        sub.clone(),
+        Some(hidden.clone()),
+    ));
+    wait_loaded(&mut driver, &Location::Path(sub));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.show_hidden && pane.selected_paths() == [hidden.clone()]
+    }));
+}
+
+#[test]
+fn clear_search_selects_and_scrolls_to_enclosing_item_and_preserves_cursor() {
+    let ws = TestWorkspace::new();
+    for i in 0..80 {
+        ws.create_dir(&format!("folder_{i:03}"));
+    }
+    ws.write_file("folder_075/needle.txt", b"deep");
+    let holder = ws.path("folder_075");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    assert!(!driver.shows("folder_075"));
+
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "needle".into()));
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["needle.txt"]);
+
+    driver.send(Message::ClearSearch(wid));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.search_open
+            && pane.search_results.is_none()
+            && pane.selected_paths() == [holder.clone()]
+            && pane.cursor.as_ref() == Some(&holder)
+    }));
+    assert!(
+        driver.shows("folder_075"),
+        "clearing search must scroll enclosing folder into sight"
+    );
+}
+
+#[test]
+fn search_refreshes_on_hidden_toggle_and_cleans_up_on_location_edit_or_filter_reset() {
+    let ws = TestWorkspace::new();
+    let sub = ws.create_dir("zzz_dir");
+    ws.write_file("aaa.txt", b"a");
+    ws.write_file("public_report.txt", b"pub");
+    ws.write_file(".hidden_report.txt", b"sec");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+
+    // Toggling hidden while searching refreshes search results.
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "report".into()));
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["public_report.txt"]);
+
+    driver.send(Message::ToggleHidden(wid));
+    driver.run_until("hidden search result appeared", |d| {
+        let names = visible_names(d);
+        names.iter().any(|n| n == ".hidden_report.txt")
+            && names.iter().any(|n| n == "public_report.txt")
+    });
+
+    driver.send(Message::ToggleHidden(wid));
+    driver.run_until("hidden search result removed", |d| {
+        visible_names(d) == vec!["public_report.txt"]
+    });
+
+    // Ctrl+L (StartEditLocation) cleanly closes active search results.
+    driver.send(Message::StartEditLocation(wid));
+    driver.send(Message::CancelEditLocation(wid));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.search_open && pane.search_results.is_none() && !pane.searching
+    }));
+
+    // Resetting kind filter back to Any with empty text restores folder selection accurately.
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchKindChanged(wid, SearchKind::Folders));
+    wait_search_done(&mut driver);
+    assert_eq!(visible_names(&driver), vec!["zzz_dir"]);
+    driver.send(Message::SearchKindChanged(wid, SearchKind::Any));
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![sub.clone()]
+    );
+
+    // Navigating away resets search filters so the next search starts clean.
+    driver.send(Message::SearchKindChanged(wid, SearchKind::Folders));
+    driver.send(Message::SearchMatchChanged(wid, SearchMatch::Content));
+    driver.send(Message::Navigate(wid, 0, Location::Path(sub.clone())));
+    wait_loaded(&mut driver, &Location::Path(sub));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.search.kind == SearchKind::Any && pane.search.match_mode == SearchMatch::Name
+    }));
+}
+
+#[test]
+fn search_ignores_stale_batches_and_sorts_duplicate_names_stably() {
+    let ws = TestWorkspace::new();
+    let a = ws.write_file("alpha/readme.txt", b"a");
+    let b = ws.write_file("beta/readme.txt", b"b");
+    let other = ws.write_file("gamma/other.txt", b"c");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "readme".into()));
+    let generation = driver.with(|app| app.windows()[0].pane().search_gen);
+
+    let entry_a = file_utils::inspect_path(&a, false).unwrap();
+    let entry_b = file_utils::inspect_path(&b, false).unwrap();
+    let entry_other = file_utils::inspect_path(&other, false).unwrap();
+
+    // Deliver in reverse path order; sorting must break ties by path deterministically.
+    driver.send(Message::SearchLoaded {
+        win: wid,
+        tab: 0,
+        pane: 0,
+        generation,
+        entries: vec![entry_b.clone(), entry_a.clone()],
+        finished: true,
+    });
+    assert_eq!(
+        driver.with(|app| {
+            app.windows()[0]
+                .pane()
+                .visible_entries()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect::<Vec<_>>()
+        }),
+        vec![a, b]
+    );
+
+    // Closing search rejects late batches from the previous generation.
+    driver.send(Message::ClearSearch(wid));
+    driver.send(Message::SearchLoaded {
+        win: wid,
+        tab: 0,
+        pane: 0,
+        generation,
+        entries: vec![entry_other],
+        finished: true,
+    });
+    assert!(driver.with(|app| app.windows()[0].pane().search_results.is_none()));
 }
