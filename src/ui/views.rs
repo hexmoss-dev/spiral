@@ -1185,6 +1185,8 @@ struct GridKey {
     pane_idx: usize,
     is_active: bool,
     location: Location,
+    listed_at: Option<Location>,
+    has_search_results: bool,
     entries: Rc<Vec<FileEntry>>,
     selection: Selection,
     sel_mode: bool,
@@ -1203,6 +1205,8 @@ impl PartialEq for GridKey {
             && self.pane_idx == other.pane_idx
             && self.is_active == other.is_active
             && self.location == other.location
+            && self.listed_at == other.listed_at
+            && self.has_search_results == other.has_search_results
             && Rc::ptr_eq(&self.entries, &other.entries)
             && self.selection == other.selection
             && self.sel_mode == other.sel_mode
@@ -1228,6 +1232,8 @@ fn build_grid(
         pane_idx,
         is_active,
         location: pane.location.clone(),
+        listed_at: pane.listed_at.clone(),
+        has_search_results: pane.search_results.is_some(),
         entries: pane.visible_entries_rc(),
         selection: pane.selection.clone(),
         sel_mode: pane.selection_mode,
@@ -1303,11 +1309,17 @@ fn render_grid(key: &GridKey) -> View<Message> {
         None => grid_view,
     };
 
-    scroll(Axis::Down, grid_view.margin(Insets::all(12.0)))
-        .scroll_insets(0.0, 0.0)
-        .expand()
-        .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-        .into()
+    scroll(
+        Axis::Down,
+        grid_view
+            .key(pane_focus_key(win_id, pane_idx))
+            .margin(Insets::all(12.0)),
+    )
+    .scroll_insets(0.0, 0.0)
+    .expand()
+    .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+    .key(("grid-scroll", key.listed_at.clone(), key.has_search_results))
+    .into()
 }
 
 struct ListKey {
@@ -1315,6 +1327,7 @@ struct ListKey {
     pane_idx: usize,
     is_active: bool,
     location: Location,
+    listed_at: Option<Location>,
     entries: Rc<Vec<FileEntry>>,
     depths: Option<Rc<Vec<usize>>>,
     has_search_results: bool,
@@ -1341,6 +1354,7 @@ impl PartialEq for ListKey {
             && self.pane_idx == other.pane_idx
             && self.is_active == other.is_active
             && self.location == other.location
+            && self.listed_at == other.listed_at
             && Rc::ptr_eq(&self.entries, &other.entries)
             && match (&self.depths, &other.depths) {
                 (None, None) => true,
@@ -1386,6 +1400,7 @@ fn build_list(
         pane_idx,
         is_active,
         location: pane.location.clone(),
+        listed_at: pane.listed_at.clone(),
         entries: pane.visible_entries_rc(),
         depths: if pane.search_results.is_some() {
             None
@@ -1712,6 +1727,7 @@ fn decorate_file_row(
     let drag_entries = Rc::clone(&ctx.entries);
     let drag_selection = ctx.selection.clone();
     let mut row = row
+        .on_key(move |keystroke| row_open_key(win_id, keystroke))
         .on_secondary_press(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false))
         .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
         .on_drag(move |drag| menu_left(win_id, &drag))
@@ -1738,6 +1754,22 @@ fn decorate_file_row(
         row = row.opacity(HIDDEN);
     }
     row.key(entry.path.clone())
+}
+
+fn row_open_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
+    let keys = keystroke.modifiers;
+    let plain = keystroke.pressed
+        && !keystroke.repeat
+        && !keys.control
+        && !keys.alt
+        && !keys.logo
+        && !keys.shift;
+    (plain
+        && matches!(
+            keystroke.keysym,
+            Keysym::Return | Keysym::KP_Enter | Keysym::ISO_Enter
+        ))
+    .then_some(Message::OpenSelected(win_id))
 }
 
 fn list_key_message(
@@ -1819,10 +1851,11 @@ fn build_list_table(
         Message::Step(win_id, pane_idx, to, keys)
     });
     let tbl = if key.is_active { tbl.autofocus() } else { tbl };
-    match cursor {
+    let tbl: View<Message> = match cursor {
         Some(at) => tbl.scroll_into_view(at, at, key.stepped).into(),
         None => tbl.into(),
-    }
+    };
+    tbl.key(("list-table", key.listed_at.clone(), key.has_search_results))
 }
 
 fn render_list(key: &ListKey) -> View<Message> {
@@ -1880,6 +1913,11 @@ fn dim(text: String) -> meridian_toolkit::Label<Message> {
 
 fn date(at: Option<&jiff::Timestamp>) -> String {
     at.map(crate::prefs::date).unwrap_or_default()
+}
+
+/// The key of a pane's file list or grid, focused when search closes or results take focus.
+pub(crate) fn pane_focus_key(win_id: WindowId, pane_idx: usize) -> (&'static str, WindowId, usize) {
+    ("pane-files", win_id, pane_idx)
 }
 
 /// The key of the empty view at the end of a pane's Columns view, brought
@@ -2273,9 +2311,13 @@ fn here_column(
         Some(at) => rows.scroll_into_view(at, at, pane.stepped),
         None => rows,
     };
-    strip_scroll(rows)
+    strip_scroll(rows.key(pane_focus_key(win_id, pane_idx)))
         .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-        .key("strip-here")
+        .key((
+            "strip-here",
+            pane.listed_at.clone(),
+            pane.search_results.is_some(),
+        ))
 }
 
 /// What a press on a drive tells.

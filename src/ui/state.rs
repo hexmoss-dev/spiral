@@ -534,18 +534,56 @@ impl PaneState {
         self.reveal = true;
     }
 
+    /// Closes search and reveals `files` in the current folder; returns whether
+    /// the folder still needs to be read before `files` can be shown.
+    pub fn reveal_here(&mut self, files: Vec<PathBuf>, needs_hidden: bool) -> bool {
+        self.stop_search();
+        self.search_open = false;
+        self.search_results = None;
+        self.search = SearchQuery::default();
+        self.location_editing = false;
+        self.selection_mode = false;
+        let unhid = needs_hidden && !self.show_hidden;
+        if unhid {
+            self.show_hidden = true;
+            self.strip.clear();
+            self.strip_next = None;
+        }
+        let present = self
+            .visible_entries()
+            .iter()
+            .find(|e| files.contains(&e.path))
+            .map(|e| e.path.clone());
+        if !unhid
+            && self.listed
+            && !self.loading
+            && let Some(first) = present
+        {
+            self.select_paths(&files);
+            self.cursor = Some(first);
+            self.stepped += 1;
+            self.reveal = false;
+            return false;
+        }
+        self.show_once_read(files);
+        true
+    }
+
     /// Selects `wanted` among what has been read, and when they are to be shown,
-    /// moves the cursor to the first of them listed so far.
-    pub fn select_read(&mut self, wanted: &[PathBuf]) {
+    /// moves the cursor to the first of them listed so far. Returns whether an
+    /// item was brought into sight.
+    pub fn select_read(&mut self, wanted: &[PathBuf]) -> bool {
         self.select_paths(wanted);
         if !self.reveal {
-            return;
+            return false;
         }
         let first = (self.visible_entries().iter()).find(|e| wanted.contains(&e.path));
         if let Some(first) = first.map(|e| e.path.clone()) {
             self.cursor = Some(first);
             self.stepped += 1;
-            self.reveal = false;
+            true
+        } else {
+            false
         }
     }
 
@@ -560,7 +598,28 @@ impl PaneState {
             .map(|(i, _)| i)
             .collect();
         self.selection.clear();
-        self.selection.band(at, Modifiers::default());
+        if let Some(&first) = at.first() {
+            self.selection.press(first, Modifiers::default());
+            if at.len() > 1 {
+                self.selection.band(at, Modifiers::default());
+            }
+        }
+    }
+
+    /// Keeps a valid selection and cursor on search results: chooses the first
+    /// hit when none is chosen, and realigns the cursor if it left the list.
+    pub fn sync_search_cursor(&mut self) {
+        if self.selection.is_empty() && !self.visible_entries().is_empty() {
+            let first = self.visible_entries()[0].path.clone();
+            self.select_paths(std::slice::from_ref(&first));
+            self.cursor = Some(first);
+        } else if self
+            .cursor
+            .as_ref()
+            .is_none_or(|c| !self.visible_entries().iter().any(|e| &e.path == c))
+        {
+            self.cursor = self.selected_paths().into_iter().next();
+        }
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -612,6 +671,15 @@ impl PaneState {
             self.search = query;
             self.search_results = results;
         }
+        if self.search_results.is_some() && !left.selected.is_empty() {
+            self.select_paths(&left.selected);
+            self.cursor = self
+                .visible_entries()
+                .iter()
+                .find(|e| left.selected.contains(&e.path))
+                .map(|e| e.path.clone());
+        }
+        self.reveal = !left.selected.is_empty();
         self.pending_select = left.selected;
     }
 
@@ -644,10 +712,24 @@ impl PaneState {
                     keep.push(toward);
                 }
             }
+        } else {
+            keep = chosen;
         }
         self.select_paths(&keep);
+        if let Some(first) = self
+            .visible_entries()
+            .iter()
+            .find(|e| keep.contains(&e.path))
+            .map(|e| e.path.clone())
+        {
+            self.cursor = Some(first);
+            self.stepped += 1;
+        } else {
+            self.cursor = None;
+        }
         if self.loading {
             self.pending_select = keep;
+            self.reveal = !self.pending_select.is_empty();
         }
     }
 
@@ -685,7 +767,8 @@ impl PaneState {
         self.selection_mode = false;
         self.search_open = false;
         self.search_results = None;
-        self.search.text.clear();
+        self.search = SearchQuery::default();
+        self.cursor = None;
         self.location_editing = false;
         self.expanded_dirs.clear();
         self.expanded_children.clear();
@@ -1016,6 +1099,7 @@ pub enum Message {
     SearchDateChanged(WindowId, SearchDate),
     SearchMatchChanged(WindowId, SearchMatch),
     ClearSearch(WindowId),
+    FocusSearchResults(WindowId),
     /// Back to the search the folder was opened from, else up to its parent.
     BackOrUp(WindowId),
 
@@ -1045,6 +1129,7 @@ pub enum Message {
         win: WindowId,
         tab: usize,
         pane: usize,
+        generation: u64,
         gone: Vec<PathBuf>,
     },
     /// Stop the folder or the search coming in, keeping what has.

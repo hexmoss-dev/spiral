@@ -1251,7 +1251,7 @@ impl SpiralApp {
             if !finished {
                 p.relist_tree();
                 p.select_read(&wanted);
-                return Some(false);
+                return Some((false, false));
             }
             p.loading = false;
             p.error = error;
@@ -1263,13 +1263,18 @@ impl SpiralApp {
                 p.view_mode = crate::folder::guessed_view(&p.entries, p.view_mode);
             }
             p.relist_tree();
-            p.select_read(&wanted);
+            let revealed = p.select_read(&wanted);
             p.reveal = false;
             let again = std::mem::take(&mut p.search_again);
-            Some(again && w.active_tab == tab && w.tab().active_pane == pane)
+            let search_open = p.search_open;
+            let active = w.active_tab == tab && w.tab().active_pane == pane;
+            Some((again && active, revealed && active && !search_open))
         });
-        if let Some(again) = listed {
+        if let Some((again, focus_files)) = listed {
             self.refresh_details_metadata(win);
+            if focus_files {
+                self.focus_pane_files(win, pane);
+            }
             if again {
                 self.trigger_search(win, true);
             }
@@ -1286,16 +1291,20 @@ impl SpiralApp {
         entries: Vec<FileEntry>,
         finished: bool,
     ) {
-        if let Some(w) = self.win_mut(win)
-            && let Some(p) = w.tabs.get_mut(tab).and_then(|t| t.panes.get_mut(pane))
-            && p.search_gen == generation
-        {
+        let active = self.win_mut(win).is_some_and(|w| {
+            let is_active = w.active_tab == tab && w.tab().active_pane == pane;
+            let Some(p) = w.tabs.get_mut(tab).and_then(|t| t.panes.get_mut(pane)) else {
+                return false;
+            };
+            if !p.search_open || p.search_gen != generation {
+                return false;
+            }
             let kept = p.selected_paths();
             let results = Rc::make_mut(p.search_results.get_or_insert_with(|| Rc::new(Vec::new())));
             // A search going on from results brought back adds only what
             // they do not hold.
-            let held: HashSet<PathBuf> = results.iter().map(|e| e.path.clone()).collect();
-            results.extend(entries.into_iter().filter(|e| !held.contains(&e.path)));
+            let mut held: HashSet<PathBuf> = results.iter().map(|e| e.path.clone()).collect();
+            results.extend(entries.into_iter().filter(|e| held.insert(e.path.clone())));
             let folders_first = crate::prefs::folders_first();
             file_utils::sort_entries(results, p.sort_key, p.sort_reversed, folders_first);
             if finished {
@@ -1303,17 +1312,20 @@ impl SpiralApp {
             }
             p.select_paths(&kept);
             // The first result is chosen until another is, so Return opens it.
-            if p.selection.chosen().next().is_none() && !p.visible_entries().is_empty() {
-                p.select_paths(&[p.visible_entries()[0].path.clone()]);
-            }
+            p.sync_search_cursor();
+            is_active
+        });
+        if active {
+            self.refresh_details_metadata(win);
         }
     }
 
     /// Takes out of the results a pane brought back what has gone since.
     fn prune_search(&self, win: WindowId, tab: usize, pane: usize) {
-        let Some(results) = self
+        let Some((generation, results)) = self
             .win(win)
-            .and_then(|w| w.tabs.get(tab)?.panes.get(pane)?.search_results.as_ref())
+            .and_then(|w| w.tabs.get(tab)?.panes.get(pane))
+            .and_then(|p| Some((p.search_gen, p.search_results.as_ref()?)))
         else {
             return;
         };
@@ -1335,6 +1347,7 @@ impl SpiralApp {
                     win,
                     tab,
                     pane,
+                    generation,
                     gone,
                 });
             }
@@ -1350,15 +1363,15 @@ impl SpiralApp {
         };
         let (tab, pane_idx) = (w.active_tab, w.tab().active_pane);
         let pane = w.pane_mut();
-        pane.stop_search();
-        pane.search_cancel = Arc::new(AtomicBool::new(false));
         let mut query = pane.search.clone();
         query.show_hidden = pane.show_hidden;
         query.recursive = crate::prefs::recursive_search_for(&pane.location);
         if query.is_empty() {
-            pane.search_results = None;
+            pane.end_search();
             return;
         }
+        pane.stop_search();
+        pane.search_cancel = Arc::new(AtomicBool::new(false));
         if !keep {
             pane.search_results = Some(Rc::new(Vec::new()));
         }
@@ -1569,6 +1582,28 @@ impl SpiralApp {
         }
     }
 
+    fn focus_pane_files(&self, win_id: WindowId, pane_idx: usize) {
+        let Some(pane) = self.win(win_id).and_then(|w| w.tab().panes.get(pane_idx)) else {
+            return;
+        };
+        match pane.view_mode {
+            ViewMode::Grid | ViewMode::Columns => {
+                self.sender.focus(views::pane_focus_key(win_id, pane_idx));
+            }
+            ViewMode::List => {
+                let target = pane
+                    .cursor
+                    .as_ref()
+                    .filter(|c| pane.visible_entries().iter().any(|e| &e.path == *c))
+                    .cloned()
+                    .or_else(|| pane.visible_entries().first().map(|e| e.path.clone()));
+                if let Some(path) = target {
+                    self.sender.focus(path);
+                }
+            }
+        }
+    }
+
     fn navigate_pane(&mut self, win_id: WindowId, pane_idx: usize, loc: Location) {
         if self
             .win(win_id)
@@ -1577,19 +1612,76 @@ impl SpiralApp {
             desktop::open_in_files(&loc);
             return;
         }
-        let Some(tab_idx) = self.win_mut(win_id).map(|w| {
+        let Some((tab_idx, closed_search)) = self.win_mut(win_id).map(|w| {
             let ti = w.active_tab;
+            let mut closed_search = false;
             if let Some(tab) = w.tabs.get_mut(ti)
                 && let Some(pane) = tab.panes.get_mut(pane_idx)
             {
-                pane.push_location(loc);
+                if pane.location == loc && pane.search_open {
+                    pane.end_search();
+                    pane.search_open = false;
+                    pane.search = crate::search::SearchQuery::default();
+                    closed_search = true;
+                } else {
+                    pane.push_location(loc);
+                }
             }
             w.context_menu = None;
-            ti
+            (ti, closed_search)
         }) else {
             return;
         };
+        if closed_search {
+            self.refresh_details_metadata(win_id);
+            self.focus_pane_files(win_id, pane_idx);
+            return;
+        }
         self.load_pane(win_id, tab_idx, pane_idx);
+    }
+
+    fn reveal_in_pane(
+        &mut self,
+        win_id: WindowId,
+        pane_idx: usize,
+        folder: PathBuf,
+        files: Vec<PathBuf>,
+    ) {
+        let loc = Location::Path(folder);
+        if self
+            .win(win_id)
+            .is_some_and(|w| w.kind == WindowKind::Desktop)
+        {
+            desktop::open_in_files(&loc);
+            return;
+        }
+        let needs_hidden = files.iter().any(|p| is_hidden_path(p));
+        let Some((tab_idx, needs_load)) = self.win_mut(win_id).map(|w| {
+            let ti = w.active_tab;
+            w.context_menu = None;
+            let Some(pane) = w.tabs.get_mut(ti).and_then(|t| t.panes.get_mut(pane_idx)) else {
+                return (ti, false);
+            };
+            let needs_load = if pane.location == loc {
+                pane.reveal_here(files, needs_hidden)
+            } else {
+                pane.push_location(loc);
+                if needs_hidden {
+                    pane.show_hidden = true;
+                }
+                pane.show_once_read(files);
+                true
+            };
+            (ti, needs_load)
+        }) else {
+            return;
+        };
+        if needs_load {
+            self.load_pane(win_id, tab_idx, pane_idx);
+        } else {
+            self.refresh_details_metadata(win_id);
+            self.focus_pane_files(win_id, pane_idx);
+        }
     }
 
     fn open_strip_menu(&mut self, target: StripMenuTarget) {
@@ -2655,6 +2747,7 @@ impl SpiralApp {
             let pane = w.pane_mut();
             pane.search_again = pane.search_open && !pane.search.is_empty();
             if pane.search_again {
+                pane.stop_search();
                 pane.search_results = Some(Rc::new(Vec::new()));
             }
         }
@@ -2666,7 +2759,11 @@ impl SpiralApp {
     fn on_start_edit_location(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             let pane = w.pane_mut();
-            pane.search_open = false;
+            if pane.search_open {
+                pane.end_search();
+                pane.search_open = false;
+                pane.search = crate::search::SearchQuery::default();
+            }
             pane.location_editing = true;
             pane.location_input = pane.location.editable_text();
             pane.location_completion = None;
@@ -2725,19 +2822,29 @@ impl SpiralApp {
     }
 
     fn on_toggle_search(&mut self, wid: WindowId) {
-        if let Some(w) = self.win_mut(wid) {
+        let outcome = self.win_mut(wid).and_then(|w| {
+            let pane_idx = w.tab().active_pane;
             let pane = w.pane_mut();
             if pane.location == Location::Computer {
-                return;
+                return None;
             }
             pane.location_editing = false;
             pane.search_open = !pane.search_open;
             if pane.search_open {
-                self.sender.focus("search-bar");
+                Some((true, pane_idx))
             } else {
                 pane.end_search();
                 pane.search = crate::search::SearchQuery::default();
+                Some((false, pane_idx))
             }
+        });
+        match outcome {
+            Some((true, _)) => self.sender.focus("search-bar"),
+            Some((false, pane_idx)) => {
+                self.refresh_details_metadata(wid);
+                self.focus_pane_files(wid, pane_idx);
+            }
+            None => {}
         }
     }
 
@@ -2776,18 +2883,48 @@ impl SpiralApp {
     }
 
     fn on_clear_search(&mut self, wid: WindowId) {
-        if let Some(w) = self.win_mut(wid) {
+        let pane_idx = self.win_mut(wid).map(|w| {
+            let pane_idx = w.tab().active_pane;
             let pane = w.pane_mut();
             pane.end_search();
             pane.search_open = false;
             pane.search = crate::search::SearchQuery::default();
+            pane_idx
+        });
+        if let Some(pane_idx) = pane_idx {
+            self.refresh_details_metadata(wid);
+            self.focus_pane_files(wid, pane_idx);
         }
     }
 
-    fn on_search_gone(&mut self, win: WindowId, tab: usize, pane: usize, gone: Vec<PathBuf>) {
+    fn on_focus_search_results(&mut self, wid: WindowId) {
+        let pane_idx = self.win_mut(wid).and_then(|w| {
+            let pane_idx = w.tab().active_pane;
+            let pane = w.pane_mut();
+            if !pane.search_open || pane.visible_entries().is_empty() {
+                return None;
+            }
+            pane.sync_search_cursor();
+            Some(pane_idx)
+        });
+        if let Some(pane_idx) = pane_idx {
+            self.focus_pane_files(wid, pane_idx);
+        }
+    }
+
+    fn on_search_gone(
+        &mut self,
+        win: WindowId,
+        tab: usize,
+        pane: usize,
+        generation: u64,
+        gone: Vec<PathBuf>,
+    ) {
         if let Some(p) = self
             .win_mut(win)
             .and_then(|w| w.tabs.get_mut(tab)?.panes.get_mut(pane))
+            && p.search_open
+            && p.search_gen == generation
             && let Some(results) = p.search_results.as_ref()
         {
             let kept = p.selected_paths();
@@ -2797,6 +2934,12 @@ impl SpiralApp {
                 .collect();
             p.search_results = Some(Rc::new(left));
             p.select_paths(&kept);
+            if p.cursor
+                .as_ref()
+                .is_some_and(|c| !p.visible_entries().iter().any(|e| &e.path == c))
+            {
+                p.cursor = p.selected_paths().into_iter().next();
+            }
         }
     }
 
@@ -2947,6 +3090,11 @@ impl SpiralApp {
             pane.show_hidden = !pane.show_hidden;
             pane.strip.clear();
             pane.strip_next = None;
+            if pane.search_open && !pane.search.is_empty() {
+                pane.stop_search();
+                pane.search_again = true;
+                pane.search_results = Some(Rc::new(Vec::new()));
+            }
             let val = pane.show_hidden;
             crate::prefs::change_views(|v| v.show_hidden = val);
             w.context_menu = None;
@@ -3052,6 +3200,10 @@ impl SpiralApp {
         location: Location,
         path: PathBuf,
     ) {
+        if let Location::Path(folder) = location {
+            self.reveal_in_pane(wid, pane_idx, folder, vec![path]);
+            return;
+        }
         self.navigate_pane(wid, pane_idx, location);
         if let Some(pane) = self
             .win_mut(wid)
@@ -3325,6 +3477,10 @@ impl SpiralApp {
             if !pane.selection.is_chosen(idx) {
                 pane.selection.press(idx, Modifiers::default());
             }
+            pane.cursor = pane
+                .visible_entries()
+                .get(idx)
+                .map(|entry| entry.path.clone());
             let paths = pane.selected_paths();
             if !paths.is_empty() {
                 w.context_menu = Some(ContextMenu::Item {
@@ -3511,8 +3667,12 @@ impl SpiralApp {
             return;
         };
         if new_tab {
+            let needs_hidden = is_hidden_path(&file);
             let Some(tab_idx) = self.win_mut(wid).map(|w| {
                 let mut tab = TabState::new(Location::Path(folder));
+                if needs_hidden {
+                    tab.pane_mut().show_hidden = true;
+                }
                 tab.pane_mut().show_once_read(vec![file]);
                 w.tabs.push(tab);
                 w.active_tab = w.tabs.len() - 1;
@@ -3523,10 +3683,7 @@ impl SpiralApp {
             self.load_pane(wid, tab_idx, 0);
         } else {
             let pane_idx = self.win(wid).map_or(0, |w| w.tab().active_pane);
-            if let Some(w) = self.win_mut(wid) {
-                w.pane_mut().show_once_read(vec![file]);
-            }
-            self.navigate_pane(wid, pane_idx, Location::Path(folder));
+            self.reveal_in_pane(wid, pane_idx, folder, vec![file]);
         }
     }
 
@@ -5374,9 +5531,8 @@ impl SpiralApp {
         let pane_idx = self.win(wid).map_or(0, |w| w.tab().active_pane);
         if let Some(w) = self.win_mut(wid) {
             w.toast = None;
-            w.pane_mut().show_once_read(files);
         }
-        self.navigate_pane(wid, pane_idx, Location::Path(folder));
+        self.reveal_in_pane(wid, pane_idx, folder, files);
     }
 
     fn on_file_manager1(&mut self, req: FileManager1Request) {
@@ -5520,6 +5676,7 @@ impl SpiralApp {
             Message::SearchDateChanged(wid, date) => self.on_search_date_changed(wid, date),
             Message::SearchMatchChanged(wid, mode) => self.on_search_match_changed(wid, mode),
             Message::ClearSearch(wid) => self.on_clear_search(wid),
+            Message::FocusSearchResults(wid) => self.on_focus_search_results(wid),
             other => return Some(other),
         }
         None
@@ -5548,8 +5705,9 @@ impl SpiralApp {
                 win,
                 tab,
                 pane,
+                generation,
                 gone,
-            } => self.on_search_gone(win, tab, pane, gone),
+            } => self.on_search_gone(win, tab, pane, generation, gone),
             Message::Stop(wid) => self.on_stop(wid),
             Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(batch),
             Message::DetailsFactsReady { win, path, facts } => {
@@ -6050,6 +6208,18 @@ impl SpiralApp {
             Message::PrefThumbnails(s) => crate::prefs::change_general(|g| g.thumbnails = s),
             Message::PrefRecursiveSearch(s) => {
                 crate::prefs::change_general(|g| g.recursive_search = s);
+                let active: Vec<WindowId> = self
+                    .windows
+                    .iter()
+                    .filter(|w| {
+                        let pane = w.pane();
+                        pane.search_open && !pane.search.is_empty()
+                    })
+                    .map(|w| w.id)
+                    .collect();
+                for wid in active {
+                    self.trigger_search(wid, false);
+                }
             }
             Message::PrefItemCounts(s) => crate::prefs::change_general(|g| g.item_counts = s),
             Message::PrefThumbnailLimit(mb) => {
@@ -6450,6 +6620,12 @@ fn window_shortcuts(mut body: Body<Message>, win: &WindowState) -> Body<Message>
         body = body.shortcut("Escape", Message::ExitSelectionMode(wid));
     }
     body
+}
+
+/// Whether the last path segment starts with `.` (hidden on Unix).
+fn is_hidden_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
 }
 
 /// Control held alone, as a press adding to a selection.
@@ -9156,5 +9332,73 @@ mod tests {
         });
         assert!(driver.shows(&tr!("show-on-every-display")));
         assert!(!driver.shows(&tr!("file-sizes")));
+    }
+
+    #[test]
+    fn streaming_folder_batches_re_scroll_revealed_target_to_sorted_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        for i in 0..80 {
+            fs::write(sub.join(format!("item_{i:03}.txt")), "x").unwrap();
+        }
+        let target = sub.join("item_075.txt");
+        let early: Vec<_> = (70..80)
+            .map(|i| {
+                file_utils::inspect_path(&sub.join(format!("item_{i:03}.txt")), false).unwrap()
+            })
+            .collect();
+        let rest: Vec<_> = (0..70)
+            .map(|i| {
+                file_utils::inspect_path(&sub.join(format!("item_{i:03}.txt")), false).unwrap()
+            })
+            .collect();
+
+        let generation = 999_u64;
+        let sub_loc = Location::Path(sub.clone());
+        let mut driver = meridian_toolkit::testing::AppDriver::new(|sender| {
+            let mut app = SpiralApp::headless(sender, sub_loc.clone());
+            let pane = app.windows[0].pane_mut();
+            pane.view_mode = ViewMode::List;
+            pane.load_cancel.store(true, Ordering::Relaxed);
+            pane.load_gen = generation;
+            pane.loading = true;
+            pane.listed = false;
+            pane.show_once_read(vec![target.clone()]);
+            app
+        });
+        let wid = driver.with(|app| app.windows[0].id);
+
+        driver.send(Message::FolderLoaded {
+            win: wid,
+            tab: 0,
+            pane: 0,
+            generation,
+            entries: early,
+            error: None,
+            finished: false,
+        });
+        assert!(driver.with(|app| app.windows[0].pane().reveal));
+        assert!(driver.shows("item_075.txt"));
+
+        driver.send(Message::FolderLoaded {
+            win: wid,
+            tab: 0,
+            pane: 0,
+            generation,
+            entries: rest,
+            error: None,
+            finished: true,
+        });
+        assert!(driver.with(|app| {
+            let pane = app.windows[0].pane();
+            !pane.reveal
+                && pane.selected_paths() == [target.clone()]
+                && pane.cursor.as_ref() == Some(&target)
+        }));
+        assert!(
+            driver.shows("item_075.txt"),
+            "later batch pushing target down must re-scroll target into sight"
+        );
     }
 }

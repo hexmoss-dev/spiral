@@ -62,9 +62,10 @@ pub fn decorate(
     }
 
     // History Back / Forward and Up beside the sidebar button (app-window.md).
+    let can_back = pane.can_go_back() || pane.search_open;
     let back_btn = icon_button("go-previous-symbolic", tr!("back"))
-        .enabled(pane.can_go_back())
-        .on_press_maybe(pane.can_go_back().then_some(Message::GoBack(win_id)));
+        .enabled(can_back)
+        .on_press_maybe(can_back.then_some(Message::GoBack(win_id)));
     let has_parent = pane.location.parent().is_some();
     if narrow {
         page = page.leading(back_btn);
@@ -119,7 +120,15 @@ pub fn decorate(
         .max_width(420.0)
         .min_size(200.0, 34.0)
         .focus_within()
-        .shortcut("Escape", Message::ClearSearch(win_id))
+        .shortcut(
+            "Escape",
+            if pane.searching {
+                Message::Stop(win_id)
+            } else {
+                Message::ClearSearch(win_id)
+            },
+        )
+        .shortcut("Down", Message::FocusSearchResults(win_id))
         .key("search-bar")
     } else if pane.location_editing {
         // The location typed on a pill in place of the path's, the edit
