@@ -28,27 +28,62 @@ pub fn check() {
     .detach();
 }
 
+enum ProcSupport {
+    Mounted,
+    Omitted,
+    Failed(String),
+}
+
+static PROC_SUPPORT: std::sync::OnceLock<ProcSupport> = std::sync::OnceLock::new();
+
+fn probe_sandbox() -> &'static ProcSupport {
+    PROC_SUPPORT.get_or_init(|| match probe_true(true) {
+        Ok(()) => ProcSupport::Mounted,
+        Err(err) => {
+            if probe_true(false).is_ok() {
+                ProcSupport::Omitted
+            } else {
+                ProcSupport::Failed(err)
+            }
+        }
+    })
+}
+
 fn trouble() -> Option<String> {
-    let Some(sandbox) = command("/") else {
-        return Some(if find_program_in_path("bwrap").is_none() {
+    match probe_sandbox() {
+        ProcSupport::Mounted | ProcSupport::Omitted => None,
+        ProcSupport::Failed(msg) => Some(msg.clone()),
+    }
+}
+
+fn probe_true(with_proc: bool) -> Result<(), String> {
+    let Some(sandbox) = build_command("/", with_proc) else {
+        return Err(if find_program_in_path("bwrap").is_none() {
             "bwrap (bubblewrap) is not installed".into()
         } else {
             "the seccomp filter could not be built".into()
         });
     };
-    let inside = find_program_in_path("true")?;
+    let Some(inside) = find_program_in_path("true") else {
+        return Ok(());
+    };
     let mut cmd = std::process::Command::new(&sandbox.argv[0]);
     cmd.args(&sandbox.argv[1..]).arg("--").arg(&inside);
     let outcome = run_bounded(&mut cmd, crate::thumbnails::TIMEOUT);
     drop(sandbox.seccomp);
     match outcome {
-        Ok(ran) if ran.ok => None,
-        Ok(ran) => Some(ran.trouble),
-        Err(e) => Some(e.to_string()),
+        Ok(ran) if ran.ok => Ok(()),
+        Ok(ran) => Err(ran.trouble),
+        Err(e) => Err(e.to_string()),
     }
 }
 
 pub(crate) fn command(program: &str) -> Option<Sandbox> {
+    let with_proc = !matches!(probe_sandbox(), ProcSupport::Omitted);
+    build_command(program, with_proc)
+}
+
+fn build_command(program: &str, with_proc: bool) -> Option<Sandbox> {
     let bwrap = find_program_in_path("bwrap")?;
     // A helper that would run without its filter does not run.
     let seccomp = seccomp_filter()?;
@@ -80,8 +115,16 @@ pub(crate) fn command(program: &str) -> Option<Sandbox> {
             "--ro-bind-try",
             "/etc/alternatives",
             "/etc/alternatives",
-            "--proc",
-            "/proc",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    if with_proc {
+        argv.push("--proc".into());
+        argv.push("/proc".into());
+    }
+    argv.extend(
+        [
             "--dev",
             "/dev",
             "--tmpfs",
@@ -419,5 +462,21 @@ mod tests {
         assert_eq!(read_output(&pipe, 64), None);
         assert_eq!(read_output(&dir, 64), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_command_toggles_proc_mount_while_keeping_isolation() {
+        let Some(with_proc) = build_command("/usr/bin/true", true) else {
+            return;
+        };
+        let without_proc = build_command("/usr/bin/true", false).expect("sandbox without proc");
+        assert!(with_proc.argv.windows(2).any(|w| w == ["--proc", "/proc"]));
+        assert!(!without_proc.argv.iter().any(|arg| arg == "--proc"));
+        for required in ["--seccomp", "--unshare-all", "--dev", "--tmpfs"] {
+            assert!(
+                without_proc.argv.iter().any(|arg| arg == required),
+                "missing {required} in sandbox args"
+            );
+        }
     }
 }
