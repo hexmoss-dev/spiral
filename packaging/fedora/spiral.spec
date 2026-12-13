@@ -4,7 +4,7 @@
 %global app_id io.github.sachesi.spiral
 
 Name:           spiral
-Version:        0.20.0
+Version:        0.21.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop with a file chooser portal backend
 
@@ -231,5 +231,8 @@ done
 %{_udevrulesdir}/60-spiral-mtp.rules
 
 %changelog
+* Sun Dec 13 2026 sachesi <xsachesi@pm.me> - 0.21.0-1
+- Release 0.21.0 as the standalone spiral package under meridian-de/spiral
+
 * Sat Dec 12 2026 sachesi <xsachesi@pm.me> - 0.20.0-1
 - Package Spiral for Fedora with VFS daemons and offline vendored sources
