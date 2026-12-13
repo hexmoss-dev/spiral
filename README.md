@@ -25,15 +25,10 @@ Fedora 44, 45 and Rawhide, from the Copr project
 [sachesi/meridian](https://copr.fedorainfracloud.org/coprs/sachesi/meridian/):
 
     sudo dnf copr enable sachesi/meridian
-    sudo dnf install spiral-meridian
+    sudo dnf install spiral
 
-If the GTK4 `spiral` package is already installed, replace it in one step (the two
-packages conflict because both install the `spiral` command and portal files):
-
-    sudo dnf swap spiral spiral-meridian
-
-The installed command remains `spiral`. Fedora packages and offline crate archives are
-also attached to each [release](https://github.com/sachesi/spiral/releases).
+Fedora packages and offline crate archives are also attached to each
+[release](https://github.com/meridian-de/spiral/releases).
 
 ## Building and installing
 

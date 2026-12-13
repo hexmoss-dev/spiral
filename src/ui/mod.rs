@@ -333,8 +333,8 @@ impl SpiralApp {
             .version(VERSION)
             .comments(tr!("about-summary"))
             .developer("sachesi")
-            .website("https://github.com/sachesi/spiral")
-            .issues("https://github.com/sachesi/spiral/issues")
+            .website("https://github.com/meridian-de/spiral")
+            .issues("https://github.com/meridian-de/spiral/issues")
             .license("GPL-3.0-or-later")
     }
 
