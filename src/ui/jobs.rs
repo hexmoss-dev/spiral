@@ -80,13 +80,13 @@ impl SpiralApp {
     }
 
     /// The window a job's questions and end go to: the one it was started from while it
-    /// is open, or else the first. Never a new one, just to say it is done.
+    /// is open, or else the active window. Never a new one, just to say it is done.
     fn job_window(&self, id: JobId) -> Option<WindowId> {
         self.job_windows
             .get(&id)
             .copied()
             .filter(|wid| self.win(*wid).is_some())
-            .or_else(|| self.windows.first().map(|w| w.id))
+            .or_else(|| self.preferred_window())
     }
 
     /// The window the question on screen is over.

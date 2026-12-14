@@ -11,6 +11,10 @@ use crate::portal::chooser_window;
 
 /// The file manager. Run [`crate::init_early`] first.
 pub fn file_manager() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("spiral {}", crate::config::VERSION);
+        return ExitCode::SUCCESS;
+    }
     crate::ui::run()
 }
 

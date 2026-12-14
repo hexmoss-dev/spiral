@@ -18,3 +18,10 @@ StartupNotify=true
 Keywords[ru]=папка;файлы;менеджер;проводник;диск;файловая система;folder;manager;explore;disk;filesystem;
 Keywords[uk]=тека;файли;менеджер;провідник;диск;файлова система;folder;manager;explore;disk;filesystem;
 Keywords=folder;manager;explore;disk;filesystem;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name[ru]=Новое окно
+Name[uk]=Нове вікно
+Name=New Window
+Exec=spiral --new-window

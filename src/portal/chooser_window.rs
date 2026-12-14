@@ -802,7 +802,7 @@ impl PortalApp {
             s.search_open
         });
         if opened {
-            self.sender.focus("search-bar");
+            self.sender.focus(("search-bar", id));
         }
     }
 
@@ -1333,7 +1333,7 @@ impl PortalApp {
                     s.location_input = Some(s.location.editable_text());
                     s.location_completion = None;
                 }
-                self.sender.focus("location-bar");
+                self.sender.focus(("location-bar", id));
             }
             Message::EditLocationInput(id, text) => self.edit_location_input(id, text),
             Message::LocationCompleted(id, typed, suffix) => {
@@ -2091,7 +2091,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .max_width(360.0)
         .min_size(200.0, 34.0)
         .shortcut("Escape", Message::ToggleSearch(id))
-        .key("search-bar")
+        .key(("search-bar", id))
         .into()
     } else if let Some(typed) = &s.location_input {
         // The location typed on a pill in place of the path's, the edit
@@ -2125,7 +2125,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                 field(crate::ui::toolbar::LOCATION_WIDE),
                 field(0.0),
             ])
-            .key("location-bar"),
+            .key(("location-bar", id)),
             capsule([done]),
         ]
         .spacing(8.0)

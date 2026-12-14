@@ -29,7 +29,7 @@ use meridian_toolkit::surface::{Component, Surface, WindowOptions};
 use meridian_toolkit::video::VideoEvent;
 use meridian_toolkit::{
     About, App, Body, Context, Display, DragPhase, DropAction, ExtraWindow, MenuItem, Modifiers,
-    Page, Program, Secret, Sender, ShortcutSection, Subscription,
+    OpenTarget, Page, Program, Secret, Sender, ShortcutSection, Subscription,
 };
 
 use crate::config::{APP_ID, DESKTOP_APP_ID, VERSION};
@@ -66,11 +66,22 @@ pub(crate) const LIST_ZOOM_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 /// How narrow a column of the list can be dragged.
 const COLUMN_LEAST: f32 = 48.0;
 
+/// How CLI arguments or forwarded targets open in the file manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Tabs,
+    Windows,
+    Select,
+    Skip,
+}
+
 pub struct SpiralApp {
     sender: Sender<Message>,
     display: Option<Display>,
     next_win_id: u64,
     windows: Vec<WindowState>,
+    active_window: Option<WindowId>,
+    pending_launch: Option<LaunchMode>,
     devices: Rc<Vec<DiskDevice>>,
     trash_full: bool,
     jobs: JobManager,
@@ -110,7 +121,10 @@ pub fn run() -> ExitCode {
         .name("Spiral")
         .about(SpiralApp::about())
         .shortcuts(SpiralApp::shortcut_sections())
+        .action("new-window", Message::NewWindow(None))
+        .action("quit", Message::Quit)
         .on_arguments(|args| vec![Message::OpenArguments(args.to_vec())])
+        .on_open(|targets| vec![Message::OpenTargets(targets.to_vec())])
         .run_on(|sender, display| SpiralApp::new(sender, Some(display.clone())))
 }
 
@@ -231,6 +245,8 @@ impl SpiralApp {
             display,
             next_win_id: 1,
             windows: Vec::new(),
+            active_window: None,
+            pending_launch: None,
             devices,
             trash_full: false,
             jobs,
@@ -263,6 +279,8 @@ impl SpiralApp {
             display: None,
             next_win_id: 1,
             windows: Vec::new(),
+            active_window: None,
+            pending_launch: None,
             devices: Rc::new(Vec::new()),
             trash_full: false,
             jobs: JobManager::new(),
@@ -459,7 +477,45 @@ impl SpiralApp {
             last_size: None,
         };
         self.windows.push(win);
+        if kind == WindowKind::Window {
+            self.active_window = Some(id);
+        }
         id
+    }
+
+    pub(super) fn preferred_window(&self) -> Option<WindowId> {
+        self.active_window
+            .filter(|id| self.win(*id).is_some())
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.kind == WindowKind::Window)
+                    .map(|w| w.id)
+            })
+            .or_else(|| self.windows.first().map(|w| w.id))
+    }
+
+    fn close_window(&mut self, wid: WindowId) {
+        self.persist_window_geometry(wid);
+        self.windows.retain(|w| w.id != wid);
+        if self.sidebar_drag.as_ref().is_some_and(|d| d.win == wid) {
+            self.sidebar_drag = None;
+        }
+        if self
+            .tab_drag
+            .is_some_and(|d| d.from.0 == wid || d.at.0 == wid || d.detached == Some(wid))
+        {
+            self.tab_drag = None;
+        }
+        if self.active_window == Some(wid) {
+            self.active_window = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.kind == WindowKind::Window)
+                .map(|w| w.id);
+        }
     }
 
     fn persist_window_geometry(&self, wid: WindowId) {
@@ -509,6 +565,16 @@ impl SpiralApp {
         }
         if emptied {
             self.windows.retain(|w| w.id != from_win);
+            if self
+                .sidebar_drag
+                .as_ref()
+                .is_some_and(|d| d.win == from_win)
+            {
+                self.sidebar_drag = None;
+            }
+            if self.active_window == Some(from_win) {
+                self.active_window = Some(to_win);
+            }
         }
         let Some(w) = self.win_mut(to_win) else {
             return false;
@@ -1601,7 +1667,8 @@ impl SpiralApp {
                     .cloned()
                     .or_else(|| pane.visible_entries().first().map(|e| e.path.clone()));
                 if let Some(path) = target {
-                    self.sender.focus(path);
+                    self.sender
+                        .focus(views::list_row_key(win_id, pane_idx, &path));
                 }
             }
         }
@@ -2314,6 +2381,7 @@ impl SpiralApp {
                     width: geom.width,
                     height: geom.height,
                     maximized: geom.state.maximized,
+                    active: geom.state.active,
                 }),
             win,
         )
@@ -2341,15 +2409,18 @@ impl SpiralApp {
         width: f32,
         height: f32,
         maximized: bool,
+        active: bool,
     ) -> bool {
         let mut save_maximized = None;
         let mut needs_redraw = false;
+        let mut mark_active = false;
         if let Some(w) = self.win_mut(wid) {
             let prev_narrow = w.narrow;
             w.window_size = Some((width, height));
             w.narrow = width < 600.0;
             needs_redraw = w.narrow != prev_narrow || w.dialog.is_some();
             if w.kind == WindowKind::Window {
+                mark_active = active;
                 if w.maximized != maximized {
                     w.maximized = maximized;
                     save_maximized = Some(maximized);
@@ -2362,6 +2433,9 @@ impl SpiralApp {
                     }
                 }
             }
+        }
+        if mark_active {
+            self.active_window = Some(wid);
         }
         if let Some(maximized) = save_maximized {
             crate::prefs::change_window(move |wp| wp.maximized = maximized);
@@ -2404,31 +2478,106 @@ impl SpiralApp {
     }
 
     fn on_open_arguments(&mut self, args: Vec<String>) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| meridian_dirs::home());
-        let cur = Location::Path(cwd);
-        let locs: Vec<Location> = args
-            .iter()
-            .filter(|a| !a.starts_with('-'))
-            .filter_map(|a| Location::from_user_input(a, &cur))
-            .collect();
+        let parsed = parse_launch_args(&args);
+        if parsed.quit {
+            self.pending_launch = parsed.has_positional.then_some(LaunchMode::Skip);
+            self.on_quit();
+            return;
+        }
+        if parsed.has_positional {
+            self.pending_launch = Some(parsed.mode);
+            return;
+        }
+        self.pending_launch = None;
+        self.open_window(Self::default_start_location());
+    }
+
+    fn on_open_targets(&mut self, targets: Vec<OpenTarget>) {
+        let mode = self.pending_launch.take().unwrap_or(LaunchMode::Tabs);
+        if mode == LaunchMode::Skip {
+            return;
+        }
+        let locs: Vec<Location> = targets.into_iter().filter_map(location_of_target).collect();
         if locs.is_empty() {
             if self.windows.is_empty() {
                 self.open_window(Self::default_start_location());
             }
-        } else {
-            for loc in locs {
-                if let Location::Path(p) = &loc
-                    && p.is_file()
-                    && let Some(parent) = p.parent()
-                {
-                    let wid = self.open_window(Location::Path(parent.to_path_buf()));
-                    if let Some(w) = self.win_mut(wid) {
-                        w.pane_mut().show_once_read(vec![p.clone()]);
-                    }
-                } else {
-                    self.open_window(loc);
+            return;
+        }
+        match mode {
+            LaunchMode::Select => self.open_locations_selected(locs),
+            LaunchMode::Windows => {
+                for loc in locs {
+                    self.open_location_in_window(loc);
                 }
             }
+            LaunchMode::Tabs => self.open_locations_in_tabs(locs),
+            LaunchMode::Skip => {}
+        }
+    }
+
+    fn open_location_in_window(&mut self, loc: Location) -> WindowId {
+        if let Location::Path(p) = &loc
+            && p.is_file()
+            && let Some(parent) = p.parent()
+        {
+            let wid = self.open_window(Location::Path(parent.to_path_buf()));
+            self.reveal_in_pane(wid, 0, parent.to_path_buf(), vec![p.clone()]);
+            return wid;
+        }
+        self.open_window(loc)
+    }
+
+    fn open_locations_in_tabs(&mut self, locs: Vec<Location>) {
+        let mut iter = locs.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let wid = self.open_location_in_window(first);
+        for loc in iter {
+            if let Location::Path(p) = &loc
+                && p.is_file()
+                && let Some(parent) = p.parent()
+            {
+                self.on_new_tab(wid, Some(Location::Path(parent.to_path_buf())));
+                self.reveal_in_pane(wid, 0, parent.to_path_buf(), vec![p.clone()]);
+            } else {
+                self.on_new_tab(wid, Some(loc));
+            }
+        }
+    }
+
+    fn open_locations_selected(&mut self, locs: Vec<Location>) {
+        let mut paths = Vec::new();
+        let mut other = Vec::new();
+        for loc in locs {
+            match loc {
+                Location::Path(p) => paths.push(p),
+                loc => other.push(loc),
+            }
+        }
+        self.open_selected_paths_by_parent(paths);
+        for loc in other {
+            self.open_window(loc);
+        }
+    }
+
+    fn open_selected_paths_by_parent(&mut self, paths: Vec<PathBuf>) {
+        let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        for path in paths {
+            let Some(parent) = path.parent() else {
+                self.open_window(Location::Path(path));
+                continue;
+            };
+            if let Some((_, items)) = groups.iter_mut().find(|(dir, _)| dir == parent) {
+                items.push(path);
+            } else {
+                groups.push((parent.to_path_buf(), vec![path]));
+            }
+        }
+        for (parent, items) in groups {
+            let wid = self.open_window(Location::Path(parent.clone()));
+            self.reveal_in_pane(wid, 0, parent, items);
         }
     }
 
@@ -2490,7 +2639,7 @@ impl SpiralApp {
             false
         });
         if close_win {
-            self.windows.retain(|w| w.id != wid);
+            self.close_window(wid);
         }
     }
 
@@ -2771,7 +2920,7 @@ impl SpiralApp {
             pane.location_input = pane.location.editable_text();
             pane.location_completion = None;
         }
-        self.sender.focus("location-bar");
+        self.sender.focus(toolbar::location_bar_key(wid));
     }
 
     fn on_edit_location_input(&mut self, wid: WindowId, text: String) {
@@ -2842,7 +2991,7 @@ impl SpiralApp {
             }
         });
         match outcome {
-            Some((true, _)) => self.sender.focus("search-bar"),
+            Some((true, _)) => self.sender.focus(toolbar::search_bar_key(wid)),
             Some((false, pane_idx)) => {
                 self.refresh_details_metadata(wid);
                 self.focus_pane_files(wid, pane_idx);
@@ -3372,7 +3521,7 @@ impl SpiralApp {
         pane.location_editing = false;
         pane.search_open = true;
         pane.search.text.push_str(&typed);
-        self.sender.focus_typing("search-bar");
+        self.sender.focus_typing(toolbar::search_bar_key(wid));
         self.trigger_search(wid, false);
     }
 
@@ -3703,24 +3852,37 @@ impl SpiralApp {
         }
     }
 
+    fn reload_favorites_panes(&mut self) {
+        let mut to_reload = Vec::new();
+        for win in &self.windows {
+            for (ti, tab) in win.tabs.iter().enumerate() {
+                for (pi, pane) in tab.panes.iter().enumerate() {
+                    if pane.location == Location::Favorites && !pane.stopped {
+                        to_reload.push((win.id, ti, pi));
+                    }
+                }
+            }
+        }
+        for (wid, ti, pi) in to_reload {
+            self.load_pane(wid, ti, pi);
+        }
+    }
+
     fn on_set_starred(&mut self, wid: WindowId, paths: Vec<PathBuf>, starred: bool) {
         for path in &paths {
             crate::starred::set_starred(path, starred);
         }
-        for w in &mut self.windows {
+        if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
+        }
+        for w in &mut self.windows {
             for tab in &mut w.tabs {
                 for pane in &mut tab.panes {
                     mark_starred(pane, |p| paths.iter().any(|x| x == p), starred);
                 }
             }
         }
-        if self
-            .win(wid)
-            .is_some_and(|w| w.pane().location == Location::Favorites)
-        {
-            self.reload_panes_in(&[]);
-        }
+        self.reload_favorites_panes();
     }
 
     fn on_open_new_folder_with_selection(&mut self, wid: WindowId) {
@@ -3886,20 +4048,17 @@ impl SpiralApp {
 
     fn on_toggle_star(&mut self, wid: WindowId, path: PathBuf) {
         let now_starred = crate::starred::toggle(&path);
-        for w in &mut self.windows {
+        if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
+        }
+        for w in &mut self.windows {
             for tab in &mut w.tabs {
                 for pane in &mut tab.panes {
                     mark_starred(pane, |p| p == path.as_path(), now_starred);
                 }
             }
         }
-        if self
-            .win(wid)
-            .is_some_and(|w| w.pane().location == Location::Favorites)
-        {
-            self.reload_panes_in(&[]);
-        }
+        self.reload_favorites_panes();
     }
 
     fn on_pick_icon(&mut self, wid: WindowId, folder: PathBuf) {
@@ -5613,12 +5772,7 @@ impl SpiralApp {
                 }
             }
             FileManager1Request::Items(paths) => {
-                if let Some(first) = paths.first()
-                    && let Some(parent) = first.parent()
-                {
-                    let wid = self.open_window(Location::Path(parent.to_path_buf()));
-                    self.reveal_in_pane(wid, 0, parent.to_path_buf(), paths);
-                }
+                self.open_selected_paths_by_parent(paths);
             }
             FileManager1Request::ItemProperties(paths) => {
                 if paths.is_empty() {
@@ -5648,9 +5802,7 @@ impl SpiralApp {
             return;
         };
         let wid = self
-            .windows
-            .first()
-            .map(|w| w.id)
+            .preferred_window()
             .unwrap_or_else(|| self.open_window(Self::default_start_location()));
         if let Some(second) = iter.next() {
             let mut all = vec![first, second];
@@ -5669,17 +5821,16 @@ impl SpiralApp {
                 width,
                 height,
                 maximized,
+                active,
             } => {
-                let _ = self.on_window_changed(win, width, height, maximized);
+                let _ = self.on_window_changed(win, width, height, maximized, active);
             }
             Message::ToggleDetails(wid) => self.on_toggle_details(wid),
-            Message::CloseWindow(wid) => {
-                self.persist_window_geometry(wid);
-                self.windows.retain(|w| w.id != wid);
-            }
+            Message::CloseWindow(wid) => self.close_window(wid),
             Message::Quit => self.on_quit(),
             Message::NewWindow(loc) => self.on_new_window(loc),
             Message::OpenArguments(args) => self.on_open_arguments(args),
+            Message::OpenTargets(targets) => self.on_open_targets(targets),
             Message::NewTab(wid, loc) => self.on_new_tab(wid, loc),
             Message::OpenTabOverview(wid) => self.on_open_tab_overview(wid),
             Message::SelectTab(wid, idx) => self.on_select_tab(wid, idx),
@@ -6588,7 +6739,8 @@ impl App for SpiralApp {
                 width,
                 height,
                 maximized,
-            } => self.on_window_changed(win, width, height, maximized),
+                active,
+            } => self.on_window_changed(win, width, height, maximized, active),
             other => {
                 App::update(self, other);
                 true
@@ -6606,9 +6758,20 @@ impl App for SpiralApp {
 
     fn windows(&self) -> Vec<ExtraWindow<Message>> {
         let wp = crate::prefs::with_window(|wp| (wp.width, wp.height, wp.maximized));
+        // Emit the active or newly opened window first so Program::present activates it.
+        let preferred = self.active_window.filter(|id| {
+            self.windows
+                .iter()
+                .any(|win| win.id == *id && win.kind == WindowKind::Window)
+        });
         self.windows
             .iter()
-            .filter(|win| win.kind == WindowKind::Window)
+            .filter(|win| win.kind == WindowKind::Window && Some(win.id) == preferred)
+            .chain(
+                self.windows
+                    .iter()
+                    .filter(|win| win.kind == WindowKind::Window && Some(win.id) != preferred),
+            )
             .map(|win| self.file_extra_window(win, wp))
             .collect()
     }
@@ -6649,6 +6812,60 @@ impl Component for SpiralApp {
             .filter(|win| win.kind == WindowKind::Desktop)
             .flat_map(|win| self.desktop_window_surfaces(win))
             .collect()
+    }
+}
+
+struct ParsedLaunchArgs {
+    quit: bool,
+    mode: LaunchMode,
+    has_positional: bool,
+}
+
+fn parse_launch_args(args: &[String]) -> ParsedLaunchArgs {
+    let mut quit = false;
+    let mut mode = LaunchMode::Tabs;
+    let mut has_positional = false;
+    let mut literal = false;
+    for arg in args {
+        if !literal {
+            if arg == "--" {
+                literal = true;
+                continue;
+            }
+            match arg.as_str() {
+                "-q" | "--quit" => {
+                    quit = true;
+                    continue;
+                }
+                "-s" | "--select" => {
+                    mode = LaunchMode::Select;
+                    continue;
+                }
+                "-w" | "--new-window" => {
+                    if mode != LaunchMode::Select {
+                        mode = LaunchMode::Windows;
+                    }
+                    continue;
+                }
+                other if other.starts_with('-') => continue,
+                _ => {}
+            }
+        }
+        if !arg.is_empty() {
+            has_positional = true;
+        }
+    }
+    ParsedLaunchArgs {
+        quit,
+        mode,
+        has_positional,
+    }
+}
+
+fn location_of_target(target: OpenTarget) -> Option<Location> {
+    match target {
+        OpenTarget::Path(path) => Some(Location::Path(path)),
+        OpenTarget::Uri(uri) => Location::from_uri(&uri),
     }
 }
 
@@ -8597,12 +8814,14 @@ mod tests {
             width: 1240.0,
             height: 820.0,
             maximized: false,
+            active: true,
         });
         driver.send(Message::WindowChanged {
             win: wid,
             width: 1240.0,
             height: 820.0,
             maximized: true,
+            active: true,
         });
         // Maximized resize must not overwrite the restored unmaximized dimensions.
         driver.send(Message::WindowChanged {
@@ -8610,6 +8829,7 @@ mod tests {
             width: 1920.0,
             height: 1080.0,
             maximized: true,
+            active: true,
         });
         driver.send(Message::CloseWindow(wid));
         let wp = crate::prefs::window();
@@ -9664,5 +9884,209 @@ mod tests {
                         && !entries.iter().any(|e| e.path == nested_a)
             )
         }));
+    }
+
+    #[test]
+    fn second_launch_arguments_open_another_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid1) = driven(dir.path(), &[]);
+
+        driver.send(Message::OpenArguments(Vec::new()));
+        assert_eq!(
+            driver.with(|app| app.windows.len()),
+            2,
+            "bare relaunch must open a second window"
+        );
+
+        driver.send(Message::OpenArguments(vec!["--new-window".into()]));
+        assert_eq!(
+            driver.with(|app| app.windows.len()),
+            3,
+            "--new-window must open another window"
+        );
+        let wid3 = driver.with(|app| app.windows[2].id);
+        assert_ne!(wid1, wid3);
+    }
+
+    #[test]
+    fn closing_last_tab_persists_window_geometry_and_clears_drags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        crate::prefs::change_window(|wp| {
+            wp.width = 900;
+            wp.height = 600;
+            wp.maximized = false;
+        });
+        driver.send(Message::WindowChanged {
+            win: wid,
+            width: 1180.0,
+            height: 760.0,
+            maximized: false,
+            active: true,
+        });
+        driver.send(Message::DragSidebarItem(
+            wid,
+            SidebarSection::Bookmarks,
+            "bm".into(),
+            0,
+            DragPhase::Began,
+        ));
+        driver.send(Message::CloseTab(wid, 0));
+
+        let wp = crate::prefs::window();
+        assert_eq!((wp.width, wp.height), (1180, 760));
+        assert!(driver.with(|app| app.sidebar_drag.is_none()));
+    }
+
+    #[test]
+    fn starring_in_one_window_reloads_favorites_in_another_and_keeps_its_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, "hi").unwrap();
+        crate::starred::set_starred(&file, false);
+
+        let (mut driver, wid1) = driven(dir.path(), &[]);
+        driver.send(Message::NewWindow(Some(Location::Favorites)));
+        let wid2 = driver.with(|app| app.windows[1].id);
+        driver.run_until("second window loaded favorites", |d| {
+            d.with(|app| !app.win(wid2).unwrap().pane().loading)
+        });
+        driver.send(Message::OpenSidebarEmptyMenu(wid2, (20.0, 20.0)));
+        assert!(driver.with(|app| app.win(wid2).unwrap().context_menu.is_some()));
+
+        driver.send(Message::ToggleStar(wid1, file.clone()));
+        let menu_kept = driver.with(|app| app.win(wid2).unwrap().context_menu.is_some());
+        if menu_kept {
+            driver.run_until("favorites window reloaded with starred file", |d| {
+                d.with(|app| {
+                    let pane = app.win(wid2).unwrap().pane();
+                    !pane.loading && pane.entries.iter().any(|e| e.path == file)
+                })
+            });
+        }
+        crate::starred::set_starred(&file, false);
+        assert!(
+            menu_kept,
+            "starring in window 1 must not close window 2's context menu"
+        );
+    }
+
+    #[test]
+    fn desktop_entry_defines_new_window_action() {
+        let entry = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/data/io.github.meridian_de.spiral.desktop"
+        ))
+        .expect("read spiral desktop entry");
+        assert!(
+            entry.contains("Actions=new-window;"),
+            "desktop entry should declare new-window action"
+        );
+        assert!(
+            entry.contains("[Desktop Action new-window]")
+                && entry.contains("Exec=spiral --new-window"),
+            "desktop entry should define [Desktop Action new-window]"
+        );
+    }
+
+    #[test]
+    fn open_targets_respects_tabs_new_window_select_and_quit_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let file_a = a.join("one.txt");
+        let file_b = b.join("two.txt");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(&file_a, "1").unwrap();
+        fs::write(&file_b, "2").unwrap();
+
+        let (mut driver, _wid1) = driven(dir.path(), &[]);
+
+        // Multiple folders without flags open as tabs in one new window.
+        driver.send(Message::OpenArguments(vec![
+            a.display().to_string(),
+            b.display().to_string(),
+        ]));
+        driver.send(Message::OpenTargets(vec![
+            OpenTarget::Path(a.clone()),
+            OpenTarget::Path(b.clone()),
+        ]));
+        assert_eq!(driver.with(|app| app.windows.len()), 2);
+        assert_eq!(driver.with(|app| app.windows[1].tabs.len()), 2);
+
+        // --new-window opens each target in its own window.
+        driver.send(Message::OpenArguments(vec![
+            "--new-window".into(),
+            a.display().to_string(),
+            b.display().to_string(),
+        ]));
+        driver.send(Message::OpenTargets(vec![
+            OpenTarget::Path(a.clone()),
+            OpenTarget::Path(b.clone()),
+        ]));
+        assert_eq!(driver.with(|app| app.windows.len()), 4);
+
+        // --select groups files by parent folder and opens one window per parent.
+        driver.send(Message::OpenArguments(vec![
+            "--select".into(),
+            file_a.display().to_string(),
+            file_b.display().to_string(),
+        ]));
+        driver.send(Message::OpenTargets(vec![
+            OpenTarget::Path(file_a.clone()),
+            OpenTarget::Path(file_b.clone()),
+        ]));
+        assert_eq!(driver.with(|app| app.windows.len()), 6);
+
+        // --quit with a trailing path skips the following OpenTargets batch.
+        driver.send(Message::OpenArguments(vec![
+            "--quit".into(),
+            a.display().to_string(),
+        ]));
+        driver.send(Message::OpenTargets(vec![OpenTarget::Path(a)]));
+        assert_eq!(driver.with(|app| app.windows.len()), 0);
+    }
+
+    #[test]
+    fn windows_emits_active_or_newest_window_first_and_scopes_widget_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alpha.txt");
+        fs::write(&file, "a").unwrap();
+
+        let (mut driver, wid1) = driven(dir.path(), &[]);
+        driver.send(Message::NewWindow(Some(Location::Path(
+            dir.path().to_path_buf(),
+        ))));
+        let wid2 = driver.with(|app| app.windows[1].id);
+        assert_eq!(driver.with(|app| app.active_window), Some(wid2));
+
+        // Newest window is emitted first so Program::present activates it.
+        assert_eq!(driver.with(|app| app.preferred_window()), Some(wid2));
+
+        // Focusing window 1 switches preferred_window back to window 1.
+        driver.send(Message::WindowChanged {
+            win: wid1,
+            width: 900.0,
+            height: 600.0,
+            maximized: false,
+            active: true,
+        });
+        assert_eq!(driver.with(|app| app.preferred_window()), Some(wid1));
+
+        // Per-window and per-pane focus keys are distinct across windows and split panes.
+        assert_ne!(toolbar::search_bar_key(wid1), toolbar::search_bar_key(wid2));
+        assert_ne!(
+            toolbar::location_bar_key(wid1),
+            toolbar::location_bar_key(wid2)
+        );
+        assert_ne!(
+            views::list_row_key(wid1, 0, &file),
+            views::list_row_key(wid2, 0, &file)
+        );
+        assert_ne!(
+            views::list_row_key(wid1, 0, &file),
+            views::list_row_key(wid1, 1, &file)
+        );
     }
 }

@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use crate::tr;
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
 
+#[cfg(not(test))]
+use std::sync::{Mutex, OnceLock};
+
 use crate::lines::Lines;
 
 const XATTR_NAME: &str = "user.xdg.tags";
@@ -171,14 +174,45 @@ fn index_path() -> PathBuf {
         .join("tags")
 }
 
+fn load_index() -> Lines {
+    let text = std::fs::read_to_string(index_path()).unwrap_or_default();
+    Lines::new(
+        text.lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+    )
+}
+
+#[cfg(not(test))]
+fn with_index<R>(f: impl FnOnce(&Lines) -> R) -> R {
+    static INDEX: OnceLock<Lines> = OnceLock::new();
+    f(INDEX.get_or_init(load_index))
+}
+
+#[cfg(not(test))]
+fn with_trashed<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R {
+    static TRASHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut guard = TRASHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
+}
+
+#[cfg(test)]
 thread_local! {
-    static INDEX: Lines = {
-        let text = std::fs::read_to_string(index_path()).unwrap_or_default();
-        Lines::new(text.lines().filter(|l| !l.is_empty()).map(String::from).collect())
-    };
-    /// What the index held of files in the trash, for them to come back with if they are
-    /// put back this session.
-    static TRASHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_INDEX: Lines = load_index();
+    static TEST_TRASHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn with_index<R>(f: impl FnOnce(&Lines) -> R) -> R {
+    TEST_INDEX.with(f)
+}
+
+#[cfg(test)]
+fn with_trashed<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R {
+    TEST_TRASHED.with(|trashed| f(&mut trashed.borrow_mut()))
 }
 
 fn save_index(list: &Lines) {
@@ -315,7 +349,7 @@ pub fn write_tag(paths: &[PathBuf], name: &str, on: bool, offered: &[String]) ->
 
 /// The index follows what [`write_tag`] did.
 pub fn note_tagging(tagging: &Tagging) {
-    INDEX.with(|list| {
+    with_index(|list| {
         let mut changed = false;
         for (path, old, names) in &tagging.done {
             let uri = uri_of_path(path);
@@ -349,8 +383,8 @@ pub fn carriers(name: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
             .filter_map(path_of_uri)
             .collect()
     };
-    let trashed = TRASHED.with(|t| of(&t.borrow()));
-    (INDEX.with(|list| of(&list.to_vec())), trashed)
+    let trashed = with_trashed(|lines| of(lines));
+    (with_index(|list| of(&list.to_vec())), trashed)
 }
 
 /// Give the files carrying `old` the tag `new` in its place, or take it off them: those
@@ -412,7 +446,7 @@ pub fn retagged(old: &str, new: Option<&str>) {
             })
             .collect()
     };
-    INDEX.with(|list| {
+    with_index(|list| {
         let lines = list.to_vec();
         let next = rewrite(lines.clone());
         if next != lines {
@@ -420,9 +454,9 @@ pub fn retagged(old: &str, new: Option<&str>) {
             save_index(list);
         }
     });
-    TRASHED.with(|t| {
-        let next = rewrite(t.take());
-        t.replace(next);
+    with_trashed(|trashed| {
+        let next = rewrite(std::mem::take(trashed));
+        *trashed = next;
     });
     let from = crate::location::Location::Tag(old.to_owned()).to_uri();
     let to = new.map(|new| crate::location::Location::Tag(new.to_owned()).to_uri());
@@ -434,7 +468,7 @@ pub fn files_with_tag(tag: &str) -> Vec<PathBuf> {
     let prefix = format!("{tag}\t");
     let mut kept_paths = Vec::new();
     let mut stale = Vec::new();
-    let lines = INDEX.with(Lines::to_vec);
+    let lines = with_index(Lines::to_vec);
     for line in &lines {
         if let Some(uri) = line.strip_prefix(&prefix) {
             if let Some(p) = path_of_uri(uri)
@@ -448,7 +482,7 @@ pub fn files_with_tag(tag: &str) -> Vec<PathBuf> {
         }
     }
     if !stale.is_empty() {
-        INDEX.with(|list| {
+        with_index(|list| {
             let next: Vec<String> = list
                 .to_vec()
                 .into_iter()
@@ -464,7 +498,7 @@ pub fn files_with_tag(tag: &str) -> Vec<PathBuf> {
 pub fn relocate(from: &Path, to: &Path) {
     let (from_uri, to_uri) = (uri_of_path(from), uri_of_path(to));
     let below = format!("{from_uri}/");
-    INDEX.with(|list| {
+    with_index(|list| {
         let lines = list.to_vec();
         let mut changed = false;
         let next: Vec<String> = lines
@@ -494,8 +528,7 @@ pub fn relocate(from: &Path, to: &Path) {
 pub fn trashed(file: &Path) {
     let uri = uri_of_path(file);
     let below = format!("{uri}/");
-    let gone: Vec<String> = INDEX
-        .with(Lines::to_vec)
+    let gone: Vec<String> = with_index(Lines::to_vec)
         .into_iter()
         .filter(|line| {
             line.split_once('\t')
@@ -503,7 +536,7 @@ pub fn trashed(file: &Path) {
         })
         .collect();
     forget_all(file);
-    TRASHED.with(|t| t.borrow_mut().extend(gone));
+    with_trashed(|trashed| trashed.extend(gone));
 }
 
 /// `original`, trashed before, is back at `at`: what the index held of it comes back,
@@ -511,12 +544,13 @@ pub fn trashed(file: &Path) {
 pub fn restored(original: &Path, at: &Path) {
     let (from, to) = (uri_of_path(original), uri_of_path(at));
     let below = format!("{from}/");
-    let back: Vec<String> = TRASHED.with(|t| {
-        let (back, kept): (Vec<String>, Vec<String>) = t.take().into_iter().partition(|line| {
-            line.split_once('\t')
-                .is_some_and(|(_, u)| u == from || u.starts_with(&below))
-        });
-        t.replace(kept);
+    let back: Vec<String> = with_trashed(|trashed| {
+        let (back, kept): (Vec<String>, Vec<String>) =
+            std::mem::take(trashed).into_iter().partition(|line| {
+                line.split_once('\t')
+                    .is_some_and(|(_, u)| u == from || u.starts_with(&below))
+            });
+        *trashed = kept;
         back
     });
     let mut lines: Vec<String> = back
@@ -529,7 +563,7 @@ pub fn restored(original: &Path, at: &Path) {
     lines.extend(read_xattr(at).into_iter().map(|tag| format!("{tag}\t{to}")));
     lines.sort();
     lines.dedup();
-    INDEX.with(|list| {
+    with_index(|list| {
         let new: Vec<String> = lines.into_iter().filter(|l| !list.contains(l)).collect();
         if !new.is_empty() {
             list.extend(new);
@@ -541,7 +575,7 @@ pub fn restored(original: &Path, at: &Path) {
 pub fn forget_all(file: &Path) {
     let uri = uri_of_path(file);
     let below = format!("{uri}/");
-    INDEX.with(|list| {
+    with_index(|list| {
         let lines = list.to_vec();
         let len = lines.len();
         let next: Vec<String> = lines

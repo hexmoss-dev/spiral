@@ -731,16 +731,16 @@ fn toolbar_location_and_search_input_flows() {
     ws.write_file("Documents/quarterly_report.txt", b"q1");
     ws.write_file("notes.txt", b"top");
 
-    let (mut driver, _wid) = spawn_browser(ws.root());
+    let (mut driver, wid) = spawn_browser(ws.root());
 
     driver.shortcut("<Control>l");
     assert!(driver.with(|app| app.windows()[0].pane().location_editing));
     let prefix = format!("{}/Doc", ws.root().display());
-    driver.type_into_key("location-bar", &prefix);
+    driver.type_into_key(("location-bar", wid), &prefix);
     driver.run_until("location completion resolved", |d| {
         d.with(|app| app.windows()[0].pane().location_completion.as_deref() == Some("uments/"))
     });
-    driver.type_into_key("location-bar", &docs.display().to_string());
+    driver.type_into_key(("location-bar", wid), &docs.display().to_string());
     driver.shortcut("Return");
     wait_loaded(&mut driver, &Location::Path(docs.clone()));
     assert!(driver.with(|app| !app.windows()[0].pane().location_editing));
@@ -756,7 +756,7 @@ fn toolbar_location_and_search_input_flows() {
 
     driver.shortcut("<Control>f");
     assert!(driver.with(|app| app.windows()[0].pane().search_open));
-    driver.type_into_key("search-bar", "quarterly");
+    driver.type_into_key(("search-bar", wid), "quarterly");
     wait_search_done(&mut driver);
     assert_eq!(visible_names(&driver), vec!["quarterly_report.txt"]);
     driver.press_key("clear");
@@ -870,7 +870,7 @@ fn search_keyboard_focus_navigation_and_exit_paths() {
 
     // Ctrl+F focuses search bar; Back button is enabled even at history_pos == 0.
     driver.shortcut("<Control>f");
-    driver.type_into_key("search-bar", "alpha");
+    driver.type_into_key(("search-bar", wid), "alpha");
     wait_search_done(&mut driver);
     assert_eq!(visible_names(&driver), vec!["alpha_box", "alpha_note.txt"]);
 

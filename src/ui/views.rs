@@ -1746,7 +1746,7 @@ fn decorate_file_row(
     } else if entry.is_hidden {
         row = row.opacity(HIDDEN);
     }
-    row.key(entry.path.clone())
+    row.key(list_row_key(win_id, pane_idx, &entry.path))
 }
 
 fn row_open_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
@@ -1911,6 +1911,15 @@ fn date(at: Option<&jiff::Timestamp>) -> String {
 /// The key of a pane's file list or grid, focused when search closes or results take focus.
 pub(crate) fn pane_focus_key(win_id: WindowId, pane_idx: usize) -> (&'static str, WindowId, usize) {
     ("pane-files", win_id, pane_idx)
+}
+
+/// The key of a list view row, scoped to its window and pane so focus requests hit the right pane.
+pub(crate) fn list_row_key(
+    win_id: WindowId,
+    pane_idx: usize,
+    path: &Path,
+) -> (&'static str, WindowId, usize, PathBuf) {
+    ("list-row", win_id, pane_idx, path.to_path_buf())
 }
 
 /// The key of the empty view at the end of a pane's Columns view, brought
@@ -2861,6 +2870,7 @@ mod tests {
             width,
             height,
             maximized: false,
+            active: false,
         }
     }
 
