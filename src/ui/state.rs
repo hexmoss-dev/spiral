@@ -165,6 +165,8 @@ pub enum WindowDialog {
         current: PathBuf,
         entries: Vec<FileEntry>,
         selected: Option<usize>,
+        loading: bool,
+        generation: u64,
     },
     ConfirmDelete {
         paths: Vec<PathBuf>,
@@ -1450,6 +1452,12 @@ pub enum Message {
     ConfirmCompress(WindowId),
     OpenFolderChooser(WindowId, Choosing),
     FolderChooserOpen(WindowId, PathBuf),
+    FolderChooserLoaded {
+        win: WindowId,
+        generation: u64,
+        dir: PathBuf,
+        entries: Vec<FileEntry>,
+    },
     FolderChooserSelect(WindowId, usize),
     ConfirmFolderChooser(WindowId),
     OpenWithDialog(WindowId, Vec<PathBuf>, String),
@@ -1524,6 +1532,9 @@ pub enum Message {
     // Background job and D-Bus streams
     JobEventReceived(Arc<std::sync::Mutex<Option<JobEvent>>>),
     FileManager1(FileManager1Request),
+    FileManager1PropertiesLoaded {
+        entries: Vec<FileEntry>,
+    },
     Noop,
 }
 

@@ -88,6 +88,7 @@ pub struct SpiralApp {
     /// over is dropped.
     preview_generation: u64,
     props_generation: u64,
+    folder_chooser_gen: u64,
     /// Counts the folder reads begun, in any pane, so that a read's
     /// result goes to no other pane come to its place.
     folder_reads: u64,
@@ -240,6 +241,7 @@ impl SpiralApp {
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
+            folder_chooser_gen: 0,
             folder_reads: 0,
             tab_drag: None,
             sidebar_drag: None,
@@ -271,6 +273,7 @@ impl SpiralApp {
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
+            folder_chooser_gen: 0,
             folder_reads: 0,
             tab_drag: None,
             sidebar_drag: None,
@@ -5028,48 +5031,105 @@ impl SpiralApp {
         }
     }
 
+    fn spawn_folder_chooser_load(&mut self, wid: WindowId, dir: PathBuf) -> u64 {
+        self.folder_chooser_gen += 1;
+        let generation = self.folder_chooser_gen;
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let read_dir = dir.clone();
+            let listing = blocking::unblock(move || {
+                crate::folder::load(&Location::Path(read_dir), false, SortKey::Name, false)
+            })
+            .await;
+            sender.send(Message::FolderChooserLoaded {
+                win: wid,
+                generation,
+                dir,
+                entries: listing.entries,
+            });
+        })
+        .detach();
+        generation
+    }
+
     fn on_open_folder_chooser(&mut self, wid: WindowId, purpose: Choosing) {
-        if let Some(w) = self.win_mut(wid) {
+        let opened = self.win_mut(wid).and_then(|w| {
             w.context_menu = None;
             let sources = w.pane().selected_paths();
-            if !sources.is_empty() {
-                let current = w
-                    .pane()
-                    .location
-                    .as_path()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(meridian_dirs::home);
-                let listing = crate::folder::load(
-                    &Location::Path(current.clone()),
-                    false,
-                    SortKey::Name,
-                    false,
-                );
-                w.dialog = Some(WindowDialog::FolderChooser {
-                    purpose,
-                    sources,
-                    current,
-                    entries: listing.entries,
-                    selected: None,
-                });
+            if sources.is_empty() {
+                return None;
             }
+            let current = w
+                .pane()
+                .location
+                .as_path()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(meridian_dirs::home);
+            Some((sources, current))
+        });
+        let Some((sources, current)) = opened else {
+            return;
+        };
+        let generation = self.spawn_folder_chooser_load(wid, current.clone());
+        if let Some(w) = self.win_mut(wid) {
+            w.dialog = Some(WindowDialog::FolderChooser {
+                purpose,
+                sources,
+                current,
+                entries: Vec::new(),
+                selected: None,
+                loading: true,
+                generation,
+            });
         }
     }
 
     fn on_folder_chooser_open(&mut self, wid: WindowId, dir: PathBuf) {
+        let is_open = self
+            .win(wid)
+            .is_some_and(|w| matches!(w.dialog, Some(WindowDialog::FolderChooser { .. })));
+        if !is_open {
+            return;
+        }
+        let generation = self.spawn_folder_chooser_load(wid, dir.clone());
         if let Some(w) = self.win_mut(wid)
             && let Some(WindowDialog::FolderChooser {
                 current,
                 entries,
                 selected,
+                loading,
+                generation: slot_gen,
                 ..
             }) = &mut w.dialog
         {
-            let listing =
-                crate::folder::load(&Location::Path(dir.clone()), false, SortKey::Name, false);
             *current = dir;
-            *entries = listing.entries;
+            entries.clear();
             *selected = None;
+            *loading = true;
+            *slot_gen = generation;
+        }
+    }
+
+    fn on_folder_chooser_loaded(
+        &mut self,
+        wid: WindowId,
+        generation: u64,
+        dir: PathBuf,
+        loaded_entries: Vec<FileEntry>,
+    ) {
+        if let Some(w) = self.win_mut(wid)
+            && let Some(WindowDialog::FolderChooser {
+                current,
+                entries,
+                loading,
+                generation: slot_gen,
+                ..
+            }) = &mut w.dialog
+            && *slot_gen == generation
+            && *current == dir
+        {
+            *entries = loaded_entries;
+            *loading = false;
         }
     }
 
@@ -5089,6 +5149,7 @@ impl SpiralApp {
             current,
             entries,
             selected,
+            ..
         }) = dlg
         {
             let destination = selected
@@ -5547,23 +5608,47 @@ impl SpiralApp {
                     && let Some(parent) = first.parent()
                 {
                     let wid = self.open_window(Location::Path(parent.to_path_buf()));
-                    if let Some(w) = self.win_mut(wid) {
-                        w.pane_mut().show_once_read(paths.clone());
-                    }
+                    self.reveal_in_pane(wid, 0, parent.to_path_buf(), paths);
                 }
             }
             FileManager1Request::ItemProperties(paths) => {
-                if let Some(first) = paths.first()
-                    && let Some(entry) = file_utils::inspect_path(first, false)
-                {
-                    let wid = self
-                        .windows
-                        .first()
-                        .map(|w| w.id)
-                        .unwrap_or_else(|| self.open_window(Self::default_start_location()));
-                    App::update(self, Message::OpenProperties(wid, Some(Box::new(entry))));
+                if paths.is_empty() {
+                    return;
                 }
+                let sender = self.sender.clone();
+                meridian_loop::Task::start(async move {
+                    let entries = blocking::unblock(move || {
+                        paths
+                            .iter()
+                            .filter_map(|p| file_utils::inspect_path(p, false))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                    if !entries.is_empty() {
+                        sender.send(Message::FileManager1PropertiesLoaded { entries });
+                    }
+                })
+                .detach();
             }
+        }
+    }
+
+    fn on_file_manager1_properties_loaded(&mut self, entries: Vec<FileEntry>) {
+        let mut iter = entries.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let wid = self
+            .windows
+            .first()
+            .map(|w| w.id)
+            .unwrap_or_else(|| self.open_window(Self::default_start_location()));
+        if let Some(second) = iter.next() {
+            let mut all = vec![first, second];
+            all.extend(iter);
+            self.open_multi_properties(wid, all);
+        } else {
+            self.open_properties(wid, Some(Box::new(first)));
         }
     }
 
@@ -6119,14 +6204,27 @@ impl SpiralApp {
         None
     }
 
-    fn route_compress_and_chooser(&mut self, message: Message) -> Option<Message> {
+    fn route_compress(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::OpenCompress(wid) => self.on_open_compress(wid),
             Message::CompressName(wid, name) => self.on_compress_name(wid, name),
             Message::CompressFormat(wid, idx) => self.on_compress_format(wid, idx),
             Message::ConfirmCompress(wid) => self.on_confirm_compress(wid),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_folder_chooser(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::OpenFolderChooser(wid, purpose) => self.on_open_folder_chooser(wid, purpose),
             Message::FolderChooserOpen(wid, dir) => self.on_folder_chooser_open(wid, dir),
+            Message::FolderChooserLoaded {
+                win,
+                generation,
+                dir,
+                entries,
+            } => self.on_folder_chooser_loaded(win, generation, dir, entries),
             Message::FolderChooserSelect(wid, idx) => self.on_folder_chooser_select(wid, idx),
             Message::ConfirmFolderChooser(wid) => self.on_confirm_folder_chooser(wid),
             other => return Some(other),
@@ -6367,7 +6465,17 @@ impl SpiralApp {
                     self.job_event(event);
                 }
             }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn route_file_manager1(&mut self, message: Message) -> Option<Message> {
+        match message {
             Message::FileManager1(req) => self.on_file_manager1(req),
+            Message::FileManager1PropertiesLoaded { entries } => {
+                self.on_file_manager1_properties_loaded(entries);
+            }
             other => return Some(other),
         }
         None
@@ -6403,7 +6511,8 @@ impl SpiralApp {
         let message = self.route_preview_viewport(message)?;
         let message = self.route_create_and_rename(message)?;
         let message = self.route_batch_rename(message)?;
-        let message = self.route_compress_and_chooser(message)?;
+        let message = self.route_compress(message)?;
+        let message = self.route_folder_chooser(message)?;
         let message = self.route_open_with_and_unlock(message)?;
         let message = self.route_view_dialogs(message)?;
         Some(message)
@@ -6415,6 +6524,7 @@ impl SpiralApp {
         let message = self.route_desktop_preferences(message)?;
         let message = self.route_desktop_events(message)?;
         let message = self.route_desktop_menus_and_jobs(message)?;
+        let message = self.route_file_manager1(message)?;
         Some(message)
     }
 
@@ -9400,5 +9510,150 @@ mod tests {
             driver.shows("item_075.txt"),
             "later batch pushing target down must re-scroll target into sight"
         );
+    }
+
+    #[test]
+    fn file_manager1_show_items_reveals_hidden_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join(".secret.txt");
+        fs::write(&hidden, "shh").unwrap();
+        fs::write(dir.path().join("visible.txt"), "hi").unwrap();
+
+        let (mut driver, _wid) = driven(dir.path(), &[]);
+        driver.send(Message::FileManager1(FileManager1Request::Items(vec![
+            hidden.clone(),
+        ])));
+        driver.run_until("new window loaded hidden item", |d| {
+            d.with(|app| {
+                app.windows.len() == 2 && {
+                    let pane = app.windows[1].pane();
+                    pane.listed && !pane.loading
+                }
+            })
+        });
+        assert!(driver.with(|app| {
+            let pane = app.windows[1].pane();
+            pane.show_hidden && pane.selected_paths() == [hidden.clone()]
+        }));
+    }
+
+    #[test]
+    fn file_manager1_show_item_properties_opens_multi_properties_for_multiple_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "aa").unwrap();
+        fs::write(&b, "bb").unwrap();
+
+        let (mut driver, _wid) = driven(dir.path(), &[]);
+        driver.send(Message::FileManager1(FileManager1Request::ItemProperties(
+            vec![a.clone(), b.clone()],
+        )));
+        driver.run_until("multi-properties dialog opened", |d| {
+            d.with(|app| {
+                matches!(
+                    app.windows[0].dialog,
+                    Some(WindowDialog::MultiProperties { .. })
+                )
+            })
+        });
+        assert_eq!(
+            driver.with(|app| match &app.windows[0].dialog {
+                Some(WindowDialog::MultiProperties { entries, .. }) =>
+                    entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            }),
+            vec![a, b]
+        );
+    }
+
+    #[test]
+    fn file_manager1_properties_handles_single_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("only.txt");
+        fs::write(&file, "hi").unwrap();
+
+        let (mut driver, _wid) = driven(dir.path(), &[]);
+        driver.send(Message::FileManager1(FileManager1Request::ItemProperties(
+            vec![dir.path().join("does-not-exist.txt")],
+        )));
+        driver.settle();
+        assert!(driver.with(|app| app.windows[0].dialog.is_none()));
+
+        driver.send(Message::FileManager1(FileManager1Request::ItemProperties(
+            vec![file.clone()],
+        )));
+        driver.run_until("single properties dialog opened", |d| {
+            d.with(|app| {
+                matches!(
+                    &app.windows[0].dialog,
+                    Some(WindowDialog::Properties { entry, .. }) if entry.path == file
+                )
+            })
+        });
+    }
+
+    #[test]
+    fn folder_chooser_loads_asynchronously_and_ignores_stale_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.txt");
+        let sub_a = dir.path().join("sub_a");
+        let sub_b = dir.path().join("sub_b");
+        let nested_a = sub_a.join("nested_a");
+        let nested_b = sub_b.join("nested_b");
+        fs::write(&file, "hi").unwrap();
+        fs::create_dir_all(&nested_a).unwrap();
+        fs::create_dir_all(&nested_b).unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::ItemClick(wid, 0, 2, Modifiers::default()));
+        driver.send(Message::OpenFolderChooser(wid, Choosing::CopyTo));
+        driver.run_until("folder chooser root loaded", |d| {
+            d.with(|app| {
+                matches!(
+                    &app.windows[0].dialog,
+                    Some(WindowDialog::FolderChooser { loading: false, entries, .. })
+                        if entries.iter().any(|e| e.path == sub_a)
+                            && entries.iter().any(|e| e.path == sub_b)
+                )
+            })
+        });
+
+        driver.send(Message::FolderChooserOpen(wid, sub_a.clone()));
+        let stale_gen = driver.with(|app| match &app.windows[0].dialog {
+            Some(WindowDialog::FolderChooser { generation, .. }) => *generation,
+            _ => panic!("expected folder chooser"),
+        });
+        driver.send(Message::FolderChooserOpen(wid, sub_b.clone()));
+        driver.run_until("folder chooser sub_b loaded", |d| {
+            d.with(|app| {
+                matches!(
+                    &app.windows[0].dialog,
+                    Some(WindowDialog::FolderChooser {
+                        current,
+                        loading: false,
+                        entries,
+                        ..
+                    }) if *current == sub_b && entries.iter().any(|e| e.path == nested_b)
+                )
+            })
+        });
+
+        // A late result from the earlier generation must not overwrite sub_b.
+        let stale_entry = file_utils::inspect_path(&nested_a, false).unwrap();
+        driver.send(Message::FolderChooserLoaded {
+            win: wid,
+            generation: stale_gen,
+            dir: sub_b.clone(),
+            entries: vec![stale_entry],
+        });
+        assert!(driver.with(|app| {
+            matches!(
+                &app.windows[0].dialog,
+                Some(WindowDialog::FolderChooser { entries, .. })
+                    if entries.iter().any(|e| e.path == nested_b)
+                        && !entries.iter().any(|e| e.path == nested_a)
+            )
+        }));
     }
 }
