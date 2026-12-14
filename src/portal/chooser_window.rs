@@ -21,11 +21,12 @@ use meridian_style::{DIM, DISABLED};
 use meridian_toolkit::surface::WindowOptions;
 use meridian_toolkit::{
     Align, Answer, App, Axis, Body, Context, Crumb, Display, ExtraWindow, Font, Insets, Keystroke,
-    Keysym, MenuItem, Modifiers, Page, Paint, Program, Selection, Sender, Sorted, TableColumn,
-    View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, alert, button, capsule,
-    check, column, combo_row, density_sized, empty, empty_state, entry, entry_row, first_fitting,
-    form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar, pill, row, scroll,
-    search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row, table,
+    Keysym, MenuItem, Modifiers, Page, Paint, Program, Secret, Selection, Sender, Sorted,
+    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, alert, button,
+    capsule, check, column, combo_row, density_sized, dropdown, empty, empty_state, entry,
+    entry_row, first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar,
+    pill, row, scroll, search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row,
+    table,
 };
 
 use crate::config::APP_ID;
@@ -64,6 +65,12 @@ struct ChooserPreview {
     shown: crate::ui::preview::Shown,
     loading: bool,
     generation: u64,
+}
+
+struct UnlockPrompt {
+    object_path: String,
+    name: String,
+    passphrase: Secret,
 }
 
 struct ChooserSession {
@@ -123,6 +130,7 @@ struct ChooserSession {
     load_gen: u64,
     connect_server: Option<crate::ui::vfs_dialogs::ConnectServerState>,
     vfs_prompt: Option<crate::ui::vfs_dialogs::VfsPromptState>,
+    unlock: Option<UnlockPrompt>,
 }
 
 #[derive(Clone)]
@@ -179,6 +187,10 @@ pub enum Message {
     DismissReplace(u64),
     Devices(Vec<DiskDevice>),
     ActivateDevice(u64, Box<DiskDevice>),
+    UnlockPassphrase(u64, Secret),
+    ConfirmUnlock(u64),
+    DismissUnlock(u64),
+    DeviceUnlocked(u64, Result<String, String>),
     DeviceMounted(u64, Result<PathBuf, String>),
     EjectDevice(u64, Box<DiskDevice>),
     DeviceUnmounted(u64, Result<(), String>),
@@ -619,6 +631,17 @@ impl PortalApp {
     fn activate_device(&mut self, id: u64, dev: DiskDevice) {
         if let Some(mount_point) = dev.mount_point {
             self.update(Message::Navigate(id, Location::Path(mount_point)));
+        } else if dev.is_encrypted
+            && let Some(object_path) = dev.object_path
+        {
+            if let Some(s) = self.session_mut(id) {
+                s.error = None;
+                s.unlock = Some(UnlockPrompt {
+                    object_path,
+                    name: dev.name,
+                    passphrase: Secret::default(),
+                });
+            }
         } else if !dev.is_encrypted
             && let Some(object_path) = dev.object_path
         {
@@ -633,6 +656,60 @@ impl PortalApp {
         {
             self.update(Message::Navigate(id, target));
         }
+    }
+
+    fn confirm_unlock(&mut self, id: u64) {
+        let prompt = self.session_mut(id).and_then(|s| s.unlock.take());
+        let Some(prompt) = prompt else {
+            return;
+        };
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let res =
+                crate::disks::unlock_device(&prompt.object_path, prompt.passphrase.as_str()).await;
+            sender.send(Message::DeviceUnlocked(id, res));
+        })
+        .detach();
+    }
+
+    fn finish_device_unlock(&mut self, id: u64, unlocked: Result<String, String>) {
+        match unlocked {
+            Ok(cleartext) => {
+                let sender = self.sender.clone();
+                meridian_loop::Task::start(async move {
+                    let mounted = crate::disks::mount_device(&cleartext).await;
+                    sender.send(Message::DeviceMounted(id, mounted));
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.read_devices();
+                if let Some(s) = self.session_mut(id) {
+                    s.error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn update_unlock(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::UnlockPassphrase(id, secret) => {
+                if let Some(s) = self.session_mut(id)
+                    && let Some(prompt) = &mut s.unlock
+                {
+                    prompt.passphrase = secret;
+                }
+            }
+            Message::ConfirmUnlock(id) => self.confirm_unlock(id),
+            Message::DismissUnlock(id) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.unlock = None;
+                }
+            }
+            Message::DeviceUnlocked(id, res) => self.finish_device_unlock(id, res),
+            other => return Some(other),
+        }
+        None
     }
 
     fn finish_device_mount(&mut self, id: u64, mounted: Result<PathBuf, String>) {
@@ -684,10 +761,15 @@ impl PortalApp {
                 s.show_hidden,
                 s.sort_key,
                 s.sort_reversed,
+                s.searched(),
             )
         });
-        if let Some((loc, h, k, r)) = params {
+        if let Some((loc, h, k, r, searched)) = params {
+            let is_path = loc.as_path().is_some();
             self.load_session(id, loc, h, k, r);
+            if searched && is_path {
+                self.search(id);
+            }
         }
     }
 
@@ -697,6 +779,7 @@ impl PortalApp {
             v.chooser_sort_reversed = rev;
         });
         if let Some(s) = self.session_mut(id) {
+            let kept = s.selected_paths();
             s.sort_key = key;
             s.sort_reversed = rev;
             let folders_first = crate::prefs::folders_first();
@@ -704,6 +787,7 @@ impl PortalApp {
             if let Some(results) = &mut s.search_results {
                 crate::file_utils::sort_entries(results, key, rev, folders_first);
             }
+            s.select_paths(&kept);
         }
     }
 
@@ -732,6 +816,7 @@ impl PortalApp {
         if let Some(s) = self.session_mut(id)
             && s.search_gen == generation
         {
+            let kept = s.selected_paths();
             let results = s.search_results.get_or_insert_with(Vec::new);
             results.extend(entries);
             crate::file_utils::sort_entries(
@@ -740,6 +825,7 @@ impl PortalApp {
                 s.sort_reversed,
                 crate::prefs::folders_first(),
             );
+            s.select_paths(&kept);
             if finished {
                 s.searching = false;
             }
@@ -917,6 +1003,9 @@ impl PortalApp {
             if let Some(prompt) = s.vfs_prompt.take() {
                 prompt.cancel();
                 true
+            } else if s.unlock.is_some() {
+                s.unlock = None;
+                true
             } else if s.connect_server.is_some() {
                 s.connect_server = None;
                 true
@@ -954,6 +1043,23 @@ impl PortalApp {
             && s.load_gen == generation
         {
             s.entries = entries;
+            if s.searched() && s.location.as_path().is_none() {
+                let kept = s.selected_paths();
+                let query = crate::search::SearchQuery {
+                    text: s.search_text.clone(),
+                    show_hidden: s.show_hidden,
+                    recursive: crate::prefs::recursive_search_for(&s.location),
+                    ..crate::search::SearchQuery::default()
+                };
+                s.search_results = Some(
+                    s.entries
+                        .iter()
+                        .filter(|e| query.matches_name(e))
+                        .cloned()
+                        .collect(),
+                );
+                s.select_paths(&kept);
+            }
             if let Some(made) = s.select_after.take()
                 && let Some(at) = s.visible_entries().iter().position(|e| e.path == made)
             {
@@ -1561,6 +1667,7 @@ impl App for PortalApp {
     fn update(&mut self, message: Message) {
         let remaining = self
             .update_session(message)
+            .and_then(|m| self.update_unlock(m))
             .and_then(|m| self.update_navigation(m))
             .and_then(|m| self.update_selection(m))
             .and_then(|m| self.update_location_bar(m))
@@ -1639,6 +1746,36 @@ impl ChooserSession {
     /// Whether a search is typed and the files it finds are shown.
     fn searched(&self) -> bool {
         self.search_open && !self.search_text.trim().is_empty()
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let visible = self.visible_entries();
+        self.selection
+            .chosen()
+            .filter_map(|i| visible.get(i).map(|e| e.path.clone()))
+            .collect()
+    }
+
+    fn select_paths(&mut self, paths: &[PathBuf]) {
+        let visible = self.visible_entries();
+        let indices: Vec<usize> = visible
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| paths.contains(&e.path))
+            .map(|(i, _)| i)
+            .collect();
+        self.selection.clear();
+        if let Some(&first) = indices.first() {
+            self.selection.press(first, Modifiers::default());
+            if indices.len() > 1 {
+                self.selection.band(indices, Modifiers::default());
+            }
+        }
+        if let Some(cursor) = &self.cursor
+            && !visible.iter().any(|e| &e.path == cursor)
+        {
+            self.cursor = None;
+        }
     }
 
     fn visible_entries(&self) -> Vec<FileEntry> {
@@ -1924,6 +2061,7 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
         load_gen: 0,
         connect_server: None,
         vfs_prompt: None,
+        unlock: None,
         last_click: None,
         reply: Arc::new(Mutex::new(Some(req.reply))),
         _cancel_watch: None,
@@ -2417,99 +2555,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         list_area.on_zoom(zoomed)
     };
 
-    let save_input = matches!(s.mode, Mode::Save).then(|| {
-        overlay![
-            entry(&s.save_name)
-                .placeholder(tr!("file-name"))
-                .on_input(move |t| Message::SaveNameInput(id, t))
-                .on_submit(Message::Accept(id))
-                .margin(Insets::x(12.0))
-                .align(Align::Fill, Align::Center)
-        ]
-        .min_size(200.0, 34.0)
-        .radius(17.0)
-        .background(Paint::Foreground(0.08))
-        .expand_width()
-    });
-
-    let filter_picker = (!s.filters.is_empty()).then(|| {
-        let names: Vec<String> = s.filters.iter().map(|f| f.label().to_owned()).collect();
-        combo_row(tr!("filter"), &names, s.active_filter, move |idx| {
-            Message::SelectFilter(id, idx)
-        })
-        .max_width(240.0)
-    });
-
-    let choice_controls: Vec<View<Message>> = s
-        .choices
-        .iter()
-        .map(|c| {
-            let cid = c.id().to_owned();
-            let cur = s.choice_values.get(&cid).cloned().unwrap_or_default();
-            if c.pairs().is_empty() {
-                let on = cur == "true";
-                let next = if on { "false" } else { "true" }.to_owned();
-                switch_row(c.label().to_owned(), on, Message::SetChoice(id, cid, next)).into()
-            } else {
-                let labels: Vec<String> =
-                    c.pairs().iter().map(|(_, lbl)| (*lbl).to_owned()).collect();
-                let keys: Vec<String> = c.pairs().iter().map(|(k, _)| (*k).to_owned()).collect();
-                let idx = keys.iter().position(|k| k == &cur).unwrap_or(0);
-                combo_row(c.label().to_owned(), &labels, idx, move |i| {
-                    let v = keys.get(i).cloned().unwrap_or_default();
-                    Message::SetChoice(id, cid.clone(), v)
-                })
-                .into()
-            }
-        })
-        .collect();
-
-    let exit_select = sel_mode.then(|| {
-        button(tr!("done"))
-            .flat()
-            .on_press(Message::ExitSelectionMode(id))
-    });
-
-    let can_accept = !matches!(
-        s.location,
-        Location::Computer | Location::Network | Location::RemoteHost(_) | Location::Remote(_)
-    ) && match &s.mode {
-        Mode::Open {
-            directory: false, ..
-        } => !s.selection.is_empty(),
-        Mode::Open {
-            directory: true, ..
-        } => s.location.as_path().is_some() || !s.selection.is_empty(),
-        Mode::Save => !s.save_name.trim().is_empty() && s.location.as_path().is_some(),
-        Mode::SaveFiles(names) => s.location.as_path().is_some() && !names.is_empty(),
-    };
-
-    let footer = column![
-        ..s.error
-            .as_ref()
-            .map(|e| label(e.clone()).font(Font::SMALL).color(paint::ERROR_TEXT)),
-        ..(!choice_controls.is_empty()).then(|| column(choice_controls).spacing(4.0)),
-        row![
-            ..exit_select,
-            ..filter_picker,
-            ..save_input,
-            empty().expand_width(),
-            button(tr!("cancel")).on_press(Message::Cancel(id)),
-            button(s.accept_label.clone())
-                .suggested()
-                .enabled(can_accept)
-                .on_press_maybe(can_accept.then_some(Message::Accept(id))),
-        ]
-        .spacing(8.0)
-        .align(Align::Fill, Align::Center),
-    ]
-    .spacing(8.0)
-    .margin(Insets {
-        top: 12.0,
-        right: 16.0,
-        bottom: 12.0,
-        left: 16.0,
-    });
+    let footer = chooser_footer(s, sel_mode);
 
     let title_bar = (!s.title.is_empty()).then(|| {
         label(s.title.clone())
@@ -2595,6 +2641,15 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             move |action| Message::VfsPromptAction(id, action),
         ));
     }
+    if let Some(unlock) = &s.unlock {
+        overlays.push(crate::ui::dialogs::unlock_drive_dialog(
+            &unlock.name,
+            &unlock.passphrase,
+            move |secret| Message::UnlockPassphrase(id, secret),
+            Message::DismissUnlock(id),
+            Message::ConfirmUnlock(id),
+        ));
+    }
     if !overlays.is_empty() {
         body = body.over(overlays);
     }
@@ -2625,6 +2680,115 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .fold(body, |body, (accelerator, told)| {
             body.shortcut(accelerator, told)
         })
+}
+
+fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message> {
+    let id = s.id;
+    let height = density_sized(34.0, 44.0);
+    let save_input = matches!(s.mode, Mode::Save).then(|| {
+        overlay![
+            entry(&s.save_name)
+                .placeholder(tr!("file-name"))
+                .on_input(move |t| Message::SaveNameInput(id, t))
+                .on_submit(Message::Accept(id))
+                .margin(Insets::x(12.0))
+                .align(Align::Fill, Align::Center)
+        ]
+        .min_size(200.0, height)
+        .radius(meridian_style::control_radius(height))
+        .background(Paint::Foreground(0.08))
+        .align(Align::Fill, Align::Center)
+        .expand_width()
+    });
+    let filter_picker = (!s.filters.is_empty()).then(|| {
+        let names: Vec<String> = s.filters.iter().map(|f| f.label().to_owned()).collect();
+        dropdown(&names, s.active_filter, move |idx| {
+            Message::SelectFilter(id, idx)
+        })
+        .tooltip(tr!("filter"))
+        .accessible_name(tr!("filter"))
+        .max_width(240.0)
+        .align(Align::Start, Align::Center)
+    });
+    let exit_select = sel_mode.then(|| {
+        button(tr!("done"))
+            .flat()
+            .on_press(Message::ExitSelectionMode(id))
+            .align(Align::Start, Align::Center)
+    });
+    let can_accept = !matches!(
+        s.location,
+        Location::Computer | Location::Network | Location::RemoteHost(_) | Location::Remote(_)
+    ) && match &s.mode {
+        Mode::Open {
+            directory: false, ..
+        } => !s.selection.is_empty(),
+        Mode::Open {
+            directory: true, ..
+        } => s.location.as_path().is_some() || !s.selection.is_empty(),
+        Mode::Save => !s.save_name.trim().is_empty() && s.location.as_path().is_some(),
+        Mode::SaveFiles(names) => s.location.as_path().is_some() && !names.is_empty(),
+    };
+    row![
+        ..exit_select,
+        ..filter_picker,
+        ..save_input,
+        empty().expand_width(),
+        button(tr!("cancel"))
+            .on_press(Message::Cancel(id))
+            .align(Align::Start, Align::Center),
+        button(s.accept_label.clone())
+            .suggested()
+            .enabled(can_accept)
+            .on_press_maybe(can_accept.then_some(Message::Accept(id)))
+            .align(Align::Start, Align::Center),
+    ]
+    .spacing(8.0)
+    .align(Align::Fill, Align::Center)
+    .into()
+}
+
+fn chooser_footer(s: &ChooserSession, sel_mode: bool) -> View<Message> {
+    let id = s.id;
+    let choice_controls: Vec<View<Message>> = s
+        .choices
+        .iter()
+        .map(|c| {
+            let cid = c.id().to_owned();
+            let cur = s.choice_values.get(&cid).cloned().unwrap_or_default();
+            if c.pairs().is_empty() {
+                let on = cur == "true";
+                let next = if on { "false" } else { "true" }.to_owned();
+                switch_row(c.label().to_owned(), on, Message::SetChoice(id, cid, next)).into()
+            } else {
+                let labels: Vec<String> =
+                    c.pairs().iter().map(|(_, lbl)| (*lbl).to_owned()).collect();
+                let keys: Vec<String> = c.pairs().iter().map(|(k, _)| (*k).to_owned()).collect();
+                let idx = keys.iter().position(|k| k == &cur).unwrap_or(0);
+                combo_row(c.label().to_owned(), &labels, idx, move |i| {
+                    let v = keys.get(i).cloned().unwrap_or_default();
+                    Message::SetChoice(id, cid.clone(), v)
+                })
+                .into()
+            }
+        })
+        .collect();
+
+    column![
+        ..s.error
+            .as_ref()
+            .map(|e| label(e.clone()).font(Font::SMALL).color(paint::ERROR_TEXT)),
+        ..(!choice_controls.is_empty()).then(|| column(choice_controls).spacing(4.0)),
+        chooser_footer_action_row(s, sel_mode),
+    ]
+    .spacing(8.0)
+    .margin(Insets {
+        top: 12.0,
+        right: 16.0,
+        bottom: 12.0,
+        left: 16.0,
+    })
+    .into()
 }
 
 fn chooser_files_key(id: u64, keystroke: &Keystroke) -> Option<Message> {
@@ -3147,5 +3311,252 @@ mod tests {
         assert_eq!(unescape_mnemonic("Save _As"), "Save As");
         assert_eq!(unescape_mnemonic("my__file"), "my_file");
         assert_eq!(unescape_mnemonic("_"), "");
+    }
+
+    #[test]
+    fn encrypted_unmounted_drive_opens_unlock_dialog_and_escape_dismisses_it() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+
+        let locked = DiskDevice {
+            id: "luks-1".into(),
+            object_path: Some("/org/freedesktop/UDisks2/block_devices/sda1".into()),
+            name: "Encrypted Backup".into(),
+            mount_point: None,
+            device_path: Some("/dev/sda1".into()),
+            fs_type: "crypto_LUKS".into(),
+            icon_name: "drive-harddisk-symbolic".into(),
+            group: crate::disks::DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: false,
+            is_encrypted: true,
+            can_eject: false,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+        driver.send(Message::ActivateDevice(id, Box::new(locked)));
+        assert!(
+            driver.shows(&tr!("unlock-drive")),
+            "clicking a locked encrypted drive must open the unlock dialog"
+        );
+
+        driver.send(Message::EscapePressed(id));
+        assert!(
+            !driver.shows(&tr!("unlock-drive")),
+            "Escape must dismiss the unlock dialog"
+        );
+        assert!(
+            reply_rx.try_recv().unwrap().is_none(),
+            "dismissing the unlock dialog must keep the chooser open"
+        );
+
+        driver.send(Message::DeviceUnlocked(id, Err("wrong passphrase".into())));
+        assert_eq!(
+            driver.with(|app| app.sessions[0].error.clone()),
+            Some("wrong passphrase".to_owned())
+        );
+    }
+
+    #[test]
+    fn toggle_hidden_refreshes_active_search_results() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public_report.txt"), "pub").unwrap();
+        std::fs::write(dir.path().join(".hidden_report.txt"), "sec").unwrap();
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        driver.run_until("chooser loaded", |d| {
+            d.with(|app| {
+                app.session_snapshot(id)
+                    .is_some_and(|s| s.raw_entry_count > 0)
+            })
+        });
+
+        if driver.with(|app| app.sessions[0].show_hidden) {
+            driver.send(Message::ToggleHidden(id));
+        }
+        driver.send(Message::ToggleSearch(id));
+        driver.send(Message::SearchInput(id, "report".into()));
+        driver.run_until("initial search finished", |d| {
+            d.with(|app| !app.sessions[0].searching && app.sessions[0].search_results.is_some())
+        });
+        assert_eq!(
+            driver.with(|app| {
+                app.session_snapshot(id)
+                    .unwrap()
+                    .visible_entries
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect::<Vec<_>>()
+            }),
+            vec!["public_report.txt"]
+        );
+
+        driver.send(Message::ToggleHidden(id));
+        driver.run_until("hidden search result appeared", |d| {
+            d.with(|app| {
+                let names: Vec<String> = app
+                    .session_snapshot(id)
+                    .unwrap()
+                    .visible_entries
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect();
+                names.iter().any(|n| n == ".hidden_report.txt")
+                    && names.iter().any(|n| n == "public_report.txt")
+            })
+        });
+    }
+
+    #[test]
+    fn streaming_search_resort_preserves_selected_path() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zeta = dir.path().join("zeta.txt");
+        let alpha = dir.path().join("alpha.txt");
+        std::fs::write(&zeta, "z").unwrap();
+        std::fs::write(&alpha, "a").unwrap();
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        driver.send(Message::ToggleSearch(id));
+        driver.send(Message::SearchInput(id, "txt".into()));
+        let generation = driver.with(|app| app.sessions[0].search_gen);
+
+        let zeta_entry = crate::file_utils::inspect_path(&zeta, false).unwrap();
+        let alpha_entry = crate::file_utils::inspect_path(&alpha, false).unwrap();
+        driver.send(Message::SearchLoaded(
+            id,
+            generation,
+            vec![zeta_entry],
+            false,
+        ));
+        driver.send(Message::ItemClick(id, 0, Modifiers::default()));
+        driver.send(Message::SearchLoaded(
+            id,
+            generation,
+            vec![alpha_entry],
+            true,
+        ));
+
+        let selected_paths: Vec<PathBuf> = driver.with(|app| {
+            let s = &app.sessions[0];
+            let visible = s.visible_entries();
+            s.selection
+                .chosen()
+                .filter_map(|idx| visible.get(idx).map(|e| e.path.clone()))
+                .collect()
+        });
+        assert_eq!(
+            selected_paths,
+            vec![zeta],
+            "later search batch sorting ahead must keep the selected path intact"
+        );
+    }
+
+    #[test]
+    fn save_chooser_footer_keeps_controls_at_regular_height_with_filters() {
+        use ashpd::desktop::file_chooser::SaveFileOptions;
+        use meridian_toolkit::surface::{Component, Surface};
+
+        struct FooterProbe {
+            session: ChooserSession,
+            action_height: Option<f32>,
+        }
+
+        impl Component for FooterProbe {
+            type Message = Message;
+
+            fn update(&mut self, message: Self::Message) {
+                if let Message::WindowChanged { height, .. } = message {
+                    self.action_height = Some(height);
+                }
+            }
+
+            fn view(&self, _: &Context) -> Vec<Surface<Self::Message>> {
+                let bar = chooser_footer_action_row(&self.session, false).on_sized(|w, h| {
+                    Message::WindowChanged {
+                        id: 0,
+                        width: w,
+                        height: h,
+                    }
+                });
+                vec![meridian_toolkit::surface::window(
+                    "footer-probe",
+                    WindowOptions::new(),
+                    meridian_toolkit::column![bar, empty().expand()].expand(),
+                )]
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Save(
+                SaveFileOptions::default()
+                    .set_current_folder(crate::portal::file_path(dir.path()))
+                    .set_current_name("document.html")
+                    .set_filters([FileFilter::new("Webpage").glob("*.html")]),
+            ),
+            title: "Save".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let session = build_session(1, req);
+        let driver = meridian_toolkit::testing::Driver::with_size(900.0, 120.0, |_| FooterProbe {
+            session,
+            action_height: None,
+        });
+        let height = driver
+            .with(|p| p.action_height)
+            .expect("footer action row measured");
+        assert!(
+            height <= 36.0,
+            "chooser footer controls must stay at regular 34 px height (got {height} px)"
+        );
     }
 }
