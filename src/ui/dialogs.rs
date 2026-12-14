@@ -1,6 +1,7 @@
 //! Dialogs (Preferences, Properties, Space Preview, Rename, Batch Rename, Compress,
 //! Folder Chooser, Open With, Unlock, Conflict, Jobs) and context menus.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::tr;
@@ -410,8 +411,11 @@ fn build_dialog(
             win_id, entries, *mode, find, replace, add_text, *at_end, prefix, *start, *pad,
         ),
         WindowDialog::Compress {
-            name, format_idx, ..
-        } => compress_dialog(win_id, name, *format_idx),
+            dir,
+            name,
+            format_idx,
+            ..
+        } => compress_dialog(win_id, dir, name, *format_idx),
         WindowDialog::FolderChooser {
             purpose,
             current,
@@ -543,7 +547,7 @@ fn build_dialog(
 fn name_exists_in(dir: &Path, name: &str, entries: &[FileEntry]) -> bool {
     // Avoid synchronous FUSE stat calls on the UI thread while typing in remote folders.
     if crate::disks::is_local_path(dir) {
-        dir.join(name).exists()
+        dir.join(name).symlink_metadata().is_ok()
     } else {
         entries.iter().any(|entry| entry.name == name)
     }
@@ -735,6 +739,8 @@ fn batch_rename_dialog(
         entries, mode, find, replace, add_text, at_end, prefix, start, pad,
     );
     let any_change = preview_pairs.iter().any(|(old, new)| old != new);
+    let validation_error = validate_batch_renames(entries, &preview_pairs);
+    let can_confirm = any_change && validation_error.is_none();
     let preview_rows: Vec<View<Message>> = preview_pairs
         .iter()
         .take(8)
@@ -761,9 +767,13 @@ fn batch_rename_dialog(
         })
         .collect();
 
+    let note = validation_error
+        .filter(|msg| !msg.is_empty())
+        .map(|msg| verdict_note((msg, true)));
     let content = column![
         switcher,
         controls,
+        ..note,
         label(tr!("preview")).font(Font::SMALL).opacity(DIM),
         scroll(Axis::Down, column(preview_rows).spacing(4.0)).max_content_size(160.0),
     ]
@@ -774,20 +784,21 @@ fn batch_rename_dialog(
         .cancel(tr!("cancel"), Message::DismissDialog(win_id))
         .confirm(
             tr!("rename"),
-            any_change.then_some(Message::ConfirmBatchRename(win_id)),
+            can_confirm.then_some(Message::ConfirmBatchRename(win_id)),
         )
         .no_scrim()
         .into()
 }
 
 /// Asks for the name and format of an archive to make.
-fn compress_dialog(win_id: WindowId, name: &str, format_idx: usize) -> View<Message> {
+fn compress_dialog(win_id: WindowId, dir: &Path, name: &str, format_idx: usize) -> View<Message> {
     let formats = crate::ops::archive::creatable_formats();
     let names: Vec<String> = formats.iter().map(|f| f.extension.to_owned()).collect();
     let chosen = (format_idx).min(formats.len().saturating_sub(1));
     let hint = formats.get(chosen).map(|f| f.description.clone());
-    let confirm = (!name.trim().is_empty() && !formats.is_empty())
-        .then_some(Message::ConfirmCompress(win_id));
+    let extension = formats.get(chosen).map_or("", |f| f.extension);
+    let (valid, note) = verdict_info(validate_archive_name(dir, name, extension));
+    let confirm = (valid && !formats.is_empty()).then_some(Message::ConfirmCompress(win_id));
     let mut field = entry(name)
         .on_input(move |t| Message::CompressName(win_id, t))
         .autofocus();
@@ -796,6 +807,7 @@ fn compress_dialog(win_id: WindowId, name: &str, format_idx: usize) -> View<Mess
     }
     let content = column![
         entry_row(tr!("archive-name"), field),
+        ..note.map(verdict_note),
         combo_row(tr!("format"), &names, chosen, move |i| {
             Message::CompressFormat(win_id, i)
         }),
@@ -3012,6 +3024,43 @@ fn build_context_menu(
     menu_at(at, true, menu(sections), Message::DismissMenu(win.id))
 }
 
+/// Validate an archive stem together with its format `extension` inside `dir`.
+pub(crate) fn validate_archive_name(dir: &Path, name: &str, extension: &str) -> Verdict {
+    let trimmed = name.trim();
+    let stem_verdict = naming::validate(trimmed, None, false, None);
+    if matches!(stem_verdict, Verdict::Error(_)) {
+        return stem_verdict;
+    }
+    let full = format!("{trimmed}{extension}");
+    if let Verdict::Error(err) = naming::validate(&full, None, false, naming::name_max(dir)) {
+        return Verdict::Error(err);
+    }
+    stem_verdict
+}
+
+/// Validate every target name in a batch rename and reject duplicate target paths.
+pub(crate) fn validate_batch_renames(
+    entries: &[FileEntry],
+    pairs: &[(String, String)],
+) -> Option<String> {
+    let mut targets: HashSet<(PathBuf, &str)> = HashSet::with_capacity(entries.len());
+    for (entry, (_, new_name)) in entries.iter().zip(pairs) {
+        let parent = entry.path.parent().unwrap_or_else(|| Path::new("/"));
+        if let Verdict::Error(msg) = naming::validate(
+            new_name,
+            Some(&entry.name),
+            entry.is_dir,
+            naming::name_max(parent),
+        ) {
+            return Some(msg);
+        }
+        if !targets.insert((parent.to_path_buf(), new_name.as_str())) {
+            return Some(tr!("an-item-with-this-name-already"));
+        }
+    }
+    None
+}
+
 /// Compute `(old_name, new_name)` pairs for Batch Rename live preview and execution.
 #[expect(clippy::too_many_arguments, reason = "batch rename parameters")]
 pub fn compute_batch_renames(
@@ -3042,11 +3091,8 @@ pub fn compute_batch_renames(
                     if add_text.is_empty() {
                         old.clone()
                     } else if at_end {
-                        if let Some((stem, ext)) = split_ext(&old, e.is_dir) {
-                            format!("{stem}{add_text}{ext}")
-                        } else {
-                            format!("{old}{add_text}")
-                        }
+                        let (stem, ext) = naming::split_stem_ext(&old, e.is_dir);
+                        format!("{stem}{add_text}{ext}")
                     } else {
                         format!("{add_text}{old}")
                     }
@@ -3054,7 +3100,7 @@ pub fn compute_batch_renames(
                 _ => {
                     let num = start.saturating_add(i as u32);
                     let formatted = format!("{num:0>pad$}");
-                    let ext = split_ext(&old, e.is_dir).map(|(_, x)| x).unwrap_or("");
+                    let (_, ext) = naming::split_stem_ext(&old, e.is_dir);
                     format!("{prefix}{formatted}{ext}")
                 }
             };
@@ -3063,13 +3109,113 @@ pub fn compute_batch_renames(
         .collect()
 }
 
-fn split_ext(name: &str, is_dir: bool) -> Option<(&str, &str)> {
-    if is_dir {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_entry(dir: &Path, name: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            path: dir.join(name),
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            is_dir,
+            ..Default::default()
+        }
     }
-    let dot = name.rfind('.')?;
-    if dot == 0 {
-        return None;
+
+    #[test]
+    fn name_exists_in_detects_broken_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/nonexistent/spiral-target", dir.path().join("dangling"))
+            .unwrap();
+        assert!(
+            name_exists_in(dir.path(), "dangling", &[]),
+            "broken symlinks occupy a directory entry and must be reported as existing"
+        );
     }
-    Some((&name[..dot], &name[dot..]))
+
+    #[test]
+    fn validate_batch_renames_rejects_invalid_names_and_collisions_but_allows_swaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = vec![
+            test_entry(dir.path(), "a.txt", false),
+            test_entry(dir.path(), "b.txt", false),
+        ];
+
+        assert!(
+            validate_batch_renames(
+                &entries,
+                &[
+                    ("a.txt".into(), "b.txt".into()),
+                    ("b.txt".into(), "a.txt".into()),
+                ]
+            )
+            .is_none()
+        );
+
+        for bad in ["", ".", "..", "sub/a.txt", "bad\0name"] {
+            assert!(
+                validate_batch_renames(
+                    &entries,
+                    &[
+                        ("a.txt".into(), bad.into()),
+                        ("b.txt".into(), "b.txt".into()),
+                    ]
+                )
+                .is_some(),
+                "expected error for batch target {bad:?}"
+            );
+        }
+
+        assert!(
+            validate_batch_renames(
+                &entries,
+                &[
+                    ("a.txt".into(), "same.txt".into()),
+                    ("b.txt".into(), "same.txt".into()),
+                ]
+            )
+            .is_some()
+        );
+
+        assert!(
+            validate_batch_renames(
+                &entries,
+                &[
+                    ("a.txt".into(), "a.txt".into()),
+                    ("b.txt".into(), "a.txt".into()),
+                ]
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn validate_archive_name_checks_stem_and_full_length() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            validate_archive_name(dir.path(), "Backup", ".tar.zst"),
+            Verdict::Ok
+        );
+        for bad in ["", "   ", ".", "..", "../escape", "a/b", "a\0b"] {
+            assert!(
+                matches!(
+                    validate_archive_name(dir.path(), bad, ".zip"),
+                    Verdict::Error(_)
+                ),
+                "expected error for archive name {bad:?}"
+            );
+        }
+        assert!(matches!(
+            validate_archive_name(dir.path(), ".hidden", ".zip"),
+            Verdict::Warning(_)
+        ));
+        if let Some(max) = naming::name_max(dir.path()) {
+            let over = "x".repeat(max);
+            assert!(matches!(
+                validate_archive_name(dir.path(), &over, ".tar.zst"),
+                Verdict::Error(_)
+            ));
+        }
+    }
 }

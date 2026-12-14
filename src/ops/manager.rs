@@ -98,6 +98,7 @@ impl JobManager {
             .spawn(move || walk::execute(id, &worker_kind, worker_cancel, tx));
         if let Err(e) = spawned {
             tracing::warn!("cannot start a thread for a file operation: {e}");
+            self.record_spawn_failure(id, kind, role, snapshot, cancel, e);
             return id;
         }
         self.jobs.push((
@@ -112,6 +113,34 @@ impl JobManager {
             },
         ));
         id
+    }
+
+    fn record_spawn_failure(
+        &mut self,
+        id: JobId,
+        kind: JobKind,
+        role: Role,
+        mut snapshot: JobSnapshot,
+        cancel: CancelToken,
+        err: std::io::Error,
+    ) {
+        snapshot.status = JobStatus::Failed;
+        self.jobs.push((
+            id,
+            Entry {
+                kind,
+                snapshot: snapshot.clone(),
+                cancel,
+                role,
+                started: Instant::now(),
+                finished: Some(Instant::now()),
+            },
+        ));
+        let _ = self.events_tx.send_blocking(JobEvent::Finished {
+            snapshot,
+            failure: Some(err.to_string()),
+            outcome: Outcome::default(),
+        });
     }
 
     pub fn cancel(&self, id: JobId) {
@@ -813,5 +842,55 @@ mod tests {
             is_move: true,
         });
         assert_eq!(fs::read_to_string(real.join("keep.txt")).unwrap(), "safe");
+    }
+
+    #[test]
+    fn spawn_failure_emits_finished_event_and_records_failed_job() {
+        let mut mgr = JobManager::new();
+        let rx = mgr.receiver();
+        let id = JobId(99);
+        let kind = JobKind::CreateFolder {
+            parent: PathBuf::from("/tmp"),
+            name: "x".into(),
+        };
+        let snapshot = JobSnapshot {
+            id,
+            description: kind.description(),
+            detail: String::new(),
+            fraction: 0.0,
+            status: JobStatus::Running,
+        };
+        mgr.record_spawn_failure(
+            id,
+            kind,
+            Role::Asked,
+            snapshot,
+            CancelToken::default(),
+            std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit"),
+        );
+
+        let ev = rx
+            .try_recv()
+            .expect("spawn failure must deliver Finished event");
+        match ev {
+            JobEvent::Finished {
+                snapshot,
+                failure,
+                outcome,
+            } => {
+                assert_eq!(snapshot.id, id);
+                assert_eq!(snapshot.status, JobStatus::Failed);
+                assert!(
+                    failure
+                        .as_deref()
+                        .is_some_and(|m| m.contains("thread limit"))
+                );
+                let ended = mgr
+                    .on_finished(snapshot, failure, outcome)
+                    .expect("failed spawn must remain tracked for UI cleanup");
+                assert_eq!(ended.status, JobStatus::Failed);
+            }
+            other => panic!("expected Finished event, got {other:?}"),
+        }
     }
 }

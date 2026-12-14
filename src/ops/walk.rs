@@ -416,6 +416,7 @@ impl Run {
             JobKind::Link { files, dest } => {
                 self.files_total = files.len() as u64;
                 for file in files {
+                    self.check()?;
                     let link = dest.join(unique_link_name(dest, file));
                     std::os::unix::fs::symlink(file, &link)
                         .map_err(|e| Fail::Failed(describe(&e)))?;
@@ -526,13 +527,20 @@ impl Run {
 
     fn restore(&mut self, pairs: &[(PathBuf, PathBuf)]) -> Res<()> {
         self.files_total = pairs.len() as u64;
-        for (item, original) in pairs {
+        'pairs: for (item, original) in pairs {
             self.check()?;
             let Some(parent) = original.parent() else {
                 continue;
             };
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
+            while !parent.exists() {
+                match fs::create_dir_all(parent) {
+                    Ok(()) => break,
+                    Err(e) => match self.ask_about(Verb::Moving, parent, &e) {
+                        ErrorChoice::Skip => continue 'pairs,
+                        ErrorChoice::Retry => {}
+                        ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                    },
+                }
             }
             // Where it lands: the original place, or beside it under another name when
             // something has taken that one since.
@@ -1341,14 +1349,19 @@ impl Run {
                     if single {
                         return Err(Fail::Failed(describe(&e)));
                     }
-                    match self.ask_about(Verb::Renaming, file, &e) {
-                        ErrorChoice::Skip => {
-                            self.files_done += 1;
-                            self.report(true);
-                            continue;
+                    loop {
+                        self.check()?;
+                        match self.ask_about(Verb::Renaming, file, &e) {
+                            ErrorChoice::Skip => {
+                                self.files_done += 1;
+                                self.report(true);
+                                break;
+                            }
+                            ErrorChoice::Retry => {}
+                            ErrorChoice::Cancel => return Err(Fail::Cancelled),
                         }
-                        ErrorChoice::Retry | ErrorChoice::Cancel => return Err(Fail::Cancelled),
                     }
+                    continue;
                 }
                 let target = file.with_file_name(new_name);
                 // A rule that leaves a name as it is has nothing to do.
@@ -1544,11 +1557,15 @@ impl Aside {
     fn put_back(&mut self) {
         for (temporary, old) in std::mem::take(&mut self.0) {
             if let Err(e) = rename_noreplace(&temporary, &old) {
-                tracing::warn!(
-                    "cannot rename {} back to {}: {e}",
-                    temporary.display(),
-                    old.display()
-                );
+                let fallback = crate::naming::unique_path(&old);
+                if let Err(fallback_err) = rename_noreplace(&temporary, &fallback) {
+                    tracing::warn!(
+                        "cannot rename {} back to {} ({e}) or {}: {fallback_err}",
+                        temporary.display(),
+                        old.display(),
+                        fallback.display(),
+                    );
+                }
             }
         }
     }
@@ -2155,5 +2172,92 @@ mod tests {
         // SAFETY: `-1` is a guaranteed invalid file descriptor and cannot collide with live fds.
         let err = unsafe { close_raw_checked(-1) }.unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn link_job_stops_when_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("target.txt");
+        let dest = root.path().join("dest");
+        fs::write(&src, "hello").unwrap();
+        fs::create_dir(&dest).unwrap();
+
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(JobId(5), String::new(), cancel, tx);
+        let res = run.run(&JobKind::Link {
+            files: vec![src],
+            dest: dest.clone(),
+        });
+        assert!(matches!(res, Err(Fail::Cancelled)));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn aside_put_back_falls_back_to_unique_name_when_original_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let temp = root.path().join(".spiral-renaming-1-0-0");
+        let old = root.path().join("photo.jpg");
+        fs::write(&temp, "original-bytes").unwrap();
+        fs::write(&old, "colliding-bytes").unwrap();
+
+        let mut aside = Aside(vec![(temp.clone(), old.clone())]);
+        aside.put_back();
+
+        assert!(
+            !temp.exists(),
+            "stepped-aside file must not be abandoned under a hidden temporary name"
+        );
+        assert_eq!(fs::read_to_string(&old).unwrap(), "colliding-bytes");
+        let restored: Vec<PathBuf> = fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p != &old)
+            .collect();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(fs::read_to_string(&restored[0]).unwrap(), "original-bytes");
+    }
+
+    #[test]
+    fn restore_surfaces_parent_creation_failure_and_retries_creating_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let item = root.path().join("trashed.txt");
+        let blocker = root.path().join("not-a-dir");
+        fs::write(&item, "payload").unwrap();
+        fs::write(&blocker, "blocking file").unwrap();
+        let original = blocker.join("sub/restored.txt");
+
+        let blocker_to_clear = blocker.clone();
+        let (tx, rx) = async_channel::unbounded();
+        let responder = std::thread::spawn(move || {
+            let mut asked_for_parent = false;
+            while let Ok(ev) = rx.recv_blocking() {
+                if let JobEvent::Asked(asked) = ev
+                    && let Question::Error {
+                        verb: Verb::Moving,
+                        file,
+                        reply,
+                        ..
+                    } = asked.question
+                {
+                    asked_for_parent = file == blocker_to_clear.join("sub");
+                    // Remove the blocking file before retrying so create_dir_all succeeds.
+                    fs::remove_file(&blocker_to_clear).unwrap();
+                    let _ = reply.send(ErrorChoice::Retry);
+                    break;
+                }
+            }
+            asked_for_parent
+        });
+
+        let mut run = Run::new(JobId(6), String::new(), CancelToken::default(), tx);
+        assert!(run.restore(&[(item.clone(), original.clone())]).is_ok());
+        drop(run);
+        assert!(
+            responder.join().unwrap(),
+            "restore must prompt about parent directory creation error"
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), "payload");
     }
 }

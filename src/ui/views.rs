@@ -11,9 +11,9 @@ use meridian_toolkit::{
     Align, Axis, Cursor, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font,
     Insets, IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
-    banner, button, check, column, density_sized, empty, empty_state, fitted_picture, icon,
-    icon_button, label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row, scroll,
-    spinner, table, themed_icon, touch_density, wrap_box,
+    button, check, column, density_sized, empty, empty_state, fitted_picture, icon, icon_button,
+    label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row, scroll, spinner, table,
+    themed_icon, touch_density, wrap_box,
 };
 
 use crate::disks::{DeviceGroup, DiskDevice};
@@ -2665,11 +2665,6 @@ fn total_local_storage(devices: &[DiskDevice]) -> (u64, u64) {
         }
     }
     (free, total)
-}
-
-/// Helper kept for banners in secondary surfaces if needed.
-pub fn info_banner(text: String, action_label: String, action: Message) -> View<Message> {
-    banner(text).action(action_label, action).into()
 }
 
 /// A drag beginning from a file a finger held long: the menu that opened

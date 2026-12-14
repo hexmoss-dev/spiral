@@ -96,53 +96,6 @@ pub fn split_stem_ext(name: &str, is_dir: bool) -> (&str, &str) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BatchMode {
-    Replace {
-        find: String,
-        replace: String,
-    },
-    Add {
-        text: String,
-        at_end: bool,
-    },
-    Number {
-        prefix: String,
-        start: u32,
-        pad: usize,
-    },
-}
-
-/// Compute proposed new names for a batch rename operation.
-pub fn batch_preview(names: &[String], mode: &BatchMode) -> Vec<String> {
-    names
-        .iter()
-        .enumerate()
-        .map(|(i, orig)| match mode {
-            BatchMode::Replace { find, replace } => {
-                if find.is_empty() {
-                    orig.clone()
-                } else {
-                    orig.replace(find, replace)
-                }
-            }
-            BatchMode::Add { text, at_end } => {
-                if *at_end {
-                    let (stem, ext) = split_stem_ext(orig, false);
-                    format!("{stem}{text}{ext}")
-                } else {
-                    format!("{text}{orig}")
-                }
-            }
-            BatchMode::Number { prefix, start, pad } => {
-                let (_, ext) = split_stem_ext(orig, false);
-                let num = start.saturating_add(i as u32);
-                format!("{prefix}{num:0pad$}{ext}")
-            }
-        })
-        .collect()
-}
-
 /// What `names` start with in common, as the name for a folder to hold them: their
 /// extensions left out, a word or number the names only share the start of dropped, and
 /// what trails it -- spaces, dashes, dots, an opening bracket -- trimmed off; nothing when
@@ -225,31 +178,5 @@ mod tests {
         ));
         assert_eq!(validate(".secret", Some(".old"), false, None), Verdict::Ok);
         assert_eq!(validate("notes.txt", None, false, Some(255)), Verdict::Ok);
-    }
-
-    #[test]
-    fn batch_rename_modes_preserve_extensions() {
-        let input = vec!["photo1.jpg".into(), "photo2.jpg".into()];
-        assert_eq!(
-            batch_preview(
-                &input,
-                &BatchMode::Number {
-                    prefix: "Trip_".into(),
-                    start: 1,
-                    pad: 3
-                }
-            ),
-            ["Trip_001.jpg", "Trip_002.jpg"]
-        );
-        assert_eq!(
-            batch_preview(
-                &input,
-                &BatchMode::Add {
-                    text: "_edit".into(),
-                    at_end: true
-                }
-            ),
-            ["photo1_edit.jpg", "photo2_edit.jpg"]
-        );
     }
 }
