@@ -423,10 +423,12 @@ pub fn tabs_strip(
     )
     .dragged(dragged)
     .on_detach(|_| Message::DetachTab);
+    // TabBar already reserves 8 px on the left for tab shadow room; pad right to
+    // align with the toolbar and bottom to keep clearance above pane chrome.
     Some(View::from(bar.margin(Insets {
         top: 0.0,
-        right: 4.0,
-        bottom: 0.0,
-        left: 4.0,
+        right: 8.0,
+        bottom: 8.0,
+        left: 0.0,
     })))
 }
