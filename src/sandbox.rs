@@ -69,8 +69,7 @@ fn probe_true(with_proc: bool) -> Result<(), String> {
     };
     let mut cmd = std::process::Command::new(&sandbox.argv[0]);
     cmd.args(&sandbox.argv[1..]).arg("--").arg(&inside);
-    let outcome = run_bounded(&mut cmd, crate::thumbnails::TIMEOUT);
-    drop(sandbox.seccomp);
+    let outcome = run_bounded(&mut cmd, sandbox.seccomp, crate::thumbnails::TIMEOUT);
     match outcome {
         Ok(ran) if ran.ok => Ok(()),
         Ok(ran) => Err(ran.trouble),
@@ -242,8 +241,9 @@ fn seccomp_filter() -> Option<std::fs::File> {
         )
         .ok()?;
     }
-    // No MFD_CLOEXEC on purpose: bwrap reads the program through this very fd.
-    let fd = unsafe { libc::memfd_create(c"spiral-seccomp".as_ptr(), 0) };
+    // No MFD_CLOEXEC on purpose: bwrap reads the program through this very fd
+    // without losing the posix_spawn fast path; seal the program immutable once written.
+    let fd = unsafe { libc::memfd_create(c"spiral-seccomp".as_ptr(), libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return None;
     }
@@ -251,6 +251,11 @@ fn seccomp_filter() -> Option<std::fs::File> {
     ctx.export_bpf(&mut file).ok()?;
     use std::io::Seek;
     file.rewind().ok()?;
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: `file` owns a live memfd created with MFD_ALLOW_SEALING.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return None;
+    }
     Some(file)
 }
 
@@ -259,17 +264,21 @@ fn seccomp_filter() -> Option<std::fs::File> {
 /// otherwise hold one of the few generation slots for the rest of the session.
 pub(crate) fn run_bounded(
     cmd: &mut std::process::Command,
+    seccomp: std::fs::File,
     limit: std::time::Duration,
 ) -> std::io::Result<Ran> {
     // No rlimit is set on the child, tempting as one is: a pre-exec hook costs the
     // process its posix_spawn fast path, and forking a window's worth of address space a
     // thousand times over a folder of pictures costs more than the limit is worth. The
     // time limit below is what keeps a helper from running away.
-    let mut child = cmd
+    let child_res = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()?;
+        .spawn();
+    // Close the inherited seccomp fd as soon as the child starts so later spawns do not keep it.
+    drop(seccomp);
+    let mut child = child_res?;
     stand_aside(child.id());
     // Each pipe is drained on a thread of its own: a child that fills one would wait for
     // a reader that is here, waiting for the child.
@@ -478,5 +487,10 @@ mod tests {
                 "missing {required} in sandbox args"
             );
         }
+        // SAFETY: `without_proc.seccomp` owns a live memfd.
+        let seals = unsafe { libc::fcntl(without_proc.seccomp.as_raw_fd(), libc::F_GET_SEALS) };
+        let expected =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        assert_eq!(seals & expected, expected, "seccomp memfd must be sealed");
     }
 }

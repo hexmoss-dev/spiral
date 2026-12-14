@@ -735,9 +735,7 @@ fn run_thumbnailer(argv: &[String], input: &Path, output: &Path) -> Result<(), F
     cmd.arg("--bind").arg(&work).arg("/tmp/out");
     cmd.arg("--");
     cmd.args(&argv);
-    // The seccomp memfd must stay open until the child has started.
-    let run = crate::sandbox::run_bounded(&mut cmd, TIMEOUT);
-    drop(sandbox.seccomp);
+    let run = crate::sandbox::run_bounded(&mut cmd, sandbox.seccomp, TIMEOUT);
     // What the thumbnailer left is copied out, not moved: see `read_output`.
     if run.as_ref().is_ok_and(|ran| ran.ok)
         && let Some(png) = crate::sandbox::read_output(&work.join("thumb.png"), OUTPUT_LIMIT)
