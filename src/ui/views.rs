@@ -13,7 +13,7 @@ use meridian_toolkit::{
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
     banner, button, check, column, density_sized, empty, empty_state, fitted_picture, icon,
     icon_button, label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row, scroll,
-    spinner, table, themed_icon, touch_density,
+    spinner, table, themed_icon, touch_density, wrap_box,
 };
 
 use crate::disks::{DeviceGroup, DiskDevice};
@@ -298,7 +298,10 @@ fn pane_files(
         .key("trash-banner")
     });
 
-    let search_filters = pane.search_open.then(|| build_search_filters(win_id, pane));
+    let search_filters = pane
+        .search_open
+        .then(|| build_search_filters(win_id, pane))
+        .flatten();
 
     let main_area: View<Message> = if let Some(err) = &pane.error {
         empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
@@ -473,7 +476,30 @@ fn filter_dropdown(
     .into()
 }
 
-fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
+fn filter_pill<T: Copy + PartialEq>(
+    options: &[(T, String)],
+    current: T,
+    default: T,
+    on_pick: impl Fn(T) -> Message,
+    key: &'static str,
+) -> View<Message> {
+    let current_label = options
+        .iter()
+        .find(|(value, _)| *value == current)
+        .map(|(_, text)| text.clone())
+        .unwrap_or_default();
+    let items = options
+        .iter()
+        .map(|(value, text)| (text.clone(), *value == current, on_pick(*value)))
+        .collect();
+    filter_dropdown(current_label, current != default, items, key)
+}
+
+fn build_search_filters(win_id: WindowId, pane: &PaneState) -> Option<View<Message>> {
+    if matches!(pane.location, Location::Network | Location::RemoteHost(_)) {
+        return None;
+    }
+
     let kinds = [
         (SearchKind::Any, tr!("anything")),
         (SearchKind::Folders, tr!("folders")),
@@ -485,27 +511,6 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
         (SearchKind::Text, tr!("text")),
         (SearchKind::Spreadsheets, tr!("spreadsheets")),
     ];
-    let kind_label = kinds
-        .iter()
-        .find(|(k, _)| *k == pane.search.kind)
-        .map(|(_, l)| l.clone())
-        .unwrap_or_default();
-    let kind_pill = filter_dropdown(
-        kind_label,
-        pane.search.kind != SearchKind::Any,
-        kinds
-            .into_iter()
-            .map(|(k, lbl)| {
-                (
-                    lbl,
-                    k == pane.search.kind,
-                    Message::SearchKindChanged(win_id, k),
-                )
-            })
-            .collect(),
-        "filter-kind",
-    );
-
     let dates = [
         (SearchDate::Any, tr!("any-time")),
         (SearchDate::Today, tr!("today")),
@@ -514,67 +519,55 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> View<Message> {
         (SearchDate::LastMonth, tr!("past-month")),
         (SearchDate::LastYear, tr!("past-year")),
     ];
-    let date_label = dates
-        .iter()
-        .find(|(d, _)| *d == pane.search.date)
-        .map(|(_, l)| l.clone())
-        .unwrap_or_default();
-    let date_pill = filter_dropdown(
-        date_label,
-        pane.search.date != SearchDate::Any,
-        dates
-            .into_iter()
-            .map(|(d, lbl)| {
-                (
-                    lbl,
-                    d == pane.search.date,
-                    Message::SearchDateChanged(win_id, d),
-                )
-            })
-            .collect(),
-        "filter-date",
-    );
 
-    let matches = [
-        (SearchMatch::Name, tr!("name")),
-        (SearchMatch::Both, tr!("both")),
-        (SearchMatch::Content, tr!("content")),
+    let mut pills = vec![
+        filter_pill(
+            &kinds,
+            pane.search.kind,
+            SearchKind::Any,
+            |k| Message::SearchKindChanged(win_id, k),
+            "filter-kind",
+        ),
+        filter_pill(
+            &dates,
+            pane.search.date,
+            SearchDate::Any,
+            |d| Message::SearchDateChanged(win_id, d),
+            "filter-date",
+        ),
     ];
-    let match_label = matches
-        .iter()
-        .find(|(m, _)| *m == pane.search.match_mode)
-        .map(|(_, l)| l.clone())
-        .unwrap_or_default();
-    let match_pill = filter_dropdown(
-        match_label,
-        pane.search.match_mode != SearchMatch::Name,
-        matches
-            .into_iter()
-            .map(|(m, lbl)| {
-                (
-                    lbl,
-                    m == pane.search.match_mode,
-                    Message::SearchMatchChanged(win_id, m),
-                )
-            })
-            .collect(),
-        "filter-match",
-    );
 
-    row![kind_pill, date_pill, match_pill]
-        .spacing(8.0)
-        .align(Align::Center, Align::Center)
-        .margin(Insets {
-            top: 0.0,
-            right: 16.0,
-            bottom: 8.0,
-            left: 16.0,
-        })
-        .clip()
-        .animate(Spring::SWIFT)
-        .collapse_transition()
-        .key("search-filters")
-        .into()
+    if pane.location.as_path().is_some() {
+        let matches = [
+            (SearchMatch::Name, tr!("name")),
+            (SearchMatch::Both, tr!("both")),
+            (SearchMatch::Content, tr!("content")),
+        ];
+        pills.push(filter_pill(
+            &matches,
+            pane.search.match_mode,
+            SearchMatch::Name,
+            |m| Message::SearchMatchChanged(win_id, m),
+            "filter-match",
+        ));
+    }
+
+    Some(
+        wrap_box(pills)
+            .spacing(8.0)
+            .align(Align::Center, Align::Center)
+            .margin(Insets {
+                top: 0.0,
+                right: 16.0,
+                bottom: 8.0,
+                left: 16.0,
+            })
+            .clip()
+            .animate(Spring::SWIFT)
+            .collapse_transition()
+            .key("search-filters")
+            .into(),
+    )
 }
 
 /// A key struck with the keyboard's focus on the files: Space previews
@@ -2832,6 +2825,141 @@ mod tests {
                 origin.0 + cell.0 / 2.0,
                 origin.1 + cell.1 + TOUCH_DRAG_CLEARANCE,
             )
+        );
+    }
+
+    struct LayoutProbe<F> {
+        build: F,
+        sizes: [Option<(f32, f32)>; 2],
+    }
+
+    impl<F> meridian_toolkit::surface::Component for LayoutProbe<F>
+    where
+        F: Fn() -> View<Message>,
+    {
+        type Message = Message;
+
+        fn update(&mut self, message: Self::Message) {
+            if let Message::WindowChanged {
+                win, width, height, ..
+            } = message
+            {
+                self.sizes[win.0 as usize] = Some((width, height));
+            }
+        }
+
+        fn view(
+            &self,
+            _: &meridian_toolkit::Context,
+        ) -> Vec<meridian_toolkit::surface::Surface<Self::Message>> {
+            vec![meridian_toolkit::surface::window(
+                "layout-probe",
+                meridian_toolkit::surface::WindowOptions::new(),
+                (self.build)(),
+            )]
+        }
+    }
+
+    fn size_msg(slot: u64, width: f32, height: f32) -> Message {
+        Message::WindowChanged {
+            win: WindowId(slot),
+            width,
+            height,
+            maximized: false,
+        }
+    }
+
+    fn probe_sizes(
+        width: f32,
+        height: f32,
+        build: impl Fn() -> View<Message> + 'static,
+    ) -> [Option<(f32, f32)>; 2] {
+        let driver = meridian_toolkit::testing::Driver::with_size(width, height, |_| LayoutProbe {
+            build,
+            sizes: [None, None],
+        });
+        driver.with(|p| p.sizes)
+    }
+
+    fn two_tab_window() -> WindowState {
+        use crate::ui::state::{TabState, WindowKind};
+        WindowState {
+            id: WindowId(1),
+            kind: WindowKind::Window,
+            details_visible: false,
+            window_size: Some((700.0, 200.0)),
+            narrow: false,
+            tabs: vec![
+                TabState::new(Location::Path(PathBuf::from("/tmp"))),
+                TabState::new(Location::Path(PathBuf::from("/usr"))),
+            ],
+            active_tab: 0,
+            closed_tabs: Vec::new(),
+            sidebar_show_hidden: false,
+            context_menu: None,
+            dialog: None,
+            details_path: None,
+            details_facts: None,
+            toast: None,
+            edit_left_out: false,
+            maximized: false,
+            last_size: None,
+        }
+    }
+
+    #[test]
+    fn tabs_strip_leaves_vertical_clearance_above_pane_content() {
+        let win = two_tab_window();
+        let sizes = probe_sizes(700.0, 200.0, move || {
+            let strip = crate::ui::toolbar::tabs_strip(&win, false, None)
+                .expect("two tabs render a tab strip")
+                .on_sized(|w, h| size_msg(0, w, h));
+            let body = empty().expand().on_sized(|w, h| size_msg(1, w, h));
+            meridian_toolkit::column![strip, body].expand().into()
+        });
+        let (strip_w, strip_h) = sizes[0].expect("tab strip measured");
+        let (_, body_h) = sizes[1].expect("body measured");
+        let vertical_gap = 200.0 - strip_h - body_h;
+        assert!(
+            vertical_gap >= 8.0,
+            "tab strip must leave >= 8 px below it (got {vertical_gap} px; strip_h={strip_h}, body_h={body_h})"
+        );
+        assert!(
+            (700.0 - strip_w - 8.0).abs() < 0.5,
+            "tab strip horizontal margin must reserve 8 px total (got strip_w={strip_w})"
+        );
+    }
+
+    #[test]
+    fn search_filters_wrap_instead_of_clipping_at_narrow_width() {
+        let build_pane = || {
+            let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+            pane.search_open = true;
+            pane
+        };
+        let wide = probe_sizes(600.0, 200.0, move || {
+            let pane = build_pane();
+            let filters = build_search_filters(WindowId(1), &pane)
+                .expect("path folder renders search filters")
+                .on_sized(|w, h| size_msg(0, w, h));
+            meridian_toolkit::column![filters, empty().expand()]
+                .expand()
+                .into()
+        });
+        let narrow = probe_sizes(220.0, 200.0, move || {
+            let pane = build_pane();
+            let filters = build_search_filters(WindowId(1), &pane)
+                .expect("path folder renders search filters")
+                .on_sized(|w, h| size_msg(0, w, h));
+            meridian_toolkit::column![filters, empty().expand()]
+                .expand()
+                .into()
+        });
+        let (_, wide_h) = wide[0].expect("wide filter strip measured");
+        let (_, narrow_h) = narrow[0].expect("narrow filter strip measured");
+        assert!(
+            narrow_h > wide_h + 20.0,
+            "narrow filter strip must wrap onto another row instead of clipping (wide_h={wide_h}, narrow_h={narrow_h})"
         );
     }
 }

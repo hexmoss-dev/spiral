@@ -1211,3 +1211,41 @@ fn search_ignores_stale_batches_and_sorts_duplicate_names_stably() {
     });
     assert!(driver.with(|app| app.windows()[0].pane().search_results.is_none()));
 }
+
+#[test]
+fn search_filters_adapt_to_location_and_stay_accessible_when_narrow() {
+    let ws = TestWorkspace::new();
+    ws.write_file("report.txt", b"hello");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::Grid));
+    driver.send(Message::ToggleSearch(wid));
+
+    // Filesystem folders show all three filters, including at narrow width.
+    assert!(driver.shows(&tr!("anything")));
+    assert!(driver.shows(&tr!("any-time")));
+    assert!(driver.shows(&tr!("name")));
+    driver.resize(360.0, 720.0);
+    driver.press_key("filter-match");
+    driver.shortcut("Escape");
+
+    // Virtual file lists filter by kind and date, without content-match controls.
+    driver.send(Message::Navigate(wid, 0, Location::Favorites));
+    wait_loaded(&mut driver, &Location::Favorites);
+    driver.send(Message::ToggleSearch(wid));
+    assert!(driver.shows(&tr!("anything")));
+    assert!(driver.shows(&tr!("any-time")));
+    assert!(
+        !driver.shows(&tr!("name")),
+        "virtual lists must not show content match filter"
+    );
+
+    // Network host lists have no kind, date, or content metadata to filter by.
+    driver.send(Message::Navigate(wid, 0, Location::Network));
+    driver.send(Message::ToggleSearch(wid));
+    assert!(
+        !driver.shows(&tr!("anything")),
+        "network server lists must omit search filter pills"
+    );
+    assert!(!driver.shows(&tr!("any-time")));
+}
