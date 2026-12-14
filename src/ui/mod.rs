@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use crate::tr;
 use meridian_desktop::DesktopEntry;
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
+use meridian_toolkit::notifications::Notifier;
 use meridian_toolkit::surface::{Component, Surface, WindowOptions};
 use meridian_toolkit::video::VideoEvent;
 use meridian_toolkit::{
@@ -91,6 +92,12 @@ pub struct SpiralApp {
     job_windows: HashMap<JobId, WindowId>,
     /// Takes finished jobs out of the list once they have been seen done.
     job_timer: Option<meridian_toolkit::Timer>,
+    notifier: Option<Notifier>,
+    quitting: bool,
+    quit_timer: Option<meridian_toolkit::Timer>,
+    running_notice_count: Option<usize>,
+    pending_bg_notifies: usize,
+    quit_requested: bool,
     /// The URIs of the files cut to the clipboard, until they leave it.
     cut: Rc<HashSet<String>>,
     /// The desktop's displays and places, when this runs the desktop.
@@ -122,7 +129,9 @@ pub fn run() -> ExitCode {
         .about(SpiralApp::about())
         .shortcuts(SpiralApp::shortcut_sections())
         .action("new-window", Message::NewWindow(None))
+        .action("show-operations", Message::ShowOperations)
         .action("quit", Message::Quit)
+        .keeps_running()
         .on_arguments(|args| vec![Message::OpenArguments(args.to_vec())])
         .on_open(|targets| vec![Message::OpenTargets(targets.to_vec())])
         .run_on(|sender, display| SpiralApp::new(sender, Some(display.clone())))
@@ -240,6 +249,7 @@ impl SpiralApp {
             vfs_sender.send(Message::VfsEventReceived(event));
         });
 
+        let notifier = (file_manager && display.is_some()).then(|| Notifier::new(APP_ID, "Spiral"));
         let app = Self {
             sender,
             display,
@@ -253,6 +263,12 @@ impl SpiralApp {
             asking: VecDeque::new(),
             job_windows: HashMap::new(),
             job_timer: None,
+            notifier,
+            quitting: false,
+            quit_timer: None,
+            running_notice_count: None,
+            pending_bg_notifies: 0,
+            quit_requested: false,
             cut: Rc::new(HashSet::new()),
             desktop: None,
             preview_generation: 0,
@@ -287,6 +303,12 @@ impl SpiralApp {
             asking: VecDeque::new(),
             job_windows: HashMap::new(),
             job_timer: None,
+            notifier: None,
+            quitting: false,
+            quit_timer: None,
+            running_notice_count: None,
+            pending_bg_notifies: 0,
+            quit_requested: false,
             cut: Rc::new(HashSet::new()),
             desktop: None,
             preview_generation: 0,
@@ -479,6 +501,10 @@ impl SpiralApp {
         self.windows.push(win);
         if kind == WindowKind::Window {
             self.active_window = Some(id);
+            self.quitting = false;
+            self.quit_timer = None;
+            self.quit_requested = false;
+            self.sync_running_notification();
         }
         id
     }
@@ -515,6 +541,24 @@ impl SpiralApp {
                 .rev()
                 .find(|w| w.kind == WindowKind::Window)
                 .map(|w| w.id);
+        }
+        self.after_window_closed();
+    }
+
+    pub(super) fn request_quit(&mut self) {
+        self.quit_requested = true;
+        if self.display.is_some() {
+            self.sender.quit();
+        }
+    }
+
+    fn after_window_closed(&mut self) {
+        if self.desktop.is_some() || !self.windows.is_empty() {
+            return;
+        }
+        self.sync_running_notification();
+        if self.jobs.running() == 0 {
+            self.finish_if_idle();
         }
     }
 
@@ -2298,8 +2342,14 @@ impl SpiralApp {
             .front()
             .filter(|_| self.asking_window() == Some(wid));
         let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
-        let (over, toast, cards) =
-            dialogs::desktop_parts(win, asking, &self.devices, self.trash_full, preview_size);
+        let (over, toast, cards) = dialogs::desktop_parts(
+            win,
+            asking,
+            &self.jobs,
+            &self.devices,
+            self.trash_full,
+            preview_size,
+        );
         let mut surfaces = self
             .desktop
             .as_ref()
@@ -2361,7 +2411,7 @@ impl SpiralApp {
             .asking
             .front()
             .filter(|_| self.asking_window() == Some(wid));
-        let overlays = dialogs::overlays(win, asking, &self.devices, self.trash_full);
+        let overlays = dialogs::overlays(win, asking, &self.jobs, &self.devices, self.trash_full);
         let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
         let sidebar_view = sidebar::build(
             win,
@@ -2465,6 +2515,18 @@ impl SpiralApp {
         self.windows.clear();
         if self.desktop.is_some() {
             meridian_loop::quit();
+            return;
+        }
+        self.quitting = true;
+        self.sync_running_notification();
+        if self.jobs.running() == 0 {
+            self.request_quit();
+        } else {
+            self.jobs.cancel_all();
+            self.quit_timer = Some(
+                self.sender
+                    .after(Duration::from_secs(10), Message::ForceQuit),
+            );
         }
     }
 
@@ -2489,7 +2551,14 @@ impl SpiralApp {
             return;
         }
         self.pending_launch = None;
-        self.open_window(Self::default_start_location());
+        let was_empty = self.windows.is_empty();
+        let wid = self.open_window(Self::default_start_location());
+        if was_empty
+            && self.jobs.running() > 0
+            && let Some(w) = self.win_mut(wid)
+        {
+            w.dialog = Some(WindowDialog::Operations);
+        }
     }
 
     fn on_open_targets(&mut self, targets: Vec<OpenTarget>) {
@@ -2500,7 +2569,12 @@ impl SpiralApp {
         let locs: Vec<Location> = targets.into_iter().filter_map(location_of_target).collect();
         if locs.is_empty() {
             if self.windows.is_empty() {
-                self.open_window(Self::default_start_location());
+                let wid = self.open_window(Self::default_start_location());
+                if self.jobs.running() > 0
+                    && let Some(w) = self.win_mut(wid)
+                {
+                    w.dialog = Some(WindowDialog::Operations);
+                }
             }
             return;
         }
@@ -5828,6 +5902,13 @@ impl SpiralApp {
             Message::ToggleDetails(wid) => self.on_toggle_details(wid),
             Message::CloseWindow(wid) => self.close_window(wid),
             Message::Quit => self.on_quit(),
+            Message::ForceQuit => {
+                self.quit_timer = None;
+                if self.quitting {
+                    self.request_quit();
+                }
+            }
+            Message::ShowOperations => self.on_show_operations(None),
             Message::NewWindow(loc) => self.on_new_window(loc),
             Message::OpenArguments(args) => self.on_open_arguments(args),
             Message::OpenTargets(targets) => self.on_open_targets(targets),
@@ -6618,13 +6699,18 @@ impl SpiralApp {
                 self.edit_question(|asking| asking.password = password);
             }
             Message::Answer(reply) => self.answer(reply),
-            Message::ForgetFinishedJobs => self.jobs.forget_finished(),
+            Message::ForgetFinishedJobs => {
+                self.jobs.forget_finished();
+                self.close_empty_operations_dialogs();
+            }
             Message::ShowFiles(wid, folder, files) => self.on_show_files(wid, folder, files),
             Message::JobEventReceived(slot) => {
                 if let Some(event) = slot.lock().ok().and_then(|mut g| g.take()) {
                     self.job_event(event);
                 }
             }
+            Message::NotificationAction(action) => self.on_notification_action(action),
+            Message::BackgroundNotifyDone => self.on_background_notify_done(),
             other => return Some(other),
         }
         None
@@ -6712,6 +6798,9 @@ impl SpiralApp {
         let dirs = self.watched_dirs();
         if !dirs.is_empty() {
             subs.push(Subscription::new(dirs, watch_dirs));
+        }
+        if let Some(notifier) = &self.notifier {
+            subs.push(notifier.actions().map(Message::NotificationAction));
         }
         subs
     }
@@ -9183,7 +9272,7 @@ mod tests {
         driver.with(|app| {
             let win = &app.windows[0];
             let (over, toast, cards) =
-                dialogs::desktop_parts(win, None, &app.devices, app.trash_full, None);
+                dialogs::desktop_parts(win, None, &app.jobs, &app.devices, app.trash_full, None);
             assert!(over.is_empty());
             assert!(toast.is_some());
             assert_eq!(cards.len(), 1);
@@ -9196,9 +9285,16 @@ mod tests {
         driver.send(Message::OpenPreview(wid));
         driver.run_until("preview card shown", |d| {
             d.with(|app| {
-                !dialogs::desktop_parts(&app.windows[0], None, &app.devices, app.trash_full, None)
-                    .2
-                    .is_empty()
+                !dialogs::desktop_parts(
+                    &app.windows[0],
+                    None,
+                    &app.jobs,
+                    &app.devices,
+                    app.trash_full,
+                    None,
+                )
+                .2
+                .is_empty()
             })
         });
         driver.send(Message::DesktopPreviewSized(wid, (900.0, 680.0)));
@@ -9208,6 +9304,7 @@ mod tests {
             let (_, _, cards) = dialogs::desktop_parts(
                 &app.windows[0],
                 None,
+                &app.jobs,
                 &app.devices,
                 app.trash_full,
                 Some((900.0, 680.0)),
@@ -10088,5 +10185,122 @@ mod tests {
             views::list_row_key(wid1, 0, &file),
             views::list_row_key(wid1, 1, &file)
         );
+    }
+
+    #[test]
+    fn job_question_with_no_windows_opens_fresh_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::CloseWindow(wid));
+        assert!(driver.with(|app| app.windows.is_empty()));
+
+        let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+        driver.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(
+            crate::ops::JobEvent::Asked(crate::ops::Asked {
+                id: JobId(99),
+                question: crate::ops::Question::IntoItself {
+                    is_move: false,
+                    reply: reply_tx,
+                },
+            }),
+        )))));
+        assert_eq!(
+            driver.with(|app| app.windows.len()),
+            1,
+            "a job question with no open windows must open a fresh window"
+        );
+        assert!(driver.with(|app| app.asking_window().is_some()));
+    }
+
+    #[test]
+    fn closing_last_window_persists_running_jobs_and_quits_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("file.txt");
+        fs::write(&src, "source").unwrap();
+        fs::write(dst_dir.join("file.txt"), "existing").unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        // Closing last window with no active jobs requests exit immediately.
+        driver.send(Message::CloseWindow(wid));
+        assert!(driver.with(|app| app.quit_requested));
+
+        // Open a fresh window and start a copy that pauses on destination conflict.
+        driver.send(Message::OpenArguments(Vec::new()));
+        let wid = driver.with(|app| app.windows[0].id);
+        driver.send(Message::DropAs(wid, dst_dir, vec![src], DropChoice::Copy));
+        assert_eq!(driver.with(|app| app.jobs.running()), 1);
+        let job_id = driver.with(|app| app.jobs.jobs()[0].id);
+
+        // Closing the last window while the job runs must keep Spiral alive and post notice.
+        driver.send(Message::CloseWindow(wid));
+        assert!(driver.with(|app| app.windows.is_empty()));
+        assert!(driver.with(|app| !app.quit_requested));
+        assert_eq!(driver.with(|app| app.running_notice_count), Some(1));
+
+        // Reopening withdraws the running notice and shows the Operations dialog.
+        driver.send(Message::OpenArguments(Vec::new()));
+        assert_eq!(driver.with(|app| app.windows.len()), 1);
+        assert_eq!(driver.with(|app| app.running_notice_count), None);
+        assert!(driver.with(|app| matches!(app.windows[0].dialog, Some(WindowDialog::Operations))));
+
+        // Close again, finish the job in the background, and verify Spiral requests exit.
+        let wid2 = driver.with(|app| app.windows[0].id);
+        driver.send(Message::CloseWindow(wid2));
+        assert_eq!(driver.with(|app| app.running_notice_count), Some(1));
+        driver.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(
+            crate::ops::JobEvent::Finished {
+                snapshot: crate::ops::JobSnapshot {
+                    id: job_id,
+                    description: "Copying".into(),
+                    detail: String::new(),
+                    fraction: 1.0,
+                    status: crate::ops::JobStatus::Done,
+                },
+                failure: None,
+                outcome: crate::ops::Outcome::default(),
+            },
+        )))));
+        assert_eq!(driver.with(|app| app.running_notice_count), None);
+        assert!(driver.with(|app| app.quit_requested));
+    }
+
+    #[test]
+    fn quit_waits_for_cancelled_jobs_before_exiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("file.txt");
+        fs::write(&src, "source").unwrap();
+        fs::write(dst_dir.join("file.txt"), "existing").unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::DropAs(wid, dst_dir, vec![src], DropChoice::Copy));
+        let job_id = driver.with(|app| app.jobs.jobs()[0].id);
+
+        driver.send(Message::Quit);
+        assert!(driver.with(|app| app.quitting));
+        assert!(driver.with(|app| app.windows.is_empty()));
+        assert!(driver.with(|app| !app.quit_requested));
+
+        driver.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(
+            crate::ops::JobEvent::Finished {
+                snapshot: crate::ops::JobSnapshot {
+                    id: job_id,
+                    description: "Copying".into(),
+                    detail: String::new(),
+                    fraction: 0.0,
+                    status: crate::ops::JobStatus::Cancelled,
+                },
+                failure: None,
+                outcome: crate::ops::Outcome::default(),
+            },
+        )))));
+        assert!(driver.with(|app| app.quit_requested));
     }
 }

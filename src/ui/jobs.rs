@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 
 use crate::tr;
 use meridian_style::DIM;
+use meridian_toolkit::notifications::{Notification, NotificationAction};
 use meridian_toolkit::{
     Align, Answer, Font, Insets, Secret, Side, Spring, View, Widget, WidgetAccess, WidgetInput,
-    WidgetLayout, WidgetLook, WidgetMotion, alert, button, column, empty, entry, expander_row,
-    icon, icon_button, label, overlay, paint, password_entry, popover_card, progress, row, section,
-    spinner, switch_row, themed_icon,
+    WidgetLayout, WidgetLook, WidgetMotion, alert, button, column, dialog, empty, entry,
+    expander_row, icon, icon_button, label, overlay, paint, password_entry, popover_card, progress,
+    row, section, spinner, switch_row, themed_icon,
 };
 
+use crate::config::APP_ID;
 use crate::file_utils::{self, FileEntry};
 use crate::ops::job::{JobKind, JobStatus, Resolution, name};
 use crate::ops::manager::{Ended, KEPT_DONE, changed_folders};
@@ -21,6 +23,10 @@ use crate::ui::state::{Message, Reply, ToastAction, WindowDialog, WindowId};
 
 /// How long a job runs before its end is worth a toast in the folder it was for.
 const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
+const RUNNING_NOTICE: &str = "operations";
+const DONE_NOTICE: &str = "operations-done";
+const JOBS_POPOVER_MIN_WIDTH: f32 = 320.0;
+const JOBS_POPOVER_MAX_WIDTH: f32 = 360.0;
 
 /// A question on screen, with what has been typed or ticked for it so far.
 pub struct Asking {
@@ -99,7 +105,12 @@ impl SpiralApp {
     pub(super) fn job_event(&mut self, event: JobEvent) {
         match event {
             JobEvent::Progress(snapshot) => self.jobs.on_progress(snapshot),
-            JobEvent::Asked(asked) => self.asking.push_back(Asking::new(asked.id, asked.question)),
+            JobEvent::Asked(asked) => {
+                self.asking.push_back(Asking::new(asked.id, asked.question));
+                if !self.quitting && self.desktop.is_none() && self.windows.is_empty() {
+                    self.open_window(Self::default_start_location());
+                }
+            }
             JobEvent::Finished {
                 snapshot,
                 failure,
@@ -113,6 +124,137 @@ impl SpiralApp {
                 }
                 self.job_timer = Some(self.sender.after(KEPT_DONE, Message::ForgetFinishedJobs));
             }
+        }
+    }
+
+    pub(super) fn close_empty_operations_dialogs(&mut self) {
+        if !self.jobs.jobs().is_empty() {
+            return;
+        }
+        for w in &mut self.windows {
+            if matches!(w.dialog, Some(WindowDialog::Operations)) {
+                w.dialog = None;
+            }
+        }
+    }
+
+    pub(super) fn sync_running_notification(&mut self) {
+        if self.desktop.is_some() {
+            return;
+        }
+        let running = self.jobs.running();
+        if !self.windows.is_empty() || self.quitting || running == 0 {
+            if self.running_notice_count.take().is_some() {
+                self.withdraw_background_notification(RUNNING_NOTICE);
+            }
+            return;
+        }
+        if self.running_notice_count == Some(running) {
+            return;
+        }
+        self.running_notice_count = Some(running);
+        let notice = Notification::new(RUNNING_NOTICE, tr!("file-operations"))
+            .body(tr!("file-operations-running", count = running))
+            .icon(APP_ID)
+            .category("transfer")
+            .default_action("show-operations")
+            .button(tr!("show-details"), "show-operations");
+        self.send_background_notification(notice);
+    }
+
+    pub(super) fn send_background_notification(&mut self, notice: Notification) {
+        let Some(notifier) = self.notifier.clone() else {
+            return;
+        };
+        self.pending_bg_notifies += 1;
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            if let Err(err) = notifier.send(&notice).await {
+                tracing::debug!("notification send skipped: {err}");
+            }
+            sender.send(Message::BackgroundNotifyDone);
+        })
+        .detach();
+    }
+
+    pub(super) fn withdraw_background_notification(&mut self, id: &'static str) {
+        let Some(notifier) = self.notifier.clone() else {
+            return;
+        };
+        self.pending_bg_notifies += 1;
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            if let Err(err) = notifier.withdraw(id).await {
+                tracing::debug!("notification withdraw skipped: {err}");
+            }
+            sender.send(Message::BackgroundNotifyDone);
+        })
+        .detach();
+    }
+
+    pub(super) fn finish_if_idle(&mut self) {
+        if self.desktop.is_none()
+            && self.windows.is_empty()
+            && self.jobs.running() == 0
+            && self.pending_bg_notifies == 0
+        {
+            self.request_quit();
+        }
+    }
+
+    pub(super) fn on_background_notify_done(&mut self) {
+        self.pending_bg_notifies = self.pending_bg_notifies.saturating_sub(1);
+        self.finish_if_idle();
+    }
+
+    pub(super) fn on_show_operations(&mut self, token: Option<String>) {
+        if self.desktop.is_some() {
+            return;
+        }
+        let wid = self
+            .preferred_window()
+            .unwrap_or_else(|| self.open_window(Self::default_start_location()));
+        if !self.jobs.jobs().is_empty()
+            && let Some(w) = self.win_mut(wid)
+        {
+            w.dialog = Some(WindowDialog::Operations);
+        }
+        if let Some(tok) = token {
+            self.sender.activate_window(("spiral-win", wid.0), tok);
+        }
+    }
+
+    pub(super) fn on_notification_action(&mut self, action: NotificationAction) {
+        match action.action.as_str() {
+            "show-operations" => self.on_show_operations(action.activation_token),
+            "new-window" => {
+                let wid = self.open_window(Self::default_start_location());
+                if let Some(tok) = action.activation_token {
+                    self.sender.activate_window(("spiral-win", wid.0), tok);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_background_job_ended(&mut self, ended: &Ended) {
+        if self.quitting {
+            if self.jobs.running() == 0 {
+                self.quit_timer = None;
+                self.request_quit();
+            }
+            return;
+        }
+        let failure = (ended.status == JobStatus::Failed)
+            .then_some(ended.failure.as_deref())
+            .flatten();
+        let remaining = self.jobs.running();
+        if let Some(notice) = background_end_notice(ended.id, ended.status, failure, remaining) {
+            self.send_background_notification(notice);
+        }
+        self.sync_running_notification();
+        if remaining == 0 {
+            self.finish_if_idle();
         }
     }
 
@@ -134,6 +276,11 @@ impl SpiralApp {
         }
         let wid = self.job_window(ended.id);
         self.job_windows.remove(&ended.id);
+        self.close_empty_operations_dialogs();
+        if self.desktop.is_none() && self.windows.is_empty() {
+            self.on_background_job_ended(ended);
+            return;
+        }
         let Some(wid) = wid else {
             return;
         };
@@ -553,11 +700,36 @@ fn file_row(file: &FileEntry, heading: String) -> View<Message> {
     .into()
 }
 
-/// The list of file operations running or just ended, each with how far it is and a
-/// way to stop it while it runs.
-pub fn jobs_list(jobs: &JobManager) -> View<Message> {
-    let rows: Vec<View<Message>> = jobs
-        .jobs()
+fn background_end_notice(
+    id: JobId,
+    status: JobStatus,
+    failure: Option<&str>,
+    remaining: usize,
+) -> Option<Notification> {
+    if let Some(message) = failure {
+        return Some(
+            Notification::new(
+                format!("operation-failed-{}", id.0),
+                tr!("file-operation-failed"),
+            )
+            .body(message.to_owned())
+            .icon(APP_ID)
+            .category("transfer.error"),
+        );
+    }
+    if remaining == 0 && status != JobStatus::Cancelled {
+        return Some(
+            Notification::new(DONE_NOTICE, tr!("file-operations"))
+                .body(tr!("all-file-operations-done"))
+                .icon(APP_ID)
+                .category("transfer.complete"),
+        );
+    }
+    None
+}
+
+fn jobs_rows(jobs: &JobManager) -> Vec<View<Message>> {
+    jobs.jobs()
         .into_iter()
         .map(|job| {
             let id = job.id;
@@ -581,15 +753,40 @@ pub fn jobs_list(jobs: &JobManager) -> View<Message> {
                     .font(Font::SMALL)
                     .opacity(DIM)
                     .ellipsize()
-                    .align(Align::Start, Align::Center),
+                    .align(Align::Start, Align::Center)
+                    .expand_width(),
             ]
             .spacing(6.0)
             .margin(Insets::all(6.0))
             .key(("job", id.0))
             .into()
         })
-        .collect();
-    popover_card(column(rows).spacing(8.0).min_size(320.0, 0.0))
+        .collect()
+}
+
+/// The list of file operations running or just ended, each with how far it is and a
+/// way to stop it while it runs.
+pub fn jobs_list(jobs: &JobManager) -> View<Message> {
+    popover_card(
+        column(jobs_rows(jobs))
+            .spacing(8.0)
+            .min_size(JOBS_POPOVER_MIN_WIDTH, 0.0)
+            .max_width(JOBS_POPOVER_MAX_WIDTH),
+    )
+}
+
+/// Dialog sheet showing running and recently finished file operations.
+pub fn operations_dialog(win_id: WindowId, jobs: &JobManager) -> View<Message> {
+    dialog(
+        tr!("file-operations"),
+        Message::DismissDialog(win_id),
+        column(jobs_rows(jobs))
+            .spacing(8.0)
+            .margin(Insets::all(16.0)),
+    )
+    .width(JOBS_POPOVER_MAX_WIDTH)
+    .no_scrim()
+    .into()
 }
 
 /// What shows at the foot of the sidebar while file operations run or have just ended:
@@ -679,4 +876,100 @@ pub fn jobs_button(jobs: &JobManager) -> Option<View<Message>> {
             .key("jobs-button")
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::job::JobSnapshot;
+    use meridian_toolkit::surface::{Component, Surface, WindowOptions, window};
+    use meridian_toolkit::testing::Driver;
+
+    struct PopoverProbe {
+        jobs: JobManager,
+        measured: Option<f32>,
+    }
+
+    impl Component for PopoverProbe {
+        type Message = Message;
+
+        fn update(&mut self, message: Self::Message) {
+            if let Message::WindowChanged { width, .. } = message {
+                self.measured = Some(width);
+            }
+        }
+
+        fn view(&self, _: &meridian_toolkit::Context) -> Vec<Surface<Self::Message>> {
+            let content = jobs_list(&self.jobs).on_sized(|width, height| Message::WindowChanged {
+                win: WindowId(0),
+                width,
+                height,
+                maximized: false,
+                active: false,
+            });
+            vec![window(
+                "jobs-probe",
+                WindowOptions::new(),
+                meridian_toolkit::column![content].align(Align::Start, Align::Start),
+            )]
+        }
+    }
+
+    #[test]
+    fn jobs_list_caps_width_for_long_filenames() {
+        let mut jobs = JobManager::new();
+        let long_name = "a".repeat(200);
+        let id = jobs.start(JobKind::Transfer {
+            pairs: vec![(
+                PathBuf::from(format!("/nonexistent/{long_name}.bin")),
+                PathBuf::from(format!("/nonexistent/dest/{long_name}.bin")),
+            )],
+            is_move: false,
+        });
+        jobs.on_progress(JobSnapshot {
+            id,
+            description: format!("Copying “{long_name}.bin” to “{long_name}”"),
+            detail: format!("12.3 MB of 210.0 MB, 4 seconds left ({long_name})"),
+            fraction: 0.4,
+            status: JobStatus::Running,
+        });
+
+        let driver = Driver::with_size(1280.0, 720.0, |_| PopoverProbe {
+            jobs,
+            measured: None,
+        });
+        let width = driver
+            .with(|probe| probe.measured)
+            .expect("jobs_list laid out");
+        assert!(
+            width <= 380.0,
+            "jobs popover width must stay capped, got {width}px"
+        );
+    }
+
+    #[test]
+    fn background_end_notice_covers_done_failure_and_cancellation() {
+        let done =
+            background_end_notice(JobId(1), JobStatus::Done, None, 0).expect("all done notice");
+        assert_eq!(done.id, DONE_NOTICE);
+        assert_eq!(done.category.as_deref(), Some("transfer.complete"));
+        assert!(done.default_action.is_none());
+
+        assert!(
+            background_end_notice(JobId(2), JobStatus::Cancelled, None, 0).is_none(),
+            "cancelled operation must not post all-done notice"
+        );
+        assert!(
+            background_end_notice(JobId(3), JobStatus::Done, None, 1).is_none(),
+            "more running operations suppress all-done notice"
+        );
+
+        let failed =
+            background_end_notice(JobId(4), JobStatus::Failed, Some("Permission denied"), 1)
+                .expect("failure notice");
+        assert_eq!(failed.id, "operation-failed-4");
+        assert_eq!(failed.body, "Permission denied");
+        assert_eq!(failed.category.as_deref(), Some("transfer.error"));
+        assert!(failed.default_action.is_none());
+    }
 }
