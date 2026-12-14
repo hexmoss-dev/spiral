@@ -1,37 +1,53 @@
 //! Starred files: one URI per line under the user data dir, kept in [`Lines`].
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use meridian_desktop::exec::{path_of_uri, uri_of_path};
 
 use crate::lines::Lines;
 
+#[cfg(not(test))]
 fn path() -> PathBuf {
     meridian_dirs::data_home().join("spiral").join("starred")
 }
 
-thread_local! {
-    static LIST: Lines = {
+#[cfg(test)]
+fn path() -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("spiral-test-starred-{}", std::process::id()))
+        .join("starred")
+}
+
+static LIST: OnceLock<Lines> = OnceLock::new();
+static TRASHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn list() -> &'static Lines {
+    LIST.get_or_init(|| {
         let text = std::fs::read_to_string(path()).unwrap_or_default();
-        Lines::new(text.lines().filter(|l| !l.is_empty()).map(String::from).collect())
-    };
-    static TRASHED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        Lines::new(
+            text.lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect(),
+        )
+    })
 }
 
 pub fn paths() -> Vec<PathBuf> {
-    LIST.with(Lines::to_vec)
+    list()
+        .to_vec()
         .iter()
         .filter_map(|u| path_of_uri(u))
         .collect()
 }
 
 pub fn is_empty() -> bool {
-    LIST.with(Lines::is_empty)
+    list().is_empty()
 }
 
 pub fn is_starred_uri(uri: &str) -> bool {
-    LIST.with(|l| l.contains(uri))
+    list().contains(uri)
 }
 
 pub fn is_starred(file: &Path) -> bool {
@@ -46,80 +62,81 @@ pub fn toggle(file: &Path) -> bool {
 
 pub fn set_starred(file: &Path, starred: bool) {
     let uri = uri_of_path(file);
-    LIST.with(|list| {
-        match (list.position(&uri), starred) {
-            (None, true) => list.push(uri),
-            (None, false) | (Some(_), true) => return,
-            (Some(i), false) => list.remove(i),
-        }
-        save(list);
-    });
+    let entries = list();
+    match (entries.position(&uri), starred) {
+        (None, true) => entries.push(uri),
+        (None, false) | (Some(_), true) => return,
+        (Some(i), false) => entries.remove(i),
+    }
+    save(entries);
 }
 
 pub fn forget_all(file: &Path) -> Vec<String> {
     let uri = uri_of_path(file);
     let below = format!("{uri}/");
-    LIST.with(|list| {
-        let (gone, kept): (Vec<String>, Vec<String>) = list
-            .to_vec()
-            .into_iter()
-            .partition(|u| *u == uri || u.starts_with(&below));
-        if !gone.is_empty() {
-            list.replace(kept);
-            save(list);
-        }
-        gone
-    })
+    let entries = list();
+    let (gone, kept): (Vec<String>, Vec<String>) = entries
+        .to_vec()
+        .into_iter()
+        .partition(|u| *u == uri || u.starts_with(&below));
+    if !gone.is_empty() {
+        entries.replace(kept);
+        save(entries);
+    }
+    gone
 }
 
 pub fn trashed(file: &Path) {
     let gone = forget_all(file);
-    TRASHED.with(|t| t.borrow_mut().extend(gone));
+    TRASHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(gone);
 }
 
 pub fn restored(original: &Path, at: &Path) {
     let (from, to) = (uri_of_path(original), uri_of_path(at));
     let below = format!("{from}/");
-    let back: Vec<String> = TRASHED.with(|t| {
-        let (back, kept): (Vec<String>, Vec<String>) = t
-            .take()
+    let back: Vec<String> = {
+        let mut trashed = TRASHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (back, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut *trashed)
             .into_iter()
             .partition(|u| *u == from || u.starts_with(&below));
-        t.replace(kept);
+        *trashed = kept;
         back
-    });
-    LIST.with(|list| {
-        let lines: Vec<String> = back
-            .iter()
-            .map(|u| format!("{to}{}", &u[from.len()..]))
-            .filter(|u| !list.contains(u))
-            .collect();
-        if !lines.is_empty() {
-            list.extend(lines);
-            save(list);
-        }
-    });
+    };
+    let entries = list();
+    let lines: Vec<String> = back
+        .iter()
+        .map(|u| format!("{to}{}", &u[from.len()..]))
+        .filter(|u| !entries.contains(u))
+        .collect();
+    if !lines.is_empty() {
+        entries.extend(lines);
+        save(entries);
+    }
 }
 
 pub fn relocate(from: &Path, to: &Path) {
     let (from, to) = (uri_of_path(from), uri_of_path(to));
     let below = format!("{from}/");
-    LIST.with(|list| {
-        let lines = list.to_vec();
-        if !lines.iter().any(|u| *u == from || u.starts_with(&below)) {
-            return;
-        }
-        let moved = lines
-            .into_iter()
-            .map(|u| match u.strip_prefix(&below) {
-                _ if u == from => to.clone(),
-                Some(rest) => format!("{to}/{rest}"),
-                None => u,
-            })
-            .collect();
-        list.replace(moved);
-        save(list);
-    });
+    let entries = list();
+    let lines = entries.to_vec();
+    if !lines.iter().any(|u| *u == from || u.starts_with(&below)) {
+        return;
+    }
+    let moved = lines
+        .into_iter()
+        .map(|u| match u.strip_prefix(&below) {
+            _ if u == from => to.clone(),
+            Some(rest) => format!("{to}/{rest}"),
+            None => u,
+        })
+        .collect();
+    entries.replace(moved);
+    save(entries);
 }
 
 fn save(list: &Lines) {

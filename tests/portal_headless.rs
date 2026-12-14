@@ -498,7 +498,7 @@ fn portal_toolbar_location_and_search_input_flows() {
     harness.driver.shortcut("<Control>l");
     harness
         .driver
-        .type_into_key("location-bar", &docs.display().to_string());
+        .type_into_key(("location-bar", req.id), &docs.display().to_string());
     harness.driver.shortcut("Return");
     harness
         .driver
@@ -519,7 +519,9 @@ fn portal_toolbar_location_and_search_input_flows() {
     assert_eq!(harness.snapshot(req.id).location, Location::Path(docs));
 
     harness.driver.shortcut("<Control>f");
-    harness.driver.type_into_key("search-bar", "budget");
+    harness
+        .driver
+        .type_into_key(("search-bar", req.id), "budget");
     harness.driver.run_until("chooser search matched", |d| {
         d.with(|app| {
             app.session_snapshot(req.id)

@@ -11,7 +11,17 @@ use meridian_toolkit::{
 use crate::enums::{SortKey, ViewMode};
 use crate::location::Location;
 use crate::ops::JobManager;
-use crate::ui::state::{Message, WindowState};
+use crate::ui::state::{Message, WindowId, WindowState};
+
+/// The key of a window's search entry pill.
+pub(crate) fn search_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
+    ("search-bar", win_id)
+}
+
+/// The key of a window's location entry pill.
+pub(crate) fn location_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
+    ("location-bar", win_id)
+}
 
 /// How wide a typed location's field is on wide and medium toolbars.
 pub(crate) const LOCATION_ROOMY: f32 = 400.0;
@@ -129,7 +139,7 @@ pub fn decorate(
             },
         )
         .shortcut("Down", Message::FocusSearchResults(win_id))
-        .key("search-bar")
+        .key(search_bar_key(win_id))
     } else if pane.location_editing {
         // The location typed on a pill in place of the path's, the edit
         // button lit on its own pill beside it, putting the path back.
@@ -160,7 +170,7 @@ pub fn decorate(
             .on_press(Message::CancelEditLocation(win_id));
         row![
             first_fitting([field(LOCATION_ROOMY), field(LOCATION_WIDE), field(0.0)])
-                .key("location-bar"),
+                .key(location_bar_key(win_id)),
             capsule([done])
         ]
         .spacing(8.0)

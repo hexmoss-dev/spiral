@@ -1052,12 +1052,14 @@ pub enum Message {
         width: f32,
         height: f32,
         maximized: bool,
+        active: bool,
     },
     ToggleDetails(WindowId),
     CloseWindow(WindowId),
     Quit,
     NewWindow(Option<Location>),
     OpenArguments(Vec<String>),
+    OpenTargets(Vec<meridian_toolkit::OpenTarget>),
 
     // Tabs and panes
     NewTab(WindowId, Option<Location>),

@@ -1,29 +1,35 @@
-//! A list of lines kept in memory.
+//! A list of lines kept in memory across UI and folder-loader threads.
 
-use std::cell::RefCell;
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default)]
 pub struct Lines {
-    items: RefCell<Vec<String>>,
+    items: Mutex<Vec<String>>,
 }
 
 impl Lines {
     pub fn new(items: Vec<String>) -> Self {
         Self {
-            items: RefCell::new(items),
+            items: Mutex::new(items),
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, Vec<String>> {
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.items.borrow().is_empty()
+        self.lock().is_empty()
     }
 
     pub fn to_vec(&self) -> Vec<String> {
-        self.items.borrow().clone()
+        self.lock().clone()
     }
 
     pub fn position(&self, line: &str) -> Option<usize> {
-        self.items.borrow().iter().position(|l| l == line)
+        self.lock().iter().position(|l| l == line)
     }
 
     pub fn contains(&self, line: &str) -> bool {
@@ -31,21 +37,24 @@ impl Lines {
     }
 
     pub fn push(&self, line: String) {
-        self.items.borrow_mut().push(line);
+        self.lock().push(line);
     }
 
     pub fn extend(&self, lines: Vec<String>) {
         if !lines.is_empty() {
-            self.items.borrow_mut().extend(lines);
+            self.lock().extend(lines);
         }
     }
 
     pub fn remove(&self, position: usize) {
-        self.items.borrow_mut().remove(position);
+        let mut items = self.lock();
+        if position < items.len() {
+            items.remove(position);
+        }
     }
 
     pub fn replace(&self, lines: Vec<String>) {
-        self.items.replace(lines);
+        *self.lock() = lines;
     }
 }
 
