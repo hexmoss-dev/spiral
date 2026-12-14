@@ -733,3 +733,12 @@ no-shared-folders = No Shared Folders
 connection-lost-reason = Connection lost: { $reason }
 cannot-run-remote-program = Programs on remote locations cannot be run.
 about-summary = Browse and manage your files
+file-operations = File Operations
+file-operations-running =
+    { $count ->
+        [one] { $count } file operation running
+       *[other] { $count } file operations running
+    }
+file-operation-failed = File Operation Failed
+all-file-operations-done = All file operations are done
+show-details = Show Details

@@ -226,6 +226,7 @@ pub enum WindowDialog {
     },
     ConnectServer(crate::ui::vfs_dialogs::ConnectServerState),
     VfsPrompt(crate::ui::vfs_dialogs::VfsPromptState),
+    Operations,
 }
 
 /// What a folder's Disk page shows: nothing yet, the disk it is on, or
@@ -1057,6 +1058,8 @@ pub enum Message {
     ToggleDetails(WindowId),
     CloseWindow(WindowId),
     Quit,
+    ForceQuit,
+    ShowOperations,
     NewWindow(Option<Location>),
     OpenArguments(Vec<String>),
     OpenTargets(Vec<meridian_toolkit::OpenTarget>),
@@ -1533,6 +1536,8 @@ pub enum Message {
 
     // Background job and D-Bus streams
     JobEventReceived(Arc<std::sync::Mutex<Option<JobEvent>>>),
+    NotificationAction(meridian_toolkit::notifications::NotificationAction),
+    BackgroundNotifyDone,
     FileManager1(FileManager1Request),
     FileManager1PropertiesLoaded {
         entries: Vec<FileEntry>,

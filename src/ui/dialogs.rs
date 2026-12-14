@@ -63,6 +63,7 @@ fn verdict_note((text, is_error): (String, bool)) -> View<Message> {
 pub fn overlays(
     win: &WindowState,
     asking: Option<&Asking>,
+    jobs: &crate::ops::JobManager,
     devices: &[DiskDevice],
     trash_full: bool,
 ) -> Vec<View<Message>> {
@@ -86,7 +87,7 @@ pub fn overlays(
         if !bundles_scrim {
             out.push(scrim(Some(Message::DismissDialog(win_id))).key("dlg-scrim"));
         }
-        out.push(build_dialog(win, dlg, win.window_size).key("dlg-sheet"));
+        out.push(build_dialog(win, dlg, jobs, win.window_size).key("dlg-sheet"));
         if let WindowDialog::Properties {
             entry,
             enclosed: Some(picked),
@@ -143,6 +144,7 @@ fn dialog_tag(dlg: &WindowDialog) -> &'static str {
         WindowDialog::NewTag { .. } | WindowDialog::TagColour { .. } => "tag",
         WindowDialog::ConnectServer(_) => "connect-server",
         WindowDialog::VfsPrompt(_) => "vfs-prompt",
+        WindowDialog::Operations => "operations",
     }
 }
 
@@ -178,6 +180,7 @@ fn dialog_title(dlg: &WindowDialog) -> String {
         WindowDialog::RemoveTag { name, .. } => tr!("remove-tag-name", name = name.as_str()),
         WindowDialog::ConnectServer(_) => tr!("connect-to-server"),
         WindowDialog::VfsPrompt(prompt) => prompt.title(),
+        WindowDialog::Operations => tr!("file-operations"),
     }
 }
 
@@ -187,6 +190,7 @@ fn dialog_title(dlg: &WindowDialog) -> String {
 pub fn desktop_parts(
     win: &WindowState,
     asking: Option<&Asking>,
+    jobs: &crate::ops::JobManager,
     devices: &[DiskDevice],
     trash_full: bool,
     preview_size: Option<(f32, f32)>,
@@ -216,7 +220,7 @@ pub fn desktop_parts(
             cards.push(DesktopCard {
                 tag,
                 title,
-                view: build_dialog(win, dlg, None).key("dlg-sheet"),
+                view: build_dialog(win, dlg, jobs, None).key("dlg-sheet"),
                 size: (0, 0),
                 min_size: (0, 0),
             });
@@ -356,6 +360,7 @@ fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
 fn build_dialog(
     win: &WindowState,
     dlg: &WindowDialog,
+    jobs: &crate::ops::JobManager,
     window: Option<(f32, f32)>,
 ) -> View<Message> {
     let win_id = win.id;
@@ -541,6 +546,7 @@ fn build_dialog(
                 Message::VfsPromptAction(win_id, action)
             })
         }
+        WindowDialog::Operations => crate::ui::jobs::operations_dialog(win_id, jobs),
     }
 }
 

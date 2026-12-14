@@ -794,3 +794,14 @@ no-shared-folders = Нет общих папок
 connection-lost-reason = Соединение потеряно: { $reason }
 cannot-run-remote-program = Программы в удалённых расположениях нельзя запускать.
 about-summary = Просмотр и управление файлами
+file-operations = Операции с файлами
+file-operations-running =
+    { $count ->
+        [one] Выполняется { $count } операция с файлами
+        [few] Выполняются { $count } операции с файлами
+        [many] Выполняется { $count } операций с файлами
+       *[other] Выполняется { $count } операций с файлами
+    }
+file-operation-failed = Ошибка операции с файлами
+all-file-operations-done = Все операции с файлами завершены
+show-details = Показать подробности
