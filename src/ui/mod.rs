@@ -4953,10 +4953,13 @@ impl SpiralApp {
             let pairs = dialogs::compute_batch_renames(
                 &entries, mode, &find, &replace, &add_text, at_end, &prefix, start, pad,
             );
+            if dialogs::validate_batch_renames(&entries, &pairs).is_some() {
+                return;
+            }
             let renames: Vec<(PathBuf, String)> = entries
                 .into_iter()
                 .zip(pairs)
-                .filter(|(entry, (_, new_name))| *new_name != entry.name && !new_name.contains('/'))
+                .filter(|(entry, (_, new_name))| *new_name != entry.name)
                 .map(|(entry, (_, new_name))| (entry.path, new_name))
                 .collect();
             if !renames.is_empty() {
@@ -4976,9 +4979,9 @@ impl SpiralApp {
                     sources[0]
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Archive".to_owned())
+                        .unwrap_or_else(|| tr!("archive"))
                 } else {
-                    "Archive".to_owned()
+                    tr!("archive")
                 };
                 w.dialog = Some(WindowDialog::Compress {
                     sources,
@@ -5017,6 +5020,12 @@ impl SpiralApp {
         {
             let formats = crate::ops::archive::creatable_formats();
             if let Some(fmt) = formats.get(format_idx).or_else(|| formats.first()) {
+                if matches!(
+                    dialogs::validate_archive_name(&dir, &name, fmt.extension),
+                    crate::naming::Verdict::Error(_)
+                ) {
+                    return;
+                }
                 let file_name = format!("{}{}", name.trim(), fmt.extension);
                 self.start_job(
                     wid,

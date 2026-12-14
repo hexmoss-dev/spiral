@@ -412,10 +412,38 @@ fn tar_filter(mime: &str) -> Option<&'static [&'static str]> {
 
 /// Whether a tool's output line says the archive wanted a password it did not get.
 fn wants_password(line: &str) -> bool {
-    let line = line.to_lowercase();
-    ["password", "passphrase", "encrypted"]
+    let trimmed = line.trim_start().to_lowercase();
+    const PROGRESS_PREFIXES: &[&str] = &[
+        "inflating:",
+        "extracting:",
+        "creating:",
+        "linking:",
+        "storing:",
+        "updating:",
+        "adding:",
+        "testing:",
+    ];
+    if PROGRESS_PREFIXES
         .iter()
-        .any(|w| line.contains(w))
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return false;
+    }
+    const PASSWORD_PHRASES: &[&str] = &[
+        "incorrect password",
+        "wrong password",
+        "enter password",
+        "password is incorrect",
+        "requires a password",
+        "password:",
+        "passphrase",
+        "encrypted archive",
+        "encrypted file",
+        "can not open encrypted",
+        "cannot open encrypted",
+        "data error in encrypted",
+    ];
+    PASSWORD_PHRASES.iter().any(|p| trimmed.contains(p))
 }
 
 /// The arguments `tool` extracts `input` into `out` with, told `password` up front, an
@@ -855,5 +883,35 @@ mod tests {
         assert_eq!(percent("-5%"), None);
         assert_eq!(percent("150%"), None);
         assert_eq!(percent("NaN%"), None);
+    }
+
+    #[test]
+    fn wants_password_ignores_filenames_and_catches_real_prompts() {
+        for benign in [
+            "  inflating: /tmp/out/passwords.txt",
+            " extracting: encrypted_notes.md",
+            "   creating: passphrase_backup/",
+            "    storing: my_password_list.csv",
+            "    testing: encrypted.dat  OK",
+        ] {
+            assert!(
+                !wants_password(benign),
+                "progress line must not trigger password prompt: {benign:?}"
+            );
+        }
+        for prompt in [
+            "skipping: secret.txt  incorrect password",
+            "ERROR: Wrong password : secret.txt",
+            "Enter password (will not be echoed):",
+            "bsdtar: Passphrase required for this entry",
+            "The specified password is incorrect.",
+            "This archive requires a password to unpack.",
+            "Can not open encrypted archive. Wrong password?",
+        ] {
+            assert!(
+                wants_password(prompt),
+                "password error must trigger prompt: {prompt:?}"
+            );
+        }
     }
 }

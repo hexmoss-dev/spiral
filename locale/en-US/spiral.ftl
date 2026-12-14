@@ -293,6 +293,7 @@ start-at = Start At
 digits = Digits
 preview = Preview
 batch-rename = Batch Rename
+archive = Archive
 archive-name = Archive Name
 format = Format
 compress = Compress

@@ -308,6 +308,7 @@ start-at = Почати з
 digits = Цифр
 preview = Перегляд
 batch-rename = Перейменування кількох
+archive = Архів
 archive-name = Назва архіву
 format = Формат
 compress = Стиснути
