@@ -4,7 +4,7 @@
 %global app_id io.github.meridian_de.spiral
 
 Name:           spiral
-Version:        0.21.0
+Version:        0.22.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -336,6 +336,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Mon Dec 14 2026 sachesi <xsachesi@pm.me> - 0.22.0-1
+- Release 0.22.0 against Meridian 0.3.0
+- Split Fedora packaging into desktop, portal, and VFS subpackages
+- Fix multi-window launching, background job persistence, search, portal chooser, and operations checks
+
 * Sun Dec 13 2026 sachesi <xsachesi@pm.me> - 0.21.0-1
 - Release 0.21.0 as the standalone spiral package under meridian-de/spiral with app ID io.github.meridian_de.spiral
 
