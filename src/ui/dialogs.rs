@@ -12,7 +12,7 @@ use meridian_toolkit::{
     color_chooser, column, combo_row, desktop_icon, dialog, empty, entry, entry_row, form_dialog,
     grid, icon, icon_button, label, level_bar, list_row, menu, menu_at, overlay, paint, parse_hex,
     password_entry, row, scrim, scroll, search_entry, section, sections, settings_dialog, spin_row,
-    stack, switch_row, themed_icon, view_switcher,
+    spinner, stack, switch_row, themed_icon, view_switcher,
 };
 
 use crate::disks::DiskDevice;
@@ -417,8 +417,9 @@ fn build_dialog(
             current,
             entries,
             selected,
+            loading,
             ..
-        } => folder_chooser_dialog(win_id, purpose, current, entries, *selected),
+        } => folder_chooser_dialog(win_id, purpose, current, entries, *selected, *loading),
         WindowDialog::ConfirmDelete { paths } => {
             let n = paths.len() as u32;
             let body = if n == 1 {
@@ -817,6 +818,7 @@ fn folder_chooser_dialog(
     current: &Path,
     entries: &[FileEntry],
     selected: Option<usize>,
+    loading: bool,
 ) -> View<Message> {
     let (title, action) = match purpose {
         Choosing::CopyTo => (tr!("copy-to-folder"), tr!("copy-here")),
@@ -858,6 +860,15 @@ fn folder_chooser_dialog(
             .into()
         })
         .collect();
+    let body: View<Message> = if loading {
+        overlay![spinner().align(Align::Center, Align::Center)]
+            .min_size(0.0, 120.0)
+            .into()
+    } else {
+        scroll(Axis::Down, column(dir_rows).spacing(2.0))
+            .max_content_size(300.0)
+            .into()
+    };
     let content = column![
         row![
             ..up_btn,
@@ -868,7 +879,7 @@ fn folder_chooser_dialog(
                 .expand_width(),
         ]
         .spacing(6.0),
-        scroll(Axis::Down, column(dir_rows).spacing(2.0)).max_content_size(300.0),
+        body,
     ]
     .spacing(10.0)
     .margin(dlg_insets());
