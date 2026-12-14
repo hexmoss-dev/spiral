@@ -4752,14 +4752,14 @@ dependencies = [
 
 [[package]]
 name = "spiral"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "spiral-core",
 ]
 
 [[package]]
 name = "spiral-core"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "ashpd",
  "async-channel",
@@ -4803,14 +4803,14 @@ dependencies = [
 
 [[package]]
 name = "spiral-desktop"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "spiral-core",
 ]
 
 [[package]]
 name = "spiral-vfs-common"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "percent-encoding",
  "rustix 1.1.6",
@@ -4827,7 +4827,7 @@ dependencies = [
 
 [[package]]
 name = "spiral-vfs-dav"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -4852,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "spiral-vfs-fuse"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -4874,7 +4874,7 @@ dependencies = [
 
 [[package]]
 name = "spiral-vfs-mtp"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -4892,7 +4892,7 @@ dependencies = [
 
 [[package]]
 name = "spiral-vfs-nfs"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -4909,7 +4909,7 @@ dependencies = [
 
 [[package]]
 name = "spiral-vfs-sftp"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -4928,7 +4928,7 @@ dependencies = [
 
 [[package]]
 name = "spiral-vfs-smb"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -4946,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "spiral-vfsd"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-channel",
  "async-io",
