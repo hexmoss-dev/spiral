@@ -661,8 +661,7 @@ pub(crate) fn draw_page(pdf: &Path, page: usize) -> Option<PathBuf> {
             "/tmp/out/page",
         ]);
     }
-    let ran = crate::sandbox::run_bounded(&mut cmd, TOOL_TIMEOUT);
-    drop(sandbox.seccomp);
+    let ran = crate::sandbox::run_bounded(&mut cmd, sandbox.seccomp, TOOL_TIMEOUT);
     let drawn = work.join("page.png");
     let kept = ran.is_ok_and(|ran| ran.ok) && drawn.is_file();
     if !kept {

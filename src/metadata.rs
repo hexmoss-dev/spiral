@@ -156,8 +156,7 @@ fn probe_sandboxed(kind: &str, path: &Path) -> Option<Facts> {
         .arg(&helper)
         .args(["--probe", kind])
         .arg(input_seen);
-    let ran = crate::sandbox::run_bounded(&mut cmd, LIMIT).ok()?;
-    drop(sandbox.seccomp);
+    let ran = crate::sandbox::run_bounded(&mut cmd, sandbox.seccomp, LIMIT).ok()?;
     if !ran.ok {
         return None;
     }
