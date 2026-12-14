@@ -983,16 +983,18 @@ fn open_with_dialog(
         .into()
 }
 
-/// Asks for the passphrase of the drive `name`.
-fn unlock_dialog(
-    win_id: WindowId,
+/// Asks for the passphrase of an encrypted drive `name`.
+pub(crate) fn unlock_drive_dialog<M: Clone + 'static>(
     name: &str,
     passphrase: &meridian_toolkit::Secret,
-) -> View<Message> {
-    let confirm = (!passphrase.is_empty()).then_some(Message::ConfirmUnlock(win_id));
+    on_input: impl Fn(meridian_toolkit::Secret) -> M + 'static,
+    on_cancel: M,
+    on_confirm: M,
+) -> View<M> {
+    let confirm = (!passphrase.is_empty()).then_some(on_confirm);
     let mut field = password_entry(passphrase)
         .revealable()
-        .on_password_input(move |s| Message::UnlockPassphrase(win_id, s))
+        .on_password_input(on_input)
         .autofocus();
     if let Some(m) = confirm.clone() {
         field = field.on_submit(m);
@@ -1007,10 +1009,25 @@ fn unlock_dialog(
     .margin(dlg_insets());
     form_dialog(tr!("unlock-drive"), content)
         .width(420.0)
-        .cancel(tr!("cancel"), Message::DismissDialog(win_id))
+        .cancel(tr!("cancel"), on_cancel)
         .confirm(tr!("unlock"), confirm)
         .no_scrim()
         .into()
+}
+
+/// Asks for the passphrase of the drive `name`.
+fn unlock_dialog(
+    win_id: WindowId,
+    name: &str,
+    passphrase: &meridian_toolkit::Secret,
+) -> View<Message> {
+    unlock_drive_dialog(
+        name,
+        passphrase,
+        move |s| Message::UnlockPassphrase(win_id, s),
+        Message::DismissDialog(win_id),
+        Message::ConfirmUnlock(win_id),
+    )
 }
 
 /// Switches the list's optional columns on and off.
