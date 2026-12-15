@@ -22,6 +22,8 @@ pub const INTERFACE: &str = "io.github.meridian_de.Transfers";
 /// Minimum spacing between progress-only D-Bus updates for the same job;
 /// state transitions and removals flush immediately.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+/// Upper bound on waiting for pending transfer RPCs to flush during headless exit.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferEvent {
@@ -119,6 +121,7 @@ enum Command {
     Report(TransferReport),
     Remove(JobId),
     Clear,
+    Flush(async_channel::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -141,6 +144,58 @@ impl TransfersClient {
     pub fn clear(&self) {
         let _ = self.tx.try_send(Command::Clear);
     }
+
+    /// Waits for queued transfer commands to finish their D-Bus RPCs (bounded by
+    /// [`FLUSH_TIMEOUT`]), returning immediately if the worker already exited.
+    pub fn flush(&self) -> impl std::future::Future<Output = ()> + 'static {
+        let (ack_tx, ack_rx) = async_channel::bounded(1);
+        let queued = self.tx.try_send(Command::Flush(ack_tx)).is_ok();
+        async move {
+            if !queued {
+                return;
+            }
+            let wait_ack = std::pin::pin!(ack_rx.recv());
+            let timeout = std::pin::pin!(meridian_loop::sleep(FLUSH_TIMEOUT));
+            let _ = select(wait_ack, timeout).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(can_open: bool, app_id: &'static str) -> (Self, TestTransfersRx) {
+        let (tx, rx) = async_channel::unbounded();
+        (
+            Self {
+                tx,
+                can_open,
+                app_id,
+            },
+            TestTransfersRx { rx },
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestTransfersRx {
+    rx: async_channel::Receiver<Command>,
+}
+
+#[cfg(test)]
+impl TestTransfersRx {
+    pub(crate) fn drain_kinds(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                Command::Report(_) => out.push("report"),
+                Command::Remove(_) => out.push("remove"),
+                Command::Clear => out.push("clear"),
+                Command::Flush(ack) => {
+                    out.push("flush");
+                    let _ = ack.try_send(());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Starts the background D-Bus client for `io.github.meridian_de.Transfers`.
@@ -155,9 +210,10 @@ pub fn start(
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (event_tx, event_rx) = async_channel::unbounded();
     let task = meridian_loop::Task::start(async move {
-        if let Err(err) = run_client(cmd_rx, event_tx).await {
+        if let Err(err) = run_client(cmd_rx, event_tx.clone()).await {
             tracing::debug!("transfers client stopped: {err}");
         }
+        let _ = event_tx.try_send(TransferEvent::Shown(false));
     });
     let client = TransfersClient {
         tx: cmd_tx,
@@ -340,6 +396,10 @@ impl ClientState {
                     self.send_remove(id).await;
                 }
             }
+            Command::Flush(ack) => {
+                self.flush_due().await;
+                let _ = ack.try_send(());
+            }
         }
     }
 
@@ -458,6 +518,7 @@ async fn run_client(
                 }
             }
             BusInput::Command(None) | BusInput::Owner(None) | BusInput::Signal(None) => {
+                state.set_shown(false);
                 return Ok(());
             }
         }
@@ -598,6 +659,18 @@ mod tests {
         assert_eq!(
             parse_signal(&open_empty, Some(":1.50")),
             Some(TransferEvent::Open(None))
+        );
+    }
+
+    #[test]
+    fn flush_resolves_immediately_when_client_channel_closes() {
+        let (client, rx) = TransfersClient::for_test(true, APP_ID);
+        drop(rx);
+        let started = Instant::now();
+        zbus::block_on(client.flush());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "closed client must not wait for FLUSH_TIMEOUT"
         );
     }
 }
