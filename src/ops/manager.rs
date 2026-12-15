@@ -207,17 +207,40 @@ impl JobManager {
         })
     }
 
-    /// Takes away the jobs that finished longer than [`KEPT_DONE`] ago, returning their ids.
-    pub fn forget_finished(&mut self) -> Vec<JobId> {
+    /// Takes away the jobs that finished longer than [`KEPT_DONE`] ago,
+    /// returning their ids and the delay until the next finished job expires.
+    pub fn forget_finished(&mut self) -> (Vec<JobId>, Option<Duration>) {
+        self.forget_finished_at(Instant::now())
+    }
+
+    pub(crate) fn forget_finished_at(&mut self, now: Instant) -> (Vec<JobId>, Option<Duration>) {
         let mut removed = Vec::new();
+        let mut next_delay: Option<Duration> = None;
         self.jobs.retain(|(id, entry)| {
-            let keep = entry.finished.is_none_or(|at| at.elapsed() < KEPT_DONE);
-            if !keep {
+            let Some(at) = entry.finished else {
+                return true;
+            };
+            let elapsed = now.saturating_duration_since(at);
+            if elapsed >= KEPT_DONE {
                 removed.push(*id);
+                false
+            } else {
+                let remaining = KEPT_DONE - elapsed;
+                next_delay = Some(next_delay.map_or(remaining, |cur| cur.min(remaining)));
+                true
             }
-            keep
         });
-        removed
+        (removed, next_delay)
+    }
+
+    /// Time remaining until the earliest finished job expires, if any.
+    pub fn next_forget_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.jobs
+            .iter()
+            .filter_map(|(_, entry)| entry.finished)
+            .map(|at| KEPT_DONE.saturating_sub(now.saturating_duration_since(at)))
+            .min()
     }
 
     pub fn snapshot(&self, id: JobId) -> Option<JobSnapshot> {
@@ -914,5 +937,54 @@ mod tests {
             }
             other => panic!("expected Finished event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn forget_finished_at_reschedules_on_early_jitter_and_staggered_completions() {
+        let mut mgr = JobManager::new();
+        let t0 = Instant::now();
+        let make_entry = |id: u64, finished_at: Instant| {
+            let kind = JobKind::CreateFolder {
+                parent: PathBuf::from("/tmp"),
+                name: format!("d{id}"),
+            };
+            (
+                JobId(id),
+                Entry {
+                    kind: kind.clone(),
+                    role: Role::Asked,
+                    snapshot: JobSnapshot {
+                        id: JobId(id),
+                        description: kind.description(),
+                        detail: String::new(),
+                        fraction: 1.0,
+                        status: JobStatus::Done,
+                    },
+                    cancel: CancelToken::default(),
+                    started: t0,
+                    finished: Some(finished_at),
+                },
+            )
+        };
+        mgr.jobs.push(make_entry(1, t0));
+        mgr.jobs.push(make_entry(2, t0 + Duration::from_secs(2)));
+
+        // Firing 1 ms before job 1 expires keeps both jobs and returns 1 ms remaining.
+        let (removed, next) = mgr.forget_finished_at(t0 + KEPT_DONE - Duration::from_millis(1));
+        assert!(removed.is_empty());
+        assert_eq!(next, Some(Duration::from_millis(1)));
+        assert_eq!(mgr.jobs.len(), 2);
+
+        // At KEPT_DONE, job 1 is forgotten and job 2 returns 2 s remaining.
+        let (removed, next) = mgr.forget_finished_at(t0 + KEPT_DONE);
+        assert_eq!(removed, vec![JobId(1)]);
+        assert_eq!(next, Some(Duration::from_secs(2)));
+        assert_eq!(mgr.jobs.len(), 1);
+
+        // After job 2 expires, nothing remains and no follow-up timer is needed.
+        let (removed, next) = mgr.forget_finished_at(t0 + KEPT_DONE + Duration::from_secs(2));
+        assert_eq!(removed, vec![JobId(2)]);
+        assert_eq!(next, None);
+        assert!(mgr.jobs.is_empty());
     }
 }

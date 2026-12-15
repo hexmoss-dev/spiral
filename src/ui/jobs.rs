@@ -17,7 +17,7 @@ use crate::config::APP_ID;
 use crate::dbus::transfers::TransferEvent;
 use crate::file_utils::{self, FileEntry};
 use crate::ops::job::{JobKind, JobStatus, Resolution, name};
-use crate::ops::manager::{Ended, KEPT_DONE, changed_folders};
+use crate::ops::manager::{Ended, changed_folders};
 use crate::ops::{ErrorChoice, JobEvent, JobId, JobManager, Question, Verb};
 use crate::ui::SpiralApp;
 use crate::ui::state::{Message, Reply, ToastAction, WindowDialog, WindowId};
@@ -142,18 +142,28 @@ impl SpiralApp {
                 if let Some(ended) = self.jobs.on_finished(snapshot, failure, outcome) {
                     self.job_ended(&ended);
                 }
-                self.job_timer = Some(self.sender.after(KEPT_DONE, Message::ForgetFinishedJobs));
+                self.schedule_forget_finished(self.jobs.next_forget_delay());
             }
         }
     }
 
+    fn schedule_forget_finished(&mut self, delay: Option<std::time::Duration>) {
+        self.job_timer = delay.map(|after| {
+            self.sender.after(
+                after.max(std::time::Duration::from_millis(1)),
+                Message::ForgetFinishedJobs,
+            )
+        });
+    }
+
     pub(super) fn forget_finished_jobs(&mut self) {
-        let removed = self.jobs.forget_finished();
+        let (removed, next_delay) = self.jobs.forget_finished();
         if let Some(transfers) = &self.transfers {
             for id in removed {
                 transfers.remove(id);
             }
         }
+        self.schedule_forget_finished(next_delay);
     }
 
     pub(super) fn on_transfer_event(&mut self, event: TransferEvent) {
@@ -982,5 +992,40 @@ mod tests {
         assert_eq!(failed.body, "Permission denied");
         assert_eq!(failed.category.as_deref(), Some("transfer.error"));
         assert!(failed.default_action.is_none());
+    }
+
+    #[test]
+    fn forget_finished_jobs_rearms_timer_when_finished_job_is_not_yet_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let _driver = Driver::new(move |sender| {
+            let mut app = SpiralApp::headless(sender, crate::location::Location::Path(root));
+            let id = app.jobs.start(JobKind::CreateFolder {
+                parent: PathBuf::from("/nonexistent"),
+                name: "early".into(),
+            });
+            app.job_event(JobEvent::Finished {
+                snapshot: JobSnapshot {
+                    id,
+                    description: "Create".into(),
+                    detail: String::new(),
+                    fraction: 1.0,
+                    status: JobStatus::Done,
+                },
+                failure: None,
+                outcome: crate::ops::Outcome::default(),
+            });
+            assert!(app.job_timer.is_some());
+
+            // Simulate an early ForgetFinishedJobs firing before KEPT_DONE has elapsed.
+            app.job_timer = None;
+            app.forget_finished_jobs();
+            assert!(
+                app.job_timer.is_some(),
+                "early ForgetFinishedJobs must re-arm job_timer instead of leaking finished jobs"
+            );
+            assert!(app.jobs.snapshot(id).is_some());
+            app
+        });
     }
 }

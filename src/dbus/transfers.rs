@@ -291,7 +291,12 @@ impl ReportTracker {
         for entry in self.entries.values_mut() {
             entry.dirty = false;
             entry.last_sent = now;
-            reports.push(entry.report.clone());
+            if matches!(
+                entry.report.state,
+                TransferState::Running | TransferState::Waiting
+            ) {
+                reports.push(entry.report.clone());
+            }
         }
         reports
     }
@@ -318,8 +323,78 @@ fn parse_signal(message: &zbus::Message, expected_owner: Option<&str>) -> Option
     }
 }
 
+enum TransfersRpc {
+    Bus(zbus::Connection),
+    #[cfg(test)]
+    Fake {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        shown: bool,
+    },
+}
+
+impl TransfersRpc {
+    async fn report(&self, id: &str, props: HashMap<&'static str, Value<'_>>) -> bool {
+        match self {
+            Self::Bus(conn) => match conn
+                .call_method(
+                    Some(BUS_NAME),
+                    OBJECT_PATH,
+                    Some(INTERFACE),
+                    "Report",
+                    &(id, props),
+                )
+                .await
+            {
+                Ok(reply) => match reply.body().deserialize::<bool>() {
+                    Ok(shown) => shown,
+                    Err(err) => {
+                        tracing::debug!("transfers Report reply decode failed: {err}");
+                        false
+                    }
+                },
+                Err(err) => {
+                    tracing::debug!("transfers Report skipped: {err}");
+                    false
+                }
+            },
+            #[cfg(test)]
+            Self::Fake { calls, shown } => {
+                let state = props
+                    .get("state")
+                    .and_then(|v| <&str>::try_from(v).ok())
+                    .unwrap_or_default();
+                calls.lock().unwrap().push(format!("Report:{id}:{state}"));
+                *shown
+            }
+        }
+    }
+
+    async fn remove(&self, raw_id: &str) {
+        match self {
+            Self::Bus(conn) => {
+                if let Err(err) = conn
+                    .call_method(
+                        Some(BUS_NAME),
+                        OBJECT_PATH,
+                        Some(INTERFACE),
+                        "Remove",
+                        &(raw_id,),
+                    )
+                    .await
+                {
+                    tracing::debug!("transfers Remove skipped for {raw_id}: {err}");
+                }
+            }
+            #[cfg(test)]
+            Self::Fake { calls, .. } => {
+                calls.lock().unwrap().push(format!("Remove:{raw_id}"));
+            }
+        }
+    }
+}
+
 struct ClientState {
-    conn: zbus::Connection,
+    rpc: TransfersRpc,
     event_tx: async_channel::Sender<TransferEvent>,
     tracker: ReportTracker,
     shell_owner: Option<String>,
@@ -335,48 +410,22 @@ impl ClientState {
     }
 
     async fn send_report(&mut self, report: &TransferReport) {
+        if self.shell_owner.is_none() {
+            self.set_shown(false);
+            return;
+        }
         let id = report.id.0.to_string();
         let props = report.to_properties();
-        match self
-            .conn
-            .call_method(
-                Some(BUS_NAME),
-                OBJECT_PATH,
-                Some(INTERFACE),
-                "Report",
-                &(id, props),
-            )
-            .await
-        {
-            Ok(reply) => match reply.body().deserialize::<bool>() {
-                Ok(shown) => self.set_shown(shown),
-                Err(err) => {
-                    tracing::debug!("transfers Report reply decode failed: {err}");
-                    self.set_shown(false);
-                }
-            },
-            Err(err) => {
-                tracing::debug!("transfers Report skipped: {err}");
-                self.set_shown(false);
-            }
-        }
+        let shown = self.rpc.report(&id, props).await;
+        self.set_shown(shown);
     }
 
     async fn send_remove(&self, id: JobId) {
-        let raw_id = id.0.to_string();
-        if let Err(err) = self
-            .conn
-            .call_method(
-                Some(BUS_NAME),
-                OBJECT_PATH,
-                Some(INTERFACE),
-                "Remove",
-                &(&raw_id,),
-            )
-            .await
-        {
-            tracing::debug!("transfers Remove skipped for {raw_id}: {err}");
+        if self.shell_owner.is_none() {
+            return;
         }
+        let raw_id = id.0.to_string();
+        self.rpc.remove(&raw_id).await;
     }
 
     async fn handle_command(&mut self, command: Command) {
@@ -486,7 +535,7 @@ async fn run_client(
     let conn = zbus::Connection::session().await?;
     let (shell_owner, mut owner_stream, mut signal_stream) = connect_streams(&conn).await?;
     let mut state = ClientState {
-        conn,
+        rpc: TransfersRpc::Bus(conn),
         event_tx,
         tracker: ReportTracker::default(),
         shell_owner,
@@ -494,7 +543,11 @@ async fn run_client(
     };
 
     loop {
-        let input = if let Some(delay) = state.tracker.next_flush_delay(Instant::now()) {
+        let flush_delay = state
+            .shell_owner
+            .as_ref()
+            .and_then(|_| state.tracker.next_flush_delay(Instant::now()));
+        let input = if let Some(delay) = flush_delay {
             let incoming =
                 std::pin::pin!(next_input(&cmd_rx, &mut owner_stream, &mut signal_stream));
             let wait = std::pin::pin!(meridian_loop::sleep(delay));
@@ -614,6 +667,10 @@ mod tests {
             TransferReport::from_snapshot(&snapshot(7, 0.5, JobStatus::Running), true, APP_ID),
             t0,
         );
+        tracker.record(
+            TransferReport::from_snapshot(&snapshot(8, 1.0, JobStatus::Done), true, APP_ID),
+            t0,
+        );
         let republished = tracker.republish_all(t0 + Duration::from_millis(10));
         assert_eq!(republished.len(), 1);
         assert_eq!(republished[0].id, JobId(7));
@@ -622,6 +679,60 @@ mod tests {
                 .next_flush_delay(t0 + Duration::from_millis(10))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn client_skips_dbus_rpcs_without_shell_owner_and_republishes_active_only_on_appear() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        zbus::block_on(async {
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let mut state = ClientState {
+                rpc: TransfersRpc::Fake {
+                    calls: Arc::clone(&calls),
+                    shown: true,
+                },
+                event_tx,
+                tracker: ReportTracker::default(),
+                shell_owner: None,
+                last_shown: false,
+            };
+
+            // While shell_owner is None, Report and Remove update tracker without any D-Bus RPCs.
+            let running = TransferReport::from_snapshot(
+                &snapshot(10, 0.25, JobStatus::Running),
+                true,
+                APP_ID,
+            );
+            let done =
+                TransferReport::from_snapshot(&snapshot(11, 1.0, JobStatus::Done), true, APP_ID);
+            let removed =
+                TransferReport::from_snapshot(&snapshot(12, 0.5, JobStatus::Running), true, APP_ID);
+            state.handle_command(Command::Report(running)).await;
+            state.handle_command(Command::Report(done)).await;
+            state.handle_command(Command::Report(removed)).await;
+            state.handle_command(Command::Remove(JobId(12))).await;
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "no D-Bus RPCs should fire while shell_owner is None"
+            );
+
+            // Once the shell appears, only non-finished entries are republished.
+            state.handle_owner_change(":1.1".to_owned()).await;
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                &["Report:10:running".to_owned()]
+            );
+            assert_eq!(event_rx.try_recv().ok(), Some(TransferEvent::Shown(true)));
+
+            // Subsequent removal reaches the shell.
+            state.handle_command(Command::Remove(JobId(10))).await;
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                &["Report:10:running".to_owned(), "Remove:10".to_owned()]
+            );
+        });
     }
 
     #[test]
