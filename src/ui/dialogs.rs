@@ -26,8 +26,8 @@ use crate::naming::{self, Verdict};
 use crate::tags;
 use crate::ui::jobs::{self, Asking};
 use crate::ui::state::{
-    Choosing, ContextMenu, DiskPage, DropChoice, Message, NamedPlace, ToastAction, ToastNotice,
-    WindowDialog, WindowId, WindowKind, WindowState,
+    Choosing, ContextMenu, DeviceBusyAction, DiskPage, DropChoice, Message, NamedPlace,
+    ToastAction, ToastNotice, WindowDialog, WindowId, WindowKind, WindowState,
 };
 
 fn dlg_insets() -> Insets {
@@ -501,7 +501,11 @@ fn build_dialog(
         WindowDialog::UnlockDevice {
             name, passphrase, ..
         } => unlock_dialog(win_id, name, passphrase),
-        WindowDialog::DeviceBusy { device, holders } => device_busy_dialog(win_id, device, holders),
+        WindowDialog::DeviceBusy {
+            device,
+            holders,
+            action,
+        } => device_busy_dialog(win_id, device, holders, *action),
         WindowDialog::VisibleColumns => visible_columns_dialog(win_id),
         WindowDialog::Captions => captions_dialog(win_id),
         WindowDialog::SelectPattern { pattern } => select_pattern_dialog(win_id, pattern),
@@ -1058,25 +1062,34 @@ fn unlock_dialog(
     )
 }
 
-fn device_busy_dialog(win_id: WindowId, device: &DiskDevice, holders: &[String]) -> View<Message> {
+fn device_busy_dialog(
+    win_id: WindowId,
+    device: &DiskDevice,
+    holders: &[String],
+    action: DeviceBusyAction,
+) -> View<Message> {
     let body = if holders.is_empty() {
         tr!("drive-busy-generic")
     } else {
         format!("{}\n{}", tr!("drive-busy-apps"), holders.join("\n"))
     };
+    let (retry_msg, force_label, force_msg) = match action {
+        DeviceBusyAction::Eject => (
+            Message::EjectDevice(win_id, Box::new(device.clone())),
+            tr!("force-eject"),
+            Message::ForceEjectDevice(win_id, Box::new(device.clone())),
+        ),
+        DeviceBusyAction::Lock => (
+            Message::LockDevice(win_id, Box::new(device.clone())),
+            tr!("force-lock"),
+            Message::ForceLockDevice(win_id, Box::new(device.clone())),
+        ),
+    };
     alert(tr!("drive-is-in-use", name = device.name.as_str()))
         .body(body)
         .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
-        .answer(
-            tr!("retry"),
-            Answer::Plain,
-            Message::EjectDevice(win_id, Box::new(device.clone())),
-        )
-        .answer(
-            tr!("force-eject"),
-            Answer::Destructive,
-            Message::ForceEjectDevice(win_id, Box::new(device.clone())),
-        )
+        .answer(tr!("retry"), Answer::Plain, retry_msg)
+        .answer(force_label, Answer::Destructive, force_msg)
         .no_scrim()
         .into()
 }
@@ -2458,6 +2471,19 @@ fn unmount_action_label(device: &DiskDevice) -> String {
     }
 }
 
+fn push_lock_device_item(
+    items: &mut Vec<MenuItem<Message>>,
+    win_id: WindowId,
+    device: &DiskDevice,
+) {
+    if device.can_lock() {
+        items.push(MenuItem::new(
+            tr!("lock"),
+            Message::LockDevice(win_id, Box::new(device.clone())),
+        ));
+    }
+}
+
 fn item_device_section(
     win_id: WindowId,
     paths: &[PathBuf],
@@ -2474,10 +2500,13 @@ fn item_device_section(
     else {
         return Vec::new();
     };
-    vec![MenuItem::new(
+    let mut items = Vec::new();
+    push_lock_device_item(&mut items, win_id, dev);
+    items.push(MenuItem::new(
         unmount_action_label(dev),
         Message::EjectDevice(win_id, Box::new(dev.clone())),
-    )]
+    ));
+    items
 }
 
 /// The menu of the items at `paths`, the selection: each entry where it can do something
@@ -2728,6 +2757,7 @@ fn sidebar_device_menu_items(
             label,
             Message::ActivateDevice(win_id, Box::new(device.clone())),
         ));
+        push_lock_device_item(naming, win_id, device);
         if device.can_safely_remove() && !device.has_active_siblings {
             naming.push(MenuItem::new(
                 tr!("eject"),
@@ -2746,6 +2776,7 @@ fn sidebar_device_menu_items(
             );
         }
     } else if !device.is_system {
+        push_lock_device_item(naming, win_id, device);
         naming.push(MenuItem::new(
             unmount_action_label(device),
             Message::EjectDevice(win_id, Box::new(device.clone())),
@@ -2933,30 +2964,32 @@ fn desktop_drive_menu(
             tr!("open"),
             Message::DesktopOpenSpecial(win_id, special_id.to_owned()),
         ));
+        push_lock_device_item(&mut items, win_id, device);
         if !device.is_system {
             items.push(MenuItem::new(
                 unmount_action_label(device),
                 Message::EjectDevice(win_id, Box::new(device.clone())),
             ));
         }
-    } else if device.is_encrypted {
-        items.push(MenuItem::new(
-            tr!("unlock"),
-            Message::ActivateDevice(win_id, Box::new(device.clone())),
-        ));
-        if can_eject_drive {
-            items.push(MenuItem::new(
-                tr!("eject"),
-                Message::EjectDevice(win_id, Box::new(device.clone())),
-            ));
-        }
     } else {
-        let mount_msg = if device.object_path.is_some() {
-            Message::DesktopMountDevice(win_id, Box::new(device.clone()), false)
+        let (label, msg) = if device.is_encrypted {
+            (
+                tr!("unlock"),
+                Message::ActivateDevice(win_id, Box::new(device.clone())),
+            )
+        } else if device.object_path.is_some() {
+            (
+                tr!("mount"),
+                Message::DesktopMountDevice(win_id, Box::new(device.clone()), false),
+            )
         } else {
-            Message::DesktopOpenSpecial(win_id, special_id.to_owned())
+            (
+                tr!("mount"),
+                Message::DesktopOpenSpecial(win_id, special_id.to_owned()),
+            )
         };
-        items.push(MenuItem::new(tr!("mount"), mount_msg));
+        items.push(MenuItem::new(label, msg));
+        push_lock_device_item(&mut items, win_id, device);
         if can_eject_drive {
             items.push(MenuItem::new(
                 tr!("eject"),
@@ -2967,7 +3000,7 @@ fn desktop_drive_menu(
     vec![items]
 }
 
-fn computer_tile_menu(
+pub(super) fn computer_tile_menu(
     win_id: WindowId,
     device: &DiskDevice,
     is_hidden: bool,
@@ -2984,6 +3017,7 @@ fn computer_tile_menu(
         },
         Message::ActivateDevice(win_id, Box::new(device.clone())),
     )];
+    push_lock_device_item(&mut primary, win_id, device);
     if device.is_mounted && device.can_eject {
         primary.push(MenuItem::new(
             unmount_action_label(device),
