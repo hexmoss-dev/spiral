@@ -3,9 +3,9 @@
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring, TabItem, View, Widget,
-    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule, entry,
-    first_fitting, icon, icon_button, path_bar_with, pill, row, tab_bar_items,
+    Align, Button, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring, TabItem, View,
+    Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule,
+    entry, first_fitting, icon, icon_button, path_bar_with, pill, row, tab_bar_items,
 };
 
 use crate::enums::{SortKey, ViewMode};
@@ -26,6 +26,23 @@ pub(crate) fn location_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
 /// How wide a typed location's field is on wide and medium toolbars.
 pub(crate) const LOCATION_ROOMY: f32 = 400.0;
 pub(crate) const LOCATION_WIDE: f32 = 240.0;
+
+pub(crate) const CAPSULE_HEIGHT: f32 = 34.0;
+const CAPSULE_BUTTON: f32 = 28.0;
+const CAPSULE_RADIUS: f32 = 9.0;
+const CAPSULE_ROOM: f32 = 3.0;
+
+/// Icon button fixed to the inner slot of a 34 px toolbar capsule so touch
+/// density does not enlarge it past the capsule's clipped height.
+pub(crate) fn capsule_icon_button<M>(
+    icon_name: impl Into<String>,
+    called: impl Into<String>,
+) -> Button<M> {
+    icon_button(icon_name, called)
+        .small()
+        .min_size(CAPSULE_BUTTON, CAPSULE_BUTTON)
+        .radius_within(CAPSULE_RADIUS, CAPSULE_ROOM)
+}
 
 /// Attach toolbar controls, middle bar, page menu, and selection action pill to `page`.
 pub fn decorate(
@@ -161,12 +178,13 @@ pub fn decorate(
                     ..Insets::all(3.0)
                 },
             )
-            .min_size(least, 0.0)
+            .min_width(least.max(CAPSULE_HEIGHT))
             .expand_width()
             .focus_within()
         };
-        let done = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .small()
+        let done = capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
+            .suggested()
+            .toggled(true)
             .on_press(Message::CancelEditLocation(win_id));
         row![
             first_fitting([field(LOCATION_ROOMY), field(LOCATION_WIDE), field(0.0)])
@@ -175,6 +193,8 @@ pub fn decorate(
         ]
         .spacing(8.0)
         .max_width(460.0)
+        .align(Align::Center, Align::Center)
+        .key("location-edit-row")
         .into()
     } else {
         let steps = pane.location.crumbs();
@@ -189,9 +209,9 @@ pub fn decorate(
                 }
             })
             .collect();
-        let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
+        let edit_btn = capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
             .flat()
-            .small()
+            .toggled(false)
             .on_press(Message::StartEditLocation(win_id));
         let menu_targets = targets.clone();
         // A folder's step takes files dropped on it, and opens under a drag
@@ -220,6 +240,7 @@ pub fn decorate(
             .max_width(460.0)
             .align(Align::Center, Align::Center)
             .on_overflow(move |left| Message::EditLeftOut(win_id, !left.is_empty()))
+            .key("path-bar-row")
             .into()
     };
     page = page.middle(middle);
@@ -441,4 +462,102 @@ pub fn tabs_strip(
         bottom: 8.0,
         left: 0.0,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_toolkit::surface::{Component, Surface, WindowOptions, window};
+    use meridian_toolkit::testing::Driver;
+    use meridian_toolkit::{Context, Placed};
+
+    #[derive(Clone)]
+    enum Probe {
+        Capsule(Placed),
+        Button(Placed),
+        Field(Placed),
+    }
+
+    struct ProbeView {
+        flat: bool,
+        capsule: Option<Placed>,
+        button: Option<Placed>,
+        field: Option<Placed>,
+    }
+
+    impl Component for ProbeView {
+        type Message = Probe;
+
+        fn update(&mut self, message: Probe) {
+            match message {
+                Probe::Capsule(placed) => self.capsule = Some(placed),
+                Probe::Button(placed) => self.button = Some(placed),
+                Probe::Field(placed) => self.field = Some(placed),
+            }
+        }
+
+        fn view(&self, _: &Context) -> Vec<Surface<Probe>> {
+            let btn = capsule_icon_button("document-edit-symbolic", tr!("edit-location"));
+            let btn = if self.flat {
+                btn.flat()
+            } else {
+                btn.suggested()
+            };
+            let btn = btn.on_placed(Probe::Button);
+            let field = pill(
+                entry("/tmp").align(Align::Fill, Align::Center),
+                Insets {
+                    left: 12.0,
+                    ..Insets::all(3.0)
+                },
+            )
+            .min_width(LOCATION_WIDE.max(CAPSULE_HEIGHT))
+            .on_placed(Probe::Field);
+            let content = row![field, capsule([btn]).on_placed(Probe::Capsule)]
+                .spacing(8.0)
+                .align(Align::Center, Align::Center);
+            vec![window(
+                "probe",
+                WindowOptions::new().size(480, 120),
+                content,
+            )]
+        }
+    }
+
+    #[test]
+    fn capsule_edit_button_and_location_pill_center_symmetrically() {
+        for flat in [true, false] {
+            let driver = Driver::new(move |_| ProbeView {
+                flat,
+                capsule: None,
+                button: None,
+                field: None,
+            });
+            driver.with(|state| {
+                let cap = state.capsule.expect("capsule placed");
+                let btn = state.button.expect("button placed");
+                let field = state.field.expect("field placed");
+
+                assert!((cap.width - CAPSULE_HEIGHT).abs() < 0.01, "cap={cap:?}");
+                assert!((cap.height - CAPSULE_HEIGHT).abs() < 0.01, "cap={cap:?}");
+                assert!((btn.width - CAPSULE_BUTTON).abs() < 0.01, "btn={btn:?}");
+                assert!((btn.height - CAPSULE_BUTTON).abs() < 0.01, "btn={btn:?}");
+
+                let dx = (btn.x + btn.width / 2.0) - (cap.x + cap.width / 2.0);
+                let dy = (btn.y + btn.height / 2.0) - (cap.y + cap.height / 2.0);
+                assert!(
+                    dx.abs() < 0.01 && dy.abs() < 0.01,
+                    "flat={flat}: button not centered in capsule (dx={dx}, dy={dy})"
+                );
+                assert!(
+                    (field.height - CAPSULE_HEIGHT).abs() < 0.01,
+                    "location pill height must match capsule: {field:?}"
+                );
+                assert!(
+                    ((field.y + field.height / 2.0) - (cap.y + cap.height / 2.0)).abs() < 0.01,
+                    "location pill and capsule must share vertical center"
+                );
+            });
+        }
+    }
 }

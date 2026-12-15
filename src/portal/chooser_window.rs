@@ -1090,6 +1090,7 @@ impl PortalApp {
     fn submit_location(&mut self, id: u64) {
         let found = self.session_mut(id).and_then(|s| {
             let typed = s.location_input.take()?;
+            s.location_completion = None;
             let found = Location::from_user_input(&typed, &s.location);
             if found.is_none() {
                 s.error = Some(tr!("location-does-not-exist"));
@@ -2105,13 +2106,15 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     ..Insets::all(3.0)
                 },
             )
-            .min_size(least, 0.0)
+            .min_width(least.max(crate::ui::toolbar::CAPSULE_HEIGHT))
             .expand_width()
             .focus_within()
         };
-        let done = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .small()
-            .on_press(Message::CancelEditLocation(id));
+        let done =
+            crate::ui::toolbar::capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
+                .suggested()
+                .toggled(true)
+                .on_press(Message::CancelEditLocation(id));
         row![
             first_fitting([
                 field(crate::ui::toolbar::LOCATION_ROOMY),
@@ -2123,16 +2126,20 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         ]
         .spacing(8.0)
         .max_width(460.0)
+        .align(Align::Center, Align::Center)
+        .key("location-edit-row")
         .into()
     } else {
-        let edit = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .flat()
-            .small()
-            .on_press(Message::StartEditLocation(id));
+        let edit =
+            crate::ui::toolbar::capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
+                .flat()
+                .toggled(false)
+                .on_press(Message::StartEditLocation(id));
         row![path_bar(crumbs), capsule([edit])]
             .spacing(8.0)
             .max_width(460.0)
             .align(Align::Center, Align::Center)
+            .key("path-bar-row")
             .into()
     };
 
