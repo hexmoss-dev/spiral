@@ -271,7 +271,7 @@ fn parse_trashinfo(
             } else if let Some(top) = drive_top {
                 top.join(p)
             } else {
-                p
+                meridian_dirs::home().join(p)
             });
         } else if let Some(raw) = line.strip_prefix("DeletionDate=")
             && let Ok(dt) = raw.trim().parse::<civil::DateTime>()
@@ -291,6 +291,12 @@ pub fn restore(entry: &FileEntry) -> Result<PathBuf, std::io::Error> {
             "missing original location in trashinfo",
         )
     })?;
+    if !original.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "trashinfo original path must be absolute",
+        ));
+    }
     if let Some(parent) = original.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -456,5 +462,21 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read_to_string(&landed).unwrap(), "restored");
+    }
+
+    #[test]
+    fn parse_trashinfo_resolves_relative_home_path_against_home_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = dir.path().join("relative.trashinfo");
+        fs::write(
+            &info,
+            "[Trash Info]\nPath=Documents/report%201.txt\nDeletionDate=2026-10-15T14:30:00\n",
+        )
+        .unwrap();
+        let (orig, _) = parse_trashinfo(&info, None);
+        assert_eq!(
+            orig,
+            Some(meridian_dirs::home().join("Documents/report 1.txt"))
+        );
     }
 }

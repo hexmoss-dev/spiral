@@ -674,8 +674,94 @@ fn in_tar(size: u64) -> u64 {
     512 + size.div_ceil(512) * 512
 }
 
-/// Packs `files` (siblings in one folder) into `dest/file_name`, encrypted with
-/// `password` where there is one.
+/// Computes unique relative archive paths for `files`. Keeps flat basenames when
+/// all names are distinct; otherwise preserves relative paths from the common
+/// ancestor directory so files with identical basenames in different folders never
+/// collide inside the archive or sandbox.
+fn archive_entry_paths(files: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(files.len());
+    let mut seen = std::collections::HashSet::new();
+    for file in files {
+        if seen.insert(file.clone()) {
+            unique.push(file.clone());
+        }
+    }
+    let dir_roots: Vec<PathBuf> = unique
+        .iter()
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        .cloned()
+        .collect();
+    unique.retain(|p| !dir_roots.iter().any(|dir| p != dir && p.starts_with(dir)));
+
+    let mut flat_names = std::collections::HashSet::new();
+    let all_flat_unique = unique.iter().all(|p| {
+        let base = name(p);
+        !base.is_empty() && flat_names.insert(base)
+    });
+    if all_flat_unique {
+        return unique
+            .into_iter()
+            .map(|p| {
+                let rel = PathBuf::from(name(&p));
+                (p, rel)
+            })
+            .collect();
+    }
+
+    let ancestor = common_ancestor_dir(&unique);
+    let mut used = std::collections::HashSet::new();
+    unique
+        .into_iter()
+        .map(|src| {
+            let raw_rel = ancestor
+                .as_ref()
+                .and_then(|root| src.strip_prefix(root).ok())
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from(name(&src)), Path::to_path_buf);
+            let rel = unique_rel_path(raw_rel, &mut used);
+            (src, rel)
+        })
+        .collect()
+}
+
+fn common_ancestor_dir(files: &[PathBuf]) -> Option<PathBuf> {
+    let mut iter = files.iter().filter_map(|p| p.parent());
+    let mut prefix = iter.next()?.to_path_buf();
+    for parent in iter {
+        let mut shared = PathBuf::new();
+        for (a, b) in prefix.components().zip(parent.components()) {
+            if a == b {
+                shared.push(a.as_os_str());
+            } else {
+                break;
+            }
+        }
+        prefix = shared;
+    }
+    (!prefix.as_os_str().is_empty()).then_some(prefix)
+}
+
+fn unique_rel_path(candidate: PathBuf, used: &mut std::collections::HashSet<PathBuf>) -> PathBuf {
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    let file_name = name(&candidate);
+    let parent = candidate.parent().map(Path::to_path_buf);
+    let mut n = 2usize;
+    loop {
+        let renamed = format!("{n}-{file_name}");
+        let next = match &parent {
+            Some(p) if !p.as_os_str().is_empty() => p.join(&renamed),
+            _ => PathBuf::from(&renamed),
+        };
+        if used.insert(next.clone()) {
+            return next;
+        }
+        n += 1;
+    }
+}
+
+/// Packs `files` into `dest/file_name`, encrypted with `password` where there is one.
 pub(super) fn compress(
     job: &mut Run,
     files: &[PathBuf],
@@ -713,9 +799,13 @@ pub(super) fn compress(
         },
     };
     job.set_detail(Some(tr!("compressing")));
+    let entries = archive_entry_paths(files);
+    if entries.is_empty() {
+        return Ok(());
+    }
     let mut sizes_of = HashMap::new();
-    for file in files {
-        sizes(file, name(file), &mut sizes_of);
+    for (file, rel) in &entries {
+        sizes(file, rel.to_string_lossy().into_owned(), &mut sizes_of);
     }
     let total: u64 = match tool {
         Tool::Tar => sizes_of.values().map(|size| in_tar(*size)).sum(),
@@ -759,12 +849,17 @@ pub(super) fn compress(
         _ => {}
     }
     argv.push(out);
-    // Names are the files' own: one that starts with a dash is a name, not an option.
+    // Names are relative paths under the sandbox source root; `--` prevents leading dashes
+    // from being parsed as options.
     argv.push("--".into());
-    argv.extend(files.iter().map(|f| name(f)));
-    let mut binds: Vec<(PathBuf, PathBuf, bool)> = files
+    argv.extend(
+        entries
+            .iter()
+            .map(|(_, rel)| rel.to_string_lossy().into_owned()),
+    );
+    let mut binds: Vec<(PathBuf, PathBuf, bool)> = entries
         .iter()
-        .map(|p| (p.clone(), src_root.join(name(p)), false))
+        .map(|(src, rel)| (src.clone(), src_root.join(rel), false))
         .collect();
     binds.push((work.0.clone(), out_dir, true));
     let cmd = Command {
@@ -913,5 +1008,91 @@ mod tests {
                 "password error must trigger prompt: {prompt:?}"
             );
         }
+    }
+
+    #[test]
+    fn compress_preserves_duplicate_basenames_from_different_folders() {
+        use crate::ops::job::{JobKind, JobStatus};
+        use crate::ops::manager::JobManager;
+        use crate::ops::walk::JobEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let out = dir.path().join("out");
+        let extracted = dir.path().join("extracted");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&extracted).unwrap();
+        let file_a = a.join("report.txt");
+        let file_b = b.join("report.txt");
+        fs::write(&file_a, "from-a").unwrap();
+        fs::write(&file_b, "from-b").unwrap();
+
+        assert_eq!(
+            archive_entry_paths(&[file_a.clone(), file_b.clone()]),
+            vec![
+                (file_a.clone(), PathBuf::from("a/report.txt")),
+                (file_b.clone(), PathBuf::from("b/report.txt")),
+            ]
+        );
+        if !crate::sandbox::available() {
+            return;
+        }
+
+        let mut mgr = JobManager::new();
+        let rx = mgr.receiver();
+        let id = mgr.start(JobKind::Compress {
+            files: vec![file_a, file_b],
+            dest: out,
+            file_name: "dups.tar.gz".into(),
+            password: None,
+        });
+        let archive = loop {
+            match rx.recv_blocking().unwrap() {
+                JobEvent::Progress(s) => mgr.on_progress(s),
+                JobEvent::Asked(q) => panic!("unexpected prompt: {q:?}"),
+                JobEvent::Finished {
+                    snapshot,
+                    failure,
+                    outcome,
+                } if snapshot.id == id => {
+                    let ended = mgr.on_finished(snapshot, failure, outcome).unwrap();
+                    assert_eq!(ended.status, JobStatus::Done, "{:?}", ended.failure);
+                    break ended.outcome.created[0].clone();
+                }
+                JobEvent::Finished { .. } => {}
+            }
+        };
+
+        let id2 = mgr.start(JobKind::Extract {
+            archives: vec![archive],
+            dest: extracted,
+        });
+        let landed = loop {
+            match rx.recv_blocking().unwrap() {
+                JobEvent::Progress(s) => mgr.on_progress(s),
+                JobEvent::Asked(q) => panic!("unexpected prompt: {q:?}"),
+                JobEvent::Finished {
+                    snapshot,
+                    failure,
+                    outcome,
+                } if snapshot.id == id2 => {
+                    let ended = mgr.on_finished(snapshot, failure, outcome).unwrap();
+                    assert_eq!(ended.status, JobStatus::Done, "{:?}", ended.failure);
+                    break ended.outcome.created[0].clone();
+                }
+                JobEvent::Finished { .. } => {}
+            }
+        };
+        assert_eq!(
+            fs::read_to_string(landed.join("a/report.txt")).unwrap(),
+            "from-a"
+        );
+        assert_eq!(
+            fs::read_to_string(landed.join("b/report.txt")).unwrap(),
+            "from-b"
+        );
     }
 }
