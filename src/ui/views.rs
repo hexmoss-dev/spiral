@@ -22,6 +22,7 @@ use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::search::{SearchDate, SearchKind, SearchMatch};
 use crate::tags;
+use crate::ui::drag;
 use crate::ui::state::{
     BandPick, Dropped, Message, PaneState, StripColumn, StripMenuTarget, WindowId, WindowState,
 };
@@ -40,25 +41,6 @@ const STRIP_COLUMN: f32 = 240.0;
 const STRIP_ROW: f32 = 34.0;
 /// How large the lock and the link mark beside an icon are.
 pub(crate) const EMBLEM: f32 = 18.0;
-/// Icons of chosen files gathered under the one dragged off the grid, at
-/// most: those nearest it. The count on the pile tells how many go.
-const PILED: usize = 12;
-/// Where the icons under the one dragged come to rest, in turn, and how
-/// far each is turned clockwise, in degrees: a little apart and askew, as a
-/// pile of cards lies.
-const PILE_STEPS: [(f32, f32, f32); 6] = [
-    (-8.0, 5.0, -6.0),
-    (8.0, -4.0, 5.0),
-    (-5.0, -7.0, -3.0),
-    (9.0, 6.0, 7.0),
-    (-9.0, -2.0, -5.0),
-    (5.0, 3.0, 3.0),
-];
-/// How far in from the lead tile's top and end the count sits, as the
-/// tile's content does.
-const PILE_COUNT_INSET: f32 = 8.0;
-/// Room around the pile for the icons under it, the count, and the card shadow.
-const PILE_ROOM: f32 = 20.0;
 /// How tall a line of a file's name is under its icon in the grid, which
 /// keeps room for two.
 const NAME_LINE: f32 = 20.0;
@@ -650,218 +632,6 @@ pub(crate) fn file_icon<M: 'static>(entry: &FileEntry, size: f32, radius: f32) -
     }
 }
 
-/// One of the chosen icons gathered under the lead tile of a drag pile.
-pub(crate) struct PileFellow {
-    pub(crate) icon: View<Message>,
-    pub(crate) offset: (f32, f32),
-    pub(crate) key: usize,
-}
-
-/// What dragging several chosen items shows under the pointer: the lead tile,
-/// the icons of its `fellows` flying in from their relative offsets to a stack
-/// under it, and the count badge of all `gathered` items.
-pub(crate) fn build_pile(
-    lead: (View<Message>, String),
-    mut fellows: Vec<PileFellow>,
-    cell: (f32, f32),
-    hotspot: (f32, f32),
-    by_touch: bool,
-    gathered: usize,
-) -> View<Message> {
-    fellows.sort_by(|a, b| {
-        a.offset
-            .0
-            .hypot(a.offset.1)
-            .total_cmp(&b.offset.0.hypot(b.offset.1))
-    });
-    fellows.truncate(PILED);
-    let (mut left, mut top, mut right, mut bottom) = (0.0_f32, 0.0_f32, cell.0, cell.1);
-    for fellow in &fellows {
-        left = left.min(fellow.offset.0);
-        top = top.min(fellow.offset.1);
-        right = right.max(fellow.offset.0 + cell.0);
-        bottom = bottom.max(fellow.offset.1 + cell.1);
-    }
-    let origin = (PILE_ROOM - left, PILE_ROOM - top);
-    let placed = |view: View<Message>, (x, y): (f32, f32)| {
-        view.margin(Insets {
-            left: x,
-            top: y,
-            ..Insets::default()
-        })
-        .align(Align::Start, Align::Start)
-    };
-    let mut layers: Vec<View<Message>> = Vec::new();
-    // The farthest under the rest, the nearest just under the lead.
-    for (i, fellow) in fellows.into_iter().enumerate().rev() {
-        let (x, y, turn) = PILE_STEPS[i % PILE_STEPS.len()];
-        let rests = (origin.0 + x, origin.1 + y);
-        let icon_box: View<Message> = overlay![
-            fellow
-                .icon
-                .align(Align::Center, Align::Start)
-                .margin(Insets::all(8.0))
-        ]
-        .min_size(cell.0, 0.0)
-        .max_width(cell.0)
-        .into();
-        layers.push(
-            placed(icon_box.turn(turn), rests)
-                .animate(Spring::SWIFT)
-                .enter_from(fellow.offset.0 - x, fellow.offset.1 - y, fellow.key),
-        );
-    }
-    let (lead_icon, lead_name) = lead;
-    let tile = overlay![
-        column![
-            lead_icon.align(Align::Center, Align::Start),
-            label(lead_name)
-                .ellipsize_in_middle()
-                .max_lines(2)
-                .centered()
-                .max_text_width(cell.0 - 16.0)
-                .align(Align::Center, Align::Start),
-        ]
-        .spacing(4.0)
-        .margin(Insets::all(8.0))
-    ]
-    .min_size(cell.0, 0.0)
-    .max_width(cell.0)
-    .radius(12.0)
-    .part(Tier::Menu);
-    layers.push(placed(tile.into(), origin));
-    if gathered > 1 {
-        let count = overlay![
-            label(gathered.to_string())
-                .font(Font::SMALL.bold())
-                .align(Align::Center, Align::Center)
-                .margin(Insets::x(7.0))
-        ]
-        .min_size(20.0, 18.0)
-        .radius(9.0)
-        .background(paint::ACCENT)
-        .foreground(paint::ON_ACCENT)
-        .align(Align::End, Align::Start)
-        .margin(Insets::all(PILE_COUNT_INSET));
-        let corner = overlay![count].min_size(cell.0, 0.0).max_width(cell.0);
-        layers.push(placed(corner.into(), origin));
-    }
-    let size = (
-        right - left + 2.0 * PILE_ROOM,
-        bottom - top + 2.0 * PILE_ROOM,
-    );
-    let (hx, hy) = pile_hotspot(origin, cell, hotspot, by_touch);
-    overlay(layers)
-        .min_size(size.0, size.1)
-        .max_width(size.0)
-        .max_height(size.1)
-        .drag_hotspot(hx, hy)
-        .into()
-}
-
-/// Clearance above the fingertip for a touch-initiated multi-item drag pile,
-/// matching `meridian-toolkit`'s default touch drag clearance.
-const TOUCH_DRAG_CLEARANCE: f32 = 24.0;
-
-fn pile_hotspot(
-    origin: (f32, f32),
-    cell: (f32, f32),
-    grab: (f32, f32),
-    by_touch: bool,
-) -> (f32, f32) {
-    if by_touch {
-        (
-            origin.0 + cell.0 / 2.0,
-            origin.1 + cell.1 + TOUCH_DRAG_CLEARANCE,
-        )
-    } else {
-        (origin.0 + grab.0, origin.1 + grab.1)
-    }
-}
-
-fn single_drag_icon(icon_names: Vec<String>) -> View<Message> {
-    themed_icon(icon_names, 40.0).into()
-}
-
-fn row_drag_preview(
-    entries: &[FileEntry],
-    lead: usize,
-    selection: &Selection,
-    gathered: usize,
-    by_touch: bool,
-) -> View<Message> {
-    let Some(entry) = entries.get(lead) else {
-        return empty();
-    };
-    if gathered <= 1 {
-        return single_drag_icon(entry.icon_names());
-    }
-    const ROW_PILE_ICON: f32 = 48.0;
-    const ROW_PILE_CELL: (f32, f32) = (108.0, 96.0);
-    let fellows = selection
-        .chosen()
-        .filter(|&i| i != lead)
-        .take(PILED)
-        .filter_map(|i| {
-            entries.get(i).map(|fellow| PileFellow {
-                icon: file_icon(fellow, ROW_PILE_ICON, 8.0),
-                offset: (0.0, 0.0),
-                key: i,
-            })
-        })
-        .collect();
-    build_pile(
-        (
-            file_icon(entry, ROW_PILE_ICON, 8.0),
-            entry.display_name.clone(),
-        ),
-        fellows,
-        ROW_PILE_CELL,
-        (ROW_PILE_CELL.0 / 2.0, ROW_PILE_CELL.1 / 2.0),
-        by_touch,
-        gathered,
-    )
-}
-
-/// What dragging several chosen files off the grid shows under the pointer.
-fn pile(
-    entries: &[FileEntry],
-    lead: usize,
-    preview: &DragPreview,
-    zoom: f32,
-    cell: (f32, f32),
-    gathered: usize,
-) -> View<Message> {
-    // The grid widens its cells to fill its rows.
-    let cell = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
-        preview.size
-    } else {
-        cell
-    };
-    let fellows = preview
-        .fellows
-        .iter()
-        .filter_map(|fellow| {
-            entries.get(fellow.cell).map(|entry| PileFellow {
-                icon: file_icon(entry, zoom, 8.0),
-                offset: (fellow.x, fellow.y),
-                key: fellow.cell,
-            })
-        })
-        .collect();
-    let Some(entry) = entries.get(lead) else {
-        return empty();
-    };
-    build_pile(
-        (file_icon(entry, zoom, 8.0), entry.display_name.clone()),
-        fellows,
-        cell,
-        preview.from,
-        preview.by_touch,
-        gathered,
-    )
-}
-
 /// How narrow the list's Name column gets before the columns after it
 /// leave from the end.
 const NAME_LEAST: f32 = 220.0;
@@ -1067,35 +837,12 @@ impl GridTiles {
         };
 
         let gathered = drag_paths.len();
-        let drag_icon_names = entry.icon_names();
-        let drag_name = entry.display_name.clone();
-        let on_wallpaper = self.on_wallpaper;
-        let (entries, cell) = (Rc::clone(&self.entries), self.cell);
+        let (entries, selection) = (Rc::clone(&self.entries), self.selection.clone());
         let drag_icon = move |preview: &DragPreview| -> View<Message> {
             if chosen && let Some(custom) = &custom_pile {
                 custom(preview)
-            } else if gathered > 1 {
-                pile(&entries, idx, preview, zoom, cell, gathered)
-            } else if on_wallpaper {
-                let icon = entries
-                    .get(idx)
-                    .map(|e| file_icon(e, zoom, 8.0))
-                    .unwrap_or_else(|| themed_icon(drag_icon_names.clone(), zoom).into());
-                let size = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
-                    preview.size
-                } else {
-                    cell
-                };
-                build_pile(
-                    (icon, drag_name.clone()),
-                    Vec::new(),
-                    size,
-                    preview.from,
-                    preview.by_touch,
-                    1,
-                )
             } else {
-                single_drag_icon(drag_icon_names.clone())
+                drag::grid_drag_preview(&entries, idx, &selection, preview, gathered)
             }
         };
         let mut tile = overlay![inner]
@@ -1748,13 +1495,7 @@ fn decorate_file_row(
         .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
         .on_drag(move |drag| menu_left(win_id, &drag))
         .draggable_files(drag_paths, move |preview| {
-            row_drag_preview(
-                &drag_entries,
-                at,
-                &drag_selection,
-                gathered,
-                preview.by_touch,
-            )
+            drag::row_drag_preview(&drag_entries, at, &drag_selection, preview, gathered)
         })
         .accessible_name(entry.display_name.clone());
     if let Some(target) = entry.target_location() {
@@ -2158,7 +1899,7 @@ fn strip_column(
                     entry.path.clone(),
                 )
             };
-            let drag_icons = entry.icon_names();
+            let drag_entries = Rc::clone(&entries);
             let menu_dir = dir.clone();
             let menu_path = entry.path.clone();
             let finger_dir = dir.clone();
@@ -2195,8 +1936,16 @@ fn strip_column(
                     }))
                 })
                 .on_drag(move |drag| menu_left(win_id, &drag))
-                .draggable_files(vec![entry.uri()], move |_| {
-                    single_drag_icon(drag_icons.clone())
+                .draggable_files(vec![entry.uri()], move |preview| {
+                    drag_entries
+                        .get(at)
+                        .map(|e| {
+                            drag::single_card(
+                                file_icon(e, drag::CARD_ICON_SIDE, drag::CARD_ICON_RADIUS),
+                                preview,
+                            )
+                        })
+                        .unwrap_or_else(empty)
                 })
                 .accessible_name(entry.display_name.clone());
             if entry.is_dir {
@@ -2855,24 +2604,6 @@ mod tests {
             ),
         ];
         assert_eq!(total_local_storage(&devices), (330, 1600));
-    }
-
-    #[test]
-    fn pile_hotspot_tracks_pointer_grab_and_clears_fingertip_on_touch() {
-        let origin = (12.0, 212.0);
-        let cell = (108.0, 120.0);
-        let grab = (30.0, 25.0);
-        assert_eq!(
-            pile_hotspot(origin, cell, grab, false),
-            (origin.0 + grab.0, origin.1 + grab.1)
-        );
-        assert_eq!(
-            pile_hotspot(origin, cell, grab, true),
-            (
-                origin.0 + cell.0 / 2.0,
-                origin.1 + cell.1 + TOUCH_DRAG_CLEARANCE,
-            )
-        );
     }
 
     struct LayoutProbe<F> {

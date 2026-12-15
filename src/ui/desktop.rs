@@ -33,10 +33,11 @@ use crate::location::Location;
 use crate::prefs::DesktopPrefs;
 use crate::tr;
 use crate::ui::dialogs::DesktopCard;
+use crate::ui::drag::{self, PileFellow};
 use crate::ui::state::{DesktopOutput, Message, WindowId, WindowState};
 use crate::ui::views::{
-    DragPreviewFn, EMBLEM, GridTiles, PileFellow, build_pile, chosen_tile, drop_highlight,
-    dropped_files, file_icon, grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
+    DragPreviewFn, EMBLEM, GridTiles, chosen_tile, drop_highlight, dropped_files, file_icon,
+    grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
 };
 
 /// How long files dropped from elsewhere are waited for to put them where
@@ -416,8 +417,6 @@ impl Desktop {
                     .collect();
                 Rc::new(DesktopPile {
                     gathered: total_chosen,
-                    zoom,
-                    cell,
                     entries: Rc::clone(&entries),
                     items: pile_items,
                 })
@@ -434,19 +433,13 @@ impl Desktop {
                     .copied()
                     .unwrap_or(Point::new(EDGE, EDGE));
                 let tile = match item {
-                    Item::File(idx, entry) => {
+                    Item::File(idx, _) => {
                         let custom = desktop_pile.as_ref().map(|pile| {
                             let pile = Rc::clone(pile);
                             let lead = item.place();
-                            let lead_name = entry.display_name.clone();
                             let lead_idx = *idx;
                             Rc::new(move |preview: &DragPreview| {
-                                pile.view(
-                                    &lead,
-                                    &lead_name,
-                                    DesktopPileIcon::File(lead_idx),
-                                    preview,
-                                )
+                                pile.view(&lead, DesktopPileIcon::File(lead_idx), preview)
                             }) as DragPreviewFn
                         });
                         tiles.tile_with_drag_preview(*idx, custom)
@@ -1006,8 +999,6 @@ fn desktop_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
 
 struct DesktopPile {
     gathered: usize,
-    zoom: f32,
-    cell: (f32, f32),
     entries: Rc<Vec<FileEntry>>,
     items: Vec<(Place, Point, DesktopPileIcon)>,
 }
@@ -1023,24 +1014,20 @@ impl DesktopPile {
             DesktopPileIcon::File(idx) => self
                 .entries
                 .get(*idx)
-                .map(|entry| file_icon(entry, self.zoom, 8.0))
+                .map(|entry| file_icon(entry, drag::CARD_ICON_SIDE, drag::CARD_ICON_RADIUS))
                 .unwrap_or_else(empty),
-            DesktopPileIcon::Special(names) => themed_icon(names.clone(), self.zoom).into(),
+            DesktopPileIcon::Special(names) => {
+                themed_icon(names.clone(), drag::CARD_ICON_SIDE).into()
+            }
         }
     }
 
     fn view(
         &self,
         lead: &Place,
-        lead_name: &str,
         lead_icon: DesktopPileIcon,
         preview: &DragPreview,
     ) -> View<Message> {
-        let cell = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
-            preview.size
-        } else {
-            self.cell
-        };
         let lead_at = self
             .items
             .iter()
@@ -1058,14 +1045,7 @@ impl DesktopPile {
                 key,
             })
             .collect();
-        build_pile(
-            (self.icon_view(&lead_icon), lead_name.to_owned()),
-            fellows,
-            cell,
-            preview.from,
-            preview.by_touch,
-            self.gathered,
-        )
+        drag::build_pile(self.icon_view(&lead_icon), fellows, preview, self.gathered)
     }
 }
 
@@ -1166,7 +1146,6 @@ fn special_tile(
     let drag_names = names.clone();
     let drag_pile = (chosen).then(|| pile.cloned()).flatten();
     let lead_place = Place::Special(special.id.clone());
-    let lead_label = special.label.clone();
     let glyph = special_glyph(special, names, zoom);
     // Between the margins a file's emblems take, so its icon and name
     // stand where the files' do.
@@ -1219,26 +1198,13 @@ fn special_tile(
             if let Some(pile) = &drag_pile {
                 pile.view(
                     &lead_place,
-                    &lead_label,
                     DesktopPileIcon::Special(drag_names.clone()),
                     preview,
                 )
             } else {
-                let size = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
-                    preview.size
-                } else {
-                    (width, height)
-                };
-                build_pile(
-                    (
-                        themed_icon(drag_names.clone(), zoom).into(),
-                        lead_label.clone(),
-                    ),
-                    Vec::new(),
-                    size,
-                    preview.from,
-                    preview.by_touch,
-                    1,
+                drag::single_card(
+                    themed_icon(drag_names.clone(), drag::CARD_ICON_SIDE).into(),
+                    preview,
                 )
             }
         })
