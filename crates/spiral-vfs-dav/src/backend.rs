@@ -497,6 +497,10 @@ impl VfsBackend for DavBackend {
         Ok(resource_to_attr(id.clone(), &resource))
     }
 
+    fn forget_node(&self, id: &RemoteId) {
+        self.registry.forget_id(id);
+    }
+
     async fn readdir(&self, id: &RemoteId) -> VfsResult<Vec<DirEntry>> {
         let dir_path = self.registry.path_for_id(id)?;
         let listing = propfind_resource(&self.client, &dir_path, 1, self.propfind_limit)

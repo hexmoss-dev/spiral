@@ -67,6 +67,20 @@ impl PathRegistry {
         Ok(())
     }
 
+    pub(crate) fn forget_id(&self, id: &RemoteId) {
+        if *id == RemoteId::root() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if let Some(path) = guard.id_to_path.remove(id)
+            && guard.path_to_id.get(&path) == Some(id)
+        {
+            guard.path_to_id.remove(&path);
+        }
+    }
+
     pub(crate) fn rename_subtree(&self, source: &str, destination: &str) -> VfsResult<()> {
         if source == destination || source == "/" || destination == "/" {
             return Ok(());

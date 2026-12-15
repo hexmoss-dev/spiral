@@ -244,6 +244,12 @@ pub trait VfsBackend: Send + Sync + 'static {
         flags: u32,
     ) -> VfsResult<()>;
 
+    async fn readlink(&self, _id: &RemoteId) -> VfsResult<Bytes> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn forget_node(&self, _id: &RemoteId) {}
+
     async fn copy_file_range(
         &self,
         _src: ReadHandle,

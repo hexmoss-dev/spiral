@@ -606,6 +606,28 @@ impl VfsBackend for SftpBackend {
         convert_node_attr(id.clone(), &attrs.attrs)
     }
 
+    async fn readlink(&self, id: &RemoteId) -> VfsResult<Bytes> {
+        let path = self.path_for(id)?;
+        self.run_idempotent(|session| {
+            let target = path.clone();
+            async move {
+                let name = session.sftp.readlink(target).await?;
+                name.files
+                    .into_iter()
+                    .next()
+                    .map(|file| Bytes::from(file.filename.into_bytes()))
+                    .ok_or_else(|| SftpError::UnexpectedBehavior("empty readlink response".into()))
+            }
+        })
+        .await
+    }
+
+    fn forget_node(&self, id: &RemoteId) {
+        if let Ok(mut paths) = self.paths.lock() {
+            paths.forget_id(id);
+        }
+    }
+
     async fn readdir(&self, id: &RemoteId) -> VfsResult<Vec<DirEntry>> {
         let dir_path = self.path_for(id)?;
         let raw_files = self

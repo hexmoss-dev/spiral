@@ -11,6 +11,7 @@ pub struct NodeEntry {
     pub remote_id: RemoteId,
     pub parent: u64,
     pub name: String,
+    pub lookups: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,7 @@ impl InodeTable {
                 remote_id: root_id.clone(),
                 parent: ROOT_INO,
                 name: String::new(),
+                lookups: 1,
             },
         );
         by_remote.insert(root_id, ROOT_INO);
@@ -114,9 +116,50 @@ impl InodeTable {
                 remote_id,
                 parent,
                 name: owned_name,
+                lookups: 0,
             },
         );
         Ok(ino)
+    }
+
+    pub fn inc_lookup(&mut self, ino: u64) {
+        if ino == ROOT_INO {
+            return;
+        }
+        if let Some(entry) = self.by_ino.get_mut(&ino) {
+            entry.lookups = entry.lookups.saturating_add(1);
+        }
+    }
+
+    /// Decrements kernel lookup references for `ino` and evicts it if no lookups or open file
+    /// handles remain, returning its remote identifier for backend cleanup.
+    pub fn forget(&mut self, ino: u64, nlookup: u64) -> Option<RemoteId> {
+        if ino == ROOT_INO {
+            return None;
+        }
+        if let Some(entry) = self.by_ino.get_mut(&ino) {
+            entry.lookups = entry.lookups.saturating_sub(nlookup);
+        }
+        self.evict_if_unreferenced(ino)
+    }
+
+    /// Evicts `ino` if its kernel lookup count reached zero and no open file handles remain.
+    pub fn evict_if_unreferenced(&mut self, ino: u64) -> Option<RemoteId> {
+        if ino == ROOT_INO || self.open_files.values().any(|f| f.inode == ino) {
+            return None;
+        }
+        if self.by_ino.get(&ino).is_none_or(|entry| entry.lookups > 0) {
+            return None;
+        }
+        let entry = self.by_ino.remove(&ino)?;
+        if self.by_remote.get(&entry.remote_id) == Some(&ino) {
+            self.by_remote.remove(&entry.remote_id);
+        }
+        let key = (entry.parent, entry.name);
+        if self.by_parent_name.get(&key) == Some(&ino) {
+            self.by_parent_name.remove(&key);
+        }
+        Some(entry.remote_id)
     }
 
     /// Removes the directory link and reverse remote-ID index while retaining the inode entry

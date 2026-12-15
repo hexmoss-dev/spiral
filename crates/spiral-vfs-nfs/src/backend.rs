@@ -5,9 +5,9 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use nfs3_client::nfs3_types::nfs3::{
     COMMIT3args, CREATE3args, FSSTAT3args, GETATTR3args, LOOKUP3args, LOOKUP3resok, MKDIR3args,
-    Nfs3Option, Nfs3Result, READ3args, READDIR3args, READDIRPLUS3args, REMOVE3args, RENAME3args,
-    RMDIR3args, SETATTR3args, WRITE3args, cookieverf3, createhow3, entryplus3, fattr3, nfs_fh3,
-    nfsstat3, post_op_attr, post_op_fh3,
+    Nfs3Option, Nfs3Result, READ3args, READDIR3args, READDIRPLUS3args, READLINK3args, REMOVE3args,
+    RENAME3args, RMDIR3args, SETATTR3args, WRITE3args, cookieverf3, createhow3, entryplus3, fattr3,
+    nfs_fh3, nfsstat3, post_op_attr, post_op_fh3,
 };
 use nfs3_client::nfs3_types::xdr_codec::Opaque;
 use spiral_vfs_fuse::{
@@ -72,6 +72,10 @@ impl VfsBackend for NfsBackend {
 
     async fn getattr(&self, id: &RemoteId) -> VfsResult<NodeAttr> {
         dispatch_backend!(self, inner => inner.getattr(id).await)
+    }
+
+    async fn readlink(&self, id: &RemoteId) -> VfsResult<Bytes> {
+        dispatch_backend!(self, inner => inner.readlink(id).await)
     }
 
     async fn readdir(&self, id: &RemoteId) -> VfsResult<Vec<DirEntry>> {
@@ -534,6 +538,21 @@ impl VfsBackend for Nfs3Backend {
             }
         }
         self.readdir_basic(&dir_fh).await
+    }
+
+    async fn readlink(&self, id: &RemoteId) -> VfsResult<Bytes> {
+        let fh = remote_id_to_fh(id)?;
+        let reply = self
+            .session
+            .call_idempotent(RPC_TIMEOUT, move |client| {
+                let args = READLINK3args {
+                    symlink: fh.clone(),
+                };
+                Box::pin(async move { client.readlink(&args).await })
+            })
+            .await?;
+        let ok = unwrap_nfs(reply)?;
+        Ok(ok.data.0.into_bytes())
     }
 
     async fn open_read(&self, id: &RemoteId) -> VfsResult<ReadHandle> {
