@@ -10042,6 +10042,10 @@ mod tests {
         assert!(texts.contains(&tr!("changed-host-key-title")), "{texts}");
         assert!(texts.contains("ssh-ed25519"), "{texts}");
         assert!(texts.contains("SHA256:changedfingerprint"), "{texts}");
+        assert!(
+            !texts.contains(&tr!("connect-anyway")),
+            "changed host key dialog must not offer a deceptive Connect Anyway action: {texts}"
+        );
 
         driver.send(Message::DismissDialog(wid));
         assert_eq!(

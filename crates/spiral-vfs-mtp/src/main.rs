@@ -67,6 +67,7 @@ impl WorkerFactory for MtpWorkerFactory {
         );
         let fuse_config = FuseConfig {
             io_timeout: MTP_IO_TIMEOUT,
+            flush_timeout: None,
             ..FuseConfig::default()
         };
         Ok(ConnectedBackend {

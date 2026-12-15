@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -425,22 +426,72 @@ impl MtpBackend {
         let Some(snapshot) = self.snapshot_write_handle(handle)? else {
             return Ok(());
         };
-        if let Some(old_handle) = snapshot.existing_handle {
-            if !self.queue.capabilities().can_delete {
-                return Err(VfsError::Unsupported);
-            }
+        let created_handle = if let Some(old_handle) = snapshot.existing_handle {
+            self.replace_existing_object(&snapshot, old_handle, Some(handle))
+                .await?
+        } else {
+            upload_snapshot(&self.queue, &snapshot, self.chunk_bytes).await?
+        };
+        self.record_committed_upload(handle, &snapshot, created_handle)?;
+        self.emit_upload_invalidations(&snapshot);
+        Ok(())
+    }
+
+    async fn replace_existing_object(
+        &self,
+        snapshot: &FlushSnapshot,
+        old_handle: u32,
+        write_handle: Option<WriteHandle>,
+    ) -> VfsResult<u32> {
+        let caps = self.queue.capabilities();
+        if !caps.can_delete {
+            return Err(VfsError::Unsupported);
+        }
+        if !caps.can_rename {
             self.queue
                 .delete_object(snapshot.storage_id, old_handle)
                 .await?;
-            let mut state = self.lock_state()?;
-            if let Some(entry) = state.writes.get_mut(&handle) {
-                entry.existing_handle = None;
-            }
-            state.prune_handle(snapshot.storage_id, old_handle);
+            self.detach_old_handle(snapshot.storage_id, old_handle, write_handle)?;
+            return upload_snapshot(&self.queue, snapshot, self.chunk_bytes).await;
         }
-        let created_handle = upload_snapshot(&self.queue, &snapshot, self.chunk_bytes).await?;
-        self.record_committed_upload(handle, &snapshot, created_handle)?;
-        self.emit_upload_invalidations(&snapshot);
+        let staged_name = unique_mtp_temp_name(&snapshot.filename);
+        let staged_handle =
+            upload_snapshot_named(&self.queue, snapshot, &staged_name, self.chunk_bytes).await?;
+        if let Err(err) = self
+            .queue
+            .delete_object(snapshot.storage_id, old_handle)
+            .await
+        {
+            let _ = self
+                .queue
+                .delete_object(snapshot.storage_id, staged_handle)
+                .await;
+            return Err(err);
+        }
+        self.detach_old_handle(snapshot.storage_id, old_handle, write_handle)?;
+        self.queue
+            .rename_object(
+                snapshot.storage_id,
+                staged_handle,
+                snapshot.filename.clone(),
+            )
+            .await?;
+        Ok(staged_handle)
+    }
+
+    fn detach_old_handle(
+        &self,
+        storage_id: u32,
+        old_handle: u32,
+        write_handle: Option<WriteHandle>,
+    ) -> VfsResult<()> {
+        let mut state = self.lock_state()?;
+        if let Some(handle) = write_handle
+            && let Some(entry) = state.writes.get_mut(&handle)
+        {
+            entry.existing_handle = None;
+        }
+        state.prune_handle(storage_id, old_handle);
         Ok(())
     }
 
@@ -572,9 +623,9 @@ impl MtpBackend {
         let snapshot = self
             .stage_truncated_snapshot(original_id, &object, target_len, modified)
             .await?;
-        self.queue.delete_object(storage_id, handle).await?;
-        self.lock_state()?.prune_handle(storage_id, handle);
-        let created_handle = upload_snapshot(&self.queue, &snapshot, self.chunk_bytes).await?;
+        let created_handle = self
+            .replace_existing_object(&snapshot, handle, None)
+            .await?;
         self.record_replaced_object(original_id, &object, created_handle)?;
         self.emit_upload_invalidations(&snapshot);
         let updated = self.queue.object_info(storage_id, created_handle).await?;
@@ -661,7 +712,7 @@ impl MtpBackend {
         Ok(())
     }
 
-    async fn clear_rename_target(
+    async fn validate_rename_target(
         &self,
         storage_id: u32,
         target: &MtpObject,
@@ -690,9 +741,113 @@ impl MtpBackend {
         {
             return Err(VfsError::DirectoryNotEmpty);
         }
+        Ok(())
+    }
+
+    async fn park_or_clear_rename_target(
+        &self,
+        storage_id: u32,
+        target: &MtpObject,
+        dst_name: &str,
+        src_is_dir: bool,
+        noreplace: bool,
+    ) -> VfsResult<Option<u32>> {
+        self.validate_rename_target(storage_id, target, src_is_dir, noreplace)
+            .await?;
+        if self.queue.capabilities().can_rename {
+            let parked_name = unique_mtp_temp_name(dst_name);
+            self.queue
+                .rename_object(storage_id, target.handle, parked_name)
+                .await?;
+            return Ok(Some(target.handle));
+        }
         self.queue.delete_object(storage_id, target.handle).await?;
         self.lock_state()?.prune_handle(storage_id, target.handle);
+        Ok(None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "rename coordinates and parked target handle for atomic rollback"
+    )]
+    async fn execute_rename_steps(
+        &self,
+        source_handle: u32,
+        old_storage: u32,
+        old_dir: Option<u32>,
+        src_name: &str,
+        new_storage: u32,
+        new_dir: Option<u32>,
+        dst_name: &str,
+        parked_target: Option<u32>,
+    ) -> VfsResult<()> {
+        let needs_move = (old_storage, old_dir) != (new_storage, new_dir);
+        let needs_rename = src_name != dst_name;
+        if needs_move {
+            if let Err(err) = self
+                .queue
+                .move_object(old_storage, source_handle, new_storage, new_dir)
+                .await
+            {
+                self.rollback_rename(None, parked_target.map(|h| (new_storage, h, dst_name)))
+                    .await;
+                return Err(err);
+            }
+            self.record_moved_object(old_storage, source_handle, new_storage, new_dir, src_name)?;
+        }
+        if needs_rename {
+            if let Err(err) = self
+                .queue
+                .rename_object(new_storage, source_handle, dst_name.to_owned())
+                .await
+            {
+                let moved = needs_move.then_some((
+                    old_storage,
+                    source_handle,
+                    old_dir,
+                    new_storage,
+                    src_name,
+                ));
+                self.rollback_rename(moved, parked_target.map(|h| (new_storage, h, dst_name)))
+                    .await;
+                return Err(err);
+            }
+            self.record_moved_object(new_storage, source_handle, new_storage, new_dir, dst_name)?;
+        }
+        if let Some(parked_handle) = parked_target {
+            if let Err(err) = self.queue.delete_object(new_storage, parked_handle).await {
+                warn!(
+                    storage_id = new_storage,
+                    handle = parked_handle,
+                    %err,
+                    "failed to delete parked MTP rename target after commit"
+                );
+            }
+            self.lock_state()?.prune_handle(new_storage, parked_handle);
+        }
         Ok(())
+    }
+
+    async fn rollback_rename(
+        &self,
+        moved_source: Option<(u32, u32, Option<u32>, u32, &str)>,
+        parked_target: Option<(u32, u32, &str)>,
+    ) {
+        if let Some((old_storage, handle, old_dir, new_storage, src_name)) = moved_source
+            && self
+                .queue
+                .move_object(new_storage, handle, old_storage, old_dir)
+                .await
+                .is_ok()
+        {
+            let _ = self.record_moved_object(new_storage, handle, old_storage, old_dir, src_name);
+        }
+        if let Some((storage_id, handle, dst_name)) = parked_target {
+            let _ = self
+                .queue
+                .rename_object(storage_id, handle, dst_name.to_owned())
+                .await;
+        }
     }
 }
 
@@ -1164,23 +1319,30 @@ impl VfsBackend for MtpBackend {
         if !needs_move && !needs_rename {
             return Ok(());
         }
-        if let Some(target) = self.find_child(new_storage, new_dir, dst_name).await? {
-            self.clear_rename_target(new_storage, &target, source.is_dir, flags != 0)
-                .await?;
-        }
-        if needs_move {
-            self.queue
-                .move_object(old_storage, source.handle, new_storage, new_dir)
-                .await?;
-            self.record_moved_object(old_storage, source.handle, new_storage, new_dir, src_name)?;
-        }
-        if needs_rename {
-            self.queue
-                .rename_object(new_storage, source.handle, dst_name.to_owned())
-                .await?;
-            self.record_moved_object(new_storage, source.handle, new_storage, new_dir, dst_name)?;
-        }
-        Ok(())
+        let parked_target =
+            if let Some(target) = self.find_child(new_storage, new_dir, dst_name).await? {
+                self.park_or_clear_rename_target(
+                    new_storage,
+                    &target,
+                    dst_name,
+                    source.is_dir,
+                    flags != 0,
+                )
+                .await?
+            } else {
+                None
+            };
+        self.execute_rename_steps(
+            source.handle,
+            old_storage,
+            old_dir,
+            src_name,
+            new_storage,
+            new_dir,
+            dst_name,
+            parked_target,
+        )
+        .await
     }
 }
 
@@ -1275,13 +1437,36 @@ fn register_created_write(
     (attr, write_id)
 }
 
+fn unique_mtp_temp_name(filename: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let prefix = format!(
+        ".spiral-tmp-{}-{}-",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let max_suffix = usize::try_from(MTP_MAX_NAME_LEN)
+        .unwrap_or(254)
+        .saturating_sub(prefix.len());
+    let suffix: String = filename.chars().take(max_suffix).collect();
+    format!("{prefix}{suffix}")
+}
+
 async fn upload_snapshot(
     queue: &SessionQueue,
     snapshot: &FlushSnapshot,
     chunk_bytes: u32,
 ) -> VfsResult<u32> {
+    upload_snapshot_named(queue, snapshot, &snapshot.filename, chunk_bytes).await
+}
+
+async fn upload_snapshot_named(
+    queue: &SessionQueue,
+    snapshot: &FlushSnapshot,
+    filename: &str,
+    chunk_bytes: u32,
+) -> VfsResult<u32> {
     let spec = UploadSpec {
-        filename: snapshot.filename.clone(),
+        filename: filename.to_owned(),
         size: snapshot.size,
         modified: snapshot.modified,
     };
