@@ -14,13 +14,30 @@ use meridian_drives::{
     DriveError, LockOutcome, RemoveOutcome, Volume as ExternalVolume, VolumeState,
 };
 use meridian_loop::bus::Objects;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceGroup {
     Local,
     Removable,
     Network,
+}
+
+/// Active asynchronous drive operation tracked for spinner badges and duplicate-click guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceOp {
+    Unlocking,
+    Mounting,
+    Locking,
+    Ejecting,
+}
+
+impl DeviceOp {
+    /// Whether this operation renders an active progress spinner on drive entries.
+    #[must_use]
+    pub const fn shows_spinner(self) -> bool {
+        matches!(self, Self::Unlocking | Self::Mounting)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +96,12 @@ impl DiskDevice {
 
     pub fn can_lock(&self) -> bool {
         !self.is_system && self.encrypted_path.is_some() && !self.is_encrypted
+    }
+
+    /// Stable identifier used to track in-flight operations for this drive.
+    #[must_use]
+    pub fn busy_key(&self) -> &str {
+        self.object_path.as_deref().unwrap_or(&self.id)
     }
 
     pub fn to_volume(&self) -> Option<ExternalVolume> {
@@ -1888,10 +1911,8 @@ pub async fn unmount_device(
                 let holders = blocking::unblock(move || resolve_holder_names(pids)).await;
                 Err(UnmountError::Busy { holders })
             }
-            Err(error @ (DriveError::Locked | DriveError::NotEncrypted)) => {
-                Err(UnmountError::Failed(error.to_string()))
-            }
             Err(DriveError::Call(why)) => Err(UnmountError::Failed(why)),
+            Err(error) => Err(UnmountError::Failed(error.to_string())),
         };
     }
     unmount_fallback(device).await
@@ -1909,10 +1930,8 @@ pub async fn lock_device(device: &DiskDevice, force: bool) -> Result<(), Unmount
             let holders = blocking::unblock(move || resolve_holder_names(pids)).await;
             Err(UnmountError::Busy { holders })
         }
-        Err(error @ (DriveError::Locked | DriveError::NotEncrypted)) => {
-            Err(UnmountError::Failed(error.to_string()))
-        }
         Err(DriveError::Call(why)) => Err(UnmountError::Failed(why)),
+        Err(error) => Err(UnmountError::Failed(error.to_string())),
     }
 }
 
@@ -1948,26 +1967,35 @@ async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, Unmount
 
 /// Unlock an encrypted LUKS device with `passphrase`, returning the cleartext UDisks2 object path.
 pub async fn unlock_device(object_path: &str, passphrase: &str) -> Result<String, String> {
-    let conn = zbus::Connection::system()
+    let object_path = OwnedObjectPath::try_from(object_path.to_owned())
+        .map_err(|err| format!("invalid UDisks2 object path: {err}"))?;
+    let volume = ExternalVolume {
+        object_path: object_path.clone(),
+        device: PathBuf::new(),
+        uuid: String::new(),
+        label: String::new(),
+        fs_type: String::new(),
+        size: 0,
+        name: String::new(),
+        icon: String::new(),
+        state: VolumeState::Locked,
+        drive: None,
+        encrypted: Some(object_path),
+        removable: false,
+        ejectable: false,
+        can_power_off: false,
+        read_only: false,
+    };
+    meridian_drives::unlock(&volume, passphrase)
         .await
-        .map_err(|e| e.to_string())?;
-    let opts: HashMap<&str, Value<'_>> = HashMap::new();
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.UDisks2"),
-            object_path,
-            Some("org.freedesktop.UDisks2.Encrypted"),
-            "Unlock",
-            &(passphrase, opts),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let cleartext: OwnedObjectPath = reply.body().deserialize().map_err(|e| e.to_string())?;
-    Ok(cleartext.to_string())
+        .map(|outcome| outcome.cleartext_path().to_string())
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use zbus::zvariant::Value;
+
     use super::*;
 
     #[test]

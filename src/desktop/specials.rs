@@ -1,7 +1,9 @@
 //! Special desktop items shown alongside files in `~/Desktop`: Home, Trash,
 //! and external drives derived directly from the live `devices` list.
 
-use crate::disks::{DeviceGroup, DiskDevice};
+use std::collections::HashMap;
+
+use crate::disks::{DeviceGroup, DeviceOp, DiskDevice};
 use crate::location::Location;
 use crate::prefs::DesktopPrefs;
 use crate::tr;
@@ -18,6 +20,7 @@ pub struct SpecialItem {
     pub dimmed: bool,
     pub locked: bool,
     pub removable: bool,
+    pub spinning: bool,
     pub device_id: Option<String>,
 }
 
@@ -63,14 +66,28 @@ impl SpecialItem {
     }
 }
 
-pub fn from_devices(devices: &[DiskDevice], trash_full: bool) -> Vec<SpecialItem> {
-    from_devices_with_prefs(devices, trash_full, &crate::prefs::desktop())
+pub fn from_devices(
+    devices: &[DiskDevice],
+    trash_full: bool,
+    busy: &HashMap<String, DeviceOp>,
+) -> Vec<SpecialItem> {
+    from_devices_with_prefs_and_busy(devices, trash_full, &crate::prefs::desktop(), busy)
 }
 
+#[cfg(test)]
 pub fn from_devices_with_prefs(
     devices: &[DiskDevice],
     trash_full: bool,
     prefs: &DesktopPrefs,
+) -> Vec<SpecialItem> {
+    from_devices_with_prefs_and_busy(devices, trash_full, prefs, &HashMap::new())
+}
+
+pub fn from_devices_with_prefs_and_busy(
+    devices: &[DiskDevice],
+    trash_full: bool,
+    prefs: &DesktopPrefs,
+    busy: &HashMap<String, DeviceOp>,
 ) -> Vec<SpecialItem> {
     let mut items = Vec::new();
     if prefs.show_home {
@@ -82,6 +99,7 @@ pub fn from_devices_with_prefs(
             dimmed: false,
             locked: false,
             removable: false,
+            spinning: false,
             device_id: None,
         });
     }
@@ -99,6 +117,7 @@ pub fn from_devices_with_prefs(
             dimmed: false,
             locked: false,
             removable: false,
+            spinning: false,
             device_id: None,
         });
     }
@@ -110,6 +129,9 @@ pub fn from_devices_with_prefs(
             if !(dev.is_external() || (dev.is_mounted && dev.can_eject)) {
                 continue;
             }
+            let spinning = busy
+                .get(dev.busy_key())
+                .is_some_and(|op| op.shows_spinner());
             items.push(SpecialItem {
                 id: format!("drive:{}", dev.id),
                 label: dev.name.clone(),
@@ -118,6 +140,7 @@ pub fn from_devices_with_prefs(
                 dimmed: !dev.is_mounted,
                 locked: dev.is_encrypted && !dev.is_mounted,
                 removable: dev.group == DeviceGroup::Removable,
+                spinning,
                 device_id: Some(dev.id.clone()),
             });
         }
@@ -254,6 +277,60 @@ mod tests {
         assert_eq!(
             d3.icon_names(),
             vec!["drive-removable-media", "drive-harddisk"]
+        );
+    }
+
+    #[test]
+    fn busy_unlocking_and_mounting_set_spinning_while_locking_and_ejecting_do_not() {
+        let prefs = DesktopPrefs {
+            show_home: false,
+            show_trash: false,
+            show_drives: true,
+            ..DesktopPrefs::default()
+        };
+        let locked = sample_dev("luks1", false, true, DeviceGroup::Removable);
+        let unmounted = sample_dev("usb1", false, false, DeviceGroup::Removable);
+        let mounted = sample_dev("usb2", true, false, DeviceGroup::Removable);
+        let mounted2 = sample_dev("usb3", true, false, DeviceGroup::Removable);
+        let busy = HashMap::from([
+            (locked.busy_key().to_owned(), DeviceOp::Unlocking),
+            (unmounted.busy_key().to_owned(), DeviceOp::Mounting),
+            (mounted.busy_key().to_owned(), DeviceOp::Locking),
+            (mounted2.busy_key().to_owned(), DeviceOp::Ejecting),
+        ]);
+        let items = from_devices_with_prefs_and_busy(
+            &[locked, unmounted, mounted, mounted2],
+            false,
+            &prefs,
+            &busy,
+        );
+        assert!(
+            items
+                .iter()
+                .find(|i| i.id == "drive:luks1")
+                .unwrap()
+                .spinning
+        );
+        assert!(
+            items
+                .iter()
+                .find(|i| i.id == "drive:usb1")
+                .unwrap()
+                .spinning
+        );
+        assert!(
+            !items
+                .iter()
+                .find(|i| i.id == "drive:usb2")
+                .unwrap()
+                .spinning
+        );
+        assert!(
+            !items
+                .iter()
+                .find(|i| i.id == "drive:usb3")
+                .unwrap()
+                .spinning
         );
     }
 }

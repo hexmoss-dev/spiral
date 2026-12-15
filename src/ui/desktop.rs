@@ -8,16 +8,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use meridian_desktop::exec::uri_of_path;
-use meridian_style::DIM;
+use meridian_style::{DIM, Tier};
 use meridian_toolkit::canvas::Filter;
 use meridian_toolkit::meridian::LayerEvents;
 use meridian_toolkit::surface::{
-    Anchor, KeyboardInteractivity, Layer, LayerOptions, Surface, WindowOptions, layer, window,
+    Anchor, KeyboardInteractivity, Layer, LayerOptions, Surface, WidgetMaterial, WindowOptions,
+    layer, window,
 };
 use meridian_toolkit::{
     Align, DIALOG_RADIUS, DragData, DragPreview, DropData, DropPhase, Font, Insets, Keystroke,
     Keysym, Spring, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook,
-    WidgetMotion, accelerator, column, empty, icon, label, overlay, paint, row, themed_icon,
+    WidgetMotion, accelerator, column, empty, icon, label, overlay, paint, row, spinner,
+    themed_icon,
 };
 
 use crate::config::DESKTOP_APP_ID;
@@ -1078,21 +1080,45 @@ fn theme_has_encrypted_drive_icon(removable: bool) -> bool {
 }
 
 fn special_glyph(special: &SpecialItem, names: Vec<String>, zoom: f32) -> View<Message> {
-    let base: View<Message> =
-        if special.locked && !theme_has_encrypted_drive_icon(special.removable) {
-            let badge = icon("changes-prevent-symbolic", (zoom * 0.4).round())
-                .align(Align::End, Align::End);
-            overlay![themed_icon(names, zoom), badge]
-                .min_size(zoom, zoom)
-                .into()
-        } else {
-            themed_icon(names, zoom).into()
-        };
-    if special.dimmed {
+    let base: View<Message> = if !special.spinning
+        && special.locked
+        && !theme_has_encrypted_drive_icon(special.removable)
+    {
+        let badge =
+            icon("changes-prevent-symbolic", (zoom * 0.4).round()).align(Align::End, Align::End);
+        overlay![themed_icon(names, zoom), badge]
+            .min_size(zoom, zoom)
+            .into()
+    } else {
+        themed_icon(names, zoom).into()
+    };
+    let base = if special.dimmed {
         base.filter(DIMMED_FILTER).opacity(DIMMED_OPACITY)
     } else {
         base
+    };
+    if special.spinning {
+        overlay![base, desktop_spinner_badge(zoom)]
+            .min_size(zoom, zoom)
+            .into()
+    } else {
+        base
     }
+}
+
+fn desktop_spinner_badge(zoom: f32) -> View<Message> {
+    let badge_size = (zoom * 0.42).round().max(18.0);
+    let ring = (badge_size * 0.65).round().max(12.0);
+    overlay![
+        spinner()
+            .min_size(ring, ring)
+            .align(Align::Center, Align::Center)
+    ]
+    .min_size(badge_size, badge_size)
+    .radius(badge_size / 2.0)
+    .part(Tier::Bar)
+    .align(Align::End, Align::End)
+    .into()
 }
 
 #[expect(
@@ -1509,6 +1535,7 @@ mod tests {
             dimmed: false,
             locked: false,
             removable: false,
+            spinning: false,
             device_id,
         };
         let facts = place_facts(&[place("home", None), place("drive", Some("sdb1".to_owned()))]);

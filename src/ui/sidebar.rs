@@ -1,5 +1,6 @@
 //! Places sidebar (`sidebar`, `sidebar_title`, `sidebar_item`).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::tr;
@@ -9,12 +10,12 @@ use meridian_style::DISABLED;
 use meridian_toolkit::{
     Align, DragData, DropData, DropEvent, DropPhase, Insets, Spring, View, Widget, WidgetAccess,
     WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, density_sized, empty, icon,
-    icon_button, label, memo, overlay, paint, row, sidebar, sidebar_item, sidebar_title, swatch,
-    touch_density,
+    icon_button, label, memo, overlay, paint, row, sidebar, sidebar_item, sidebar_title, spinner,
+    swatch, touch_density,
 };
 
 use crate::bookmarks;
-use crate::disks::DiskDevice;
+use crate::disks::{DeviceOp, DiskDevice};
 use crate::location::Location;
 use crate::ops::JobManager;
 use crate::tags;
@@ -209,6 +210,7 @@ struct SidebarKey {
     touch: bool,
     drag: Option<SidebarDrag>,
     devices: Rc<Vec<DiskDevice>>,
+    busy_devices: Rc<HashMap<String, DeviceOp>>,
 }
 
 impl PartialEq for SidebarKey {
@@ -224,12 +226,14 @@ impl PartialEq for SidebarKey {
             && self.touch == other.touch
             && self.drag == other.drag
             && Rc::ptr_eq(&self.devices, &other.devices)
+            && Rc::ptr_eq(&self.busy_devices, &other.busy_devices)
     }
 }
 
 pub fn build(
     win: &WindowState,
     devices: &Rc<Vec<DiskDevice>>,
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
     jobs: &JobManager,
     trash_full: bool,
     drag: Option<&SidebarDrag>,
@@ -246,6 +250,7 @@ pub fn build(
         touch: touch_density(),
         drag: drag.cloned(),
         devices: Rc::clone(devices),
+        busy_devices: Rc::clone(busy_devices),
     };
     let places = memo(key, build_places).expand();
     let jobs_footer = crate::ui::jobs::jobs_button(jobs).map(|btn| {
@@ -267,6 +272,7 @@ struct SidebarCtx<'a> {
     show_hidden: bool,
     hidden: &'a [String],
     drag: Option<&'a SidebarDrag>,
+    busy_devices: &'a HashMap<String, DeviceOp>,
 }
 
 impl SidebarCtx<'_> {
@@ -523,8 +529,8 @@ fn devices_section(
     (!items.is_empty()).then(|| (sidebar_title(tr!("devices")).key("sec-devices"), items))
 }
 
-fn device_row_content(win_id: WindowId, dev: &DiskDevice, chosen: bool) -> View<Message> {
-    let sym = if dev.is_encrypted && !dev.is_mounted {
+fn device_symbol(dev: &DiskDevice) -> &'static str {
+    if dev.is_encrypted && !dev.is_mounted {
         "changes-prevent-symbolic"
     } else if dev.group == crate::disks::DeviceGroup::Network {
         "folder-remote-symbolic"
@@ -534,28 +540,61 @@ fn device_row_content(win_id: WindowId, dev: &DiskDevice, chosen: bool) -> View<
         "drive-removable-media-symbolic"
     } else {
         "drive-harddisk-symbolic"
-    };
+    }
+}
+
+fn device_trailing(win_id: WindowId, dev: &DiskDevice, spinning: bool) -> Option<View<Message>> {
+    if spinning {
+        return Some(
+            spinner()
+                .min_size(16.0, 16.0)
+                .align(Align::Center, Align::Center)
+                .key(("dev-spinner", dev.id.clone())),
+        );
+    }
+    if !(dev.is_mounted && dev.can_eject) {
+        return None;
+    }
     let eject_label = if dev.group == crate::disks::DeviceGroup::Network {
         tr!("disconnect")
     } else {
         tr!("eject")
     };
-    let eject = (dev.is_mounted && dev.can_eject).then(|| {
+    Some(
         icon_button("media-eject-symbolic", eject_label)
             .flat()
             .small()
             .on_press(Message::EjectDevice(win_id, Box::new(dev.clone())))
-    });
-    let row_content = row![
-        icon(sym, 16.0).align(Align::Center, Align::Center),
+            .into(),
+    )
+}
+
+fn device_row_content(
+    win_id: WindowId,
+    dev: &DiskDevice,
+    chosen: bool,
+    spinning: bool,
+    dim_label: bool,
+) -> View<Message> {
+    let trailing = device_trailing(win_id, dev, spinning);
+    let leading: View<Message> = row![
+        icon(device_symbol(dev), 16.0).align(Align::Center, Align::Center),
         label(dev.name.clone())
             .ellipsize()
             .align(Align::Start, Align::Center)
             .expand_width(),
-        ..eject,
     ]
     .spacing(12.0)
-    .margin(Insets::x(14.0));
+    .expand_width()
+    .into();
+    let leading = if dim_label {
+        leading.opacity(DISABLED)
+    } else {
+        leading
+    };
+    let row_content = row![leading, ..trailing]
+        .spacing(8.0)
+        .margin(Insets::x(14.0));
     if chosen {
         row_content.foreground(paint::ACCENT_TEXT).into()
     } else {
@@ -572,7 +611,13 @@ fn device_row(
     let win_id = ctx.win_id;
     let loc = dev.mount_point.clone().map(Location::Path);
     let chosen = loc.as_ref().is_some_and(|l| l == ctx.active_loc);
-    let mut item = overlay![device_row_content(win_id, dev, chosen)]
+    let spinning = ctx
+        .busy_devices
+        .get(dev.busy_key())
+        .is_some_and(|op| op.shows_spinner());
+    let dim_row = row_hidden || (!dev.is_mounted && !spinning);
+    let dim_label = !dim_row && !dev.is_mounted;
+    let mut item = overlay![device_row_content(win_id, dev, chosen, spinning, dim_label)]
         .min_size(0.0, row_h)
         .radius(8.0)
         .hover_background(paint::LIST_ROW_HOVER)
@@ -606,7 +651,7 @@ fn device_row(
     if chosen {
         item = item.background(meridian_toolkit::Paint::Foreground(0.1));
     }
-    if row_hidden || !dev.is_mounted {
+    if dim_row {
         item = item.opacity(DISABLED);
     }
     item.key(("dev", dev.id.clone())).into()
@@ -799,6 +844,7 @@ fn build_places(key: &SidebarKey) -> View<Message> {
         show_hidden: key.show_hidden,
         hidden: &hidden,
         drag: key.drag.as_ref(),
+        busy_devices: key.busy_devices.as_ref(),
     };
     let mut sections: Vec<(View<Message>, Vec<View<Message>>)> = Vec::new();
     if let Some(sec) = places_section(&ctx, key.trash_full) {

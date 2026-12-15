@@ -2341,6 +2341,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             on_drop: None,
             ask_drop: false,
             connect_server: Some(Message::OpenConnectServer(id)),
+            busy_devices: Rc::default(),
         };
         crate::ui::views::computer_page(devices, s.view_mode == ViewMode::List, actions)
     } else if visible.is_empty() && s.searched() && s.searching {
