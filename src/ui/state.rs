@@ -268,7 +268,7 @@ pub struct PaneState {
     pub sort_key: SortKey,
     pub sort_reversed: bool,
     pub show_hidden: bool,
-    pub selection: Selection,
+    pub selection: Rc<Selection>,
     pub selection_mode: bool,
     pub search_open: bool,
     pub search: SearchQuery,
@@ -301,7 +301,7 @@ pub struct PaneState {
     /// cursor, brought into sight: files that landed here or were asked to be shown.
     pub reveal: bool,
     /// What was chosen as a band began, which it adds to with Ctrl held.
-    pub band_base: Option<Selection>,
+    pub band_base: Option<Rc<Selection>>,
     /// The widths the list's columns were dragged to, by their keys.
     pub column_widths: HashMap<&'static str, f32>,
     /// The width the list's column being resized had as its drag began.
@@ -381,7 +381,7 @@ impl PaneState {
             sort_key,
             sort_reversed,
             show_hidden,
-            selection: Selection::default(),
+            selection: Rc::new(Selection::default()),
             selection_mode: false,
             search_open: false,
             search: SearchQuery::default(),
@@ -489,6 +489,16 @@ impl PaneState {
         self.tree_depths = Rc::new(depths);
     }
 
+    pub fn selection_mut(&mut self) -> &mut Selection {
+        Rc::make_mut(&mut self.selection)
+    }
+
+    pub fn clear_selection(&mut self) {
+        if !self.selection.is_empty() {
+            Rc::make_mut(&mut self.selection).clear();
+        }
+    }
+
     /// [`Self::relist_tree`], what was chosen staying chosen.
     pub fn unfold(&mut self) {
         let before: Vec<PathBuf> = self
@@ -505,7 +515,8 @@ impl PaneState {
             .collect();
         let moved: Vec<Option<usize>> =
             before.iter().map(|path| after.get(path).copied()).collect();
-        self.selection.remap(|at| moved.get(at).copied().flatten());
+        self.selection_mut()
+            .remap(|at| moved.get(at).copied().flatten());
     }
 
     fn unfolded(
@@ -611,11 +622,12 @@ impl PaneState {
             .filter(|(_, e)| paths.contains(&e.path))
             .map(|(i, _)| i)
             .collect();
-        self.selection.clear();
+        self.clear_selection();
         if let Some(&first) = at.first() {
-            self.selection.press(first, Modifiers::default());
+            let selection = self.selection_mut();
+            selection.press(first, Modifiers::default());
             if at.len() > 1 {
-                self.selection.band(at, Modifiers::default());
+                selection.band(at, Modifiers::default());
             }
         }
     }
@@ -777,7 +789,7 @@ impl PaneState {
     pub fn switch_to(&mut self, next: Location) {
         self.stop_search();
         self.location = next;
-        self.selection.clear();
+        self.clear_selection();
         self.selection_mode = false;
         self.search_open = false;
         self.search_results = None;
@@ -1593,7 +1605,7 @@ mod tests {
                 .filter_map(|n| crate::file_utils::inspect_path(&dir.path().join(n), false))
                 .collect(),
         );
-        pane.selection.press(0, Modifiers::default());
+        pane.selection_mut().press(0, Modifiers::default());
         let chosen = pane.selected_paths();
         Rc::make_mut(&mut pane.entries).reverse();
         pane.select_paths(&chosen);

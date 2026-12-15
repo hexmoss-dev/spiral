@@ -213,9 +213,10 @@ impl Desktop {
     }
 
     /// Updates the wallpaper brightness tracked behind `output`, using a
-    /// hysteresis band (0.45..0.55) to avoid flicker.
-    pub(crate) fn set_behind(&mut self, output: String, light: f32) {
-        let current = self.shades.get(&output).copied().unwrap_or(false);
+    /// hysteresis band (0.45..0.55) to avoid flicker. Returns whether the shade changed.
+    pub(crate) fn set_behind(&mut self, output: String, light: f32) -> bool {
+        let existing = self.shades.get(&output).copied();
+        let current = existing.unwrap_or(false);
         let next = if light >= 0.55 {
             true
         } else if light <= 0.45 {
@@ -223,7 +224,11 @@ impl Desktop {
         } else {
             current
         };
+        if existing == Some(next) {
+            return false;
+        }
         self.shades.insert(output, next);
+        true
     }
 
     /// Anchor point for a keyboard-invoked context menu (`Menu` / `Shift+F10`):
@@ -350,21 +355,11 @@ impl Desktop {
         let alone_file =
             (pane.selection.chosen().next()).filter(|_| chosen_alone(pane.selection.len()));
         let alone_special = (self.chosen.iter().next()).filter(|_| chosen_alone(self.chosen.len()));
-        let selected_uris: Rc<[String]> = if pane.selection.is_empty() {
-            Rc::from([])
-        } else {
-            pane.selection
-                .chosen()
-                .filter_map(|i| entries.get(i))
-                .map(FileEntry::uri)
-                .collect()
-        };
         let mut tiles = GridTiles {
             win_id: win.id,
             pane_idx: 0,
             entries: Rc::clone(&entries),
-            selection: pane.selection.clone(),
-            selected_uris,
+            selection: Rc::clone(&pane.selection),
             sel_mode: false,
             show_tags: crate::prefs::use_tags(),
             zoom,
@@ -1039,14 +1034,18 @@ impl DesktopPile {
             .find(|(place, _, _)| place == lead)
             .map(|(_, at, _)| *at)
             .unwrap_or(Point::new(0.0, 0.0));
-        let fellows = self
+        let candidates: Vec<(usize, (f32, f32))> = self
             .items
             .iter()
             .enumerate()
             .filter(|(_, (place, _, _))| place != lead)
-            .map(|(key, (_, at, kind))| PileFellow {
-                icon: self.icon_view(kind),
-                offset: ((at.x - lead_at.x) as f32, (at.y - lead_at.y) as f32),
+            .map(|(key, (_, at, _))| (key, ((at.x - lead_at.x) as f32, (at.y - lead_at.y) as f32)))
+            .collect();
+        let fellows = drag::pick_nearest_candidates(candidates)
+            .into_iter()
+            .map(|(key, offset)| PileFellow {
+                icon: self.icon_view(&self.items[key].2),
+                offset,
                 key,
             })
             .collect();

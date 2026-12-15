@@ -108,6 +108,8 @@ pub struct SpiralApp {
     cut: Rc<HashSet<String>>,
     /// The URIs of source files currently carried by an in-flight drag.
     dragging: Rc<HashSet<String>>,
+    /// The window that initiated the active file drag, if any.
+    dragging_win: Option<WindowId>,
     /// The desktop's displays and places, when this runs the desktop.
     desktop: Option<desktop::Desktop>,
     /// Counts the files previewed, in any window, so that what was loaded for one passed
@@ -383,6 +385,7 @@ impl SpiralApp {
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
+            dragging_win: None,
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
@@ -433,6 +436,7 @@ impl SpiralApp {
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
+            dragging_win: None,
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
@@ -670,6 +674,9 @@ impl SpiralApp {
                 .rev()
                 .find(|w| w.kind == WindowKind::Window)
                 .map(|w| w.id);
+        }
+        if self.dragging_win == Some(wid) {
+            self.clear_drag_marks(true);
         }
         self.after_window_closed();
     }
@@ -925,7 +932,7 @@ impl SpiralApp {
             desktop.chosen = places;
             if let Some(w) = self.win_mut(wid) {
                 w.context_menu = None;
-                let selection = &mut w.pane_mut().selection;
+                let selection = w.pane_mut().selection_mut();
                 selection.clear();
                 for idx in files {
                     selection.press(idx, ctrl_held());
@@ -937,6 +944,7 @@ impl SpiralApp {
     }
 
     fn clear_drag_marks(&mut self, refused: bool) {
+        self.dragging_win = None;
         if !self.dragging.is_empty() {
             self.dragging = Rc::new(HashSet::new());
         }
@@ -973,19 +981,20 @@ impl SpiralApp {
                     desktop.grabbed =
                         (desktop.on.clone()).map(|on| (on, (drag.x - drag.dx, drag.y - drag.dy)));
                     if alone && let Some(w) = self.win_mut(wid) {
-                        w.pane_mut().selection.clear();
+                        w.pane_mut().clear_selection();
                     }
                 }
                 if dim_selected_files && let Some(w) = self.win(wid) {
                     let pane = w.pane();
                     let entries = pane.visible_entries();
-                    self.dragging = Rc::new(
-                        pane.selection
-                            .chosen()
-                            .filter_map(|i| entries.get(i))
-                            .map(FileEntry::uri)
-                            .collect(),
-                    );
+                    let dragged: HashSet<String> = pane
+                        .selection
+                        .chosen()
+                        .filter_map(|i| entries.get(i))
+                        .map(FileEntry::uri)
+                        .collect();
+                    self.dragging_win = Some(wid);
+                    self.dragging = Rc::new(dragged);
                 }
             }
             DragPhase::Moved => {}
@@ -1015,7 +1024,7 @@ impl SpiralApp {
             w.context_menu = None;
             let pane = w.pane_mut();
             if !extend {
-                pane.selection.clear();
+                pane.clear_selection();
             }
             let at = file.and_then(|name| {
                 let entries = pane.visible_entries();
@@ -1024,7 +1033,7 @@ impl SpiralApp {
             });
             if let Some((idx, path)) = at {
                 if !pane.selection.is_chosen(idx) {
-                    pane.selection.press(idx, ctrl_held());
+                    pane.selection_mut().press(idx, ctrl_held());
                 }
                 pane.cursor = Some(path);
             }
@@ -2475,7 +2484,7 @@ impl SpiralApp {
         if let Some(files) = all_shown {
             if let Some(w) = self.win_mut(wid) {
                 w.context_menu = None;
-                let selection = &mut w.pane_mut().selection;
+                let selection = w.pane_mut().selection_mut();
                 selection.clear();
                 for idx in files {
                     selection.press(idx, ctrl_held());
@@ -3693,15 +3702,15 @@ impl SpiralApp {
                 .get(idx)
                 .map(|entry| entry.path.clone());
             if pane.selection_mode {
-                pane.selection.press(idx, ctrl);
+                pane.selection_mut().press(idx, ctrl);
             } else if mods.control || mods.shift {
-                pane.selection.press(idx, mods);
+                pane.selection_mut().press(idx, mods);
             } else {
                 let now = Instant::now();
                 let is_double = pane.last_click.is_some_and(|(last_idx, at)| {
                     last_idx == idx && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
                 });
-                pane.selection.press(idx, Modifiers::default());
+                pane.selection_mut().press(idx, Modifiers::default());
                 pane.last_click = Some((idx, now));
                 if single_click || is_double {
                     pane.last_click = None;
@@ -3722,10 +3731,12 @@ impl SpiralApp {
             let tab = w.tab_mut();
             tab.active_pane = pane_idx;
             let pane = tab.pane_mut();
-            let base = pane.band_base.get_or_insert_with(|| pane.selection.clone());
-            let mut selection = base.clone();
+            let base = pane
+                .band_base
+                .get_or_insert_with(|| Rc::clone(&pane.selection));
+            let mut selection = (**base).clone();
             selection.band(band.cells, band.keys);
-            pane.selection = selection;
+            pane.selection = Rc::new(selection);
             if band.ended {
                 pane.band_base = None;
             }
@@ -3768,7 +3779,7 @@ impl SpiralApp {
             pane.stepped += 1;
             // Ctrl alone moves the cursor and leaves the selection.
             if keys.shift || !keys.control {
-                pane.selection.press(to, keys);
+                pane.selection_mut().press(to, keys);
             }
         }
         self.refresh_details_metadata(wid);
@@ -3787,7 +3798,7 @@ impl SpiralApp {
                     control: true,
                     ..Modifiers::default()
                 };
-                pane.selection.press(at, ctrl);
+                pane.selection_mut().press(at, ctrl);
             }
         }
         self.refresh_details_metadata(wid);
@@ -3824,7 +3835,7 @@ impl SpiralApp {
             let entries = pane.visible_entries();
             let n = entries.len();
             let first = entries.first().map(|e| e.path.clone());
-            pane.selection.all(n);
+            pane.selection_mut().all(n);
             if pane.cursor.is_none() {
                 pane.cursor = first;
             }
@@ -3841,8 +3852,9 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             let pane = w.pane_mut();
             let n = pane.visible_entries().len();
+            let selection = pane.selection_mut();
             for i in 0..n {
-                pane.selection.press(i, ctrl);
+                selection.press(i, ctrl);
             }
             let first = pane
                 .selection
@@ -3857,8 +3869,9 @@ impl SpiralApp {
 
     fn on_clear_selection(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
-            w.pane_mut().selection.clear();
-            w.pane_mut().selection_mode = false;
+            let pane = w.pane_mut();
+            pane.clear_selection();
+            pane.selection_mode = false;
         }
         self.refresh_details_metadata(wid);
     }
@@ -3876,7 +3889,7 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             let pane = w.pane_mut();
             pane.selection_mode = false;
-            pane.selection.clear();
+            pane.clear_selection();
         }
     }
 
@@ -3910,7 +3923,7 @@ impl SpiralApp {
             w.tab_mut().active_pane = pane_idx;
             let pane = w.pane_mut();
             if !pane.selection.is_chosen(idx) {
-                pane.selection.press(idx, Modifiers::default());
+                pane.selection_mut().press(idx, Modifiers::default());
             }
             pane.cursor = pane
                 .visible_entries()
@@ -5919,7 +5932,7 @@ impl SpiralApp {
             && let Some(WindowDialog::SelectPattern { pattern }) = w.dialog.take()
         {
             let pane = w.pane_mut();
-            pane.selection.clear();
+            pane.clear_selection();
             let entries = pane.visible_entries();
             let matched: Vec<usize> = entries
                 .iter()
@@ -5935,8 +5948,9 @@ impl SpiralApp {
                 control: true,
                 ..Modifiers::default()
             };
+            let selection = pane.selection_mut();
             for idx in matched {
-                pane.selection.press(idx, ctrl);
+                selection.press(idx, ctrl);
             }
             if let Some(path) = first {
                 pane.cursor = Some(path);
@@ -6075,7 +6089,7 @@ impl SpiralApp {
             }
             desktop.chosen = HashSet::from([id]);
             if let Some(w) = self.win_mut(wid) {
-                w.pane_mut().selection.clear();
+                w.pane_mut().clear_selection();
             }
         }
         if let Some(special_id) = open {
@@ -6101,7 +6115,7 @@ impl SpiralApp {
         }
         if let Some(w) = self.win_mut(wid) {
             if alone {
-                w.pane_mut().selection.clear();
+                w.pane_mut().clear_selection();
             }
             let paths = w.pane().selected_paths();
             w.context_menu = if is_drive || paths.is_empty() {
@@ -6990,6 +7004,7 @@ impl SpiralApp {
             Message::DesktopOn(output, message) => self.dispatch_desktop_on(output, *message),
             Message::DragBegan(wid, _, uris) => {
                 self.close_menu(wid);
+                self.dragging_win = Some(wid);
                 self.dragging = Rc::new(uris.iter().cloned().collect());
             }
             Message::DragEnded(_, refused) => self.clear_drag_marks(refused),
@@ -7028,7 +7043,7 @@ impl SpiralApp {
             Message::DesktopContextMenuKey(wid) => self.open_desktop_context_menu_from_key(wid),
             Message::DesktopBehind(output, light) => {
                 if let Some(desktop) = &mut self.desktop {
-                    desktop.set_behind(output, light);
+                    let _ = desktop.set_behind(output, light);
                 }
             }
             Message::QuestionName(name) => self.edit_question(|asking| asking.rename = name),
@@ -7162,6 +7177,27 @@ impl App for SpiralApp {
     fn update_changed(&mut self, message: Message) -> bool {
         match message {
             Message::Noop => false,
+            Message::DesktopOn(output, inner) => match *inner {
+                Message::Noop => false,
+                Message::DesktopPlaceDrag(_, _, drag)
+                    if drag.phase == meridian_toolkit::DragPhase::Moved =>
+                {
+                    false
+                }
+                other => {
+                    App::update(self, Message::DesktopOn(output, Box::new(other)));
+                    true
+                }
+            },
+            Message::DesktopPlaceDrag(_, _, drag)
+                if drag.phase == meridian_toolkit::DragPhase::Moved =>
+            {
+                false
+            }
+            Message::DesktopBehind(output, light) => self
+                .desktop
+                .as_mut()
+                .is_some_and(|desktop| desktop.set_behind(output, light)),
             Message::WindowChanged {
                 win,
                 width,
@@ -11599,5 +11635,91 @@ mod tests {
             "disconnect clears transfers_shown and restores running notice",
             |d| d.with(|app| !app.transfers_shown && app.running_notice_count == Some(1)),
         );
+    }
+
+    #[test]
+    fn desktop_on_noop_and_moved_drag_skip_update_changed_redraws() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state_dir = state.path().to_path_buf();
+        let root = dir.path().to_path_buf();
+        let _driver = meridian_toolkit::testing::Driver::new(move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            let wid = app.windows[0].id;
+            app.desktop = Some(desktop::Desktop::new(
+                wid,
+                Vec::new(),
+                crate::desktop::displays::Displays::open(&state_dir.join("displays")),
+                crate::desktop::positions::Positions::open(&state_dir.join("positions")),
+            ));
+            let moved = DragStep {
+                phase: meridian_toolkit::DragPhase::Moved,
+                dx: 4.0,
+                dy: 2.0,
+                x: 40.0,
+                y: 20.0,
+                keys: Modifiers::default(),
+            };
+            assert!(!Component::update_changed(
+                &mut app,
+                Message::DesktopOn("HEADLESS-1".into(), Box::new(Message::Noop))
+            ));
+            assert!(!Component::update_changed(
+                &mut app,
+                Message::DesktopOn(
+                    "HEADLESS-1".into(),
+                    Box::new(Message::DesktopPlaceDrag(wid, "home".into(), moved)),
+                )
+            ));
+            assert!(!Component::update_changed(
+                &mut app,
+                Message::DesktopPlaceDrag(wid, "home".into(), moved)
+            ));
+            // Initial shade commit returns true; subsequent unchanged hysteresis values return false.
+            assert!(Component::update_changed(
+                &mut app,
+                Message::DesktopBehind("HEADLESS-1".into(), 0.8)
+            ));
+            assert!(!Component::update_changed(
+                &mut app,
+                Message::DesktopBehind("HEADLESS-1".into(), 0.7)
+            ));
+            assert!(!Component::update_changed(
+                &mut app,
+                Message::DesktopBehind("HEADLESS-1".into(), 0.5)
+            ));
+            assert!(Component::update_changed(
+                &mut app,
+                Message::DesktopBehind("HEADLESS-1".into(), 0.2)
+            ));
+            app
+        });
+    }
+
+    #[test]
+    fn close_window_clears_active_drag_marks_for_closed_source_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid1) = driven(dir.path(), &["alpha.txt"]);
+        driver.send(Message::NewWindow(Some(Location::Path(
+            dir.path().to_path_buf(),
+        ))));
+        let wid2 = driver.with(|app| app.windows[1].id);
+        let uri = views::drag_uris_for(
+            driver
+                .with(|app| app.windows[0].pane().visible_entries().to_vec())
+                .as_slice(),
+            &meridian_toolkit::Selection::default(),
+            0,
+        );
+        driver.send(Message::DragBegan(wid1, (10.0, 10.0), Rc::from(uri)));
+        assert!(!driver.with(|app| app.dragging.is_empty()));
+
+        // Closing an unrelated window preserves active drag marks.
+        driver.send(Message::CloseWindow(wid2));
+        assert!(!driver.with(|app| app.dragging.is_empty()));
+
+        // Closing the window that started the drag clears dimmed source URIs.
+        driver.send(Message::CloseWindow(wid1));
+        assert!(driver.with(|app| app.dragging.is_empty()));
     }
 }

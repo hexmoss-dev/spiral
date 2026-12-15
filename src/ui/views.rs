@@ -58,6 +58,17 @@ pub(crate) fn item_opacity(
         None
     }
 }
+
+pub(crate) fn entry_opacity(
+    cut: &HashSet<String>,
+    dragging: &HashSet<String>,
+    entry: &FileEntry,
+) -> Option<f32> {
+    if cut.is_empty() && dragging.is_empty() {
+        return entry.is_hidden.then_some(HIDDEN);
+    }
+    item_opacity(cut, dragging, &entry.uri(), entry.is_hidden)
+}
 /// A small button wide: an unfolded folder's expander, and how far in each
 /// folder it is unfolded in sets a row.
 const EXPANDER: f32 = 28.0;
@@ -397,28 +408,13 @@ fn pane_files(
     };
 
     let sel_pill = (!pane.selection.is_empty() && !pane.selection_mode).then(|| {
-        let selected = pane.selected_entries();
-        let count = selected.len() as u32;
-        let files_bytes: u64 = selected.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-        let has_files = selected.iter().any(|e| !e.is_dir);
-        let summary = if has_files {
-            format!(
-                "{} · {}",
-                tr!("count-item-selected", count = count),
-                crate::prefs::size(files_bytes)
-            )
-        } else {
-            tr!("count-item-selected", count = count)
-        };
-        overlay![label(summary).font(Font::SMALL).margin(Insets {
-            top: 5.0,
-            right: 12.0,
-            bottom: 5.0,
-            left: 12.0,
-        })]
-        .radius(14.0)
-        .background(paint::WINDOW)
-        .border(1.0, Paint::Foreground(0.12))
+        memo(
+            SelPillKey {
+                entries: pane.visible_entries_rc(),
+                selection: Rc::clone(&pane.selection),
+            },
+            render_sel_pill,
+        )
         .align(Align::End, Align::End)
         .margin(Insets::all(12.0))
         .inert()
@@ -440,6 +436,52 @@ fn pane_files(
         content = takes_files(content, win_id, Location::Path(dir), None);
     }
     content
+}
+
+struct SelPillKey {
+    entries: Rc<Vec<FileEntry>>,
+    selection: Rc<Selection>,
+}
+
+impl PartialEq for SelPillKey {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.entries, &other.entries) && Rc::ptr_eq(&self.selection, &other.selection)
+    }
+}
+
+fn render_sel_pill(key: &SelPillKey) -> View<Message> {
+    let mut count = 0_u32;
+    let mut files_bytes = 0_u64;
+    let mut has_files = false;
+    for idx in key.selection.chosen() {
+        let Some(entry) = key.entries.get(idx) else {
+            continue;
+        };
+        count += 1;
+        if !entry.is_dir {
+            has_files = true;
+            files_bytes = files_bytes.saturating_add(entry.size);
+        }
+    }
+    let summary = if has_files {
+        format!(
+            "{} · {}",
+            tr!("count-item-selected", count = count),
+            crate::prefs::size(files_bytes)
+        )
+    } else {
+        tr!("count-item-selected", count = count)
+    };
+    overlay![label(summary).font(Font::SMALL).margin(Insets {
+        top: 5.0,
+        right: 12.0,
+        bottom: 5.0,
+        left: 12.0,
+    })]
+    .radius(14.0)
+    .background(paint::WINDOW)
+    .border(1.0, Paint::Foreground(0.12))
+    .into()
 }
 
 fn filter_dropdown(
@@ -698,8 +740,7 @@ pub(crate) struct GridTiles {
     pub(crate) win_id: WindowId,
     pub(crate) pane_idx: usize,
     pub(crate) entries: Rc<Vec<FileEntry>>,
-    pub(crate) selection: Selection,
-    pub(crate) selected_uris: Rc<[String]>,
+    pub(crate) selection: Rc<Selection>,
     pub(crate) sel_mode: bool,
     pub(crate) show_tags: bool,
     pub(crate) zoom: f32,
@@ -858,20 +899,22 @@ impl GridTiles {
             .spacing(4.0)
             .margin(Insets::all(8.0));
 
-        let drag_paths: Rc<[String]> = if chosen && !self.selected_uris.is_empty() {
-            Rc::clone(&self.selected_uris)
+        let gathered = if chosen && !self.selection.is_empty() {
+            self.selection.len()
         } else {
-            Rc::from([entry.uri()])
+            1
         };
-
-        let gathered = drag_paths.len();
-        let drag_event_uris = Rc::clone(&drag_paths);
-        let (entries, selection) = (Rc::clone(&self.entries), self.selection.clone());
+        let drag_entries = Rc::clone(&self.entries);
+        let drag_selection = Rc::clone(&self.selection);
+        let event_entries = Rc::clone(&self.entries);
+        let event_selection = Rc::clone(&self.selection);
+        let carry_entries = Rc::clone(&self.entries);
+        let carry_selection = Rc::clone(&self.selection);
         let drag_icon = move |preview: &DragPreview| -> View<Message> {
             if chosen && let Some(custom) = &custom_pile {
                 custom(preview)
             } else {
-                drag::grid_drag_preview(&entries, idx, &selection, preview, gathered)
+                drag::grid_drag_preview(&drag_entries, idx, &drag_selection, preview, gathered)
             }
         };
         let mut tile = overlay![inner]
@@ -892,15 +935,23 @@ impl GridTiles {
         if truncates {
             tile = tile.tooltip(entry.display_name.clone());
         }
-        let mut tile = tile
+        let tile = tile
             .on_press_with(move |mods| Message::ItemClick(win_id, pane_idx, idx, mods))
             .on_secondary_press(move |x, y| {
                 Message::OpenItemMenu(win_id, pane_idx, idx, (x, y), false)
             })
             .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, idx, (x, y), true))
-            .on_drag(move |drag| file_drag_event(win_id, &drag, &drag_event_uris))
-            .draggable_files(drag_paths.iter().cloned(), drag_icon)
-            .accessible_name(entry.display_name.clone());
+            .on_drag(move |drag| {
+                file_drag_event_lazy(win_id, &drag, || {
+                    drag_uris_for(&event_entries, &event_selection, idx).into()
+                })
+            });
+        let mut tile = attach_draggable_files(
+            tile,
+            move || drag_uris_for(&carry_entries, &carry_selection, idx),
+            drag_icon,
+        )
+        .accessible_name(entry.display_name.clone());
 
         if let Some(target) = entry.target_location() {
             if !self.on_wallpaper {
@@ -911,9 +962,7 @@ impl GridTiles {
                 tile = drop_highlight(takes_files(tile, win_id, target, Some(opens)));
             }
         }
-        if let Some(opacity) =
-            item_opacity(&self.cut, &self.dragging, &entry.uri(), entry.is_hidden)
-        {
+        if let Some(opacity) = entry_opacity(&self.cut, &self.dragging, entry) {
             tile = tile.opacity(opacity);
         }
         let tile = if alone || (chosen && self.on_wallpaper) {
@@ -961,15 +1010,28 @@ pub(crate) fn chosen_tile(
     }
 }
 
-fn selected_uris_of(entries: &[FileEntry], selection: &Selection) -> Rc<[String]> {
-    if selection.is_empty() {
-        return Rc::from([]);
+pub(crate) fn drag_uris_for(
+    entries: &[FileEntry],
+    selection: &Selection,
+    idx: usize,
+) -> Vec<String> {
+    if selection.is_chosen(idx) && !selection.is_empty() {
+        selection
+            .chosen()
+            .filter_map(|i| entries.get(i))
+            .map(FileEntry::uri)
+            .collect()
+    } else {
+        entries.get(idx).map(FileEntry::uri).into_iter().collect()
     }
-    selection
-        .chosen()
-        .filter_map(|i| entries.get(i))
-        .map(FileEntry::uri)
-        .collect()
+}
+
+fn attach_draggable_files<V: WidgetInput<Message = Message>>(
+    view: V,
+    uris: impl Fn() -> Vec<String> + 'static,
+    icon: impl Fn(&DragPreview) -> View<Message> + 'static,
+) -> V {
+    view.draggable_files_lazy(uris, icon)
 }
 
 struct GridKey {
@@ -980,7 +1042,7 @@ struct GridKey {
     listed_at: Option<Location>,
     has_search_results: bool,
     entries: Rc<Vec<FileEntry>>,
-    selection: Selection,
+    selection: Rc<Selection>,
     sel_mode: bool,
     grid_zoom: u32,
     cursor: Option<PathBuf>,
@@ -1001,7 +1063,7 @@ impl PartialEq for GridKey {
             && self.listed_at == other.listed_at
             && self.has_search_results == other.has_search_results
             && Rc::ptr_eq(&self.entries, &other.entries)
-            && self.selection == other.selection
+            && Rc::ptr_eq(&self.selection, &other.selection)
             && self.sel_mode == other.sel_mode
             && self.grid_zoom == other.grid_zoom
             && self.cursor == other.cursor
@@ -1029,7 +1091,7 @@ fn build_grid(
         listed_at: pane.listed_at.clone(),
         has_search_results: pane.search_results.is_some(),
         entries: pane.visible_entries_rc(),
-        selection: pane.selection.clone(),
+        selection: Rc::clone(&pane.selection),
         sel_mode: pane.selection_mode,
         grid_zoom: pane.grid_zoom,
         cursor: pane.cursor.clone(),
@@ -1064,14 +1126,12 @@ fn render_grid(key: &GridKey) -> View<Message> {
         .cursor
         .as_ref()
         .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
-    let selected_uris = selected_uris_of(&entries, &key.selection);
 
     let tiles = GridTiles {
         win_id,
         pane_idx,
         entries,
-        selection: key.selection.clone(),
-        selected_uris,
+        selection: Rc::clone(&key.selection),
         sel_mode: key.sel_mode,
         show_tags,
         zoom,
@@ -1129,7 +1189,7 @@ struct ListKey {
     has_search_results: bool,
     search_open: bool,
     unfolds: bool,
-    selection: Selection,
+    selection: Rc<Selection>,
     sel_mode: bool,
     sort_key: SortKey,
     sort_reversed: bool,
@@ -1161,7 +1221,7 @@ impl PartialEq for ListKey {
             && self.has_search_results == other.has_search_results
             && self.search_open == other.search_open
             && self.unfolds == other.unfolds
-            && self.selection == other.selection
+            && Rc::ptr_eq(&self.selection, &other.selection)
             && self.sel_mode == other.sel_mode
             && self.sort_key == other.sort_key
             && self.sort_reversed == other.sort_reversed
@@ -1208,7 +1268,7 @@ fn build_list(
         has_search_results: pane.search_results.is_some(),
         search_open: pane.search_open,
         unfolds: pane.unfolds(),
-        selection: pane.selection.clone(),
+        selection: Rc::clone(&pane.selection),
         sel_mode: pane.selection_mode,
         sort_key: pane.sort_key,
         sort_reversed: pane.sort_reversed,
@@ -1363,7 +1423,7 @@ struct ListCellCtx {
     depths: Option<Rc<Vec<usize>>>,
     unfolds: bool,
     expanded: HashSet<PathBuf>,
-    selection: Selection,
+    selection: Rc<Selection>,
     sel_mode: bool,
     thumbnails: bool,
     show_tags: bool,
@@ -1504,8 +1564,7 @@ struct RowInteractionCtx {
     win_id: WindowId,
     pane_idx: usize,
     entries: Rc<Vec<FileEntry>>,
-    selection: Selection,
-    selected_uris: Rc<[String]>,
+    selection: Rc<Selection>,
     cut: Rc<HashSet<String>>,
     dragging: Rc<HashSet<String>>,
 }
@@ -1518,24 +1577,34 @@ fn decorate_file_row(
 ) -> View<Message> {
     let win_id = ctx.win_id;
     let pane_idx = ctx.pane_idx;
-    let drag_paths: Rc<[String]> = if ctx.selection.is_chosen(at) && !ctx.selected_uris.is_empty() {
-        Rc::clone(&ctx.selected_uris)
+    let gathered = if ctx.selection.is_chosen(at) && !ctx.selection.is_empty() {
+        ctx.selection.len()
     } else {
-        Rc::from([entry.uri()])
+        1
     };
-    let gathered = drag_paths.len();
-    let drag_event_uris = Rc::clone(&drag_paths);
+    let event_entries = Rc::clone(&ctx.entries);
+    let event_selection = Rc::clone(&ctx.selection);
+    let carry_entries = Rc::clone(&ctx.entries);
+    let carry_selection = Rc::clone(&ctx.selection);
     let drag_entries = Rc::clone(&ctx.entries);
-    let drag_selection = ctx.selection.clone();
-    let mut row = row
+    let drag_selection = Rc::clone(&ctx.selection);
+    let row = row
         .on_key(move |keystroke| row_open_key(win_id, keystroke))
         .on_secondary_press(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false))
         .on_finger_menu(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), true))
-        .on_drag(move |drag| file_drag_event(win_id, &drag, &drag_event_uris))
-        .draggable_files(drag_paths.iter().cloned(), move |preview| {
+        .on_drag(move |drag| {
+            file_drag_event_lazy(win_id, &drag, || {
+                drag_uris_for(&event_entries, &event_selection, at).into()
+            })
+        });
+    let mut row = attach_draggable_files(
+        row,
+        move || drag_uris_for(&carry_entries, &carry_selection, at),
+        move |preview| {
             drag::row_drag_preview(&drag_entries, at, &drag_selection, preview, gathered)
-        })
-        .accessible_name(entry.display_name.clone());
+        },
+    )
+    .accessible_name(entry.display_name.clone());
     if let Some(target) = entry.target_location() {
         row = row.on_middle_press(Message::NewTab(win_id, Some(target.clone())));
         if entry.target_uri.is_none() {
@@ -1543,7 +1612,7 @@ fn decorate_file_row(
             row = drop_highlight(takes_files(row, win_id, target, Some(opens)));
         }
     }
-    if let Some(opacity) = item_opacity(&ctx.cut, &ctx.dragging, &entry.uri(), entry.is_hidden) {
+    if let Some(opacity) = entry_opacity(&ctx.cut, &ctx.dragging, entry) {
         row = row.opacity(opacity);
     }
     row.key(list_row_key(win_id, pane_idx, &entry.path))
@@ -1605,7 +1674,7 @@ fn build_list_table(
     let sorted = active_sort(&cols.sort_keys, key);
     let (sort_keys, resized_ids, widths) = (cols.sort_keys, cols.ids, cols.widths);
     let icon_size = key.list_zoom.clamp(16, 64) as f32;
-    let chosen = key.selection.clone();
+    let chosen = Rc::clone(&key.selection);
     let tbl = table(cols.columns, key.entries.len(), move |at, col_idx| {
         cell_ctx.cell(at, col_idx)
     })
@@ -1669,7 +1738,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         depths: key.depths.as_ref().map(Rc::clone),
         unfolds: key.unfolds && !key.search_open,
         expanded: key.expanded_dirs.clone(),
-        selection: key.selection.clone(),
+        selection: Rc::clone(&key.selection),
         sel_mode: key.sel_mode,
         thumbnails: crate::prefs::thumbnails_for(&key.location),
         show_tags,
@@ -1682,8 +1751,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         win_id,
         pane_idx,
         entries: Rc::clone(&entries),
-        selection: key.selection.clone(),
-        selected_uris: selected_uris_of(&entries, &key.selection),
+        selection: Rc::clone(&key.selection),
         cut: Rc::clone(&key.cut),
         dragging: Rc::clone(&key.dragging),
     };
@@ -1942,8 +2010,8 @@ fn strip_column(
                 )
             };
             let drag_entries = Rc::clone(&entries);
-            let drag_uris: Rc<[String]> = Rc::from([entry.uri()]);
-            let drag_event_uris = Rc::clone(&drag_uris);
+            let event_entries = Rc::clone(&entries);
+            let carry_entries = Rc::clone(&entries);
             let menu_dir = dir.clone();
             let menu_path = entry.path.clone();
             let finger_dir = dir.clone();
@@ -1955,7 +2023,7 @@ fn strip_column(
                 sel_mode: false,
                 is_network_page: false,
             };
-            let mut row = strip_row(entry, at, chosen, style)
+            let row = strip_row(entry, at, chosen, style)
                 .selected(chosen)
                 .washed_item(chosen)
                 .on_press(pressed)
@@ -1979,8 +2047,25 @@ fn strip_column(
                         by_finger: true,
                     }))
                 })
-                .on_drag(move |drag| file_drag_event(win_id, &drag, &drag_event_uris))
-                .draggable_files(drag_uris.iter().cloned(), move |preview| {
+                .on_drag(move |drag| {
+                    file_drag_event_lazy(win_id, &drag, || {
+                        event_entries
+                            .get(at)
+                            .map(FileEntry::uri)
+                            .into_iter()
+                            .collect()
+                    })
+                });
+            let mut row = attach_draggable_files(
+                row,
+                move || {
+                    carry_entries
+                        .get(at)
+                        .map(FileEntry::uri)
+                        .into_iter()
+                        .collect()
+                },
+                move |preview| {
                     drag_entries
                         .get(at)
                         .map(|e| {
@@ -1990,8 +2075,9 @@ fn strip_column(
                             )
                         })
                         .unwrap_or_else(empty)
-                })
-                .accessible_name(entry.display_name.clone());
+                },
+            )
+            .accessible_name(entry.display_name.clone());
             if entry.is_dir {
                 let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
                 row = row.on_middle_press(Message::NewTab(
@@ -2005,7 +2091,7 @@ fn strip_column(
                     Some(opens),
                 ));
             }
-            if let Some(opacity) = item_opacity(&cut, &dragging, &entry.uri(), entry.is_hidden) {
+            if let Some(opacity) = entry_opacity(&cut, &dragging, entry) {
                 row = row.opacity(opacity);
             }
             row.key(entry.path.clone())
@@ -2106,8 +2192,7 @@ fn here_column(
         win_id,
         pane_idx,
         entries: Rc::clone(&entries),
-        selection: pane.selection.clone(),
-        selected_uris: selected_uris_of(&entries, &pane.selection),
+        selection: Rc::clone(&pane.selection),
         cut: Rc::clone(marks.cut),
         dragging: Rc::clone(marks.dragging),
     };
@@ -2511,14 +2596,14 @@ fn total_local_storage(devices: &[DiskDevice]) -> (u64, u64) {
     (free, total)
 }
 
-pub(crate) fn file_drag_phase(
+pub(crate) fn file_drag_phase_lazy(
     win_id: WindowId,
     phase: meridian_toolkit::DragPhase,
     origin: (f32, f32),
-    uris: &Rc<[String]>,
+    uris: impl FnOnce() -> Rc<[String]>,
 ) -> Message {
     match phase {
-        meridian_toolkit::DragPhase::Began => Message::DragBegan(win_id, origin, Rc::clone(uris)),
+        meridian_toolkit::DragPhase::Began => Message::DragBegan(win_id, origin, uris()),
         meridian_toolkit::DragPhase::Ended => Message::DragEnded(win_id, false),
         meridian_toolkit::DragPhase::Refused => Message::DragEnded(win_id, true),
         meridian_toolkit::DragPhase::Moved => Message::Noop,
@@ -2527,12 +2612,12 @@ pub(crate) fn file_drag_phase(
 
 /// Maps drag lifecycle phases on file items to messages that dismiss menus,
 /// track dragged source URIs for dimming, and clear them when the drag finishes.
-pub(crate) fn file_drag_event(
+pub(crate) fn file_drag_event_lazy(
     win_id: WindowId,
     drag: &meridian_toolkit::Drag,
-    uris: &Rc<[String]>,
+    uris: impl FnOnce() -> Rc<[String]>,
 ) -> Message {
-    file_drag_phase(
+    file_drag_phase_lazy(
         win_id,
         drag.phase,
         (drag.x - drag.dx, drag.y - drag.dy),
@@ -2689,48 +2774,138 @@ mod tests {
             Some(DRAGGING)
         );
         assert_eq!(item_opacity(&with_uri, &with_uri, uri, true), Some(CUT));
+
+        let mut hidden = FileEntry {
+            path: PathBuf::from("/tmp/demo.txt"),
+            is_hidden: true,
+            ..FileEntry::default()
+        };
+        assert_eq!(entry_opacity(&empty_set, &empty_set, &hidden), Some(HIDDEN));
+        hidden.is_hidden = false;
+        assert_eq!(entry_opacity(&empty_set, &empty_set, &hidden), None);
+        assert_eq!(
+            entry_opacity(&empty_set, &with_uri, &hidden),
+            Some(DRAGGING)
+        );
     }
 
     #[test]
     fn file_drag_phase_maps_drag_phases_to_begin_end_and_refused() {
         let uris: Rc<[String]> = Rc::from(["file:///tmp/a.txt".to_owned()]);
         let origin = (110.0, 75.0);
+        let mut built = 0_usize;
         assert!(matches!(
-            file_drag_phase(
-                WindowId(1),
-                meridian_toolkit::DragPhase::Began,
-                origin,
-                &uris
-            ),
+            file_drag_phase_lazy(WindowId(1), meridian_toolkit::DragPhase::Began, origin, || {
+                built += 1;
+                Rc::clone(&uris)
+            }),
             Message::DragBegan(WindowId(1), (110.0, 75.0), carried) if *carried == *uris
         ));
+        assert_eq!(built, 1);
         assert!(matches!(
-            file_drag_phase(
+            file_drag_phase_lazy(
                 WindowId(1),
                 meridian_toolkit::DragPhase::Moved,
                 origin,
-                &uris
+                || {
+                    built += 1;
+                    Rc::clone(&uris)
+                }
             ),
             Message::Noop
         ));
         assert!(matches!(
-            file_drag_phase(
+            file_drag_phase_lazy(
                 WindowId(1),
                 meridian_toolkit::DragPhase::Ended,
                 origin,
-                &uris
+                || {
+                    built += 1;
+                    Rc::clone(&uris)
+                }
             ),
             Message::DragEnded(WindowId(1), false)
         ));
         assert!(matches!(
-            file_drag_phase(
+            file_drag_phase_lazy(
                 WindowId(1),
                 meridian_toolkit::DragPhase::Refused,
                 origin,
-                &uris
+                || {
+                    built += 1;
+                    Rc::clone(&uris)
+                }
             ),
             Message::DragEnded(WindowId(1), true)
         ));
+        assert_eq!(built, 1, "non-Began phases must not build drag URIs");
+    }
+
+    #[test]
+    fn ctrl_a_shares_selection_and_defers_drag_uris_until_drag() {
+        let entries: Rc<Vec<FileEntry>> = Rc::new(
+            (0..1_000)
+                .map(|i| FileEntry {
+                    path: PathBuf::from(format!("/tmp/bulk/file_{i:04}.txt")),
+                    name: format!("file_{i:04}.txt"),
+                    display_name: format!("file_{i:04}.txt"),
+                    size: 128,
+                    mime_type: "text/plain".to_owned(),
+                    icon_name: "text-x-generic".to_owned(),
+                    ..FileEntry::default()
+                })
+                .collect(),
+        );
+        let mut selection = Selection::default();
+        selection.all(entries.len());
+        let selection = Rc::new(selection);
+
+        let tiles = GridTiles {
+            win_id: WindowId(1),
+            pane_idx: 0,
+            entries: Rc::clone(&entries),
+            selection: Rc::clone(&selection),
+            sel_mode: false,
+            show_tags: false,
+            zoom: 96.0,
+            captions: Rc::from([]),
+            cell: grid_cell(96.0, 0.0),
+            cut: Rc::new(HashSet::new()),
+            dragging: Rc::new(HashSet::new()),
+            on_wallpaper: false,
+            wallpaper_light: false,
+            alone: None,
+            thumbnails: false,
+            is_network_page: false,
+        };
+
+        // Building 40 visible tiles under Ctrl+A keeps a single shared Selection allocation
+        // and builds the 1,000-element URI list lazily on demand.
+        let built_tiles: Vec<View<Message>> = (0..40).map(|idx| tiles.tile(idx)).collect();
+        assert_eq!(built_tiles.len(), 40);
+        assert_eq!(
+            drag_uris_for(&entries, &selection, 0).len(),
+            1_000,
+            "lazy drag provider must yield all selected URIs when a chosen item drags"
+        );
+
+        let mut single = Selection::default();
+        single.press(5, meridian_toolkit::Modifiers::default());
+        assert_eq!(
+            drag_uris_for(&entries, &single, 0),
+            vec!["file:///tmp/bulk/file_0000.txt".to_owned()],
+            "dragging an unselected item must carry only that item's URI"
+        );
+
+        let pill_a = SelPillKey {
+            entries: Rc::clone(&entries),
+            selection: Rc::clone(&selection),
+        };
+        let pill_b = SelPillKey {
+            entries: Rc::clone(&entries),
+            selection: Rc::clone(&selection),
+        };
+        assert!(pill_a == pill_b, "SelPillKey must compare by Rc::ptr_eq");
     }
 
     struct LayoutProbe<F> {

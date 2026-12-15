@@ -97,6 +97,16 @@ pub(crate) fn clamp_gather_offset((dx, dy): (f32, f32), max_distance: f32) -> (f
     }
 }
 
+/// Selects up to `MAX_BACKING` nearest candidate `(key, offset)` pairs by
+/// Euclidean distance before constructing any icon widgets.
+pub(crate) fn pick_nearest_candidates<T>(
+    mut candidates: Vec<(T, (f32, f32))>,
+) -> Vec<(T, (f32, f32))> {
+    candidates.sort_by(|(_, a), (_, b)| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
+    candidates.truncate(MAX_BACKING);
+    candidates
+}
+
 /// Keeps the nearest `MAX_BACKING` fellows and radially clamps their starting offsets.
 pub(crate) fn prepare_fellows(mut fellows: Vec<PileFellow>) -> Vec<PileFellow> {
     fellows.sort_by(|a, b| {
@@ -368,8 +378,9 @@ pub(crate) fn single_card(lead_icon: View<Message>, preview: &DragPreview) -> Vi
     build_pile_for(lead_icon, Vec::new(), DragState::from(preview), 1)
 }
 
-/// Collects realized fellow offsets from `realized` and supplements with
-/// directional fallback offsets when other selected items are scrolled off-screen.
+/// Collects up to `MAX_BACKING` nearest realized fellows before constructing
+/// icon widgets, supplementing with directional fallback offsets when other
+/// selected items are scrolled off-screen.
 pub(crate) fn selection_fellows(
     entries: &[FileEntry],
     lead: usize,
@@ -377,45 +388,57 @@ pub(crate) fn selection_fellows(
     realized: &[Fellow],
     vertical_only: bool,
 ) -> Vec<PileFellow> {
-    let mut seen = HashSet::with_capacity(MAX_BACKING + 1);
-    seen.insert(lead);
-    let mut fellows: Vec<PileFellow> = realized
-        .iter()
-        .filter(|fellow| fellow.cell != lead && seen.insert(fellow.cell))
-        .filter_map(|fellow| {
-            entries.get(fellow.cell).map(|entry| PileFellow {
-                icon: file_icon(entry, CARD_ICON_SIDE, CARD_ICON_RADIUS),
-                offset: (fellow.x, fellow.y),
-                key: fellow.cell,
-            })
-        })
-        .collect();
+    selection_fellows_with(entries, lead, selection, realized, vertical_only, |entry| {
+        file_icon(entry, CARD_ICON_SIDE, CARD_ICON_RADIUS)
+    })
+}
 
-    if fellows.len() < MAX_BACKING {
+fn selection_fellows_with(
+    entries: &[FileEntry],
+    lead: usize,
+    selection: &Selection,
+    realized: &[Fellow],
+    vertical_only: bool,
+    mut build_icon: impl FnMut(&FileEntry) -> View<Message>,
+) -> Vec<PileFellow> {
+    let mut seen = HashSet::with_capacity(realized.len().min(64) + 1);
+    seen.insert(lead);
+    let realized_candidates: Vec<(usize, (f32, f32))> = realized
+        .iter()
+        .filter(|fellow| {
+            fellow.cell != lead && fellow.cell < entries.len() && seen.insert(fellow.cell)
+        })
+        .map(|fellow| (fellow.cell, (fellow.x, fellow.y)))
+        .collect();
+    let mut chosen = pick_nearest_candidates(realized_candidates);
+
+    if chosen.len() < MAX_BACKING {
         let mut fallback_slot = 0_usize;
         for idx in selection.chosen() {
-            if fellows.len() >= MAX_BACKING {
+            if chosen.len() >= MAX_BACKING {
                 break;
             }
-            if !seen.insert(idx) {
+            if idx >= entries.len() || !seen.insert(idx) {
                 continue;
             }
-            let Some(entry) = entries.get(idx) else {
-                continue;
-            };
             let dir = if idx < lead { -1.0 } else { 1.0 };
             let dy = dir * (72.0 + fallback_slot as f32 * 44.0);
             let dx = if vertical_only { 0.0 } else { dir * 48.0 };
-            fellows.push(PileFellow {
-                icon: file_icon(entry, CARD_ICON_SIDE, CARD_ICON_RADIUS),
-                offset: (dx, dy),
-                key: idx,
-            });
+            chosen.push((idx, (dx, dy)));
             fallback_slot += 1;
         }
     }
 
-    fellows
+    chosen
+        .into_iter()
+        .filter_map(|(idx, offset)| {
+            entries.get(idx).map(|entry| PileFellow {
+                icon: build_icon(entry),
+                offset,
+                key: idx,
+            })
+        })
+        .collect()
 }
 
 /// Builds a drag preview for a Grid item (single card or multi-item gathered stack).
@@ -744,5 +767,32 @@ mod tests {
         assert!(ask_driver.shows("2"));
         assert!(ask_driver.shows("?"), "Ask action shows ? badge");
         assert!(!ask_driver.shows("+"));
+    }
+
+    #[test]
+    fn selection_fellows_picks_top_three_before_building_icons() {
+        let entries: Vec<FileEntry> = (0..40)
+            .map(|i| sample_entry(&format!("file_{i:02}.txt")))
+            .collect();
+        let mut selection = Selection::default();
+        selection.all(entries.len());
+
+        // Realized fellows arranged from farthest to nearest so sorting matters.
+        let realized: Vec<Fellow> = (1..40)
+            .map(|i| Fellow {
+                cell: i,
+                x: (40 - i) as f32 * 10.0,
+                y: 0.0,
+            })
+            .collect();
+
+        let mut built = 0_usize;
+        let fellows = selection_fellows_with(&entries, 0, &selection, &realized, false, |_| {
+            built += 1;
+            empty()
+        });
+        assert_eq!(built, MAX_BACKING);
+        let keys: Vec<usize> = fellows.iter().map(|f| f.key).collect();
+        assert_eq!(keys, vec![39, 38, 37]);
     }
 }
