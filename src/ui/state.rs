@@ -1240,6 +1240,7 @@ pub enum Message {
     ClearSelection(WindowId),
     EnterSelectionMode(WindowId),
     ExitSelectionMode(WindowId),
+    ToggleSelectionMode(WindowId),
     OpenSelected(WindowId),
 
     // Context menus

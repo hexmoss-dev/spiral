@@ -85,6 +85,10 @@ pub fn decorate(
                     .suggested()
                     .on_press(Message::ExitSelectionMode(win_id)),
             )
+            .menu(vec![
+                MenuItem::new(tr!("selection-mode"), Message::ToggleSelectionMode(win_id))
+                    .checked(true),
+            ])
             .action_pill(actions);
     }
 
@@ -388,6 +392,10 @@ pub fn decorate(
         page_menu.push(
             MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
                 .checked(pane.show_hidden),
+        );
+        page_menu.push(
+            MenuItem::new(tr!("selection-mode"), Message::ToggleSelectionMode(win_id))
+                .checked(pane.selection_mode),
         );
     }
     if !narrow {

@@ -578,6 +578,7 @@ impl SpiralApp {
                     (tr!("undo"), vec!["<Control>z".into()]),
                     (tr!("redo"), vec!["<Control><Shift>z".into()]),
                     (tr!("show-hidden-files"), vec!["<Control>h".into()]),
+                    (tr!("selection-mode"), vec!["<Control><Shift>s".into()]),
                     (tr!("invert-selection"), vec!["<Control><Shift>i".into()]),
                 ],
             },
@@ -3998,7 +3999,7 @@ impl SpiralApp {
     fn on_enter_selection_mode(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
-            if w.kind != WindowKind::Desktop {
+            if w.kind != WindowKind::Desktop && w.pane().location != Location::Computer {
                 w.pane_mut().selection_mode = true;
             }
         }
@@ -4009,6 +4010,30 @@ impl SpiralApp {
             let pane = w.pane_mut();
             pane.selection_mode = false;
             pane.clear_selection();
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    fn on_toggle_selection_mode(&mut self, wid: WindowId) {
+        let exited = self.win_mut(wid).is_some_and(|w| {
+            w.context_menu = None;
+            if w.kind == WindowKind::Desktop || w.pane().location == Location::Computer {
+                return false;
+            }
+            let pane = w.pane_mut();
+            if pane.selection_mode {
+                pane.selection_mode = false;
+                pane.selection.clear();
+                true
+            } else {
+                pane.location_editing = false;
+                pane.location_completion = None;
+                pane.selection_mode = true;
+                false
+            }
+        });
+        if exited {
+            self.refresh_details_metadata(wid);
         }
     }
 
@@ -6602,6 +6627,7 @@ impl SpiralApp {
             Message::ClearSelection(wid) => self.on_clear_selection(wid),
             Message::EnterSelectionMode(wid) => self.on_enter_selection_mode(wid),
             Message::ExitSelectionMode(wid) => self.on_exit_selection_mode(wid),
+            Message::ToggleSelectionMode(wid) => self.on_toggle_selection_mode(wid),
             other => return Some(other),
         }
         None
@@ -7556,6 +7582,7 @@ fn window_shortcuts(mut body: Body<Message>, win: &WindowState) -> Body<Message>
         ("<Control>z", Message::Undo(wid)),
         ("<Control><Shift>z", Message::Redo(wid)),
         ("<Control>s", Message::OpenSelectPattern(wid)),
+        ("<Control><Shift>s", Message::ToggleSelectionMode(wid)),
         ("<Control>comma", Message::OpenPreferences(wid)),
         ("<Control>1", Message::SetViewMode(wid, ViewMode::Grid)),
         ("<Control>2", Message::SetViewMode(wid, ViewMode::List)),
@@ -8973,6 +9000,8 @@ mod tests {
         });
         assert!(!has_select);
         driver.send(Message::EnterSelectionMode(wid));
+        assert!(!driver.with(|app| app.windows[0].pane().selection_mode));
+        driver.send(Message::ToggleSelectionMode(wid));
         assert!(!driver.with(|app| app.windows[0].pane().selection_mode));
     }
 
@@ -11145,7 +11174,13 @@ mod tests {
                 label == &tr!("preferences") && keys.iter().any(|k| k == "<Control>comma")
             })
         });
+        let has_selection_mode = sections.iter().any(|section| {
+            section.shortcuts.iter().any(|(label, keys)| {
+                label == &tr!("selection-mode") && keys.iter().any(|k| k == "<Control><Shift>s")
+            })
+        });
         assert!(has_prefs);
+        assert!(has_selection_mode);
     }
 
     #[test]

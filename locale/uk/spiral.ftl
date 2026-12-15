@@ -492,6 +492,7 @@ count-selected =
         [many] Вибрано { $count }
        *[other] Вибрано { $count }
     }
+selection-mode = Режим вибору
 done = Готово
 search-files = Шукати файли…
 card-view = У вигляді карток

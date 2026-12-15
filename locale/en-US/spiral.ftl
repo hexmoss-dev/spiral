@@ -473,6 +473,7 @@ count-selected =
         [one] { $count } Selected
        *[other] { $count } Selected
     }
+selection-mode = Selection Mode
 done = Done
 search-files = Search files…
 card-view = Card View
