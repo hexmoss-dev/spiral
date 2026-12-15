@@ -1,11 +1,12 @@
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use spiral_vfs_fuse::{VfsError, VfsResult};
 use tokio::sync::Semaphore;
 use ureq::http::{Request, Response};
-use ureq::{Agent, Body, Error as UreqError};
+use ureq::{Agent, Body, Error as UreqError, SendBody};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -49,7 +50,28 @@ impl From<VfsError> for DavError {
 pub(crate) enum RequestBody {
     Empty,
     Bytes(Vec<u8>),
-    File { file: File, len: u64 },
+    File {
+        file: File,
+        len: u64,
+        cancel: Arc<AtomicBool>,
+    },
+}
+
+struct CancelableFileReader {
+    file: File,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Read for CancelableFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "upload canceled",
+            ));
+        }
+        self.file.read(buf)
+    }
 }
 
 pub(crate) struct RawResponse {
@@ -316,16 +338,23 @@ fn dispatch_once(
                 .map_err(|err| map_http_build_error(&err))?;
             agent.run(req)
         }
-        RequestBody::File { file, len } => {
+        RequestBody::File { file, len, cancel } => {
+            if cancel.load(Ordering::Acquire) {
+                return Err(DavError::Vfs(VfsError::Canceled));
+            }
             let mut cloned = file
                 .try_clone()
                 .map_err(|err| DavError::Vfs(VfsError::from_io(&err)))?;
             cloned
                 .seek(SeekFrom::Start(0))
                 .map_err(|err| DavError::Vfs(VfsError::from_io(&err)))?;
+            let reader = CancelableFileReader {
+                file: cloned,
+                cancel: Arc::clone(cancel),
+            };
             let req = builder
                 .header("Content-Length", len.to_string())
-                .body(cloned)
+                .body(SendBody::from_owned_reader(reader))
                 .map_err(|err| map_http_build_error(&err))?;
             agent.run(req)
         }
@@ -352,6 +381,9 @@ fn map_transport_error(err: UreqError, url: &Url) -> DavError {
         UreqError::RequireHttpsOnly(_) => DavError::Vfs(VfsError::Io(
             "refused redirect downgrade from HTTPS to HTTP".to_owned(),
         )),
+        UreqError::Io(io_err) if io_err.kind() == io::ErrorKind::Interrupted => {
+            DavError::Vfs(VfsError::Canceled)
+        }
         UreqError::Io(io_err) if io_err.kind() == io::ErrorKind::TimedOut => {
             DavError::Vfs(VfsError::TimedOut)
         }

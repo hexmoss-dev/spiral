@@ -1370,3 +1370,114 @@ async fn read_ahead_cache_invalidates_after_flush_truncate_and_copy() {
         Bytes::from_static(b"copied-payload")
     );
 }
+
+#[tokio::test]
+async fn cancelled_flush_aborts_in_flight_put_without_completing_upload() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().expect("addr");
+    let put_started = Arc::new(AtomicBool::new(false));
+    let put_completed = Arc::new(AtomicBool::new(false));
+    let put_started_srv = Arc::clone(&put_started);
+    let put_completed_srv = Arc::clone(&put_completed);
+    let server = thread::spawn(move || {
+        // Handle OPTIONS / + PROPFIND / (connect), PROPFIND /big.bin (create), then PUT /big.bin.
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0_usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if req_line.starts_with("OPTIONS ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, GET, PUT, DELETE\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if req_line.starts_with("PROPFIND / ") {
+                let xml = b"<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+                let head = format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    xml.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(xml);
+            } else if req_line.starts_with("PROPFIND ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if req_line.starts_with("PUT ") {
+                put_started_srv.store(true, Ordering::SeqCst);
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total = 0_usize;
+                while total < content_len {
+                    thread::sleep(Duration::from_millis(5));
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => total += n,
+                    }
+                }
+                if total == content_len && content_len > 0 {
+                    put_completed_srv.store(true, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                break;
+            }
+        }
+    });
+
+    let spool_dir = TempDir::new().expect("spool dir");
+    let uri = RemoteUri::parse(&format!("dav://127.0.0.1:{}/", addr.port())).expect("uri");
+    let backend =
+        DavBackend::connect_with_prompt(connect_request(uri, &spool_dir, None), |_| async {
+            panic!("unexpected prompt")
+        })
+        .await
+        .expect("backend");
+    let root = backend.root_id();
+    let (_attr, wh) = backend
+        .create(
+            &root,
+            "big.bin",
+            0o644,
+            (libc::O_WRONLY | libc::O_CREAT).cast_unsigned(),
+        )
+        .await
+        .expect("create");
+    // Write 12 MiB (larger than Linux loopback TCP buffers) so ureq streams chunks across
+    // the cancellation boundary rather than finishing in kernel buffers before cancel fires.
+    let payload = Bytes::from(vec![b'Z'; 12 * 1024 * 1024]);
+    backend.write(wh, 0, payload).await.expect("write");
+
+    let flush_fut = backend.flush(wh);
+    let timed = tokio::time::timeout(Duration::from_millis(80), flush_fut).await;
+    assert!(timed.is_err(), "flush should be cancelled mid-upload");
+
+    // Give server thread time to observe EOF/abort rather than full 1 MiB completion.
+    let _ = server.join();
+    assert!(
+        put_started.load(Ordering::SeqCst),
+        "PUT should have started"
+    );
+    assert!(
+        !put_completed.load(Ordering::SeqCst),
+        "aborted flush must cancel the underlying PUT instead of completing it in the background"
+    );
+}

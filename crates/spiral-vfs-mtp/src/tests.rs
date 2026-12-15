@@ -57,6 +57,7 @@ struct FakeState {
     upload_chunk_gate: Option<ReadGate>,
     fail_upload_with: Option<VfsError>,
     fail_read_with: Option<VfsError>,
+    fail_move_with: Option<VfsError>,
     oversized_read: bool,
     fail_upload_after_chunks: Option<usize>,
     upload_chunks_seen: usize,
@@ -78,6 +79,7 @@ impl FakeState {
             upload_chunk_gate: None,
             fail_upload_with: None,
             fail_read_with: None,
+            fail_move_with: None,
             oversized_read: false,
             fail_upload_after_chunks: None,
             upload_chunks_seen: 0,
@@ -308,6 +310,9 @@ impl MtpSession for FakeSession {
     ) -> VfsResult<()> {
         let _active = ConcurrencyGuard::enter(&self.state);
         let mut state = self.state.lock().expect("fake state lock");
+        if let Some(err) = state.fail_move_with.clone() {
+            return Err(err);
+        }
         let entry = state.objects.get_mut(&handle).ok_or(VfsError::NotFound)?;
         entry.meta.storage_id = new_storage_id;
         entry.meta.parent_handle = new_parent_handle.unwrap_or(0);
@@ -1305,4 +1310,132 @@ async fn oversized_read_chunk_returns_io_error() {
         harness.backend.read(rh, 0, 12).await,
         Err(VfsError::Io(_))
     ));
+}
+
+#[tokio::test]
+async fn failed_overwrite_flush_preserves_existing_mtp_object() {
+    let harness = build_harness(vec![storage(1, "Internal", "", true)], true, 8);
+    {
+        let mut state = harness.state.lock().expect("fake state lock");
+        state.insert_file(1, 0, 10, "photo.jpg", b"original-photo-bytes");
+        state.fail_upload_with = Some(VfsError::NoSpace);
+    }
+    let root = NodeId::Storage(1).to_remote_id();
+    let file_id = NodeId::Object {
+        storage_id: 1,
+        handle: 10,
+    }
+    .to_remote_id();
+    let wh = harness
+        .backend
+        .open_write(&file_id, libc::O_TRUNC.cast_unsigned())
+        .await
+        .expect("open_write");
+    harness
+        .backend
+        .write(wh, 0, Bytes::from_static(b"replacement-bytes"))
+        .await
+        .expect("write");
+    assert_eq!(harness.backend.flush(wh).await, Err(VfsError::NoSpace));
+    let _ = harness.backend.release(OpenHandle::Write(wh)).await;
+
+    let kept = harness
+        .backend
+        .lookup(&root, "photo.jpg")
+        .await
+        .expect("original file must still exist after failed upload");
+    let rh = harness.backend.open_read(&kept.id).await.expect("open");
+    assert_eq!(
+        harness
+            .backend
+            .read(rh, 0, 64)
+            .await
+            .expect("read")
+            .as_ref(),
+        b"original-photo-bytes"
+    );
+}
+
+#[tokio::test]
+async fn failed_truncate_preserves_existing_mtp_object() {
+    let harness = build_harness(vec![storage(1, "Internal", "", true)], true, 8);
+    {
+        let mut state = harness.state.lock().expect("fake state lock");
+        state.insert_file(1, 0, 10, "notes.txt", b"important-notes");
+        state.fail_upload_with = Some(VfsError::NoSpace);
+    }
+    let root = NodeId::Storage(1).to_remote_id();
+    let file_id = NodeId::Object {
+        storage_id: 1,
+        handle: 10,
+    }
+    .to_remote_id();
+    let err = harness
+        .backend
+        .setattr(
+            &file_id,
+            SetAttr {
+                size: Some(4),
+                ..SetAttr::default()
+            },
+        )
+        .await
+        .expect_err("truncate upload should fail");
+    assert_eq!(err, VfsError::NoSpace);
+
+    let kept = harness
+        .backend
+        .lookup(&root, "notes.txt")
+        .await
+        .expect("original file must still exist after failed truncate");
+    let rh = harness.backend.open_read(&kept.id).await.expect("open");
+    assert_eq!(
+        harness
+            .backend
+            .read(rh, 0, 64)
+            .await
+            .expect("read")
+            .as_ref(),
+        b"important-notes"
+    );
+}
+
+#[tokio::test]
+async fn failed_rename_over_existing_preserves_target_mtp_object() {
+    let harness = build_harness(vec![storage(1, "Internal", "", true)], true, 8);
+    {
+        let mut state = harness.state.lock().expect("fake state lock");
+        state.insert_dir(1, 0, 20, "Inbox");
+        state.insert_file(1, 20, 10, "draft.txt", b"new-draft");
+        state.insert_file(1, 0, 11, "final.txt", b"precious-final");
+        state.fail_move_with = Some(VfsError::Io("simulated move failure".to_owned()));
+    }
+    let root = NodeId::Storage(1).to_remote_id();
+    let inbox = NodeId::Object {
+        storage_id: 1,
+        handle: 20,
+    }
+    .to_remote_id();
+    assert!(
+        harness
+            .backend
+            .rename(&inbox, "draft.txt", &root, "final.txt", 0)
+            .await
+            .is_err()
+    );
+    let kept = harness
+        .backend
+        .lookup(&root, "final.txt")
+        .await
+        .expect("target file must survive failed move");
+    let rh = harness.backend.open_read(&kept.id).await.expect("open");
+    assert_eq!(
+        harness
+            .backend
+            .read(rh, 0, 64)
+            .await
+            .expect("read")
+            .as_ref(),
+        b"precious-final"
+    );
 }

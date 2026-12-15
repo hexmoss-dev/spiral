@@ -43,6 +43,9 @@ pub struct FuseConfig {
     pub max_cache_entries: usize,
     pub metadata_timeout: Duration,
     pub io_timeout: Duration,
+    /// Optional total deadline for `flush` and `fsync`. Whole-object spooling backends
+    /// leave this `None` and enforce per-step network timeouts plus `FUSE_INTERRUPT`.
+    pub flush_timeout: Option<Duration>,
     pub max_write: u32,
     pub uid: u32,
     pub gid: u32,
@@ -55,6 +58,7 @@ impl Default for FuseConfig {
             max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
             metadata_timeout: DEFAULT_METADATA_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            flush_timeout: Some(DEFAULT_IO_TIMEOUT),
             max_write: DEFAULT_MAX_WRITE,
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
@@ -324,6 +328,18 @@ impl<B: VfsBackend> FuseAdapter<B> {
     where
         Fut: Future<Output = VfsResult<T>>,
     {
+        self.run_op_maybe_timeout(unique, Some(timeout), fut).await
+    }
+
+    async fn run_op_maybe_timeout<T, Fut>(
+        &self,
+        unique: u64,
+        timeout: Option<Duration>,
+        fut: Fut,
+    ) -> VfsResult<T>
+    where
+        Fut: Future<Output = VfsResult<T>>,
+    {
         let token = CancellationToken::new();
         {
             let mut map = self
@@ -337,11 +353,19 @@ impl<B: VfsBackend> FuseAdapter<B> {
             unique,
             inflight: &self.inner.inflight,
         };
-        tokio::select! {
-            biased;
-            () = token.cancelled() => Err(VfsError::Canceled),
-            outcome = tokio::time::timeout(timeout, fut) => {
-                outcome.map_err(|_| VfsError::TimedOut)?
+        if let Some(limit) = timeout {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(VfsError::Canceled),
+                outcome = tokio::time::timeout(limit, fut) => {
+                    outcome.map_err(|_| VfsError::TimedOut)?
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(VfsError::Canceled),
+                outcome = fut => outcome,
             }
         }
     }
@@ -1047,9 +1071,9 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             return Ok(());
         };
         let outcome = self
-            .run_op(
+            .run_op_maybe_timeout(
                 req.unique,
-                self.inner.config.io_timeout,
+                self.inner.config.flush_timeout,
                 self.inner.backend.flush(write),
             )
             .await;
@@ -1070,9 +1094,9 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             return Ok(());
         };
         let outcome = self
-            .run_op(
+            .run_op_maybe_timeout(
                 req.unique,
-                self.inner.config.io_timeout,
+                self.inner.config.flush_timeout,
                 self.inner.backend.fsync(write, datasync),
             )
             .await;

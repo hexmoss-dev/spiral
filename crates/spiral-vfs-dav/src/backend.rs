@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -76,7 +76,10 @@ impl WorkerFactory for DavFactory {
         Ok(ConnectedBackend {
             backend,
             events: None,
-            fuse_config: FuseConfig::default(),
+            fuse_config: FuseConfig {
+                flush_timeout: None,
+                ..FuseConfig::default()
+            },
         })
     }
 
@@ -379,13 +382,35 @@ impl DavBackend {
     }
 
     async fn upload_spool(&self, rel_path: &str, spool: &SpoolFile) -> VfsResult<u64> {
+        struct CancelOnDrop {
+            flag: Arc<AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(true, Ordering::Release);
+                }
+            }
+        }
+
         let len = spool.len();
         let file = spool.reader()?;
         let url = self.client.request_url(rel_path, false)?;
-        self.client
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut guard = CancelOnDrop {
+            flag: Arc::clone(&cancel),
+            armed: true,
+        };
+        let result = self
+            .client
             .run_blocking(move |client| {
-                let raw =
-                    client.send_blocking("PUT", &url, &[], RequestBody::File { file, len })?;
+                let raw = client.send_blocking(
+                    "PUT",
+                    &url,
+                    &[],
+                    RequestBody::File { file, len, cancel },
+                )?;
                 let status = raw.response.status().as_u16();
                 if !(200..300).contains(&status) {
                     return Err(DavError::Vfs(map_http_status(status, "PUT")));
@@ -393,7 +418,9 @@ impl DavBackend {
                 Ok(len)
             })
             .await
-            .map_err(DavError::into_vfs)
+            .map_err(DavError::into_vfs);
+        guard.armed = false;
+        result
     }
 
     async fn send_transfer_method(

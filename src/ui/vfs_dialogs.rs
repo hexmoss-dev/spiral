@@ -541,11 +541,6 @@ fn host_key_dialog<M: Clone + 'static>(
         return alert(tr!("changed-host-key-title"))
             .body(body)
             .answer(tr!("cancel"), Answer::Plain, map(PromptAction::Cancel))
-            .answer(
-                tr!("connect-anyway"),
-                Answer::Destructive,
-                map(PromptAction::Submit),
-            )
             .no_scrim()
             .into();
     }
