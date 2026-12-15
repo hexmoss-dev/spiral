@@ -334,6 +334,10 @@ fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> 
         .into()
 }
 
+pub(crate) fn toast_key(notice: &ToastNotice) -> (&'static str, u64, &str) {
+    ("toast", notice.id, notice.message.as_str())
+}
+
 fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
     let mut t = meridian_toolkit::toast(notice.message.clone(), Message::DismissToast(win_id))
         .timeout(std::time::Duration::from_secs(5));
@@ -353,7 +357,7 @@ fn toast_view(win_id: WindowId, notice: &ToastNotice) -> View<Message> {
         }
         None => {}
     }
-    t.key("toast").into()
+    t.key(toast_key(notice)).into()
 }
 
 /// The card of `dlg`, over a window `window` large where it is shown over one.

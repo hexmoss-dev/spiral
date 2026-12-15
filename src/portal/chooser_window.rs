@@ -190,7 +190,6 @@ pub enum Message {
     UnlockPassphrase(u64, Secret),
     ConfirmUnlock(u64),
     DismissUnlock(u64),
-    DeviceUnlocked(u64, Result<String, String>),
     DeviceMounted(u64, Result<PathBuf, String>),
     EjectDevice(u64, Box<DiskDevice>),
     DeviceUnmounted(u64, Result<(), String>),
@@ -665,30 +664,14 @@ impl PortalApp {
         };
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let res =
-                crate::disks::unlock_device(&prompt.object_path, prompt.passphrase.as_str()).await;
-            sender.send(Message::DeviceUnlocked(id, res));
+            let res = crate::disks::unlock_and_mount_device(
+                &prompt.object_path,
+                prompt.passphrase.as_str(),
+            )
+            .await;
+            sender.send(Message::DeviceMounted(id, res));
         })
         .detach();
-    }
-
-    fn finish_device_unlock(&mut self, id: u64, unlocked: Result<String, String>) {
-        match unlocked {
-            Ok(cleartext) => {
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    let mounted = crate::disks::mount_device(&cleartext).await;
-                    sender.send(Message::DeviceMounted(id, mounted));
-                })
-                .detach();
-            }
-            Err(error) => {
-                self.read_devices();
-                if let Some(s) = self.session_mut(id) {
-                    s.error = Some(error);
-                }
-            }
-        }
     }
 
     fn update_unlock(&mut self, message: Message) -> Option<Message> {
@@ -706,7 +689,6 @@ impl PortalApp {
                     s.unlock = None;
                 }
             }
-            Message::DeviceUnlocked(id, res) => self.finish_device_unlock(id, res),
             other => return Some(other),
         }
         None
@@ -3386,7 +3368,7 @@ mod tests {
             "dismissing the unlock dialog must keep the chooser open"
         );
 
-        driver.send(Message::DeviceUnlocked(id, Err("wrong passphrase".into())));
+        driver.send(Message::DeviceMounted(id, Err("wrong passphrase".into())));
         assert_eq!(
             driver.with(|app| app.sessions[0].error.clone()),
             Some("wrong passphrase".to_owned())

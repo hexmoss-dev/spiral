@@ -611,10 +611,9 @@ fn device_row(
     let win_id = ctx.win_id;
     let loc = dev.mount_point.clone().map(Location::Path);
     let chosen = loc.as_ref().is_some_and(|l| l == ctx.active_loc);
-    let spinning = ctx
-        .busy_devices
-        .get(dev.busy_key())
-        .is_some_and(|op| op.shows_spinner());
+    let spinning = dev
+        .busy_op(ctx.busy_devices)
+        .is_some_and(DeviceOp::shows_spinner);
     let dim_row = row_hidden || (!dev.is_mounted && !spinning);
     let dim_label = !dim_row && !dev.is_mounted;
     let mut item = overlay![device_row_content(win_id, dev, chosen, spinning, dim_label)]
