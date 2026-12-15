@@ -1249,3 +1249,47 @@ fn search_filters_adapt_to_location_and_stay_accessible_when_narrow() {
     );
     assert!(!driver.shows(&tr!("any-time")));
 }
+
+#[test]
+fn source_items_dim_during_drag_and_clear_on_end_or_cancel() {
+    let ws = TestWorkspace::new();
+    let alpha = ws.write_file("alpha.txt", b"a");
+    let beta = ws.write_file("beta.txt", b"b");
+    let uris: std::rc::Rc<[String]> = std::rc::Rc::from([uri_of_path(&alpha), uri_of_path(&beta)]);
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+
+    for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+        driver.send(Message::SetViewMode(wid, mode));
+        driver.send(Message::DragBegan(
+            wid,
+            (24.0, 24.0),
+            std::rc::Rc::clone(&uris),
+        ));
+        assert!(
+            driver.with(|app| {
+                app.dragging_uris().contains(&uris[0]) && app.dragging_uris().contains(&uris[1])
+            }),
+            "dragged source URIs must be tracked while dragging in {mode:?}"
+        );
+        assert!(driver.shows("alpha.txt"));
+
+        driver.send(Message::DragEnded(wid, false));
+        assert!(
+            driver.with(|app| app.dragging_uris().is_empty()),
+            "dragged source URIs must clear on drag end in {mode:?}"
+        );
+
+        driver.send(Message::DragBegan(
+            wid,
+            (24.0, 24.0),
+            std::rc::Rc::clone(&uris),
+        ));
+        assert_eq!(driver.with(|app| app.dragging_uris().len()), 2);
+        driver.send(Message::DragEnded(wid, true));
+        assert!(
+            driver.with(|app| app.dragging_uris().is_empty()),
+            "dragged source URIs must clear on cancel in {mode:?}"
+        );
+    }
+}

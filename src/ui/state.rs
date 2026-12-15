@@ -1322,8 +1322,10 @@ pub enum Message {
     DesktopSpecialClick(WindowId, String, Modifiers),
     DesktopSpecialMenu(WindowId, String, (f32, f32)),
     /// Files' icons taken up by a drag, from where it came down on the
-    /// surface; the menu goes.
-    DragBegan(WindowId, (f32, f32)),
+    /// surface, with the URIs carried; the menu goes and source items dim.
+    DragBegan(WindowId, (f32, f32), Rc<[String]>),
+    /// A file drag ended or was refused (`true` on cancel); source dimming clears.
+    DragEnded(WindowId, bool),
     /// The pointer dragged over the empty desktop, drawing a band.
     DesktopBand(WindowId, DragStep),
     /// Home, the trash or a drive on the desktop dragged by the pointer.

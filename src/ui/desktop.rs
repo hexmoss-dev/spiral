@@ -36,8 +36,8 @@ use crate::ui::dialogs::DesktopCard;
 use crate::ui::drag::{self, PileFellow};
 use crate::ui::state::{DesktopOutput, Message, WindowId, WindowState};
 use crate::ui::views::{
-    DragPreviewFn, EMBLEM, GridTiles, chosen_tile, drop_highlight, dropped_files, file_icon,
-    grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
+    DRAGGING, DragPreviewFn, EMBLEM, FileMarks, GridTiles, chosen_tile, drop_highlight,
+    dropped_files, file_icon, grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
 };
 
 /// How long files dropped from elsewhere are waited for to put them where
@@ -79,6 +79,8 @@ pub(crate) struct Desktop {
     /// Where the icons being dragged were taken up: the display and the
     /// point on it.
     pub(crate) grabbed: Option<(String, (f32, f32))>,
+    /// Special desktop item ids dimmed while an in-flight drag carries them.
+    pub(crate) dragging_specials: HashSet<String>,
     /// Files dropped from elsewhere, to stand where they were let go once
     /// they arrive.
     expected: Vec<Expected>,
@@ -199,6 +201,7 @@ impl Desktop {
             cursor: None,
             typed: (String::new(), None),
             grabbed: None,
+            dragging_specials: HashSet::new(),
             expected: Vec::new(),
             band: None,
             facts: HashMap::new(),
@@ -333,7 +336,7 @@ impl Desktop {
         &self,
         win: &WindowState,
         overlays: Vec<View<Message>>,
-        cut: &Rc<HashSet<String>>,
+        marks: FileMarks<'_>,
     ) -> Vec<Surface<Message>> {
         let prefs = crate::prefs::desktop();
         let pane = win.pane();
@@ -367,7 +370,8 @@ impl Desktop {
             zoom,
             captions: Rc::clone(&captions),
             cell,
-            cut: Rc::clone(cut),
+            cut: Rc::clone(marks.cut),
+            dragging: Rc::clone(marks.dragging),
             on_wallpaper: true,
             wallpaper_light: false,
             alone: alone_file,
@@ -450,6 +454,7 @@ impl Desktop {
                         (
                             self.chosen.contains(&special.id),
                             alone_special == Some(&special.id),
+                            self.dragging_specials.contains(&special.id),
                         ),
                         wallpaper_light,
                         zoom,
@@ -1108,7 +1113,7 @@ fn desktop_spinner_badge(zoom: f32) -> View<Message> {
 fn special_tile(
     win_id: WindowId,
     special: &SpecialItem,
-    (chosen, alone): (bool, bool),
+    (chosen, alone, dragged): (bool, bool, bool),
     wallpaper_light: bool,
     zoom: f32,
     (width, height): (f32, f32),
@@ -1222,6 +1227,11 @@ fn special_tile(
             wallpaper_light,
             overflowing,
         )
+    } else {
+        tile
+    };
+    let tile = if dragged {
+        tile.opacity(DRAGGING)
     } else {
         tile
     };
