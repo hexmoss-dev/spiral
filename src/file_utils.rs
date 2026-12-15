@@ -531,26 +531,53 @@ pub fn mime_description(mime: &str) -> String {
     }
 }
 
+fn decimal_unit(step: usize) -> String {
+    match step {
+        0 => tr!("unit-bytes"),
+        1 => tr!("unit-kb"),
+        2 => tr!("unit-mb"),
+        3 => tr!("unit-gb"),
+        4 => tr!("unit-tb"),
+        _ => tr!("unit-pb"),
+    }
+}
+
+fn binary_unit(step: usize) -> String {
+    match step {
+        0 => tr!("unit-bytes"),
+        1 => tr!("unit-kib"),
+        2 => tr!("unit-mib"),
+        3 => tr!("unit-gib"),
+        4 => tr!("unit-tib"),
+        _ => tr!("unit-pib"),
+    }
+}
+
 pub fn format_size(bytes: u64, units: SizeUnits) -> String {
-    let (base, suffixes): (f64, &[&str]) = match units {
-        SizeUnits::Decimal => (1000.0, &["B", "kB", "MB", "GB", "TB", "PB"]),
-        SizeUnits::Binary => (1024.0, &["B", "KiB", "MiB", "GiB", "TiB", "PiB"]),
+    const MAX_STEP: usize = 5;
+    let base = match units {
+        SizeUnits::Decimal => 1000.0,
+        SizeUnits::Binary => 1024.0,
     };
     if bytes < base as u64 {
-        return format!("{bytes} B");
+        return format!("{bytes} {}", tr!("unit-bytes"));
     }
     let mut val = bytes as f64;
-    let mut idx = 0usize;
-    while val >= base && idx + 1 < suffixes.len() {
+    let mut step = 0usize;
+    while val >= base && step < MAX_STEP {
         val /= base;
-        idx += 1;
+        step += 1;
     }
+    let unit = match units {
+        SizeUnits::Decimal => decimal_unit(step),
+        SizeUnits::Binary => binary_unit(step),
+    };
     if val >= 100.0 {
-        format!("{val:.0} {}", suffixes[idx])
+        format!("{val:.0} {unit}")
     } else if val >= 10.0 {
-        format!("{val:.1} {}", suffixes[idx])
+        format!("{val:.1} {unit}")
     } else {
-        format!("{val:.2} {}", suffixes[idx])
+        format!("{val:.2} {unit}")
     }
 }
 
@@ -1035,7 +1062,10 @@ mod tests {
     fn size_formatting_respects_decimal_and_binary() {
         assert_eq!(format_size(500, SizeUnits::Decimal), "500 B");
         assert_eq!(format_size(1500, SizeUnits::Decimal), "1.50 kB");
+        assert_eq!(format_size(2_500_000, SizeUnits::Decimal), "2.50 MB");
         assert_eq!(format_size(1024, SizeUnits::Binary), "1.00 KiB");
+        assert_eq!(format_size(1024 * 1024, SizeUnits::Binary), "1.00 MiB");
+        assert_eq!(format_size(1024_u64.pow(5), SizeUnits::Binary), "1.00 PiB");
     }
 
     #[test]
