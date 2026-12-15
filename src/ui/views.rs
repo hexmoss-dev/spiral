@@ -78,7 +78,7 @@ const STAR: f32 = 40.0;
 const STRIP_COLUMN: f32 = 240.0;
 const STRIP_ROW: f32 = 34.0;
 /// How large the lock and the link mark beside an icon are.
-const EMBLEM: f32 = 18.0;
+const EMBLEM: f32 = 16.0;
 /// Inner padding of a grid or desktop icon tile.
 pub(crate) const TILE_PADDING: f32 = 6.0;
 /// How tall a line of a file's name is under its icon in the grid, which
@@ -3279,5 +3279,31 @@ mod tests {
             }),
             "expanded alone filename must remain clickable past cell_h"
         );
+    }
+
+    #[test]
+    fn tagged_and_emblemed_tiles_fit_within_grid_cell_width_across_zooms() {
+        let mut entry = test_file_entry("doc");
+        entry.is_locked = true;
+        entry.is_symlink = true;
+        entry.tags = vec!["Red".to_owned(), "Blue".to_owned()];
+
+        for zoom in [48.0_f32, 64.0, 96.0, 168.0, 256.0] {
+            let (cell_w, cell_h) = grid_cell(zoom, 0.0);
+            let entry = entry.clone();
+            let sizes = probe_sizes(cell_w + 64.0, cell_h, move || {
+                let mut tiles =
+                    test_grid_tiles(vec![entry.clone()], zoom, Selection::default(), None, false);
+                tiles.show_tags = true;
+                overlay![tiles.tile(0).on_sized(|w, h| size_msg(0, w, h))]
+                    .align(Align::Start, Align::Start)
+                    .into()
+            });
+            let (tile_w, _) = sizes[0].expect("tagged and emblemed tile measured");
+            assert!(
+                tile_w <= cell_w + 0.01,
+                "zoom {zoom}: tagged+emblemed tile width ({tile_w}) must fit inside cell_w ({cell_w})"
+            );
+        }
     }
 }
