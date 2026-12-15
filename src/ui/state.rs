@@ -971,6 +971,7 @@ pub enum WindowKind {
 
 #[derive(Debug, Clone)]
 pub struct ToastNotice {
+    pub id: u64,
     pub message: String,
     pub action: Option<ToastAction>,
 }
@@ -1364,7 +1365,7 @@ pub enum Message {
     ForceEjectDevice(WindowId, Box<DiskDevice>),
     LockDevice(WindowId, Box<DiskDevice>),
     ForceLockDevice(WindowId, Box<DiskDevice>),
-    DeviceMounted(WindowId, Vec<String>, Result<PathBuf, String>),
+    DeviceMounted(WindowId, String, Result<PathBuf, String>),
     DesktopDeviceMounted(WindowId, String, bool, Result<PathBuf, String>),
     DeviceLocked(
         WindowId,
@@ -1404,7 +1405,6 @@ pub enum Message {
     },
     VfsDiscoveredRefreshed(Vec<spiral_vfs_common::DiscoveredEntry>),
     VfsEventReceived(crate::vfs::VfsEvent),
-    DeviceUnlocked(WindowId, String, Result<String, String>),
 
     // Dialogs
     OpenPreferences(WindowId),

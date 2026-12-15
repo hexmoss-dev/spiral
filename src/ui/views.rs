@@ -2599,10 +2599,9 @@ fn device_tile<M: Clone + 'static>(
         dev.subtitle.as_ref().map(|sub| (None, sub.clone()))
     };
 
-    let spinning = actions
-        .busy_devices
-        .get(dev.busy_key())
-        .is_some_and(|op| op.shows_spinner());
+    let spinning = dev
+        .busy_op(&actions.busy_devices)
+        .is_some_and(DeviceOp::shows_spinner);
     let eject_label = if dev.group == DeviceGroup::Network {
         tr!("disconnect")
     } else {

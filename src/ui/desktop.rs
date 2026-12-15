@@ -93,7 +93,7 @@ pub(crate) struct Desktop {
 
 /// What the captions under a place are made of: its folder as a file's,
 /// and for its size what the trash holds or the room left on a drive.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlaceFacts {
     entry: Option<FileEntry>,
     size: Option<String>,

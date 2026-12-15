@@ -104,6 +104,19 @@ impl DiskDevice {
         self.object_path.as_deref().unwrap_or(&self.id)
     }
 
+    /// Active in-flight operation for this drive, matching either its own key
+    /// or its backing LUKS container path while an unlock-and-mount is running.
+    #[must_use]
+    pub fn busy_op(&self, busy: &HashMap<String, DeviceOp>) -> Option<DeviceOp> {
+        busy.get(self.busy_key())
+            .or_else(|| {
+                self.encrypted_path
+                    .as_deref()
+                    .and_then(|path| busy.get(path))
+            })
+            .copied()
+    }
+
     pub fn to_volume(&self) -> Option<ExternalVolume> {
         let object_path = OwnedObjectPath::try_from(self.object_path.clone()?).ok()?;
         let state = if let Some(mount_point) = &self.mount_point {
@@ -1965,8 +1978,13 @@ async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, Unmount
     .await
 }
 
-/// Unlock an encrypted LUKS device with `passphrase`, returning the cleartext UDisks2 object path.
-pub async fn unlock_device(object_path: &str, passphrase: &str) -> Result<String, String> {
+/// Unlock an encrypted LUKS device with `passphrase` and mount its cleartext
+/// filesystem via `meridian-drives`, retrying while udev publishes the cleartext
+/// filesystem interface.
+pub async fn unlock_and_mount_device(
+    object_path: &str,
+    passphrase: &str,
+) -> Result<PathBuf, String> {
     let object_path = OwnedObjectPath::try_from(object_path.to_owned())
         .map_err(|err| format!("invalid UDisks2 object path: {err}"))?;
     let volume = ExternalVolume {
@@ -1986,9 +2004,8 @@ pub async fn unlock_device(object_path: &str, passphrase: &str) -> Result<String
         can_power_off: false,
         read_only: false,
     };
-    meridian_drives::unlock(&volume, passphrase)
+    meridian_drives::unlock_and_mount(&volume, passphrase)
         .await
-        .map(|outcome| outcome.cleartext_path().to_string())
         .map_err(|err| err.to_string())
 }
 

@@ -129,9 +129,7 @@ pub fn from_devices_with_prefs_and_busy(
             if !(dev.is_external() || (dev.is_mounted && dev.can_eject)) {
                 continue;
             }
-            let spinning = busy
-                .get(dev.busy_key())
-                .is_some_and(|op| op.shows_spinner());
+            let spinning = dev.busy_op(busy).is_some_and(DeviceOp::shows_spinner);
             items.push(SpecialItem {
                 id: format!("drive:{}", dev.id),
                 label: dev.name.clone(),
