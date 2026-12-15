@@ -106,6 +106,8 @@ pub struct SpiralApp {
     quit_requested: bool,
     /// The URIs of the files cut to the clipboard, until they leave it.
     cut: Rc<HashSet<String>>,
+    /// The URIs of source files currently carried by an in-flight drag.
+    dragging: Rc<HashSet<String>>,
     /// The desktop's displays and places, when this runs the desktop.
     desktop: Option<desktop::Desktop>,
     /// Counts the files previewed, in any window, so that what was loaded for one passed
@@ -380,6 +382,7 @@ impl SpiralApp {
             quit_flushing: false,
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
+            dragging: Rc::new(HashSet::new()),
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
@@ -429,6 +432,7 @@ impl SpiralApp {
             quit_flushing: false,
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
+            dragging: Rc::new(HashSet::new()),
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
@@ -932,6 +936,23 @@ impl SpiralApp {
         self.refresh_details_metadata(wid);
     }
 
+    fn clear_drag_marks(&mut self, refused: bool) {
+        if !self.dragging.is_empty() {
+            self.dragging = Rc::new(HashSet::new());
+        }
+        if let Some(desktop) = &mut self.desktop {
+            desktop.dragging_specials.clear();
+            if refused {
+                desktop.grabbed = None;
+            }
+        }
+    }
+
+    /// URIs of source files currently dimmed by an active drag.
+    pub fn dragging_uris(&self) -> &HashSet<String> {
+        &self.dragging
+    }
+
     /// Home, the trash or a drive dragged on the desktop: chosen as it is
     /// taken up, unless it was, and moved with what is chosen beside it
     /// as it is let go.
@@ -940,20 +961,36 @@ impl SpiralApp {
         match drag.phase {
             DragPhase::Began => {
                 self.close_menu(wid);
-                let Some(desktop) = &mut self.desktop else {
-                    return;
-                };
-                let alone = !desktop.chosen.contains(&id);
-                if alone {
-                    desktop.chosen = HashSet::from([id]);
+                let mut dim_selected_files = false;
+                if let Some(desktop) = &mut self.desktop {
+                    let alone = !desktop.chosen.contains(&id);
+                    if alone {
+                        desktop.chosen = HashSet::from([id]);
+                    } else {
+                        dim_selected_files = true;
+                    }
+                    desktop.dragging_specials = desktop.chosen.clone();
+                    desktop.grabbed =
+                        (desktop.on.clone()).map(|on| (on, (drag.x - drag.dx, drag.y - drag.dy)));
+                    if alone && let Some(w) = self.win_mut(wid) {
+                        w.pane_mut().selection.clear();
+                    }
                 }
-                desktop.grabbed =
-                    (desktop.on.clone()).map(|on| (on, (drag.x - drag.dx, drag.y - drag.dy)));
-                if alone && let Some(w) = self.win_mut(wid) {
-                    w.pane_mut().selection.clear();
+                if dim_selected_files && let Some(w) = self.win(wid) {
+                    let pane = w.pane();
+                    let entries = pane.visible_entries();
+                    self.dragging = Rc::new(
+                        pane.selection
+                            .chosen()
+                            .filter_map(|i| entries.get(i))
+                            .map(FileEntry::uri)
+                            .collect(),
+                    );
                 }
             }
-            DragPhase::Moved | DragPhase::Ended | DragPhase::Refused => {}
+            DragPhase::Moved => {}
+            DragPhase::Ended => self.clear_drag_marks(false),
+            DragPhase::Refused => self.clear_drag_marks(true),
         }
     }
 
@@ -2361,6 +2398,7 @@ impl SpiralApp {
         output: &str,
         message: &Message,
         pressed_unchosen: bool,
+        dragging_chosen_files: bool,
     ) -> (Vec<String>, Option<Vec<usize>>) {
         let mut places_opened = Vec::new();
         let mut all_shown = None;
@@ -2376,7 +2414,12 @@ impl SpiralApp {
             }
             Message::ClearSelection(_) => desktop.chosen.clear(),
             Message::OpenItemMenu(..) if pressed_unchosen => desktop.chosen.clear(),
-            Message::DragBegan(_, at) => desktop.grabbed = Some((output.to_owned(), *at)),
+            Message::DragBegan(_, at, _) => {
+                desktop.grabbed = Some((output.to_owned(), *at));
+                if dragging_chosen_files {
+                    desktop.dragging_specials = desktop.chosen.clone();
+                }
+            }
             Message::OpenSelected(_) => {
                 places_opened = desktop
                     .specials
@@ -2409,12 +2452,24 @@ impl SpiralApp {
                 .is_some_and(|w| !w.pane().selection.is_chosen(*idx)),
             _ => false,
         };
+        let dragging_chosen_files = match &message {
+            Message::DragBegan(_, _, uris) => self.win(wid).is_some_and(|w| {
+                let pane = w.pane();
+                pane.selection.chosen().any(|idx| {
+                    entries
+                        .get(idx)
+                        .is_some_and(|e| uris.iter().any(|u| u == &e.uri()))
+                })
+            }),
+            _ => false,
+        };
         let (places_opened, all_shown) = Self::apply_desktop_output_message(
             &mut desktop,
             entries,
             &output,
             &message,
             pressed_unchosen,
+            dragging_chosen_files,
         );
         self.desktop = Some(desktop);
         if let Some(files) = all_shown {
@@ -2506,10 +2561,14 @@ impl SpiralApp {
         let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
         let (over, toast, cards) =
             dialogs::desktop_parts(win, asking, &self.devices, self.trash_full, preview_size);
+        let marks = views::FileMarks {
+            cut: &self.cut,
+            dragging: &self.dragging,
+        };
         let mut surfaces = self
             .desktop
             .as_ref()
-            .map(|desktop| desktop.surfaces(win, over, &self.cut))
+            .map(|desktop| desktop.surfaces(win, over, marks))
             .unwrap_or_default();
         if let Some(toast) = toast
             && let Some(desktop) = &self.desktop
@@ -2554,12 +2613,16 @@ impl SpiralApp {
             .tab_drag
             .filter(|drag| drag.at.0 == wid && drag.detached != Some(wid))
             .map(|drag| drag.at.1);
+        let marks = views::FileMarks {
+            cut: &self.cut,
+            dragging: &self.dragging,
+        };
         let content = views::build_content(
             win,
             &self.devices,
             &self.busy_devices,
             narrow,
-            &self.cut,
+            marks,
             taking_tab,
             dragged_tab,
         );
@@ -6925,7 +6988,11 @@ impl SpiralApp {
                 self.on_desktop_place_facts(facts);
             }
             Message::DesktopOn(output, message) => self.dispatch_desktop_on(output, *message),
-            Message::DragBegan(wid, _) => self.close_menu(wid),
+            Message::DragBegan(wid, _, uris) => {
+                self.close_menu(wid);
+                self.dragging = Rc::new(uris.iter().cloned().collect());
+            }
+            Message::DragEnded(_, refused) => self.clear_drag_marks(refused),
             Message::DesktopPlaceDrag(wid, id, drag) => self.drag_desktop_place(wid, id, drag),
             Message::DesktopPlacesDropped(wid, at) => self.on_desktop_places_dropped(wid, at),
             Message::DesktopBand(wid, drag) => self.band_desktop(wid, drag),
@@ -8353,7 +8420,15 @@ mod tests {
         };
         let began = (1220.0, 200.0);
         driver.send(drag(meridian_toolkit::DragPhase::Began, began));
+        assert!(driver.with(|app| {
+            app.desktop
+                .as_ref()
+                .unwrap()
+                .dragging_specials
+                .contains("trash")
+        }));
         driver.send(drag(meridian_toolkit::DragPhase::Ended, (60.0, 400.0)));
+        assert!(driver.with(|app| app.desktop.as_ref().unwrap().dragging_specials.is_empty()));
         assert_eq!(
             saved(),
             before,
@@ -8361,12 +8436,37 @@ mod tests {
         );
         driver.send(drag(meridian_toolkit::DragPhase::Began, began));
         driver.send(on(Message::DesktopPlacesDropped(wid, (60.0, 60.0))));
+        driver.send(drag(meridian_toolkit::DragPhase::Ended, (60.0, 60.0)));
         assert_eq!(places(&mut driver), ["trash"]);
         assert!(
             saved() != before && saved().contains("trash"),
             "let go on the desktop: {}",
             saved()
         );
+
+        // Mixed file + special selection dims both files and specials while dragging
+        // and clears both sets cleanly on refusal.
+        driver.send(on(Message::SelectAll(wid)));
+        let file_uri = uri_of_path(&dir.path().join("a"));
+        driver.send(on(Message::DragBegan(
+            wid,
+            (40.0, 40.0),
+            Rc::from([file_uri.clone()]),
+        )));
+        assert!(driver.with(|app| {
+            let desktop = app.desktop.as_ref().unwrap();
+            app.dragging_uris().contains(&file_uri)
+                && desktop.dragging_specials.contains("home")
+                && desktop.dragging_specials.contains("trash")
+                && desktop.grabbed.is_some()
+        }));
+        driver.send(on(Message::DragEnded(wid, true)));
+        assert!(driver.with(|app| {
+            let desktop = app.desktop.as_ref().unwrap();
+            app.dragging_uris().is_empty()
+                && desktop.dragging_specials.is_empty()
+                && desktop.grabbed.is_none()
+        }));
     }
 
     #[test]
