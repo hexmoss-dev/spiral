@@ -78,8 +78,9 @@ pub fn execute(
     kind: &JobKind,
     cancel: CancelToken,
     tx: async_channel::Sender<JobEvent>,
+    create_dest_dirs: bool,
 ) {
-    let mut run = Run::new(id, kind.description(), cancel, tx);
+    let mut run = Run::new(id, kind.description(), cancel, tx, create_dest_dirs);
     run.report(true);
     let result = run.run(kind);
     let (status, failure) = match result {
@@ -127,6 +128,9 @@ pub(super) struct Run {
     last_report: Option<Instant>,
     /// What it is doing, in place of how far it is, where that says more.
     detail: Option<String>,
+    /// Whether `Transfer` creates missing destination folders (used when undoing or redoing
+    /// a merged move whose source folder was removed).
+    create_dest_dirs: bool,
 }
 
 impl Run {
@@ -135,6 +139,7 @@ impl Run {
         description: String,
         cancel: CancelToken,
         tx: async_channel::Sender<JobEvent>,
+        create_dest_dirs: bool,
     ) -> Self {
         Self {
             id,
@@ -152,6 +157,7 @@ impl Run {
             started: Instant::now(),
             last_report: None,
             detail: None,
+            create_dest_dirs,
         }
     }
 
@@ -456,6 +462,12 @@ impl Run {
                 }
                 continue;
             }
+            if self.create_dest_dirs
+                && !self
+                    .ensure_dest_dir(if is_move { Verb::Moving } else { Verb::Copying }, dest_dir)?
+            {
+                continue;
+            }
             let dest_name = if same_parent {
                 unique_copy_name(dest_dir, &name(src))
             } else {
@@ -463,7 +475,12 @@ impl Run {
             };
             if let Some(went) = self.transfer_one(src, dest_dir, &dest_name, is_move)? {
                 if is_move {
-                    self.outcome.moved.push((src.clone(), went.path));
+                    if let Some(merged) = went.merged_moves {
+                        self.outcome.moved.extend(merged);
+                        self.outcome.replaced.push(went.path);
+                    } else {
+                        self.outcome.moved.push((src.clone(), went.path));
+                    }
                 } else if went.replaced {
                     self.outcome.replaced.push(went.path);
                 } else {
@@ -472,6 +489,20 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    fn ensure_dest_dir(&mut self, verb: Verb, dest_dir: &Path) -> Res<bool> {
+        while !dest_dir.exists() {
+            match fs::create_dir_all(dest_dir) {
+                Ok(()) => return Ok(true),
+                Err(e) => match self.ask_about(verb, dest_dir, &e) {
+                    ErrorChoice::Skip => return Ok(false),
+                    ErrorChoice::Retry => {}
+                    ErrorChoice::Cancel => return Err(Fail::Cancelled),
+                },
+            }
+        }
+        Ok(true)
     }
 
     fn trash(&mut self, files: &[PathBuf]) -> Res<()> {
@@ -816,32 +847,45 @@ impl Run {
             self.count_cross_device_dir(src, is_dir, weight);
             return Ok(Attempt::Fallthrough);
         }
-        let renamed = if taken && !is_dir && !taken_is_dir {
-            rustix::fs::renameat(src.parent, src.name, dest.parent, dest.name)
-                .map_err(io::Error::from)
+        let (renamed, parked) = if taken && !is_dir && !taken_is_dir {
+            let res = rustix::fs::renameat(src.parent, src.name, dest.parent, dest.name)
+                .map_err(io::Error::from);
+            (res, None)
         } else {
-            if taken && !self.remove_tree_at(Verb::Moving, dest.parent, dest.name, dest.path)? {
-                self.settle(before, *weight);
-                return Ok(Attempt::Done(None));
-            }
-            rename_noreplace_at(src.parent, src.name, dest.parent, dest.name)
+            let parked = match self.park_dest_or_ask(Verb::Moving, dest, taken, before, *weight)? {
+                Ok(p) => p,
+                Err(attempt) => return Ok(attempt),
+            };
+            let res = rename_noreplace_at(src.parent, src.name, dest.parent, dest.name);
+            (res, parked)
         };
         match renamed {
             Ok(()) => {
+                if let Some(parked) = parked {
+                    remove_tree_best_effort_at(dest.parent, &parked);
+                }
                 self.settle(before, *weight);
                 Ok(Attempt::Done(Some(Transferred {
                     path: dest.path.to_path_buf(),
                     replaced: taken,
+                    merged_moves: None,
                 })))
             }
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                self.count_cross_device_dir(src, is_dir, weight);
-                Ok(Attempt::Fallthrough)
+            Err(e) => {
+                if let Some(parked) = parked {
+                    restore_parked_at(dest.parent, &parked, dest.name);
+                }
+                if e.kind() == io::ErrorKind::CrossesDevices {
+                    self.count_cross_device_dir(src, is_dir, weight);
+                    Ok(Attempt::Fallthrough)
+                } else if e.kind() == io::ErrorKind::AlreadyExists {
+                    Ok(Attempt::Retry {
+                        reset_overwrite: true,
+                    })
+                } else {
+                    self.ask_or_settle(Verb::Moving, src.path, &e, before, *weight)
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Attempt::Retry {
-                reset_overwrite: true,
-            }),
-            Err(e) => self.ask_or_settle(Verb::Moving, src.path, &e, before, *weight),
         }
     }
 
@@ -859,6 +903,24 @@ impl Run {
         }
     }
 
+    fn park_dest_or_ask(
+        &mut self,
+        verb: Verb,
+        dest: &Anchored<'_>,
+        taken: bool,
+        before: (u64, u64),
+        weight: (u64, u64),
+    ) -> Res<Result<Option<OsString>, Attempt>> {
+        if !taken {
+            return Ok(Ok(None));
+        }
+        match park_entry_at(dest.parent, dest.name) {
+            Ok(p) => Ok(Ok(Some(p))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Ok(None)),
+            Err(e) => Ok(Err(self.ask_or_settle(verb, dest.path, &e, before, weight)?)),
+        }
+    }
+
     fn open_dest_dir_at(
         &mut self,
         src: &Anchored<'_>,
@@ -867,18 +929,26 @@ impl Run {
         ctx: &TransferContext<'_>,
     ) -> Res<Result<OwnedFd, Attempt>> {
         if !ctx.taken_is_dir {
-            if ctx.taken && !self.remove_tree_at(verb, dest.parent, dest.name, dest.path)? {
-                self.settle(ctx.before, ctx.weight);
-                return Ok(Err(Attempt::Done(None)));
-            }
+            let parked =
+                match self.park_dest_or_ask(verb, dest, ctx.taken, ctx.before, ctx.weight)? {
+                    Ok(p) => p,
+                    Err(attempt) => return Ok(Err(attempt)),
+                };
             match rustix::fs::mkdirat(dest.parent, dest.name, Mode::from_raw_mode(0o700)) {
-                Ok(()) => {}
-                Err(rustix::io::Errno::EXIST) => {
-                    return Ok(Err(Attempt::Retry {
-                        reset_overwrite: true,
-                    }));
+                Ok(()) => {
+                    if let Some(parked) = parked {
+                        remove_tree_best_effort_at(dest.parent, &parked);
+                    }
                 }
                 Err(e) => {
+                    if let Some(parked) = parked {
+                        restore_parked_at(dest.parent, &parked, dest.name);
+                    }
+                    if e == rustix::io::Errno::EXIST {
+                        return Ok(Err(Attempt::Retry {
+                            reset_overwrite: true,
+                        }));
+                    }
                     return Ok(Err(self.ask_or_settle(
                         verb,
                         src.path,
@@ -946,6 +1016,7 @@ impl Run {
         self.files_done += 1;
         self.report(false);
         let mut all_moved = true;
+        let mut merged_moves = (ctx.is_move && ctx.taken_is_dir).then(Vec::new);
         for child in children {
             let child_src = src.path.join(&child);
             let went = self.transfer_at(
@@ -960,17 +1031,42 @@ impl Run {
                 ctx.is_move,
                 ctx.taken_is_dir,
             )?;
-            all_moved &= went.is_some();
+            all_moved &= record_merged_child(&mut merged_moves, child_src, went);
         }
         keep_metadata_fd(ctx.stat, dest_dir_fd.as_fd());
-        if ctx.is_move
-            && (!all_moved || !self.remove_at_or_ask(verb, src.parent, src.name, src.path)?)
-        {
-            return Ok(Attempt::Done(None));
+        self.finish_dir_transfer(src, dest, verb, ctx, all_moved, merged_moves)
+    }
+
+    fn finish_dir_transfer(
+        &mut self,
+        src: &Anchored<'_>,
+        dest: &Anchored<'_>,
+        verb: Verb,
+        ctx: &TransferContext<'_>,
+        all_moved: bool,
+        merged_moves: Option<Vec<(PathBuf, PathBuf)>>,
+    ) -> Res<Attempt> {
+        if ctx.is_move {
+            let removed_src =
+                all_moved && self.remove_at_or_ask(verb, src.parent, src.name, src.path)?;
+            if let Some(moves) = merged_moves {
+                if moves.is_empty() {
+                    return Ok(Attempt::Done(None));
+                }
+                return Ok(Attempt::Done(Some(Transferred {
+                    path: dest.path.to_path_buf(),
+                    replaced: true,
+                    merged_moves: Some(moves),
+                })));
+            }
+            if !removed_src {
+                return Ok(Attempt::Done(None));
+            }
         }
         Ok(Attempt::Done(Some(Transferred {
             path: dest.path.to_path_buf(),
             replaced: ctx.taken,
+            merged_moves: None,
         })))
     }
 
@@ -986,13 +1082,9 @@ impl Run {
         } else {
             Verb::Copying
         };
-        if ctx.taken_is_dir && !self.remove_tree_at(verb, dest.parent, dest.name, dest.path)? {
-            self.settle(ctx.before, ctx.weight);
-            return Ok(Attempt::Done(None));
-        }
-        let replaces = ctx.taken && !ctx.taken_is_dir;
+        let replace = ReplaceTarget::from_taken(ctx.taken, ctx.taken_is_dir);
         let copied = if file_type == FileType::Symlink {
-            copy_symlink_at(src.parent, src.name, dest.parent, dest.name, replaces)
+            copy_symlink_at(src.parent, src.name, dest.parent, dest.name, replace)
         } else if file_type == FileType::RegularFile {
             self.copy_file_at(
                 src.parent,
@@ -1000,7 +1092,7 @@ impl Run {
                 dest.parent,
                 dest.name,
                 ctx.stat,
-                replaces,
+                replace,
                 ctx.before.1,
             )
         } else {
@@ -1018,6 +1110,7 @@ impl Run {
                 Ok(Attempt::Done(Some(Transferred {
                     path: dest.path.to_path_buf(),
                     replaced: ctx.taken,
+                    merged_moves: None,
                 })))
             }
             Err(_) if self.is_cancelled() => Err(Fail::Cancelled),
@@ -1032,8 +1125,8 @@ impl Run {
     }
 
     /// Copies the regular file `src_name` in `src_parent` to `dest_name` in `dest_parent`
-    /// using `NOFOLLOW` descriptors. One that `replaces` is written beside it and renamed
-    /// over once whole so a failure leaves the original intact.
+    /// using `NOFOLLOW` descriptors. Replacements are staged beside the destination and
+    /// swapped in once complete so a failure leaves the existing destination intact.
     #[expect(
         clippy::too_many_arguments,
         reason = "anchored source and destination descriptors plus progress baseline"
@@ -1045,10 +1138,9 @@ impl Run {
         dest_parent: BorrowedFd<'_>,
         dest_name: &OsStr,
         stat: &Stat,
-        replaces: bool,
+        replace: ReplaceTarget,
         bytes_before: u64,
     ) -> io::Result<()> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
         let input_fd = rustix::fs::openat(
             src_parent,
             src_name,
@@ -1063,15 +1155,10 @@ impl Run {
             ));
         }
         let mut input = File::from(input_fd);
-
-        let target_name = if replaces {
-            OsString::from(format!(
-                ".spiral-copy-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ))
-        } else {
+        let target_name = if replace == ReplaceTarget::Fresh {
             dest_name.to_owned()
+        } else {
+            unique_temp_name(".spiral-copy")
         };
         let out_fd = rustix::fs::openat(
             dest_parent,
@@ -1080,27 +1167,13 @@ impl Run {
             Mode::from_raw_mode(0o600),
         )?;
         let mut out = File::from(out_fd);
-
         let written = (|| {
             self.copy_contents(&mut input, &mut out, bytes_before)?;
-            // Copy user xattrs while the output fd is still writable (0o600), before
-            // applying a possibly read-only source mode.
-            copy_xattrs(&input, &out);
-            match rustix::fs::fchmod(&out, Mode::from_raw_mode(input_stat.st_mode & 0o7777)) {
-                Ok(())
-                | Err(
-                    rustix::io::Errno::PERM
-                    | rustix::io::Errno::OPNOTSUPP
-                    | rustix::io::Errno::NOSYS
-                    | rustix::io::Errno::INVAL,
-                ) => {}
-                Err(err) => return Err(err.into()),
-            }
-            let _ = rustix::fs::futimens(&out, &timestamps_of(&input_stat));
+            apply_copied_metadata(&input, &out, &input_stat)?;
             let _ = stat;
             close_checked(out)?;
-            if replaces {
-                rustix::fs::renameat(dest_parent, &target_name, dest_parent, dest_name)?;
+            if replace != ReplaceTarget::Fresh {
+                commit_temp_at(dest_parent, &target_name, dest_name, replace)?;
             }
             Ok(())
         })();
@@ -1292,24 +1365,6 @@ impl Run {
                 },
             }
         }
-    }
-
-    /// Removes `name` in the folder `parent` is open on, `path`, and all it holds.
-    fn remove_tree_at(
-        &mut self,
-        verb: Verb,
-        parent: BorrowedFd<'_>,
-        name: &OsStr,
-        path: &Path,
-    ) -> Res<bool> {
-        self.check()?;
-        let mut whole = true;
-        if let Some(dir) = opened_folder(parent, name) {
-            for child in names_in(&dir) {
-                whole &= self.remove_tree_at(verb, dir.as_fd(), &child, &path.join(&child))?;
-            }
-        }
-        Ok(whole && self.remove_at_or_ask(verb, parent, name, path)?)
     }
 
     /// Gives each file of `renames` its new name. A file whose name another of them takes
@@ -1515,6 +1570,62 @@ struct TransferContext<'a> {
 struct Transferred {
     path: PathBuf,
     replaced: bool,
+    merged_moves: Option<Vec<(PathBuf, PathBuf)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaceTarget {
+    Fresh,
+    OverFile,
+    OverDir,
+}
+
+impl ReplaceTarget {
+    const fn from_taken(taken: bool, taken_is_dir: bool) -> Self {
+        if !taken {
+            Self::Fresh
+        } else if taken_is_dir {
+            Self::OverDir
+        } else {
+            Self::OverFile
+        }
+    }
+}
+
+fn record_merged_child(
+    merged_moves: &mut Option<Vec<(PathBuf, PathBuf)>>,
+    child_src: PathBuf,
+    went: Option<Transferred>,
+) -> bool {
+    let Some(child_went) = went else {
+        return false;
+    };
+    if let Some(moves) = merged_moves {
+        if let Some(nested) = child_went.merged_moves {
+            moves.extend(nested);
+        } else {
+            moves.push((child_src, child_went.path));
+        }
+    }
+    true
+}
+
+fn apply_copied_metadata(input: &File, out: &File, input_stat: &Stat) -> io::Result<()> {
+    // Copy user xattrs while the output fd is still writable (0o600), before
+    // applying a possibly read-only source mode.
+    copy_xattrs(input, out);
+    match rustix::fs::fchmod(out, Mode::from_raw_mode(input_stat.st_mode & 0o7777)) {
+        Ok(())
+        | Err(
+            rustix::io::Errno::PERM
+            | rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::NOSYS
+            | rustix::io::Errno::INVAL,
+        ) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let _ = rustix::fs::futimens(out, &timestamps_of(input_stat));
+    Ok(())
 }
 
 enum Attempt {
@@ -1722,6 +1833,84 @@ fn renames_only(pairs: &[(PathBuf, PathBuf)]) -> bool {
         .all(|(src, dest_dir)| device(src).is_some() && device(src) == device(dest_dir))
 }
 
+fn unique_temp_name(prefix: &str) -> OsString {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    OsString::from(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn park_entry_at(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OsString> {
+    for _ in 0..64 {
+        let parked = unique_temp_name(".spiral-replace");
+        match rename_noreplace_at(parent, name, parent, &parked) {
+            Ok(()) => return Ok(parked),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate temporary name",
+    ))
+}
+
+fn restore_parked_at(parent: BorrowedFd<'_>, parked: &OsStr, dest_name: &OsStr) {
+    if let Err(err) = rename_noreplace_at(parent, parked, parent, dest_name) {
+        tracing::warn!(
+            "cannot restore replaced entry {:?} to {:?}: {err}",
+            parked,
+            dest_name
+        );
+    }
+}
+
+fn remove_tree_best_effort_at(parent: BorrowedFd<'_>, name: &OsStr) {
+    if let Some(dir) = opened_folder(parent, name) {
+        for child in names_in(&dir) {
+            remove_tree_best_effort_at(dir.as_fd(), &child);
+        }
+    }
+    let _ = remove_at(parent, name);
+}
+
+fn commit_temp_at(
+    dest_parent: BorrowedFd<'_>,
+    temp: &OsStr,
+    dest_name: &OsStr,
+    replace: ReplaceTarget,
+) -> io::Result<()> {
+    match replace {
+        ReplaceTarget::Fresh => Ok(()),
+        ReplaceTarget::OverFile => {
+            rustix::fs::renameat(dest_parent, temp, dest_parent, dest_name).map_err(io::Error::from)
+        }
+        ReplaceTarget::OverDir => {
+            let parked = match park_entry_at(dest_parent, dest_name) {
+                Ok(p) => Some(p),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            match rename_noreplace_at(dest_parent, temp, dest_parent, dest_name) {
+                Ok(()) => {
+                    if let Some(p) = parked {
+                        remove_tree_best_effort_at(dest_parent, &p);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    if let Some(p) = parked {
+                        restore_parked_at(dest_parent, &p, dest_name);
+                    }
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
 /// Copies the symlink `src_name` in `src_parent` to `dest_name` in `dest_parent`
 /// without following links at either end.
 fn copy_symlink_at(
@@ -1729,21 +1918,16 @@ fn copy_symlink_at(
     src_name: &OsStr,
     dest_parent: BorrowedFd<'_>,
     dest_name: &OsStr,
-    replaces: bool,
+    replace: ReplaceTarget,
 ) -> io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let target = rustix::fs::readlinkat(src_parent, src_name, Vec::new())?;
     let target = OsStr::from_bytes(target.as_bytes());
-    if replaces {
-        let temp = OsString::from(format!(
-            ".spiral-link-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+    if replace != ReplaceTarget::Fresh {
+        let temp = unique_temp_name(".spiral-link");
         rustix::fs::symlinkat(target, dest_parent, &temp)?;
-        if let Err(err) = rustix::fs::renameat(dest_parent, &temp, dest_parent, dest_name) {
+        if let Err(err) = commit_temp_at(dest_parent, &temp, dest_name, replace) {
             let _ = rustix::fs::unlinkat(dest_parent, &temp, AtFlags::empty());
-            return Err(err.into());
+            return Err(err);
         }
         Ok(())
     } else {
@@ -2011,7 +2195,7 @@ mod tests {
         fs::create_dir(&dest_parent).unwrap();
 
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(1), String::new(), CancelToken::default(), tx);
+        let mut run = Run::new(JobId(1), String::new(), CancelToken::default(), tx, false);
         let copied = run
             .transfer_one(&src, &dest_parent, "src", false)
             .ok()
@@ -2063,7 +2247,7 @@ mod tests {
         let stat =
             rustix::fs::statat(src_parent.as_fd(), &src_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(2), String::new(), CancelToken::default(), tx);
+        let mut run = Run::new(JobId(2), String::new(), CancelToken::default(), tx, false);
         let err = run
             .copy_file_at(
                 src_parent.as_fd(),
@@ -2071,7 +2255,7 @@ mod tests {
                 dest_fd.as_fd(),
                 OsStr::new("out.txt"),
                 &stat,
-                false,
+                ReplaceTarget::Fresh,
                 0,
             )
             .unwrap_err();
@@ -2091,7 +2275,7 @@ mod tests {
         fs::write(existing_dir.join("nested").join("old.txt"), "old").unwrap();
 
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(3), String::new(), CancelToken::default(), tx);
+        let mut run = Run::new(JobId(3), String::new(), CancelToken::default(), tx, false);
         run.apply_all = Some(Resolution::Replace);
         let written = run
             .transfer_one(&src, &dest_dir, "note.txt", false)
@@ -2125,7 +2309,7 @@ mod tests {
         fs::create_dir(&dest_dir).unwrap();
 
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(4), String::new(), CancelToken::default(), tx);
+        let mut run = Run::new(JobId(4), String::new(), CancelToken::default(), tx, false);
         let copied = run
             .transfer_one(&src, &dest_dir, "readonly.txt", false)
             .ok()
@@ -2185,7 +2369,7 @@ mod tests {
         let cancel = CancelToken::default();
         cancel.cancel();
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(5), String::new(), cancel, tx);
+        let mut run = Run::new(JobId(5), String::new(), cancel, tx, false);
         let res = run.run(&JobKind::Link {
             files: vec![src],
             dest: dest.clone(),
@@ -2251,7 +2435,7 @@ mod tests {
             asked_for_parent
         });
 
-        let mut run = Run::new(JobId(6), String::new(), CancelToken::default(), tx);
+        let mut run = Run::new(JobId(6), String::new(), CancelToken::default(), tx, false);
         assert!(run.restore(&[(item.clone(), original.clone())]).is_ok());
         drop(run);
         assert!(

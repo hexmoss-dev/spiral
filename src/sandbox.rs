@@ -56,6 +56,11 @@ fn trouble() -> Option<String> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn available() -> bool {
+    trouble().is_none()
+}
+
 fn probe_true(with_proc: bool) -> Result<(), String> {
     let Some(sandbox) = build_command("/", with_proc) else {
         return Err(if find_program_in_path("bwrap").is_none() {

@@ -93,9 +93,10 @@ impl JobManager {
         };
         let (worker_kind, worker_cancel, tx) =
             (kind.clone(), cancel.clone(), self.events_tx.clone());
+        let create_dest_dirs = role != Role::Asked;
         let spawned = std::thread::Builder::new()
             .name(format!("spiral-job-{}", id.0))
-            .spawn(move || walk::execute(id, &worker_kind, worker_cancel, tx));
+            .spawn(move || walk::execute(id, &worker_kind, worker_cancel, tx, create_dest_dirs));
         if let Err(e) = spawned {
             tracing::warn!("cannot start a thread for a file operation: {e}");
             self.record_spawn_failure(id, kind, role, snapshot, cancel, e);
@@ -387,7 +388,8 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::ops::question::Question;
+    use crate::ops::job::Resolution;
+    use crate::ops::question::{ErrorChoice, Question};
 
     /// Every file under `at` with what it holds, by its path from `at`.
     fn contents(at: &Path) -> Vec<(String, String)> {
@@ -986,5 +988,141 @@ mod tests {
         assert_eq!(removed, vec![JobId(2)]);
         assert_eq!(next, None);
         assert!(mgr.jobs.is_empty());
+    }
+
+    #[test]
+    fn replacing_directory_with_fifo_keeps_destination_intact() {
+        let s = tempfile::tempdir().unwrap();
+        let src_dir = s.path().join("from");
+        let dst_dir = s.path().join("to");
+        let target_dir = dst_dir.join("entry");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("keep.txt"), "precious").unwrap();
+
+        let fifo = src_dir.join("entry");
+        let cname = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `cname` is a valid NUL-terminated path inside our temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(cname.as_ptr(), 0o600) }, 0);
+
+        let mut jobs = Jobs::answering(|q| match q {
+            Question::Conflict { reply, .. } => {
+                let _ = reply.send((Resolution::Replace, false));
+            }
+            Question::Error { reply, .. } => {
+                let _ = reply.send(ErrorChoice::Skip);
+            }
+            other => panic!("asked {other:?}"),
+        });
+        jobs.run(JobKind::Transfer {
+            pairs: vec![(fifo, dst_dir)],
+            is_move: false,
+        });
+        assert_eq!(
+            fs::read_to_string(target_dir.join("keep.txt")).unwrap(),
+            "precious"
+        );
+    }
+
+    #[test]
+    fn failed_rename_move_over_directory_preserves_destination() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        let s = tempfile::tempdir().unwrap();
+        let src_dir = s.path().join("from");
+        let dst_dir = s.path().join("to");
+        let target_dir = dst_dir.join("entry");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(src_dir.join("entry"), "source").unwrap();
+        fs::write(target_dir.join("keep.txt"), "precious").unwrap();
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestorePerm(src_dir.clone());
+
+        let mut jobs = Jobs::answering(|q| match q {
+            Question::Conflict { reply, .. } => {
+                let _ = reply.send((Resolution::Replace, false));
+            }
+            Question::Error { reply, .. } => {
+                let _ = reply.send(ErrorChoice::Skip);
+            }
+            other => panic!("asked {other:?}"),
+        });
+        jobs.run(JobKind::Transfer {
+            pairs: vec![(src_dir.join("entry"), dst_dir)],
+            is_move: true,
+        });
+        assert_eq!(
+            fs::read_to_string(target_dir.join("keep.txt")).unwrap(),
+            "precious"
+        );
+    }
+
+    #[test]
+    fn undoing_merged_folder_move_keeps_preexisting_destination_files() {
+        let s = tempfile::tempdir().unwrap();
+        let src_tree = s.path().join("from/tree");
+        let dst_tree = s.path().join("to/tree");
+        fs::create_dir_all(src_tree.join("sub")).unwrap();
+        fs::create_dir_all(dst_tree.join("sub")).unwrap();
+        fs::write(src_tree.join("moved.txt"), "from-src").unwrap();
+        fs::write(src_tree.join("sub/nested.txt"), "nested-src").unwrap();
+        fs::write(dst_tree.join("existing.txt"), "keep-in-dst").unwrap();
+        fs::write(dst_tree.join("sub/preexisting.txt"), "keep-nested").unwrap();
+
+        let mut jobs = Jobs::answering(|q| match q {
+            Question::Conflict {
+                merge: true, reply, ..
+            } => {
+                let _ = reply.send((Resolution::Replace, false));
+            }
+            other => panic!("asked {other:?}"),
+        });
+        let ended = jobs.run(JobKind::Transfer {
+            pairs: vec![(src_tree.clone(), s.path().join("to"))],
+            is_move: true,
+        });
+        assert!(ended.undoable);
+        assert!(!src_tree.exists());
+        assert_eq!(
+            fs::read_to_string(dst_tree.join("moved.txt")).unwrap(),
+            "from-src"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_tree.join("existing.txt")).unwrap(),
+            "keep-in-dst"
+        );
+
+        let undone = jobs.undo();
+        assert_eq!(undone.status, JobStatus::Done, "{:?}", undone.failure);
+
+        assert_eq!(
+            fs::read_to_string(dst_tree.join("existing.txt")).unwrap(),
+            "keep-in-dst"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_tree.join("sub/preexisting.txt")).unwrap(),
+            "keep-nested"
+        );
+        assert!(!dst_tree.join("moved.txt").exists());
+        assert!(!dst_tree.join("sub/nested.txt").exists());
+        assert_eq!(
+            fs::read_to_string(src_tree.join("moved.txt")).unwrap(),
+            "from-src"
+        );
+        assert_eq!(
+            fs::read_to_string(src_tree.join("sub/nested.txt")).unwrap(),
+            "nested-src"
+        );
     }
 }
