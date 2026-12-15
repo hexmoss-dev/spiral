@@ -20,7 +20,7 @@ use crate::ops::job::{JobKind, JobStatus, Resolution, name};
 use crate::ops::manager::{Ended, changed_folders};
 use crate::ops::{ErrorChoice, JobEvent, JobId, JobManager, Question, Verb};
 use crate::ui::SpiralApp;
-use crate::ui::state::{Message, Reply, ToastAction, WindowDialog, WindowId};
+use crate::ui::state::{Message, Reply, ToastAction, WindowId};
 
 /// How long a job runs before its end is worth a toast in the folder it was for.
 const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
@@ -43,22 +43,13 @@ pub struct Asking {
 
 impl Asking {
     fn new(id: JobId, question: Question) -> Self {
-        let files = match &question {
-            Question::Conflict {
-                source,
-                destination,
-                ..
-            } => file_utils::inspect_path(destination, false)
-                .zip(file_utils::inspect_path(source, false)),
-            _ => None,
-        };
         Self {
             id,
             question,
             rename: None,
             apply_all: false,
             password: Secret::default(),
-            files,
+            files: None,
         }
     }
 }
@@ -123,6 +114,24 @@ impl SpiralApp {
                 self.jobs.on_progress(snapshot);
             }
             JobEvent::Asked(asked) => {
+                if let Question::Conflict {
+                    source,
+                    destination,
+                    ..
+                } = &asked.question
+                {
+                    let (id, src, dst) = (asked.id, source.clone(), destination.clone());
+                    let sender = self.sender.clone();
+                    meridian_loop::Task::start(async move {
+                        let files = blocking::unblock(move || {
+                            file_utils::inspect_path(&dst, false)
+                                .zip(file_utils::inspect_path(&src, false))
+                        })
+                        .await;
+                        sender.send(Message::ConflictFilesLoaded(id, files.map(Box::new)));
+                    })
+                    .detach();
+                }
                 self.asking.push_back(Asking::new(asked.id, asked.question));
                 if !self.quitting && self.desktop.is_none() && self.windows.is_empty() {
                     self.open_window(Self::default_start_location());
@@ -298,17 +307,22 @@ impl SpiralApp {
         follow_indexes(ended);
         self.reload_panes_in(&changed_folders(&ended.kind, &ended.outcome));
         // The folder is among what changed, and Properties may be showing it.
-        if let JobKind::SetPermissions { folder, .. } = &ended.kind
-            && let Ok(meta) = std::fs::metadata(folder)
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for w in &mut self.windows {
-                if let Some(WindowDialog::Properties { entry, mode, .. }) = &mut w.dialog
-                    && entry.path == *folder
-                {
-                    *mode = meta.permissions().mode();
+        if let JobKind::SetPermissions { folder, .. } = &ended.kind {
+            let folder = folder.clone();
+            let sender = self.sender.clone();
+            meridian_loop::Task::start(async move {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = blocking::unblock(move || {
+                    std::fs::metadata(&folder)
+                        .ok()
+                        .map(|meta| (folder, meta.permissions().mode()))
+                })
+                .await;
+                if let Some((folder, mode)) = mode {
+                    sender.send(Message::FolderModeRefreshed(folder, mode));
                 }
-            }
+            })
+            .detach();
         }
         let wid = self.job_window(ended.id);
         self.job_windows.remove(&ended.id);

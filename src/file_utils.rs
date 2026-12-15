@@ -893,6 +893,42 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
+/// Open a local file with its default application without blocking the UI thread.
+pub fn open_with_default_async(
+    path: PathBuf,
+    known_mime: String,
+    on_error: impl FnOnce(String) + 'static,
+) {
+    let target = Target::Path(path.clone());
+    meridian_loop::Task::start(async move {
+        let resolved = blocking::unblock(move || {
+            let db = mime_db();
+            let mime = if known_mime.is_empty() {
+                db.guess_file(&path)
+            } else {
+                known_mime
+            };
+            let (all_apps, assoc) = load_apps();
+            let app = assoc.default_for(&mime, &all_apps, &db)?.clone();
+            let term = terminal::preferred(&all_apps, &[]).cloned();
+            Some((app, term))
+        })
+        .await;
+        let Some((app, term)) = resolved else {
+            on_error(tr!("no-application-is-installed-to-open"));
+            return;
+        };
+        let opts = Launch {
+            terminal: term.as_ref(),
+            ..Launch::default()
+        };
+        if let Err(err) = launch(&app, &[target], &opts).await {
+            tracing::warn!("failed to open with {}: {err}", app.id());
+        }
+    })
+    .detach();
+}
+
 /// Open a local file with its default application.
 pub fn open_with_default(path: &Path) -> Result<(), String> {
     let db = mime_db();

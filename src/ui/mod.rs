@@ -116,6 +116,8 @@ pub struct SpiralApp {
     /// over is dropped.
     preview_generation: u64,
     props_generation: u64,
+    props_open_gen: u64,
+    drop_check_gen: u64,
     folder_chooser_gen: u64,
     devices_generation: u64,
     next_toast_id: u64,
@@ -303,11 +305,11 @@ impl SpiralApp {
         }));
         let redraw_icons = sender.clone();
         crate::custom_icon::serve_redraw(Box::new(move || {
-            redraw_icons.send(Message::Noop);
+            redraw_icons.send(Message::Redraw);
         }));
         let theme_sender = sender.clone();
         let theme_watch = crate::custom_icon::watch_theme(move || {
-            theme_sender.send(Message::Noop);
+            theme_sender.send(Message::Redraw);
         });
         let jobs = JobManager::new();
         let devices = Rc::new(Vec::new());
@@ -389,6 +391,8 @@ impl SpiralApp {
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
+            props_open_gen: 0,
+            drop_check_gen: 0,
             folder_chooser_gen: 0,
             devices_generation: 0,
             next_toast_id: 0,
@@ -440,6 +444,8 @@ impl SpiralApp {
             desktop: None,
             preview_generation: 0,
             props_generation: 0,
+            props_open_gen: 0,
+            drop_check_gen: 0,
             folder_chooser_gen: 0,
             devices_generation: 0,
             next_toast_id: 0,
@@ -867,9 +873,9 @@ impl SpiralApp {
         self.windows.iter_mut().find(|w| w.id == id)
     }
 
-    /// Moves the desktop's icons of the files named `names`, with the
-    /// places chosen beside them, to where a drag let them go, `at`.
-    fn move_desktop_icons(&mut self, names: Vec<String>, at: (f32, f32)) {
+    /// Moves the desktop's icons of the files named `names`, and optionally
+    /// the places chosen beside them, to where a drag let them go, `at`.
+    fn move_desktop_icons(&mut self, names: Vec<String>, at: (f32, f32), include_specials: bool) {
         let Some(mut desktop) = self.desktop.take() else {
             return;
         };
@@ -879,11 +885,13 @@ impl SpiralApp {
             && let Some(to) = desktop.on.clone()
         {
             let mut moved: Vec<Place> = names.into_iter().map(Place::File).collect();
-            moved.extend(
-                (desktop.specials.iter())
-                    .filter(|special| desktop.chosen.contains(&special.id))
-                    .map(|special| Place::Special(special.id.clone())),
-            );
+            if include_specials {
+                moved.extend(
+                    (desktop.specials.iter())
+                        .filter(|special| desktop.chosen.contains(&special.id))
+                        .map(|special| Place::Special(special.id.clone())),
+                );
+            }
             desktop.move_places(w.pane().visible_entries(), &moved, (&from, grab), (&to, at));
         }
         self.desktop = Some(desktop);
@@ -1041,15 +1049,34 @@ impl SpiralApp {
         self.refresh_details_metadata(wid);
     }
 
-    /// Gives `path` the permissions `mode`, and Properties showing it the
-    /// same; or tells that it could not.
+    /// Gives `path` the permissions `mode` off the UI thread, and updates
+    /// Properties or shows a toast when complete.
     fn set_mode(&mut self, wid: WindowId, path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-            tracing::warn!(
-                "could not set the mode of {} to {mode:o}: {err}",
-                path.display()
-            );
+        let path = path.to_path_buf();
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            use std::os::unix::fs::PermissionsExt;
+            let res = blocking::unblock(move || {
+                let ok = match fs::set_permissions(&path, fs::Permissions::from_mode(mode)) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            "could not set the mode of {} to {mode:o}: {err}",
+                            path.display()
+                        );
+                        false
+                    }
+                };
+                (path, ok)
+            })
+            .await;
+            sender.send(Message::ModeApplied(wid, res.0, mode, res.1));
+        })
+        .detach();
+    }
+
+    fn on_mode_applied(&mut self, wid: WindowId, path: PathBuf, mode: u32, ok: bool) {
+        if !ok {
             self.toast(wid, tr!("could-not-change-the-permissions"), None);
             return;
         }
@@ -1060,6 +1087,16 @@ impl SpiralApp {
             && entry.path == path
         {
             *shown = mode;
+        }
+    }
+
+    fn on_folder_mode_refreshed(&mut self, folder: PathBuf, new_mode: u32) {
+        for w in &mut self.windows {
+            if let Some(WindowDialog::Properties { entry, mode, .. }) = &mut w.dialog
+                && entry.path == folder
+            {
+                *mode = new_mode;
+            }
         }
     }
 
@@ -1813,9 +1850,10 @@ impl SpiralApp {
             self.run_program(win_id, entry);
             return;
         }
-        if let Err(e) = file_utils::open_with_default(&entry.path) {
-            self.toast(win_id, e, None);
-        }
+        let sender = self.sender.clone();
+        file_utils::open_with_default_async(entry.path, entry.mime_type, move |err| {
+            sender.send(Message::ShowToast(win_id, err));
+        });
     }
 
     /// Runs `entry`, a program or a launcher; one not marked as a program yet is run
@@ -2222,7 +2260,12 @@ impl SpiralApp {
             .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
             .collect();
         if !own.is_empty() {
-            self.move_desktop_icons(own, at);
+            let dragged_selected = self.win(wid).is_some_and(|w| {
+                let selected = w.pane().selected_entries();
+                own.iter()
+                    .any(|name| selected.iter().any(|entry| entry.name == *name))
+            });
+            self.move_desktop_icons(own, at, dragged_selected);
         }
         let coming: Vec<String> = uris
             .iter()
@@ -2264,9 +2307,32 @@ impl SpiralApp {
                     DropAction::Copy => self.drop_as(wid, dest, sources, DropChoice::Copy),
                     DropAction::Move => self.drop_as(wid, dest, sources, DropChoice::Move),
                     DropAction::Ask => {
+                        self.drop_check_gen += 1;
+                        let check_gen = self.drop_check_gen;
+                        let to_check = sources.clone();
                         if let Some(w) = self.win_mut(wid) {
-                            w.context_menu = Some(ContextMenu::Drop { at, dest, sources });
+                            w.context_menu = Some(ContextMenu::Drop {
+                                at,
+                                dest,
+                                sources,
+                                movable: false,
+                                check_gen,
+                            });
                         }
+                        let sender = self.sender.clone();
+                        meridian_loop::Task::start(async move {
+                            let movable = blocking::unblock(move || {
+                                to_check.iter().all(|source| {
+                                    source.parent().is_some_and(|parent| {
+                                        rustix::fs::access(parent, rustix::fs::Access::WRITE_OK)
+                                            .is_ok()
+                                    })
+                                })
+                            })
+                            .await;
+                            sender.send(Message::DropMovableChecked(wid, check_gen, movable));
+                        })
+                        .detach();
                     }
                     _ => {}
                 }
@@ -2367,22 +2433,44 @@ impl SpiralApp {
             return;
         }
         let entry = explicit.map(|e| *e).or_else(|| {
-            let w = self.win(wid)?;
-            w.pane()
+            self.win(wid)?
+                .pane()
                 .selected_entries()
                 .first()
                 .copied()
                 .cloned()
-                .or_else(|| {
-                    w.pane()
-                        .location
-                        .as_path()
-                        .and_then(|p| file_utils::inspect_path(p, false))
-                })
         });
         let Some(entry) = entry else {
+            if let Some(path) = self
+                .win(wid)
+                .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf))
+            {
+                self.open_properties_for_path(wid, path);
+            }
             return;
         };
+        self.open_single_properties(wid, entry);
+    }
+
+    fn open_properties_for_path(&mut self, wid: WindowId, path: PathBuf) {
+        self.props_open_gen += 1;
+        let gen_id = self.props_open_gen;
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let entry = blocking::unblock(move || file_utils::inspect_path(&path, false)).await;
+            sender.send(Message::PropertiesTargetLoaded(
+                wid,
+                gen_id,
+                entry.map(Box::new),
+            ));
+        })
+        .detach();
+    }
+
+    fn open_single_properties(&mut self, wid: WindowId, entry: FileEntry) {
         self.props_generation += 1;
         let summary_gen = self.props_generation;
         if let Some(w) = self.win_mut(wid) {
@@ -4891,16 +4979,35 @@ impl SpiralApp {
     }
 
     fn on_toggle_executable_bit(&mut self, wid: WindowId, path: PathBuf) {
-        if let Ok(meta) = fs::metadata(&path) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
             use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode();
-            let next = if (mode & 0o111) != 0 {
-                mode & !0o111
-            } else {
-                mode | ((mode & 0o444) >> 2) | 0o100
-            };
-            self.set_mode(wid, &path, next);
-        }
+            let outcome = blocking::unblock(move || {
+                let meta = fs::metadata(&path).ok()?;
+                let mode = meta.permissions().mode();
+                let next = if (mode & 0o111) != 0 {
+                    mode & !0o111
+                } else {
+                    mode | ((mode & 0o444) >> 2) | 0o100
+                };
+                let ok = match fs::set_permissions(&path, fs::Permissions::from_mode(next)) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            "could not set the mode of {} to {next:o}: {err}",
+                            path.display()
+                        );
+                        false
+                    }
+                };
+                Some((path, next, ok))
+            })
+            .await;
+            if let Some((path, next, ok)) = outcome {
+                sender.send(Message::ModeApplied(wid, path, next, ok));
+            }
+        })
+        .detach();
     }
 
     fn on_set_access_level(&mut self, wid: WindowId, shift: u32, level: usize) {
@@ -5189,7 +5296,7 @@ impl SpiralApp {
         win: WindowId,
         generation: u64,
         page: usize,
-        drawn: Option<PathBuf>,
+        drawn: Option<preview::RenderedPage>,
     ) {
         if let Some(w) = self.win_mut(win)
             && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
@@ -6035,7 +6142,7 @@ impl SpiralApp {
                     .collect()
             })
             .unwrap_or_default();
-        self.move_desktop_icons(names, at);
+        self.move_desktop_icons(names, at, true);
     }
 
     fn on_desktop_step(&mut self, wid: WindowId, step: (f64, f64), extend: bool) {
@@ -6224,7 +6331,25 @@ impl SpiralApp {
 
     fn route_window_and_tabs(&mut self, message: Message) -> Option<Message> {
         match message {
-            Message::Noop => {}
+            Message::Noop | Message::Redraw => {}
+            Message::ShowToast(wid, text) => self.toast(wid, text, None),
+            Message::DropMovableChecked(wid, gen_id, movable) => {
+                if let Some(w) = self.win_mut(wid)
+                    && let Some(ContextMenu::Drop {
+                        movable: slot,
+                        check_gen,
+                        ..
+                    }) = &mut w.context_menu
+                    && *check_gen == gen_id
+                {
+                    *slot = movable;
+                }
+            }
+            Message::ConflictFilesLoaded(id, files) => {
+                if let Some(asking) = self.asking.iter_mut().find(|a| a.id == id) {
+                    asking.files = files.map(|pair| *pair);
+                }
+            }
             Message::WindowChanged {
                 win,
                 width,
@@ -6680,6 +6805,14 @@ impl SpiralApp {
     fn route_properties(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::OpenProperties(wid, explicit) => self.open_properties(wid, explicit),
+            Message::OpenPropertiesForPath(wid, path) => self.open_properties_for_path(wid, path),
+            Message::PropertiesTargetLoaded(wid, gen_id, entry) => {
+                if gen_id == self.props_open_gen
+                    && let Some(entry) = entry
+                {
+                    self.open_single_properties(wid, *entry);
+                }
+            }
             Message::SetPropertiesPage(wid, page) => self.on_set_properties_page(wid, page),
             Message::PropertiesDiskReady(wid, path, facts) => {
                 self.on_properties_disk_ready(wid, path, facts)
@@ -6699,6 +6832,10 @@ impl SpiralApp {
     fn route_permissions(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::ToggleExecutableBit(wid, path) => self.on_toggle_executable_bit(wid, path),
+            Message::ModeApplied(wid, path, mode, ok) => self.on_mode_applied(wid, path, mode, ok),
+            Message::FolderModeRefreshed(folder, mode) => {
+                self.on_folder_mode_refreshed(folder, mode)
+            }
             Message::SetAccessLevel(wid, shift, level) => {
                 self.on_set_access_level(wid, shift, level)
             }
@@ -8480,10 +8617,37 @@ mod tests {
             saved()
         );
 
+        // Dragging an unselected desktop file while "trash" is selected must not move "trash".
+        let before_file_drag = saved();
+        let file_a = dir.path().join("a");
+        let file_uri = uri_of_path(&file_a);
+        driver.send(on(Message::DragBegan(
+            wid,
+            (100.0, 320.0),
+            Rc::from([file_uri.clone()]),
+        )));
+        driver.send(on(Message::DropFiles(Box::new(Dropped {
+            win: wid,
+            dest: Location::Path(dir.path().to_path_buf()),
+            uris: vec![file_uri.clone()],
+            action: DropAction::Move,
+            at: (460.0, 320.0),
+        }))));
+        let after_file_drag = saved();
+        let trash_line = |text: &str| {
+            text.lines()
+                .find(|line| line.contains("trash"))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            trash_line(&after_file_drag),
+            trash_line(&before_file_drag),
+            "dragging an unselected desktop file must not move chosen special icons"
+        );
+
         // Mixed file + special selection dims both files and specials while dragging
         // and clears both sets cleanly on refusal.
         driver.send(on(Message::SelectAll(wid)));
-        let file_uri = uri_of_path(&dir.path().join("a"));
         driver.send(on(Message::DragBegan(
             wid,
             (40.0, 40.0),
@@ -11701,6 +11865,18 @@ mod tests {
     }
 
     #[test]
+    fn redraw_message_requests_ui_update_while_noop_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let _driver = meridian_toolkit::testing::Driver::new(move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            assert!(!App::update_changed(&mut app, Message::Noop));
+            assert!(App::update_changed(&mut app, Message::Redraw));
+            app
+        });
+    }
+
+    #[test]
     fn close_window_clears_active_drag_marks_for_closed_source_window() {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid1) = driven(dir.path(), &["alpha.txt"]);
@@ -11725,5 +11901,22 @@ mod tests {
         // Closing the window that started the drag clears dimmed source URIs.
         driver.send(Message::CloseWindow(wid1));
         assert!(driver.with(|app| app.dragging.is_empty()));
+    }
+
+    #[test]
+    fn open_properties_for_path_loads_asynchronously() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("docs");
+        fs::create_dir(&folder).unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::OpenPropertiesForPath(wid, folder.clone()));
+        driver.run_until("properties loaded off-thread", |d| {
+            d.with(|app| {
+                matches!(
+                    &app.windows[0].dialog,
+                    Some(WindowDialog::Properties { entry, .. }) if entry.path == folder
+                )
+            })
+        });
     }
 }

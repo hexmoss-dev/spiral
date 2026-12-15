@@ -67,6 +67,28 @@ const DIALOG_HEADER: f32 = 47.0;
 /// How long the PDF tool may take over one page before it is killed.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A rendered PDF page PNG and its private temporary directory, removed when dropped.
+#[derive(Debug, Clone)]
+pub struct RenderedPage {
+    pub path: PathBuf,
+    _dir: Arc<TempDirGuard>,
+}
+
+impl PartialEq for RenderedPage {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+#[derive(Debug)]
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// What a preview shows of its file, once loaded.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Shown {
@@ -77,7 +99,7 @@ pub enum Shown {
     Picture(PathBuf, Option<(f32, f32)>),
     /// The pages of a PDF, each drawn once it is turned to, and the size of the first.
     Pages {
-        pages: Vec<Option<PathBuf>>,
+        pages: Vec<Option<RenderedPage>>,
         size: Option<(f32, f32)>,
     },
     /// A video's upright aspect shape, held while stepping to another file.
@@ -342,8 +364,8 @@ impl Preview {
             Shown::Picture(path, size) => Some((path, size.unwrap_or(IMAGE_SHAPE))),
             Shown::Pages { pages, size } => pages
                 .get(self.page)?
-                .as_deref()
-                .map(|page| (page, size.unwrap_or(PAGE_POINTS))),
+                .as_ref()
+                .map(|page| (page.path.as_path(), size.unwrap_or(PAGE_POINTS))),
             _ => None,
         }
     }
@@ -551,29 +573,36 @@ pub(crate) fn stepped<'a>(
     .map(|i| &entries[i])
 }
 
+fn thumbnail_or_nothing(entry: &FileEntry) -> Shown {
+    match &entry.thumbnail {
+        Some(thumb) => Shown::Picture(thumb.clone(), size_of(thumb)),
+        None => Shown::Nothing,
+    }
+}
+
 /// Runs on a worker thread: what the preview of `entry` shows.
 pub(crate) fn load(entry: &FileEntry) -> Shown {
     let mime = entry.mime_type.as_str();
     if mime.starts_with("image/") {
-        let own = image::image_dimensions(&entry.path)
-            .ok()
-            .filter(|&(width, height)| {
-                entry.size <= IMAGE_LIMIT && u64::from(width) * u64::from(height) <= IMAGE_PIXELS
-            })
-            .map(|(width, height)| upright(&entry.path, (width as f32, height as f32)));
-        return match (own, &entry.thumbnail) {
-            (Some(size), _) => Shown::Picture(entry.path.clone(), Some(size)),
-            (None, Some(thumb)) if entry.size > IMAGE_LIMIT => {
-                Shown::Picture(thumb.clone(), size_of(thumb))
+        if entry.size > IMAGE_LIMIT {
+            return thumbnail_or_nothing(entry);
+        }
+        return match image::image_dimensions(&entry.path) {
+            Ok((width, height)) if u64::from(width) * u64::from(height) > IMAGE_PIXELS => {
+                thumbnail_or_nothing(entry)
             }
-            (None, _) => Shown::Picture(entry.path.clone(), None),
+            Ok((width, height)) => Shown::Picture(
+                entry.path.clone(),
+                Some(upright(&entry.path, (width as f32, height as f32))),
+            ),
+            Err(_) => Shown::Picture(entry.path.clone(), None),
         };
     }
     if mime == "application/pdf" {
         return match draw_page(&entry.path, 0) {
             Some(first) => {
                 let pages = crate::metadata::pdf_pages(&entry.path).unwrap_or(1).max(1);
-                let size = size_of(&first);
+                let size = size_of(&first.path);
                 let mut drawn = vec![None; pages as usize];
                 drawn[0] = Some(first);
                 Shown::Pages { pages: drawn, size }
@@ -619,14 +648,12 @@ fn size_of(path: &Path) -> Option<(f32, f32)> {
 
 /// Runs on a worker thread: page `page` (from 0) of the PDF at `pdf`, drawn in the
 /// sandbox by `pdftoppm` or `mutool`.
-pub(crate) fn draw_page(pdf: &Path, page: usize) -> Option<PathBuf> {
+pub(crate) fn draw_page(pdf: &Path, page: usize) -> Option<RenderedPage> {
     let tool = file_utils::find_program_in_path("pdftoppm")
         .or_else(|| file_utils::find_program_in_path("mutool"))?;
     let work = crate::sandbox::private_dir("spiral-pdf")?;
-    let Some(sandbox) = crate::sandbox::command(&tool.to_string_lossy()) else {
-        let _ = fs::remove_dir_all(&work);
-        return None;
-    };
+    let guard = Arc::new(TempDirGuard(work.clone()));
+    let sandbox = crate::sandbox::command(&tool.to_string_lossy())?;
     let number = (page + 1).to_string();
     let dpi = PDF_DPI.to_string();
     let mut cmd = std::process::Command::new(&sandbox.argv[0]);
@@ -664,10 +691,10 @@ pub(crate) fn draw_page(pdf: &Path, page: usize) -> Option<PathBuf> {
     let ran = crate::sandbox::run_bounded(&mut cmd, sandbox.seccomp, TOOL_TIMEOUT);
     let drawn = work.join("page.png");
     let kept = ran.is_ok_and(|ran| ran.ok) && drawn.is_file();
-    if !kept {
-        let _ = fs::remove_dir_all(&work);
-    }
-    kept.then_some(drawn)
+    kept.then_some(RenderedPage {
+        path: drawn,
+        _dir: guard,
+    })
 }
 
 /// The preview card over the window `win_id`, whose size is `window`.
@@ -996,9 +1023,10 @@ pub(crate) fn quick_card<M: Clone + 'static>(
     let body: View<M> = match (shown, loading) {
         (Shown::Text(text), _) => text_page(text, shape),
         (Shown::Picture(path, _), _) => fitted_frame(path.clone(), shape),
-        (Shown::Pages { pages, .. }, _) => {
-            loading_frame(pages.first().and_then(Option::as_ref), shape)
-        }
+        (Shown::Pages { pages, .. }, _) => loading_frame(
+            pages.first().and_then(|p| p.as_ref().map(|r| &r.path)),
+            shape,
+        ),
         (Shown::Nothing | Shown::VideoShape(_), true) => {
             loading_frame(entry.thumbnail.as_ref(), shape)
         }
@@ -1195,5 +1223,84 @@ mod tests {
         // Translating the two-finger midpoint +25 px right pans with the fingers.
         preview.pinch_step(Phase::Moved, 2.0, (625.0, 260.0), shape, None);
         assert_eq!(preview.pan, (-75.0, 10.0));
+    }
+
+    fn bmp_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 54];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[2..6].copy_from_slice(&54u32.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn oversized_image_bytes_or_pixels_never_falls_through_to_raw_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bomb = dir.path().join("bomb.bmp");
+        fs::write(&bomb, bmp_header_only(10_000, 10_000)).unwrap();
+        assert_eq!(image::image_dimensions(&bomb).unwrap(), (10_000, 10_000));
+        let bomb_entry = FileEntry {
+            path: bomb.clone(),
+            mime_type: "image/bmp".into(),
+            size: 54,
+            thumbnail: None,
+            ..FileEntry::default()
+        };
+        assert_eq!(
+            load(&bomb_entry),
+            Shown::Nothing,
+            "pixel-count overflow without thumbnail must not return raw path"
+        );
+
+        let thumb = dir.path().join("thumb.bmp");
+        fs::write(&thumb, bmp_header_only(64, 64)).unwrap();
+        let bomb_with_thumb = FileEntry {
+            thumbnail: Some(thumb.clone()),
+            ..bomb_entry
+        };
+        assert_eq!(
+            load(&bomb_with_thumb),
+            Shown::Picture(thumb, Some((64.0, 64.0))),
+            "pixel-count overflow with thumbnail must use thumbnail"
+        );
+
+        let huge_bytes = dir.path().join("huge.bmp");
+        fs::write(&huge_bytes, bmp_header_only(64, 64)).unwrap();
+        let huge_entry = FileEntry {
+            path: huge_bytes,
+            mime_type: "image/bmp".into(),
+            size: IMAGE_LIMIT + 1,
+            thumbnail: None,
+            ..FileEntry::default()
+        };
+        assert_eq!(
+            load(&huge_entry),
+            Shown::Nothing,
+            "byte-size overflow without thumbnail must not return raw path"
+        );
+    }
+
+    #[test]
+    fn rendered_pdf_page_removes_temp_dir_on_drop() {
+        let work = crate::sandbox::private_dir("spiral-pdf-test").unwrap();
+        let page_path = work.join("page.png");
+        fs::write(&page_path, b"png").unwrap();
+        let rendered = RenderedPage {
+            path: page_path,
+            _dir: Arc::new(TempDirGuard(work.clone())),
+        };
+        let cloned = rendered.clone();
+        drop(rendered);
+        assert!(work.exists(), "temp dir must stay alive while cloned");
+        drop(cloned);
+        assert!(
+            !work.exists(),
+            "temp dir must be removed once last RenderedPage drops"
+        );
     }
 }
