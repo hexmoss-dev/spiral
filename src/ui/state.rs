@@ -76,6 +76,8 @@ pub enum ContextMenu {
         at: (f32, f32),
         dest: PathBuf,
         sources: Vec<PathBuf>,
+        movable: bool,
+        check_gen: u64,
     },
 }
 
@@ -1427,6 +1429,13 @@ pub enum Message {
     /// The preferences opened at the page of this index.
     OpenPreferencesAt(WindowId, usize),
     OpenProperties(WindowId, Option<Box<FileEntry>>),
+    OpenPropertiesForPath(WindowId, PathBuf),
+    PropertiesTargetLoaded(WindowId, u64, Option<Box<FileEntry>>),
+    DropMovableChecked(WindowId, u64, bool),
+    ModeApplied(WindowId, PathBuf, u32, bool),
+    FolderModeRefreshed(PathBuf, u32),
+    ConflictFilesLoaded(JobId, Option<Box<(FileEntry, FileEntry)>>),
+    ShowToast(WindowId, String),
     SetPropertiesPage(WindowId, usize),
     PropertiesSummaryReady(WindowId, u64, u64, usize),
     ToggleExecutableBit(WindowId, PathBuf),
@@ -1464,7 +1473,7 @@ pub enum Message {
         win: WindowId,
         generation: u64,
         page: usize,
-        drawn: Option<PathBuf>,
+        drawn: Option<crate::ui::preview::RenderedPage>,
     },
     /// Zoom the picture previewed by a factor, or back to the fit with 0.
     PreviewZoom(WindowId, f32),
@@ -1585,6 +1594,8 @@ pub enum Message {
     FileManager1PropertiesLoaded {
         entries: Vec<FileEntry>,
     },
+    /// Request a UI redraw when an off-thread icon raster or theme change completes.
+    Redraw,
     Noop,
 }
 

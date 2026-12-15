@@ -2874,11 +2874,10 @@ fn crumb_menu(win_id: WindowId, location: &Location) -> Vec<Vec<MenuItem<Message
     ));
     let properties = location
         .as_path()
-        .and_then(|path| crate::file_utils::inspect_path(path, false))
-        .map(|entry| {
+        .map(|path| {
             vec![MenuItem::new(
                 tr!("properties"),
-                Message::OpenProperties(win_id, Some(Box::new(entry))),
+                Message::OpenPropertiesForPath(win_id, path.to_path_buf()),
             )]
         })
         .unwrap_or_default();
@@ -2913,15 +2912,9 @@ fn drop_context_menu(
     win_id: WindowId,
     dest: &Path,
     sources: &[PathBuf],
+    movable: bool,
 ) -> Vec<Vec<MenuItem<Message>>> {
     let choose = |choice| Message::DropAs(win_id, dest.to_path_buf(), sources.to_vec(), choice);
-    // As a move empties the folders they are in, it is left out where
-    // one of those cannot be written to.
-    let movable = sources.iter().all(|source| {
-        source
-            .parent()
-            .is_some_and(|parent| rustix::fs::access(parent, rustix::fs::Access::WRITE_OK).is_ok())
-    });
     let items = [
         Some(MenuItem::new(tr!("copy-here"), choose(DropChoice::Copy))),
         movable.then(|| MenuItem::new(tr!("move-here"), choose(DropChoice::Move))),
@@ -3109,7 +3102,13 @@ fn context_menu_sections(
         }
         ContextMenu::Crumb { at, location } => (*at, crumb_menu(win_id, location)),
         ContextMenu::Tab { at, index } => (*at, tab_context_menu(win, *index)),
-        ContextMenu::Drop { at, dest, sources } => (*at, drop_context_menu(win_id, dest, sources)),
+        ContextMenu::Drop {
+            at,
+            dest,
+            sources,
+            movable,
+            ..
+        } => (*at, drop_context_menu(win_id, dest, sources, *movable)),
         ContextMenu::SidebarEmpty { at } => (*at, sidebar_empty_menu(win)),
         ContextMenu::DesktopPlace { at, special } => (
             *at,
