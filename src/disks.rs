@@ -6,8 +6,10 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::tr;
+use futures_util::StreamExt;
 use meridian_drives::{DriveError, RemoveOutcome, Volume as ExternalVolume, VolumeState};
 use meridian_loop::bus::Objects;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -768,6 +770,71 @@ fn format_of(block: &Props) -> Option<String> {
 /// transient bus errors never wipe unmounted drives from the list.
 static LAST_OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
 static LAST_UDISKS: Mutex<Option<(Vec<DiskDevice>, HashSet<PathBuf>)>> = Mutex::new(None);
+
+const WATCH_COALESCE: Duration = Duration::from_millis(80);
+
+/// Keeps UDisks2 and `/proc/self/mounts` watchers alive while held.
+pub struct DeviceWatch {
+    _udisks_task: meridian_loop::Task,
+    _coalesce_task: meridian_loop::Task,
+    _mounts: Option<meridian_loop::Source>,
+}
+
+/// Watches UDisks2 `ObjectManager` (activating `udisksd` on demand) and
+/// `/proc/self/mounts`, coalescing bursts before invoking `on_change`.
+pub fn watch_devices(on_change: impl Fn() + 'static) -> DeviceWatch {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    let udisks_tx = tx.clone();
+    let udisks_task = meridian_loop::Task::start(async move {
+        let watched = match meridian_loop::bus::system().await {
+            Ok(system) => {
+                meridian_loop::bus::watch_objects(
+                    &system,
+                    meridian_drives::UDISKS_SERVICE,
+                    meridian_drives::UDISKS_ROOT,
+                    true,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        let mut changes = match watched {
+            Ok(changes) => Box::pin(changes),
+            Err(err) => {
+                tracing::debug!("UDisks2 device watcher stopped: {err}");
+                return;
+            }
+        };
+        while let Some(objects) = changes.next().await {
+            if let Ok(mut guard) = LAST_OBJECTS.lock() {
+                *guard = Some(objects);
+            }
+            let _ = udisks_tx.try_send(());
+        }
+    });
+    let mount_tx = tx;
+    let mounts = meridian_files::trash::MountTable::open()
+        .and_then(|table| {
+            meridian_loop::flagged(table.into(), move || {
+                let _ = mount_tx.try_send(());
+                true
+            })
+        })
+        .inspect_err(|err| tracing::debug!("mount table watch unavailable: {err}"))
+        .ok();
+    let coalesce_task = meridian_loop::Task::start(async move {
+        while rx.recv().await.is_ok() {
+            meridian_loop::sleep(WATCH_COALESCE).await;
+            while rx.try_recv().is_ok() {}
+            on_change();
+        }
+    });
+    DeviceWatch {
+        _udisks_task: udisks_task,
+        _coalesce_task: coalesce_task,
+        _mounts: mounts,
+    }
+}
 
 /// Discover mounted and unmounted disks from `/proc/self/mounts` and UDisks2.
 pub fn list_devices() -> Vec<DiskDevice> {
