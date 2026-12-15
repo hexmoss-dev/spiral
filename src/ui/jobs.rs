@@ -14,6 +14,7 @@ use meridian_toolkit::{
 };
 
 use crate::config::APP_ID;
+use crate::dbus::transfers::TransferEvent;
 use crate::file_utils::{self, FileEntry};
 use crate::ops::job::{JobKind, JobStatus, Resolution, name};
 use crate::ops::manager::{Ended, KEPT_DONE, changed_folders};
@@ -63,10 +64,19 @@ impl Asking {
 }
 
 impl SpiralApp {
+    fn report_transfer(&self, id: JobId) {
+        if let Some(transfers) = &self.transfers
+            && let Some(snapshot) = self.jobs.snapshot(id)
+        {
+            transfers.report(&snapshot);
+        }
+    }
+
     /// Starts `kind` for the window `wid`, which its questions and its end are told in.
     pub(super) fn start_job(&mut self, wid: WindowId, kind: JobKind) -> JobId {
         let id = self.jobs.start(kind);
         self.job_windows.insert(id, wid);
+        self.report_transfer(id);
         id
     }
 
@@ -76,12 +86,14 @@ impl SpiralApp {
         }
         if let Some(id) = self.jobs.undo() {
             self.job_windows.insert(id, wid);
+            self.report_transfer(id);
         }
     }
 
     pub(super) fn redo(&mut self, wid: WindowId) {
         if let Some(id) = self.jobs.redo() {
             self.job_windows.insert(id, wid);
+            self.report_transfer(id);
         }
     }
 
@@ -104,7 +116,12 @@ impl SpiralApp {
 
     pub(super) fn job_event(&mut self, event: JobEvent) {
         match event {
-            JobEvent::Progress(snapshot) => self.jobs.on_progress(snapshot),
+            JobEvent::Progress(snapshot) => {
+                if let Some(transfers) = &self.transfers {
+                    transfers.report(&snapshot);
+                }
+                self.jobs.on_progress(snapshot);
+            }
             JobEvent::Asked(asked) => {
                 self.asking.push_back(Asking::new(asked.id, asked.question));
                 if !self.quitting && self.desktop.is_none() && self.windows.is_empty() {
@@ -117,6 +134,9 @@ impl SpiralApp {
                 outcome,
             } => {
                 let id = snapshot.id;
+                if let Some(transfers) = &self.transfers {
+                    transfers.report(&snapshot);
+                }
                 // A question it left unanswered goes with it.
                 self.asking.retain(|asking| asking.id != id);
                 if let Some(ended) = self.jobs.on_finished(snapshot, failure, outcome) {
@@ -127,12 +147,34 @@ impl SpiralApp {
         }
     }
 
+    pub(super) fn forget_finished_jobs(&mut self) {
+        let removed = self.jobs.forget_finished();
+        if let Some(transfers) = &self.transfers {
+            for id in removed {
+                transfers.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn on_transfer_event(&mut self, event: TransferEvent) {
+        match event {
+            TransferEvent::Shown(shown) => {
+                if self.transfers_shown != shown {
+                    self.transfers_shown = shown;
+                    self.sync_running_notification();
+                }
+            }
+            TransferEvent::Cancel(id) => self.jobs.cancel(id),
+            TransferEvent::Open(token) => self.on_show_operations(token),
+        }
+    }
+
     pub(super) fn sync_running_notification(&mut self) {
         if self.desktop.is_some() {
             return;
         }
         let running = self.jobs.running();
-        if !self.windows.is_empty() || self.quitting || running == 0 {
+        if !self.windows.is_empty() || self.quitting || running == 0 || self.transfers_shown {
             if self.running_notice_count.take().is_some() {
                 self.withdraw_background_notification(RUNNING_NOTICE);
             }

@@ -149,6 +149,14 @@ impl JobManager {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_cancelled(&self, id: JobId) -> bool {
+        self.jobs
+            .iter()
+            .find(|(job, _)| *job == id)
+            .is_some_and(|(_, entry)| entry.cancel.is_cancelled())
+    }
+
     /// Stops every running job; what each was writing is removed, as on a stop by hand.
     pub fn cancel_all(&self) {
         for (_, entry) in &self.jobs {
@@ -199,10 +207,24 @@ impl JobManager {
         })
     }
 
-    /// Takes away the jobs that finished longer than [`KEPT_DONE`] ago.
-    pub fn forget_finished(&mut self) {
+    /// Takes away the jobs that finished longer than [`KEPT_DONE`] ago, returning their ids.
+    pub fn forget_finished(&mut self) -> Vec<JobId> {
+        let mut removed = Vec::new();
+        self.jobs.retain(|(id, entry)| {
+            let keep = entry.finished.is_none_or(|at| at.elapsed() < KEPT_DONE);
+            if !keep {
+                removed.push(*id);
+            }
+            keep
+        });
+        removed
+    }
+
+    pub fn snapshot(&self, id: JobId) -> Option<JobSnapshot> {
         self.jobs
-            .retain(|(_, entry)| entry.finished.is_none_or(|at| at.elapsed() < KEPT_DONE));
+            .iter()
+            .find(|(job, _)| *job == id)
+            .map(|(_, entry)| entry.snapshot.clone())
     }
 
     pub fn can_undo(&self) -> bool {

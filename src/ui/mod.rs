@@ -35,6 +35,7 @@ use meridian_toolkit::{
 
 use crate::config::{APP_ID, DESKTOP_APP_ID, VERSION};
 use crate::dbus::file_manager1::{self, FileManager1Request};
+use crate::dbus::transfers::{self, TransfersClient};
 use crate::desktop::positions::Place;
 use crate::disks::{self, DiskDevice};
 use crate::enums::{SortKey, ViewMode};
@@ -97,6 +98,8 @@ pub struct SpiralApp {
     quit_timer: Option<meridian_toolkit::Timer>,
     running_notice_count: Option<usize>,
     pending_bg_notifies: usize,
+    transfers: Option<TransfersClient>,
+    transfers_shown: bool,
     quit_requested: bool,
     /// The URIs of the files cut to the clipboard, until they leave it.
     cut: Rc<HashSet<String>>,
@@ -116,6 +119,8 @@ pub struct SpiralApp {
     sidebar_drag: Option<SidebarDrag>,
     _fm1_task: Option<meridian_loop::Task>,
     _fm1_rx_task: Option<meridian_loop::Task>,
+    _transfers_task: Option<meridian_loop::Task>,
+    _transfers_rx_task: Option<meridian_loop::Task>,
     _jobs_rx_task: Option<meridian_loop::Task>,
     _theme_watch: Option<meridian_loop::Source>,
     _vfs_watch_task: Option<meridian_loop::Task>,
@@ -250,6 +255,19 @@ impl SpiralApp {
         });
 
         let notifier = (file_manager && display.is_some()).then(|| Notifier::new(APP_ID, "Spiral"));
+        let (transfers, transfers_task, transfers_rx_task) = if display.is_some() {
+            let app_id = if file_manager { APP_ID } else { DESKTOP_APP_ID };
+            let (client, rx, task) = transfers::start(file_manager, app_id);
+            let transfers_sender = sender.clone();
+            let rx_task = meridian_loop::Task::start(async move {
+                while let Ok(event) = rx.recv().await {
+                    transfers_sender.send(Message::TransferEvent(event));
+                }
+            });
+            (Some(client), Some(task), Some(rx_task))
+        } else {
+            (None, None, None)
+        };
         let app = Self {
             sender,
             display,
@@ -268,6 +286,8 @@ impl SpiralApp {
             quit_timer: None,
             running_notice_count: None,
             pending_bg_notifies: 0,
+            transfers,
+            transfers_shown: false,
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
             desktop: None,
@@ -279,6 +299,8 @@ impl SpiralApp {
             sidebar_drag: None,
             _fm1_task: fm1_task,
             _fm1_rx_task: fm1_rx_task,
+            _transfers_task: transfers_task,
+            _transfers_rx_task: transfers_rx_task,
             _jobs_rx_task: Some(jobs_rx_task),
             _theme_watch: theme_watch,
             _vfs_watch_task: Some(vfs_watch_task),
@@ -308,6 +330,8 @@ impl SpiralApp {
             quit_timer: None,
             running_notice_count: None,
             pending_bg_notifies: 0,
+            transfers: None,
+            transfers_shown: false,
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
             desktop: None,
@@ -319,6 +343,8 @@ impl SpiralApp {
             sidebar_drag: None,
             _fm1_task: None,
             _fm1_rx_task: None,
+            _transfers_task: None,
+            _transfers_rx_task: None,
             _jobs_rx_task: None,
             _theme_watch: None,
             _vfs_watch_task: None,
@@ -547,6 +573,9 @@ impl SpiralApp {
 
     pub(super) fn request_quit(&mut self) {
         self.quit_requested = true;
+        if let Some(transfers) = &self.transfers {
+            transfers.clear();
+        }
         if self.display.is_some() {
             self.sender.quit();
         }
@@ -6681,13 +6710,14 @@ impl SpiralApp {
                 self.edit_question(|asking| asking.password = password);
             }
             Message::Answer(reply) => self.answer(reply),
-            Message::ForgetFinishedJobs => self.jobs.forget_finished(),
+            Message::ForgetFinishedJobs => self.forget_finished_jobs(),
             Message::ShowFiles(wid, folder, files) => self.on_show_files(wid, folder, files),
             Message::JobEventReceived(slot) => {
                 if let Some(event) = slot.lock().ok().and_then(|mut g| g.take()) {
                     self.job_event(event);
                 }
             }
+            Message::TransferEvent(event) => self.on_transfer_event(event),
             Message::NotificationAction(action) => self.on_notification_action(action),
             Message::BackgroundNotifyDone => self.on_background_notify_done(),
             other => return Some(other),
@@ -10282,5 +10312,50 @@ mod tests {
             },
         )))));
         assert!(driver.with(|app| app.quit_requested));
+    }
+
+    #[test]
+    fn dock_transfers_suppress_running_notice_and_handle_open_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("file.txt");
+        fs::write(&src, "source").unwrap();
+        fs::write(dst_dir.join("file.txt"), "existing").unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::DropAs(wid, dst_dir, vec![src], DropChoice::Copy));
+        let job_id = driver.with(|app| app.jobs.jobs()[0].id);
+
+        // When the dock applet displays transfers, closing the last window skips the running notice.
+        driver.send(Message::TransferEvent(
+            crate::dbus::transfers::TransferEvent::Shown(true),
+        ));
+        driver.send(Message::CloseWindow(wid));
+        assert!(driver.with(|app| app.windows.is_empty()));
+        assert_eq!(driver.with(|app| app.running_notice_count), None);
+
+        // Removing the dock applet mid-transfer falls back to the running notification.
+        driver.send(Message::TransferEvent(
+            crate::dbus::transfers::TransferEvent::Shown(false),
+        ));
+        assert_eq!(driver.with(|app| app.running_notice_count), Some(1));
+
+        // Open signal from the dock reopens a normal main window without a modal dialog.
+        driver.send(Message::TransferEvent(
+            crate::dbus::transfers::TransferEvent::Open(None),
+        ));
+        assert_eq!(driver.with(|app| app.windows.len()), 1);
+        assert!(driver.with(|app| app.windows[0].dialog.is_none()));
+        assert_eq!(driver.with(|app| app.running_notice_count), None);
+
+        // Cancel signal cancels the matching job cleanly.
+        assert!(!driver.with(|app| app.jobs.is_cancelled(job_id)));
+        driver.send(Message::TransferEvent(
+            crate::dbus::transfers::TransferEvent::Cancel(job_id),
+        ));
+        assert!(driver.with(|app| app.jobs.is_cancelled(job_id)));
     }
 }
