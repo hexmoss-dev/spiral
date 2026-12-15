@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use meridian_desktop::exec::uri_of_path;
 use meridian_style::DIM;
+use meridian_toolkit::canvas::Filter;
 use meridian_toolkit::meridian::LayerEvents;
 use meridian_toolkit::surface::{
     Anchor, KeyboardInteractivity, Layer, LayerOptions, Surface, WindowOptions, layer, window,
@@ -45,6 +46,12 @@ const TYPE_AHEAD_PAUSE: Duration = Duration::from_millis(1000);
 
 /// Room kept free at the edges of a display.
 const EDGE: f64 = 16.0;
+const DIMMED_OPACITY: f32 = 0.55;
+const DIMMED_FILTER: Filter = Filter {
+    blur: 0.0,
+    brightness: 1.0,
+    saturation: 0.0,
+};
 
 /// The desktop's own state beside its window's: the displays it is on, the
 /// places shown with its files, and where its icons were left.
@@ -106,9 +113,9 @@ pub(crate) fn place_facts(specials: &[SpecialItem]) -> HashMap<String, PlaceFact
     specials
         .iter()
         .map(|special| {
-            let path = special.location.as_path();
+            let path = special.location.as_ref().and_then(Location::as_path);
             let mut entry = path.and_then(|path| crate::file_utils::inspect_path(path, false));
-            let size = if special.location == Location::Trash {
+            let size = if special.location == Some(Location::Trash) {
                 let held: usize = (crate::trash::folders().iter())
                     .filter_map(|folder| std::fs::read_dir(folder.join("files")).ok())
                     .map(|files| files.count())
@@ -1106,11 +1113,19 @@ fn special_tile(
     let drag_pile = (chosen).then(|| pile.cloned()).flatten();
     let lead_place = Place::Special(special.id.clone());
     let lead_label = special.label.clone();
+    let glyph: View<Message> = if special.dimmed {
+        themed_icon(names, zoom)
+            .filter(DIMMED_FILTER)
+            .opacity(DIMMED_OPACITY)
+            .into()
+    } else {
+        themed_icon(names, zoom).into()
+    };
     // Between the margins a file's emblems take, so its icon and name
     // stand where the files' do.
     let icon = row![
         empty().min_size(EMBLEM, 0.0),
-        themed_icon(names, zoom),
+        glyph,
         empty().min_size(EMBLEM, 0.0),
     ]
     .align(Align::Center, Align::Start);
@@ -1144,57 +1159,58 @@ fn special_tile(
     if truncates {
         tile = tile.tooltip(special.label.clone());
     }
-    let tile = drop_highlight(takes_files(
-        tile.on_press_with(move |keys| Message::DesktopSpecialClick(win_id, id.clone(), keys))
-            .on_secondary_press(move |x, y| {
-                Message::DesktopSpecialMenu(win_id, menu_id.clone(), (x, y))
-            })
-            .on_finger_menu(move |x, y| {
-                Message::DesktopSpecialMenu(win_id, finger_menu_id.clone(), (x, y))
-            })
-            .on_drag(move |drag| Message::DesktopPlaceDrag(win_id, drag_id.clone(), drag.into()))
-            .draggable_internal(PLACES_CARRIED, move |preview| {
-                if let Some(pile) = &drag_pile {
-                    pile.view(
-                        &lead_place,
-                        &lead_label,
-                        DesktopPileIcon::Special(drag_names.clone()),
-                        preview,
-                    )
+    let tile = tile
+        .on_press_with(move |keys| Message::DesktopSpecialClick(win_id, id.clone(), keys))
+        .on_secondary_press(move |x, y| {
+            Message::DesktopSpecialMenu(win_id, menu_id.clone(), (x, y))
+        })
+        .on_finger_menu(move |x, y| {
+            Message::DesktopSpecialMenu(win_id, finger_menu_id.clone(), (x, y))
+        })
+        .on_drag(move |drag| Message::DesktopPlaceDrag(win_id, drag_id.clone(), drag.into()))
+        .draggable_internal(PLACES_CARRIED, move |preview| {
+            if let Some(pile) = &drag_pile {
+                pile.view(
+                    &lead_place,
+                    &lead_label,
+                    DesktopPileIcon::Special(drag_names.clone()),
+                    preview,
+                )
+            } else {
+                let size = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
+                    preview.size
                 } else {
-                    let size = if preview.size.0 > 0.0 && preview.size.1 > 0.0 {
-                        preview.size
-                    } else {
-                        (width, height)
-                    };
-                    build_pile(
-                        (
-                            themed_icon(drag_names.clone(), zoom).into(),
-                            lead_label.clone(),
-                        ),
-                        Vec::new(),
-                        size,
-                        preview.from,
-                        preview.by_touch,
-                        1,
-                    )
-                }
-            })
-            .accessible_name(special.label.clone()),
-        win_id,
-        special.location.clone(),
-        None,
-    ));
+                    (width, height)
+                };
+                build_pile(
+                    (
+                        themed_icon(drag_names.clone(), zoom).into(),
+                        lead_label.clone(),
+                    ),
+                    Vec::new(),
+                    size,
+                    preview.from,
+                    preview.by_touch,
+                    1,
+                )
+            }
+        })
+        .accessible_name(special.label.clone());
+    let tile = if let Some(dest) = special.location.clone() {
+        drop_highlight(takes_files(tile, win_id, dest, None)).into()
+    } else {
+        tile.into()
+    };
     let tile = if chosen {
         chosen_tile(
-            tile.into(),
+            tile,
             alone.then_some(height),
             true,
             wallpaper_light,
             overflowing,
         )
     } else {
-        tile.into()
+        tile
     };
     tile.key(("special", special.id.clone()))
 }
@@ -1468,8 +1484,8 @@ mod tests {
             id: id.to_owned(),
             label: id.to_owned(),
             icon_name: String::new(),
-            location: Location::Path(folder.path().to_path_buf()),
-            can_eject: false,
+            location: Some(Location::Path(folder.path().to_path_buf())),
+            dimmed: false,
             device_id,
         };
         let facts = place_facts(&[place("home", None), place("drive", Some("sdb1".to_owned()))]);

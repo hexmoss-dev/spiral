@@ -2446,6 +2446,18 @@ fn item_remove_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
     remove
 }
 
+fn unmount_action_label(device: &DiskDevice) -> String {
+    if device.group == crate::disks::DeviceGroup::Network {
+        tr!("disconnect")
+    } else if (device.can_safely_remove() && !device.has_active_siblings)
+        || (device.object_path.is_none() && device.can_eject)
+    {
+        tr!("eject")
+    } else {
+        tr!("unmount")
+    }
+}
+
 fn item_device_section(
     win_id: WindowId,
     paths: &[PathBuf],
@@ -2462,13 +2474,8 @@ fn item_device_section(
     else {
         return Vec::new();
     };
-    let label = if dev.can_eject {
-        tr!("eject")
-    } else {
-        tr!("unmount")
-    };
     vec![MenuItem::new(
-        label,
+        unmount_action_label(dev),
         Message::EjectDevice(win_id, Box::new(dev.clone())),
     )]
 }
@@ -2739,15 +2746,8 @@ fn sidebar_device_menu_items(
             );
         }
     } else if !device.is_system {
-        let label = if device.group == crate::disks::DeviceGroup::Network {
-            tr!("disconnect")
-        } else if device.can_eject && !device.has_active_siblings {
-            tr!("eject")
-        } else {
-            tr!("unmount")
-        };
         naming.push(MenuItem::new(
-            label,
+            unmount_action_label(device),
             Message::EjectDevice(win_id, Box::new(device.clone())),
         ));
     }
@@ -2898,34 +2898,71 @@ fn drop_context_menu(
     vec![items]
 }
 
-fn desktop_place_menu(
+pub(super) fn desktop_place_menu(
     win_id: WindowId,
     special: &crate::desktop::specials::SpecialItem,
     devices: &[DiskDevice],
     trash_full: bool,
 ) -> Vec<Vec<MenuItem<Message>>> {
-    let mut items = vec![MenuItem::new(
-        tr!("open"),
-        Message::DesktopOpenSpecial(special.location.clone()),
-    )];
-    if special.location == Location::Trash && trash_full {
-        items.push(MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive());
-    }
-    let device = special
+    if let Some(device) = special
         .device_id
         .as_ref()
         .and_then(|id| devices.iter().find(|device| &device.id == id))
-        .filter(|device| device.is_mounted && !device.is_system);
-    if let Some(device) = device {
-        let label = if device.can_eject {
-            tr!("eject")
-        } else {
-            tr!("unmount")
-        };
+    {
+        return desktop_drive_menu(win_id, &special.id, device);
+    }
+    let mut items = vec![MenuItem::new(
+        tr!("open"),
+        Message::DesktopOpenSpecial(win_id, special.id.clone()),
+    )];
+    if special.location == Some(Location::Trash) && trash_full {
+        items.push(MenuItem::new(tr!("empty-trash"), Message::AskEmptyTrash(win_id)).destructive());
+    }
+    vec![items]
+}
+
+fn desktop_drive_menu(
+    win_id: WindowId,
+    special_id: &str,
+    device: &DiskDevice,
+) -> Vec<Vec<MenuItem<Message>>> {
+    let can_eject_drive = device.can_safely_remove() && !device.has_active_siblings;
+    let mut items = Vec::new();
+    if device.is_mounted {
         items.push(MenuItem::new(
-            label,
-            Message::EjectDevice(win_id, Box::new(device.clone())),
+            tr!("open"),
+            Message::DesktopOpenSpecial(win_id, special_id.to_owned()),
         ));
+        if !device.is_system {
+            items.push(MenuItem::new(
+                unmount_action_label(device),
+                Message::EjectDevice(win_id, Box::new(device.clone())),
+            ));
+        }
+    } else if device.is_encrypted {
+        items.push(MenuItem::new(
+            tr!("unlock"),
+            Message::ActivateDevice(win_id, Box::new(device.clone())),
+        ));
+        if can_eject_drive {
+            items.push(MenuItem::new(
+                tr!("eject"),
+                Message::EjectDevice(win_id, Box::new(device.clone())),
+            ));
+        }
+    } else {
+        let mount_msg = if device.object_path.is_some() {
+            Message::DesktopMountDevice(win_id, Box::new(device.clone()), false)
+        } else {
+            Message::DesktopOpenSpecial(win_id, special_id.to_owned())
+        };
+        items.push(MenuItem::new(tr!("mount"), mount_msg));
+        if can_eject_drive {
+            items.push(MenuItem::new(
+                tr!("eject"),
+                Message::EjectDevice(win_id, Box::new(device.clone())),
+            ));
+        }
     }
     vec![items]
 }
@@ -2948,15 +2985,8 @@ fn computer_tile_menu(
         Message::ActivateDevice(win_id, Box::new(device.clone())),
     )];
     if device.is_mounted && device.can_eject {
-        let label = if device.group == crate::disks::DeviceGroup::Network {
-            tr!("disconnect")
-        } else if !device.has_active_siblings {
-            tr!("eject")
-        } else {
-            tr!("unmount")
-        };
         primary.push(MenuItem::new(
-            label,
+            unmount_action_label(device),
             Message::EjectDevice(win_id, Box::new(device.clone())),
         ));
     } else if !device.is_mounted && device.can_safely_remove() && !device.has_active_siblings {
