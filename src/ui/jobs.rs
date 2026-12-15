@@ -8,9 +8,9 @@ use meridian_style::DIM;
 use meridian_toolkit::notifications::{Notification, NotificationAction};
 use meridian_toolkit::{
     Align, Answer, Font, Insets, Secret, Side, Spring, View, Widget, WidgetAccess, WidgetInput,
-    WidgetLayout, WidgetLook, WidgetMotion, alert, button, column, dialog, empty, entry,
-    expander_row, icon, icon_button, label, overlay, paint, password_entry, popover_card, progress,
-    row, section, spinner, switch_row, themed_icon,
+    WidgetLayout, WidgetLook, WidgetMotion, alert, button, column, empty, entry, expander_row,
+    icon, icon_button, label, overlay, paint, password_entry, popover_card, progress, row, section,
+    spinner, switch_row, themed_icon,
 };
 
 use crate::config::APP_ID;
@@ -127,17 +127,6 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn close_empty_operations_dialogs(&mut self) {
-        if !self.jobs.jobs().is_empty() {
-            return;
-        }
-        for w in &mut self.windows {
-            if matches!(w.dialog, Some(WindowDialog::Operations)) {
-                w.dialog = None;
-            }
-        }
-    }
-
     pub(super) fn sync_running_notification(&mut self) {
         if self.desktop.is_some() {
             return;
@@ -214,11 +203,6 @@ impl SpiralApp {
         let wid = self
             .preferred_window()
             .unwrap_or_else(|| self.open_window(Self::default_start_location()));
-        if !self.jobs.jobs().is_empty()
-            && let Some(w) = self.win_mut(wid)
-        {
-            w.dialog = Some(WindowDialog::Operations);
-        }
         if let Some(tok) = token {
             self.sender.activate_window(("spiral-win", wid.0), tok);
         }
@@ -276,7 +260,6 @@ impl SpiralApp {
         }
         let wid = self.job_window(ended.id);
         self.job_windows.remove(&ended.id);
-        self.close_empty_operations_dialogs();
         if self.desktop.is_none() && self.windows.is_empty() {
             self.on_background_job_ended(ended);
             return;
@@ -773,20 +756,6 @@ pub fn jobs_list(jobs: &JobManager) -> View<Message> {
             .min_size(JOBS_POPOVER_MIN_WIDTH, 0.0)
             .max_width(JOBS_POPOVER_MAX_WIDTH),
     )
-}
-
-/// Dialog sheet showing running and recently finished file operations.
-pub fn operations_dialog(win_id: WindowId, jobs: &JobManager) -> View<Message> {
-    dialog(
-        tr!("file-operations"),
-        Message::DismissDialog(win_id),
-        column(jobs_rows(jobs))
-            .spacing(8.0)
-            .margin(Insets::all(16.0)),
-    )
-    .width(JOBS_POPOVER_MAX_WIDTH)
-    .no_scrim()
-    .into()
 }
 
 /// What shows at the foot of the sidebar while file operations run or have just ended:
