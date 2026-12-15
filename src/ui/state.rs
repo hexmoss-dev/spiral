@@ -1537,6 +1537,7 @@ pub enum Message {
     // Background job and D-Bus streams
     JobEventReceived(Arc<std::sync::Mutex<Option<JobEvent>>>),
     TransferEvent(TransferEvent),
+    TransfersFlushed,
     NotificationAction(meridian_toolkit::notifications::NotificationAction),
     BackgroundNotifyDone,
     FileManager1(FileManager1Request),

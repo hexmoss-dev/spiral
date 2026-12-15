@@ -100,6 +100,7 @@ pub struct SpiralApp {
     pending_bg_notifies: usize,
     transfers: Option<TransfersClient>,
     transfers_shown: bool,
+    quit_flushing: bool,
     quit_requested: bool,
     /// The URIs of the files cut to the clipboard, until they leave it.
     cut: Rc<HashSet<String>>,
@@ -258,12 +259,7 @@ impl SpiralApp {
         let (transfers, transfers_task, transfers_rx_task) = if display.is_some() {
             let app_id = if file_manager { APP_ID } else { DESKTOP_APP_ID };
             let (client, rx, task) = transfers::start(file_manager, app_id);
-            let transfers_sender = sender.clone();
-            let rx_task = meridian_loop::Task::start(async move {
-                while let Ok(event) = rx.recv().await {
-                    transfers_sender.send(Message::TransferEvent(event));
-                }
-            });
+            let rx_task = spawn_transfers_rx_task(rx, sender.clone());
             (Some(client), Some(task), Some(rx_task))
         } else {
             (None, None, None)
@@ -288,6 +284,7 @@ impl SpiralApp {
             pending_bg_notifies: 0,
             transfers,
             transfers_shown: false,
+            quit_flushing: false,
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
             desktop: None,
@@ -332,6 +329,7 @@ impl SpiralApp {
             pending_bg_notifies: 0,
             transfers: None,
             transfers_shown: false,
+            quit_flushing: false,
             quit_requested: false,
             cut: Rc::new(HashSet::new()),
             desktop: None,
@@ -529,6 +527,7 @@ impl SpiralApp {
             self.active_window = Some(id);
             self.quitting = false;
             self.quit_timer = None;
+            self.quit_flushing = false;
             self.quit_requested = false;
             self.sync_running_notification();
         }
@@ -572,10 +571,39 @@ impl SpiralApp {
     }
 
     pub(super) fn request_quit(&mut self) {
-        self.quit_requested = true;
         if let Some(transfers) = &self.transfers {
+            if self.quit_flushing {
+                return;
+            }
+            self.quit_flushing = true;
             transfers.clear();
+            let flush = transfers.flush();
+            let sender = self.sender.clone();
+            meridian_loop::Task::start(async move {
+                flush.await;
+                sender.send(Message::TransfersFlushed);
+            })
+            .detach();
+            return;
         }
+        self.finish_quit();
+    }
+
+    pub(super) fn on_transfers_flushed(&mut self) {
+        if !self.quit_flushing {
+            return;
+        }
+        self.quit_flushing = false;
+        if self.desktop.is_none()
+            && self.windows.is_empty()
+            && (self.quitting || (self.jobs.running() == 0 && self.pending_bg_notifies == 0))
+        {
+            self.finish_quit();
+        }
+    }
+
+    fn finish_quit(&mut self) {
+        self.quit_requested = true;
         if self.display.is_some() {
             self.sender.quit();
         }
@@ -6718,6 +6746,7 @@ impl SpiralApp {
                 }
             }
             Message::TransferEvent(event) => self.on_transfer_event(event),
+            Message::TransfersFlushed => self.on_transfers_flushed(),
             Message::NotificationAction(action) => self.on_notification_action(action),
             Message::BackgroundNotifyDone => self.on_background_notify_done(),
             other => return Some(other),
@@ -6917,6 +6946,20 @@ struct ParsedLaunchArgs {
     quit: bool,
     mode: LaunchMode,
     has_positional: bool,
+}
+
+fn spawn_transfers_rx_task(
+    rx: async_channel::Receiver<transfers::TransferEvent>,
+    sender: Sender<Message>,
+) -> meridian_loop::Task {
+    meridian_loop::Task::start(async move {
+        while let Ok(event) = rx.recv().await {
+            sender.send(Message::TransferEvent(event));
+        }
+        sender.send(Message::TransferEvent(transfers::TransferEvent::Shown(
+            false,
+        )));
+    })
 }
 
 fn parse_launch_args(args: &[String]) -> ParsedLaunchArgs {
@@ -10357,5 +10400,83 @@ mod tests {
             crate::dbus::transfers::TransferEvent::Cancel(job_id),
         ));
         assert!(driver.with(|app| app.jobs.is_cancelled(job_id)));
+    }
+
+    #[test]
+    fn headless_quit_waits_for_transfers_flush_before_exiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("file.txt");
+        fs::write(&src, "source").unwrap();
+        fs::write(dst_dir.join("file.txt"), "existing").unwrap();
+
+        let (client, test_rx) = transfers::TransfersClient::for_test(true, APP_ID);
+        let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
+            app.transfers = Some(client);
+        });
+        driver.send(Message::DropAs(wid, dst_dir, vec![src], DropChoice::Copy));
+        let job_id = driver.with(|app| app.jobs.jobs()[0].id);
+        driver.send(Message::CloseWindow(wid));
+        assert!(driver.with(|app| app.windows.is_empty()));
+
+        driver.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(
+            crate::ops::JobEvent::Finished {
+                snapshot: crate::ops::JobSnapshot {
+                    id: job_id,
+                    description: "Copying".into(),
+                    detail: String::new(),
+                    fraction: 1.0,
+                    status: crate::ops::JobStatus::Done,
+                },
+                failure: None,
+                outcome: crate::ops::Outcome::default(),
+            },
+        )))));
+        assert!(
+            driver.with(|app| !app.quit_requested),
+            "headless quit must wait for pending transfers D-Bus flush before exiting"
+        );
+        let seen = test_rx.drain_kinds();
+        assert_eq!(seen, vec!["report", "report", "clear", "flush"]);
+        driver.run_until("headless quit completes after transfers flush ack", |d| {
+            d.with(|app| app.quit_requested)
+        });
+    }
+
+    #[test]
+    fn transfers_disconnect_resets_transfers_shown_and_restores_running_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("file.txt");
+        fs::write(&src, "source").unwrap();
+        fs::write(dst_dir.join("file.txt"), "existing").unwrap();
+
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
+            app._transfers_rx_task = Some(spawn_transfers_rx_task(event_rx, app.sender.clone()));
+        });
+        driver.send(Message::DropAs(wid, dst_dir, vec![src], DropChoice::Copy));
+        event_tx
+            .try_send(transfers::TransferEvent::Shown(true))
+            .unwrap();
+        driver.run_until("transfers_shown becomes true", |d| {
+            d.with(|app| app.transfers_shown)
+        });
+        driver.send(Message::CloseWindow(wid));
+        assert!(driver.with(|app| app.windows.is_empty()));
+        assert_eq!(driver.with(|app| app.running_notice_count), None);
+
+        // Dropping the event sender simulates the D-Bus client exiting on bus disconnect.
+        drop(event_tx);
+        driver.run_until(
+            "disconnect clears transfers_shown and restores running notice",
+            |d| d.with(|app| !app.transfers_shown && app.running_notice_count == Some(1)),
+        );
     }
 }
