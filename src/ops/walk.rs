@@ -131,6 +131,8 @@ pub(super) struct Run {
     /// Whether `Transfer` creates missing destination folders (used when undoing or redoing
     /// a merged move whose source folder was removed).
     create_dest_dirs: bool,
+    /// Reusable userspace scratch buffer when `copy_file_range` falls back to read/write.
+    copy_buf: Vec<u8>,
 }
 
 impl Run {
@@ -158,6 +160,7 @@ impl Run {
             last_report: None,
             detail: None,
             create_dest_dirs,
+            copy_buf: Vec::new(),
         }
     }
 
@@ -1194,7 +1197,6 @@ impl Run {
     ) -> io::Result<()> {
         let mut done = 0u64;
         let mut in_kernel = true;
-        let mut buffer = Vec::new();
         loop {
             if self.is_cancelled() {
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -1224,11 +1226,11 @@ impl Run {
                     Err(e) => return Err(e.into()),
                 }
             } else {
-                if buffer.is_empty() {
-                    buffer = vec![0; 1024 * 1024];
+                if self.copy_buf.is_empty() {
+                    self.copy_buf.resize(1024 * 1024, 0);
                 }
-                let read = input.read(&mut buffer)?;
-                out.write_all(&buffer[..read])?;
+                let read = input.read(&mut self.copy_buf)?;
+                out.write_all(&self.copy_buf[..read])?;
                 read
             };
             if moved == 0 {
@@ -2443,5 +2445,36 @@ mod tests {
             "restore must prompt about parent directory creation error"
         );
         assert_eq!(fs::read_to_string(&original).unwrap(), "payload");
+    }
+
+    #[test]
+    fn copy_contents_reuses_single_buffer_across_multiple_files() {
+        let root = tempfile::tempdir().unwrap();
+        let expected = fs::read("/proc/self/comm").unwrap();
+        assert!(!expected.is_empty());
+
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(JobId(7), String::new(), CancelToken::default(), tx, false);
+        assert!(run.copy_buf.is_empty());
+
+        let first = root.path().join("first");
+        let mut src1 = File::open("/proc/self/comm").unwrap();
+        let mut dst1 = File::create(&first).unwrap();
+        run.copy_contents(&mut src1, &mut dst1, 0).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), expected);
+        assert_eq!(run.copy_buf.len(), 1024 * 1024);
+        let buf_ptr = run.copy_buf.as_ptr();
+
+        let second = root.path().join("second");
+        let mut src2 = File::open("/proc/self/comm").unwrap();
+        let mut dst2 = File::create(&second).unwrap();
+        run.copy_contents(&mut src2, &mut dst2, expected.len() as u64)
+            .unwrap();
+        assert_eq!(fs::read(&second).unwrap(), expected);
+        assert_eq!(
+            run.copy_buf.as_ptr(),
+            buf_ptr,
+            "second fallback copy must reuse the existing 1 MiB buffer"
+        );
     }
 }
