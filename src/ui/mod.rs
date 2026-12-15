@@ -11200,6 +11200,22 @@ mod tests {
     }
 
     #[test]
+    fn preferences_places_sidebar_on_its_own_tab_and_keeps_desktop_page_aligned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::OpenPreferences(wid));
+        assert!(driver.shows(&tr!("file-sizes")));
+        assert!(!driver.shows(&tr!("show-file-system")));
+
+        driver.press(&tr!("sidebar"));
+        assert!(driver.shows(&tr!("show-file-system")));
+        assert!(driver.shows(&tr!("colour-tags")));
+
+        driver.send(Message::OpenPreferencesAt(wid, 3));
+        assert!(driver.shows(&tr!("show-on-every-display")));
+    }
+
+    #[test]
     fn streaming_folder_batches_re_scroll_revealed_target_to_sorted_index() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");

@@ -1325,7 +1325,7 @@ fn tag_colour_chooser(win_id: WindowId, current: &str, text: &str) -> View<Messa
 }
 
 /// The Desktop page among the preferences' pages.
-const DESKTOP_PREFERENCES: usize = 2;
+const DESKTOP_PREFERENCES: usize = 3;
 
 fn build_preferences(
     win_id: WindowId,
@@ -1404,51 +1404,52 @@ fn build_preferences(
                 },
             )),
         ]),
-        section(tr!("sidebar")).rows([
-            View::from(switch_row(
-                tr!("show-file-system"),
-                views.show_root,
-                Message::PrefShowRoot,
-            )),
-            View::from(switch_row(
-                tr!("show-favorites"),
-                views.show_favorites,
-                Message::PrefShowFavorites,
-            )),
-            View::from(switch_row(
-                tr!("show-computer-page"),
-                views.show_computer,
-                Message::PrefShowComputer,
-            )),
-            View::from(switch_row(
-                tr!("computer-system-summary"),
-                views.show_computer_summary,
-                Message::PrefShowComputerSummary,
-            )),
-            View::from(combo_row(
-                tr!("start-new-windows-at"),
-                &[tr!("home"), tr!("computer")],
-                usize::from(views.start_location == StartLocation::Computer),
-                |i| {
-                    Message::PrefStartLocation(if i == 1 {
-                        StartLocation::Computer
-                    } else {
-                        StartLocation::Home
-                    })
-                },
-            )),
-            View::from(switch_row(
-                tr!("network"),
-                views.use_network,
-                Message::PrefUseNetwork,
-            )),
-            View::from(switch_row(
-                tr!("colour-tags"),
-                views.use_tags,
-                Message::PrefUseTags,
-            )),
-        ]),
     ];
+
+    let sidebar_sections = [section(tr!("sidebar")).rows([
+        View::from(switch_row(
+            tr!("show-file-system"),
+            views.show_root,
+            Message::PrefShowRoot,
+        )),
+        View::from(switch_row(
+            tr!("show-favorites"),
+            views.show_favorites,
+            Message::PrefShowFavorites,
+        )),
+        View::from(switch_row(
+            tr!("show-computer-page"),
+            views.show_computer,
+            Message::PrefShowComputer,
+        )),
+        View::from(switch_row(
+            tr!("computer-system-summary"),
+            views.show_computer_summary,
+            Message::PrefShowComputerSummary,
+        )),
+        View::from(combo_row(
+            tr!("start-new-windows-at"),
+            &[tr!("home"), tr!("computer")],
+            usize::from(views.start_location == StartLocation::Computer),
+            |i| {
+                Message::PrefStartLocation(if i == 1 {
+                    StartLocation::Computer
+                } else {
+                    StartLocation::Home
+                })
+            },
+        )),
+        View::from(switch_row(
+            tr!("network"),
+            views.use_network,
+            Message::PrefUseNetwork,
+        )),
+        View::from(switch_row(
+            tr!("colour-tags"),
+            views.use_tags,
+            Message::PrefUseTags,
+        )),
+    ])];
 
     let mut term_labels = vec![tr!("automatic")];
     let mut term_ids = vec![String::new()];
@@ -1672,6 +1673,7 @@ fn build_preferences(
 
     settings_dialog(tr!("preferences"), Message::DismissDialog(win_id))
         .page(tr!("views"), views_sections)
+        .page(tr!("sidebar"), sidebar_sections)
         .page(tr!("behaviour"), behaviour_sections)
         .page(tr!("desktop"), desktop_sections)
         .shown(page, move |p| Message::SetPreferencesPage(win_id, p))
