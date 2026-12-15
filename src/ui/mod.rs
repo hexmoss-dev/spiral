@@ -3293,8 +3293,13 @@ impl SpiralApp {
     }
 
     fn on_start_edit_location(&mut self, wid: WindowId) {
-        if let Some(w) = self.win_mut(wid) {
+        let exited_selection = self.win_mut(wid).is_some_and(|w| {
             let pane = w.pane_mut();
+            let exited = pane.selection_mode;
+            if pane.selection_mode {
+                pane.selection_mode = false;
+                pane.clear_selection();
+            }
             if pane.search_open {
                 pane.end_search();
                 pane.search_open = false;
@@ -3303,6 +3308,10 @@ impl SpiralApp {
             pane.location_editing = true;
             pane.location_input = pane.location.editable_text();
             pane.location_completion = None;
+            exited
+        });
+        if exited_selection {
+            self.refresh_details_metadata(wid);
         }
         self.sender.focus(toolbar::location_bar_key(wid));
     }
@@ -3380,18 +3389,29 @@ impl SpiralApp {
                 return None;
             }
             pane.cancel_location_edit();
+            if pane.selection_mode {
+                pane.selection_mode = false;
+                pane.clear_selection();
+                pane.search_open = true;
+                return Some((true, pane_idx, true));
+            }
             pane.search_open = !pane.search_open;
             if pane.search_open {
-                Some((true, pane_idx))
+                Some((true, pane_idx, false))
             } else {
                 pane.end_search();
                 pane.search = crate::search::SearchQuery::default();
-                Some((false, pane_idx))
+                Some((false, pane_idx, false))
             }
         });
         match outcome {
-            Some((true, _)) => self.sender.focus(toolbar::search_bar_key(wid)),
-            Some((false, pane_idx)) => {
+            Some((true, _, exited_selection)) => {
+                if exited_selection {
+                    self.refresh_details_metadata(wid);
+                }
+                self.sender.focus(toolbar::search_bar_key(wid));
+            }
+            Some((false, pane_idx, _)) => {
                 self.refresh_details_metadata(wid);
                 self.focus_pane_files(wid, pane_idx);
             }
@@ -3795,10 +3815,6 @@ impl SpiralApp {
     fn on_item_click(&mut self, wid: WindowId, pane_idx: usize, idx: usize, mods: Modifiers) {
         let single_click = crate::prefs::single_click();
         let mut activate: Option<FileEntry> = None;
-        let ctrl = Modifiers {
-            control: true,
-            ..Modifiers::default()
-        };
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
             let tab = w.tab_mut();
@@ -3813,7 +3829,12 @@ impl SpiralApp {
                 .get(idx)
                 .map(|entry| entry.path.clone());
             if pane.selection_mode {
-                pane.selection_mut().press(idx, ctrl);
+                let pick = Modifiers {
+                    control: true,
+                    shift: mods.shift,
+                    ..Modifiers::default()
+                };
+                pane.selection_mut().press(idx, pick);
             } else if mods.control || mods.shift {
                 pane.selection_mut().press(idx, mods);
             } else {
@@ -3850,7 +3871,15 @@ impl SpiralApp {
                 .band_base
                 .get_or_insert_with(|| Rc::clone(&pane.selection));
             let mut selection = (**base).clone();
-            selection.band(band.cells, band.keys);
+            let band_keys = if pane.selection_mode {
+                Modifiers {
+                    control: true,
+                    ..band.keys
+                }
+            } else {
+                band.keys
+            };
+            selection.band(band.cells, band_keys);
             pane.selection = Rc::new(selection);
             if band.ended {
                 pane.band_base = None;
@@ -3896,8 +3925,18 @@ impl SpiralApp {
                 .get(to)
                 .map(|entry| entry.path.clone());
             pane.stepped += 1;
-            // Ctrl alone moves the cursor and leaves the selection.
-            if keys.shift || !keys.control {
+            // Selection Mode preserves multi-selection across arrow steps; outside it,
+            // Ctrl alone moves the cursor without altering selection.
+            if pane.selection_mode {
+                if keys.shift {
+                    let pick = Modifiers {
+                        control: true,
+                        shift: true,
+                        ..Modifiers::default()
+                    };
+                    pane.selection_mut().press(to, pick);
+                }
+            } else if keys.shift || !keys.control {
                 pane.selection_mut().press(to, keys);
             }
         }
@@ -3928,7 +3967,7 @@ impl SpiralApp {
             return;
         };
         let pane = w.pane_mut();
-        if pane.location == Location::Computer {
+        if pane.location == Location::Computer || pane.selection_mode {
             return;
         }
         pane.cancel_location_edit();
@@ -3996,11 +4035,17 @@ impl SpiralApp {
         self.refresh_details_metadata(wid);
     }
 
+    fn activate_selection_mode(pane: &mut PaneState) {
+        pane.location_editing = false;
+        pane.location_completion = None;
+        pane.selection_mode = true;
+    }
+
     fn on_enter_selection_mode(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
-            if w.kind != WindowKind::Desktop && w.pane().location != Location::Computer {
-                w.pane_mut().selection_mode = true;
+            if w.kind != WindowKind::Desktop && w.pane().supports_selection_mode() {
+                Self::activate_selection_mode(w.pane_mut());
             }
         }
     }
@@ -4017,18 +4062,16 @@ impl SpiralApp {
     fn on_toggle_selection_mode(&mut self, wid: WindowId) {
         let exited = self.win_mut(wid).is_some_and(|w| {
             w.context_menu = None;
-            if w.kind == WindowKind::Desktop || w.pane().location == Location::Computer {
+            if w.kind == WindowKind::Desktop || !w.pane().supports_selection_mode() {
                 return false;
             }
             let pane = w.pane_mut();
             if pane.selection_mode {
                 pane.selection_mode = false;
-                pane.selection.clear();
+                pane.clear_selection();
                 true
             } else {
-                pane.location_editing = false;
-                pane.location_completion = None;
-                pane.selection_mode = true;
+                Self::activate_selection_mode(pane);
                 false
             }
         });
@@ -4067,7 +4110,12 @@ impl SpiralApp {
             w.tab_mut().active_pane = pane_idx;
             let pane = w.pane_mut();
             if !pane.selection.is_chosen(idx) {
-                pane.selection_mut().press(idx, Modifiers::default());
+                let pick = if pane.selection_mode {
+                    ctrl_held()
+                } else {
+                    Modifiers::default()
+                };
+                pane.selection_mut().press(idx, pick);
             }
             pane.cursor = pane
                 .visible_entries()
@@ -7636,12 +7684,12 @@ fn window_shortcuts(mut body: Body<Message>, win: &WindowState) -> Body<Message>
     }
     if pane.searching || pane.loading {
         body = body.shortcut("Escape", Message::Stop(wid));
+    } else if pane.selection_mode {
+        body = body.shortcut("Escape", Message::ExitSelectionMode(wid));
     } else if pane.search_open {
         body = body.shortcut("Escape", Message::ClearSearch(wid));
     } else if pane.location_editing {
         body = body.shortcut("Escape", Message::CancelEditLocation(wid));
-    } else if pane.selection_mode {
-        body = body.shortcut("Escape", Message::ExitSelectionMode(wid));
     }
     body
 }

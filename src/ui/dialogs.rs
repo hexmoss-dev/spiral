@@ -2534,6 +2534,7 @@ pub(super) fn item_menu(
     let select = if by_finger
         && !paths.is_empty()
         && !win.pane().selection_mode
+        && win.pane().supports_selection_mode()
         && win.kind != WindowKind::Desktop
     {
         vec![MenuItem::new(
