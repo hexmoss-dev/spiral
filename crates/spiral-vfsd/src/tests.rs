@@ -871,3 +871,64 @@ fn wsdd_parse_caps_xaddrs_and_hub_retains_active_cycle_only() {
     assert_eq!(remaining[0].display_name, "B");
     assert_eq!(changes.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn unmount_clean_preserves_live_worker_when_mount_is_busy() {
+    use crate::manager::unmount_clean_ordered;
+
+    let stop_called = Arc::new(AtomicUsize::new(0));
+    let stop_counter = Arc::clone(&stop_called);
+    let err = async_io::block_on(unmount_clean_ordered(
+        true,
+        true,
+        || async {
+            Err(VfsdError::UnmountFailed {
+                path: PathBuf::from("/run/user/1000/spiral-vfs/test"),
+                message: "Device or resource busy".to_owned(),
+            })
+        },
+        || async { panic!("wait_exit must not run after busy detach") },
+        || {
+            let stop_counter = Arc::clone(&stop_counter);
+            async move {
+                stop_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    ))
+    .expect_err("busy detach must return error");
+    assert!(err.1, "busy flag must be set on fusermount failure");
+    assert_eq!(
+        stop_called.load(Ordering::SeqCst),
+        0,
+        "worker must stay alive when fusermount reports busy"
+    );
+}
+
+#[test]
+fn unmount_clean_detaches_before_waiting_or_stopping_worker() {
+    use crate::manager::unmount_clean_ordered;
+
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let o1 = Arc::clone(&order);
+    let o2 = Arc::clone(&order);
+    let o3 = Arc::clone(&order);
+    async_io::block_on(unmount_clean_ordered(
+        true,
+        true,
+        move || async move {
+            o1.lock().expect("lock").push("detach");
+            Ok(())
+        },
+        move || async move {
+            o2.lock().expect("lock").push("wait");
+            false
+        },
+        move || async move {
+            o3.lock().expect("lock").push("stop");
+            Ok(())
+        },
+    ))
+    .expect("clean unmount should succeed");
+    assert_eq!(*order.lock().expect("lock"), vec!["detach", "wait", "stop"]);
+}

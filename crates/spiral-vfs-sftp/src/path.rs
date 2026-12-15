@@ -65,6 +65,21 @@ impl PathTable {
         }
     }
 
+    pub fn forget_id(&mut self, id: &RemoteId) {
+        let Ok(raw): Result<[u8; 8], _> = id.as_bytes().try_into() else {
+            return;
+        };
+        let node_id = u64::from_le_bytes(raw);
+        if node_id == ROOT_NODE_ID {
+            return;
+        }
+        if let Some(path) = self.id_to_path.remove(&node_id)
+            && self.path_to_id.get(&path) == Some(&node_id)
+        {
+            self.path_to_id.remove(&path);
+        }
+    }
+
     pub fn rename(&mut self, old_path: &str, new_path: &str) {
         if old_path == new_path {
             return;

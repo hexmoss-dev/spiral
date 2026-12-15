@@ -107,6 +107,7 @@ struct InMemoryBackend {
     lookup_calls: Arc<AtomicUsize>,
     getattr_calls: Arc<AtomicUsize>,
     released_handles: Arc<AtomicUsize>,
+    forgotten: Arc<Mutex<Vec<RemoteId>>>,
 }
 
 impl InMemoryBackend {
@@ -117,6 +118,7 @@ impl InMemoryBackend {
             lookup_calls: Arc::new(AtomicUsize::new(0)),
             getattr_calls: Arc::new(AtomicUsize::new(0)),
             released_handles: Arc::new(AtomicUsize::new(0)),
+            forgotten: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -136,6 +138,29 @@ impl InMemoryBackend {
                 kind: NodeKind::File,
                 perm: 0o644,
                 data: content.to_vec(),
+                children: BTreeMap::new(),
+            },
+        );
+        state
+            .nodes
+            .get_mut(&parent)
+            .expect("parent")
+            .children
+            .insert(name.to_owned(), id);
+        id
+    }
+
+    fn insert_symlink(&self, parent: u64, name: &str, target: &[u8]) -> u64 {
+        let mut state = self.state.lock().expect("lock");
+        let id = state.next_id;
+        state.next_id += 1;
+        state.nodes.insert(
+            id,
+            MemNode {
+                id,
+                kind: NodeKind::Symlink,
+                perm: 0o777,
+                data: target.to_vec(),
                 children: BTreeMap::new(),
             },
         );
@@ -196,6 +221,20 @@ impl VfsBackend for InMemoryBackend {
         let node_id = Self::decode_id(id)?;
         let state = self.state.lock().expect("lock");
         Ok(state.nodes.get(&node_id).ok_or(VfsError::NotFound)?.attr())
+    }
+
+    async fn readlink(&self, id: &RemoteId) -> VfsResult<Bytes> {
+        let node_id = Self::decode_id(id)?;
+        let state = self.state.lock().expect("lock");
+        let node = state.nodes.get(&node_id).ok_or(VfsError::NotFound)?;
+        if node.kind != NodeKind::Symlink {
+            return Err(VfsError::InvalidInput("not a symlink".to_owned()));
+        }
+        Ok(Bytes::copy_from_slice(&node.data))
+    }
+
+    fn forget_node(&self, id: &RemoteId) {
+        self.forgotten.lock().expect("lock").push(id.clone());
     }
 
     async fn readdir(&self, id: &RemoteId) -> VfsResult<Vec<DirEntry>> {
@@ -1279,6 +1318,135 @@ async fn open_with_trunc_invalidates_cached_attr() {
         .await
         .expect("getattr after trunc");
     assert_eq!(after.attr.size, 0);
+}
+
+#[tokio::test]
+async fn readlink_returns_symlink_target_from_backend() {
+    let backend = InMemoryBackend::new(rw_caps());
+    backend.insert_symlink(1, "shortcut", b"../target/file.txt");
+    let adapter = FuseAdapter::new(backend, FuseConfig::default());
+    let entry = adapter
+        .lookup(next_req(), ROOT_INO, OsStr::new("shortcut"))
+        .await
+        .expect("lookup symlink");
+    let reply = adapter
+        .readlink(next_req(), entry.attr.ino)
+        .await
+        .expect("readlink");
+    assert_eq!(reply.data.as_ref(), b"../target/file.txt");
+}
+
+#[tokio::test]
+async fn forget_evicts_unreferenced_inode_and_defers_while_file_handle_open() {
+    let backend = InMemoryBackend::new(rw_caps());
+    let temp_id = backend.insert_file(1, "temp.txt", b"hello");
+    let open_id = backend.insert_file(1, "open.txt", b"world");
+    let adapter = FuseAdapter::new(backend.clone(), FuseConfig::default());
+
+    let temp = adapter
+        .lookup(next_req(), ROOT_INO, OsStr::new("temp.txt"))
+        .await
+        .expect("lookup temp");
+    adapter.forget(next_req(), temp.attr.ino, 1).await;
+    assert_eq!(
+        adapter
+            .getattr(next_req(), temp.attr.ino, None, 0)
+            .await
+            .expect_err("forgotten inode must be evicted"),
+        libc::ESTALE.into()
+    );
+    assert_eq!(
+        *backend.forgotten.lock().expect("lock"),
+        vec![RemoteId::from_u64(temp_id)]
+    );
+
+    let open_entry = adapter
+        .lookup(next_req(), ROOT_INO, OsStr::new("open.txt"))
+        .await
+        .expect("lookup open");
+    let opened = adapter
+        .open(
+            next_req(),
+            open_entry.attr.ino,
+            libc::O_RDONLY.cast_unsigned(),
+        )
+        .await
+        .expect("open");
+    adapter
+        .batch_forget(next_req(), &[(open_entry.attr.ino, 1)])
+        .await;
+    // Must stay mapped while the file handle is open.
+    adapter
+        .getattr(next_req(), open_entry.attr.ino, Some(opened.fh), 0)
+        .await
+        .expect("getattr while open");
+    adapter
+        .release(next_req(), open_entry.attr.ino, opened.fh, 0, 0, false)
+        .await
+        .expect("release");
+    assert_eq!(
+        adapter
+            .getattr(next_req(), open_entry.attr.ino, None, 0)
+            .await
+            .expect_err("inode must evict once last handle closes"),
+        libc::ESTALE.into()
+    );
+    assert_eq!(
+        *backend.forgotten.lock().expect("lock"),
+        vec![RemoteId::from_u64(temp_id), RemoteId::from_u64(open_id)]
+    );
+}
+
+#[tokio::test]
+async fn readdirplus_partial_consumption_only_counts_serialized_entries() {
+    let backend = InMemoryBackend::new(rw_caps());
+    backend.insert_file(1, "a.txt", b"a");
+    backend.insert_file(1, "b.txt", b"b");
+    let adapter = FuseAdapter::new(backend, FuseConfig::default());
+    let dir = adapter
+        .opendir(next_req(), ROOT_INO, 0)
+        .await
+        .expect("opendir");
+    let reply = adapter
+        .readdirplus(next_req(), ROOT_INO, dir.fh, 0, 0)
+        .await
+        .expect("readdirplus");
+    // Simulate rfuse3 breaking right after pulling "b.txt" because it exceeded max_size:
+    // "." (idx 0), ".." (idx 1), "a.txt" (idx 2, serialized), "b.txt" (idx 3, NOT serialized).
+    let mut stream = Box::pin(reply.entries);
+    let _dot = stream.next().await.expect("dot").expect("dot ok");
+    let _dotdot = stream.next().await.expect("dotdot").expect("dotdot ok");
+    let a = stream.next().await.expect("a").expect("a ok");
+    let b = stream.next().await.expect("b").expect("b ok");
+    drop(stream);
+    assert_eq!(a.name, "a.txt");
+    assert_eq!(b.name, "b.txt");
+
+    // Next page starts at b.txt's offset and runs to completion.
+    let reply2 = adapter
+        .readdirplus(next_req(), ROOT_INO, dir.fh, 3, 0)
+        .await
+        .expect("readdirplus page 2");
+    let rest: Vec<_> = reply2
+        .entries
+        .map(|item| item.expect("entry"))
+        .collect()
+        .await;
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].name, "b.txt");
+
+    // Kernel forgets each entry once (nlookup == 1 each); both must evict cleanly!
+    adapter
+        .batch_forget(next_req(), &[(a.inode, 1), (b.inode, 1)])
+        .await;
+    assert_eq!(
+        adapter.getattr(next_req(), a.inode, None, 0).await.err(),
+        Some(libc::ESTALE.into())
+    );
+    assert_eq!(
+        adapter.getattr(next_req(), b.inode, None, 0).await.err(),
+        Some(libc::ESTALE.into())
+    );
 }
 
 #[expect(

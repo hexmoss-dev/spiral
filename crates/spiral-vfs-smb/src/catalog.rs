@@ -109,6 +109,21 @@ impl PathCatalog {
         Ok(())
     }
 
+    pub fn forget_id(&mut self, id: &RemoteId) {
+        if *id == Self::root_id() {
+            return;
+        }
+        let Some(record) = self.by_id.remove(id) else {
+            return;
+        };
+        if let Some(bucket) = self.by_key.get_mut(&record.folded_key) {
+            bucket.retain(|entry| entry != id);
+            if bucket.is_empty() {
+                self.by_key.remove(&record.folded_key);
+            }
+        }
+    }
+
     pub fn rename_path(&mut self, old_rel: &str, new_rel: &str) {
         let old_folded = normalize_case_key(old_rel);
         let new_folded = normalize_case_key(new_rel);

@@ -245,6 +245,12 @@ impl VfsBackend for SmbBackend {
         Ok(attr_from_file_info(id.clone(), &info))
     }
 
+    fn forget_node(&self, id: &RemoteId) {
+        if let Ok(mut catalog) = self.catalog.lock() {
+            catalog.forget_id(id);
+        }
+    }
+
     async fn readdir(&self, id: &RemoteId) -> VfsResult<Vec<DirEntry>> {
         let mount_rel = self.lock_catalog()?.path_for(id)?;
         let share_rel = self.to_share_path(&mount_rel)?;

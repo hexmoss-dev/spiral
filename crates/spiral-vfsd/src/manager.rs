@@ -573,30 +573,33 @@ impl Supervisor {
     }
 
     async fn unmount_clean(&self, record: &MountRecord) -> Result<(), (VfsdError, bool)> {
-        if is_record_process_alive(record) {
-            self.request_worker_stop(record)
-                .await
-                .map_err(|err| (err, false))?;
-        }
-        if is_remote_path(&record.mount_path, &self.paths.mount_root)
-            && (is_path_mounted(&record.mount_path) || is_enotconn(&record.mount_path))
-        {
-            run_fusermount(&record.mount_path, false)
-                .await
-                .map_err(|err| (err, true))?;
-        }
+        let should_detach = is_remote_path(&record.mount_path, &self.paths.mount_root)
+            && (is_path_mounted(&record.mount_path) || is_enotconn(&record.mount_path));
+        unmount_clean_ordered(
+            should_detach,
+            is_record_process_alive(record),
+            || run_fusermount(&record.mount_path, false),
+            || wait_for_pid_exit(record.pid, record.start_ticks, CLEAN_EXIT_WAIT),
+            || self.request_worker_stop(record),
+        )
+        .await?;
         remove_empty_mount_dir(&record.mount_path);
         cleanup_mount_artifacts(&self.paths.mount_root, &self.paths.state_dir, record, false).await;
         Ok(())
     }
 
     async fn request_worker_stop(&self, record: &MountRecord) -> Result<(), VfsdError> {
-        let response = send_control_request(
+        let response = match send_control_request(
             &record.control_socket,
             ControlRequest::Unmount { force: false },
             CONTROL_UNMOUNT_TIMEOUT,
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(_) if !is_record_process_alive(record) => return Ok(()),
+            Err(err) => return Err(err),
+        };
         match response {
             ControlResponse::Ok => {}
             ControlResponse::Error { message } => {
@@ -1152,6 +1155,32 @@ pub(crate) fn build_mount_info(
         has_random_write: caps.has_random_write,
         has_xattrs: caps.has_xattrs,
     }
+}
+
+pub(crate) async fn unmount_clean_ordered<Det, DetFut, Wait, WaitFut, Stop, StopFut>(
+    should_detach: bool,
+    worker_alive: bool,
+    detach: Det,
+    wait_exit: Wait,
+    stop_worker: Stop,
+) -> Result<(), (VfsdError, bool)>
+where
+    Det: FnOnce() -> DetFut,
+    DetFut: std::future::Future<Output = Result<(), VfsdError>>,
+    Wait: FnOnce() -> WaitFut,
+    WaitFut: std::future::Future<Output = bool>,
+    Stop: FnOnce() -> StopFut,
+    StopFut: std::future::Future<Output = Result<(), VfsdError>>,
+{
+    if should_detach {
+        detach().await.map_err(|err| (err, true))?;
+        if worker_alive && !wait_exit().await {
+            stop_worker().await.map_err(|err| (err, false))?;
+        }
+    } else if worker_alive {
+        stop_worker().await.map_err(|err| (err, false))?;
+    }
+    Ok(())
 }
 
 fn empty_mount_record(

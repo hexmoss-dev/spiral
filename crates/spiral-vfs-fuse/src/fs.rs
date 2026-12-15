@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::future::{Future, ready};
 use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -94,6 +96,61 @@ pub fn build_mount_options(
 struct AdapterState {
     inodes: InodeTable,
     cache: MetadataCache,
+    active_lookups: usize,
+    pending_forgets: Vec<RemoteId>,
+}
+
+struct LookupScopeGuard<B: VfsBackend> {
+    inner: Arc<AdapterInner<B>>,
+}
+
+impl<B: VfsBackend> Drop for LookupScopeGuard<B> {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        state.active_lookups = state.active_lookups.saturating_sub(1);
+        if state.active_lookups == 0 && !state.pending_forgets.is_empty() {
+            let pending = std::mem::take(&mut state.pending_forgets);
+            for remote_id in pending {
+                if state.inodes.ino_for_remote(&remote_id).is_none() {
+                    self.inner.backend.forget_node(&remote_id);
+                }
+            }
+        }
+    }
+}
+
+/// Counts kernel `readdirplus` lookups only after `rfuse3` advances past an entry,
+/// because `rfuse3` breaks without serializing the last yielded item on buffer overflow.
+struct ReaddirPlusStream<B: VfsBackend> {
+    inner: Arc<AdapterInner<B>>,
+    items: std::vec::IntoIter<DirectoryEntryPlus>,
+    pending_ino: Option<u64>,
+}
+
+impl<B: VfsBackend> Unpin for ReaddirPlusStream<B> {}
+
+impl<B: VfsBackend> Stream for ReaddirPlusStream<B> {
+    type Item = rfuse3::Result<DirectoryEntryPlus>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(prev_ino) = this.pending_ino.take()
+            && let Ok(mut state) = this.inner.state.lock()
+        {
+            state.inodes.inc_lookup(prev_ino);
+        }
+        match this.items.next() {
+            Some(entry) => {
+                if entry.name != "." && entry.name != ".." {
+                    this.pending_ino = Some(entry.inode);
+                }
+                Poll::Ready(Some(Ok(entry)))
+            }
+            None => Poll::Ready(None),
+        }
+    }
 }
 
 struct AdapterInner<B> {
@@ -134,6 +191,8 @@ impl<B: VfsBackend> FuseAdapter<B> {
         let state = AdapterState {
             inodes: InodeTable::new(root_id),
             cache: MetadataCache::new(config.metadata_ttl, config.max_cache_entries),
+            active_lookups: 0,
+            pending_forgets: Vec::new(),
         };
         Self {
             inner: Arc::new(AdapterInner {
@@ -186,6 +245,35 @@ impl<B: VfsBackend> FuseAdapter<B> {
             BackendEvent::FatalDisconnect { reason } => {
                 state.cache.clear();
                 Some(reason)
+            }
+        }
+    }
+
+    fn begin_lookup_scope(&self) -> VfsResult<LookupScopeGuard<B>> {
+        self.lock_state()?.active_lookups += 1;
+        Ok(LookupScopeGuard {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    fn retire_remote_locked(&self, state: &mut AdapterState, remote_id: RemoteId) {
+        if state.active_lookups == 0 {
+            if state.inodes.ino_for_remote(&remote_id).is_none() {
+                self.inner.backend.forget_node(&remote_id);
+            }
+        } else {
+            state.pending_forgets.push(remote_id);
+        }
+    }
+
+    fn forget_inodes(&self, pairs: &[(Inode, u64)]) {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        for &(ino, nlookup) in pairs {
+            if let Some(remote_id) = state.inodes.forget(ino, nlookup) {
+                state.cache.invalidate_inode(ino);
+                self.retire_remote_locked(&mut state, remote_id);
             }
         }
     }
@@ -352,6 +440,7 @@ impl<B: VfsBackend> FuseAdapter<B> {
         } else {
             self.fetch_attr(unique, parent_node.parent).await?
         };
+        let _scope = self.begin_lookup_scope()?;
         let remote_entries = self
             .run_op(
                 unique,
@@ -380,6 +469,7 @@ impl<B: VfsBackend> FuseAdapter<B> {
                 Some(None) => return Err(VfsError::NotFound),
                 Some(Some(ino)) => {
                     if let Some(attr) = state.cache.attr(ino) {
+                        state.inodes.inc_lookup(ino);
                         return Ok(ReplyEntry {
                             ttl: self.inner.config.metadata_ttl,
                             attr: self.to_file_attr(ino, &attr),
@@ -391,6 +481,7 @@ impl<B: VfsBackend> FuseAdapter<B> {
             }
             state.inodes.get(parent)?.remote_id
         };
+        let _scope = self.begin_lookup_scope()?;
         let looked_up = self
             .run_op(
                 unique,
@@ -402,6 +493,7 @@ impl<B: VfsBackend> FuseAdapter<B> {
         match looked_up {
             Ok(attr) => {
                 let ino = state.inodes.upsert(parent, name, attr.id.clone())?;
+                state.inodes.inc_lookup(ino);
                 state.cache.insert_positive(parent, name, ino, attr.clone());
                 Ok(ReplyEntry {
                     ttl: self.inner.config.metadata_ttl,
@@ -590,6 +682,32 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             .map_err(Into::into)
     }
 
+    fn forget(&self, _req: Request, inode: Inode, nlookup: u64) -> impl Future<Output = ()> + Send {
+        self.forget_inodes(&[(inode, nlookup)]);
+        ready(())
+    }
+
+    fn batch_forget(
+        &self,
+        _req: Request,
+        inodes: &[(Inode, u64)],
+    ) -> impl Future<Output = ()> + Send {
+        self.forget_inodes(inodes);
+        ready(())
+    }
+
+    async fn readlink(&self, req: Request, inode: Inode) -> rfuse3::Result<ReplyData> {
+        let remote_id = self.remote_id(inode)?;
+        let target = self
+            .run_op(
+                req.unique,
+                self.inner.config.metadata_timeout,
+                self.inner.backend.readlink(&remote_id),
+            )
+            .await?;
+        Ok(ReplyData { data: target })
+    }
+
     async fn getattr(
         &self,
         req: Request,
@@ -641,6 +759,7 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
         self.require_writable()?;
         let valid_name = validate_os_entry_name(name)?;
         let parent_id = self.remote_id(parent)?;
+        let _scope = self.begin_lookup_scope()?;
         let attr = self
             .run_op(
                 req.unique,
@@ -650,6 +769,7 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             .await?;
         let mut state = self.lock_state()?;
         let ino = state.inodes.upsert(parent, valid_name, attr.id.clone())?;
+        state.inodes.inc_lookup(ino);
         state.cache.invalidate_attr(parent);
         state
             .cache
@@ -756,23 +876,25 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             .map_err(|_| VfsError::InvalidInput("directory offset overflow".to_owned()))?;
         let ttl = self.inner.config.metadata_ttl;
         let items = self.load_dir_slice(req.unique, parent, fh, start).await?;
-        let mapped: Vec<rfuse3::Result<DirectoryEntryPlus>> = items
+        let mapped: Vec<DirectoryEntryPlus> = items
             .into_iter()
-            .map(|entry| {
-                Ok(DirectoryEntryPlus {
-                    inode: entry.ino,
-                    generation: 0,
-                    kind: entry.attr.kind.to_fuse(),
-                    name: OsString::from(entry.name),
-                    offset: entry.offset,
-                    attr: self.to_file_attr(entry.ino, &entry.attr),
-                    entry_ttl: ttl,
-                    attr_ttl: ttl,
-                })
+            .map(|entry| DirectoryEntryPlus {
+                inode: entry.ino,
+                generation: 0,
+                kind: entry.attr.kind.to_fuse(),
+                name: OsString::from(entry.name),
+                offset: entry.offset,
+                attr: self.to_file_attr(entry.ino, &entry.attr),
+                entry_ttl: ttl,
+                attr_ttl: ttl,
             })
             .collect();
         Ok(ReplyDirectoryPlus {
-            entries: stream::iter(mapped),
+            entries: ReaddirPlusStream {
+                inner: Arc::clone(&self.inner),
+                items: mapped.into_iter(),
+                pending_ino: None,
+            },
         })
     }
 
@@ -835,6 +957,7 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
         self.require_writable()?;
         let valid_name = validate_os_entry_name(name)?;
         let parent_id = self.remote_id(parent)?;
+        let _scope = self.begin_lookup_scope()?;
         let (attr, write) = self
             .run_op(
                 req.unique,
@@ -846,6 +969,7 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             .await?;
         let mut state = self.lock_state()?;
         let ino = state.inodes.upsert(parent, valid_name, attr.id.clone())?;
+        state.inodes.inc_lookup(ino);
         state.cache.invalidate_attr(parent);
         state
             .cache
@@ -993,6 +1117,12 @@ impl<B: VfsBackend> Filesystem for FuseAdapter<B> {
             && first_err.is_none()
         {
             first_err = Some(err);
+        }
+        if let Ok(mut state) = self.lock_state()
+            && let Some(remote_id) = state.inodes.evict_if_unreferenced(handles.inode)
+        {
+            state.cache.invalidate_inode(handles.inode);
+            self.retire_remote_locked(&mut state, remote_id);
         }
         first_err.map_or(Ok(()), |err| Err(err.into()))
     }

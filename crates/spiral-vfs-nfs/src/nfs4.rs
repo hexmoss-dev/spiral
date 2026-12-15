@@ -739,6 +739,15 @@ impl VfsBackend for Nfs4Backend {
         require_nfs4_node_attr(id.clone(), &attr)
     }
 
+    async fn readlink(&self, id: &RemoteId) -> VfsResult<Bytes> {
+        let fh = decode_v4_handle(id)?;
+        self.call_idempotent(RPC_TIMEOUT, move |mount| {
+            let target = fh.clone();
+            async move { mount.readlink(target).await }
+        })
+        .await
+    }
+
     async fn readdir(&self, id: &RemoteId) -> VfsResult<Vec<DirEntry>> {
         let dir_fh = decode_v4_handle(id)?;
         let mut reconnected = false;
