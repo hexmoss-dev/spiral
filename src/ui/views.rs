@@ -1,6 +1,6 @@
 //! Folder views (Grid, List, Column/Miller), Computer page, banners, and split panes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -16,7 +16,7 @@ use meridian_toolkit::{
     themed_icon, touch_density, wrap_box,
 };
 
-use crate::disks::{DeviceGroup, DiskDevice};
+use crate::disks::{DeviceGroup, DeviceOp, DiskDevice};
 use crate::enums::{SortKey, ViewMode};
 use crate::file_utils::FileEntry;
 use crate::location::Location;
@@ -127,6 +127,7 @@ fn split_divider(win_id: WindowId, divider_w: f32) -> View<Message> {
 fn split_panes(
     win: &WindowState,
     devices: &[DiskDevice],
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     let tab = win.tab();
@@ -142,7 +143,8 @@ fn split_panes(
             children.push(split_divider(win.id, divider_w));
         }
         let active = idx == tab.active_pane;
-        let mut pane_view = build_pane(win.id, idx, active, pane, devices, cut).radius(12.0);
+        let mut pane_view =
+            build_pane(win.id, idx, active, pane, devices, busy_devices, cut).radius(12.0);
         if active {
             pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
         }
@@ -175,6 +177,7 @@ fn split_panes(
 pub fn build_content(
     win: &WindowState,
     devices: &[DiskDevice],
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
     narrow: bool,
     cut: &Rc<HashSet<String>>,
     taking_tab: bool,
@@ -185,9 +188,17 @@ pub fn build_content(
         .then(|| crate::ui::toolbar::tabs_strip(win, taking_tab, dragged_tab))
         .flatten();
     let body = if tab.panes.len() > 1 && !narrow {
-        split_panes(win, devices, cut)
+        split_panes(win, devices, busy_devices, cut)
     } else {
-        build_pane(win.id, tab.active_pane, true, tab.pane(), devices, cut)
+        build_pane(
+            win.id,
+            tab.active_pane,
+            true,
+            tab.pane(),
+            devices,
+            busy_devices,
+            cut,
+        )
     };
     column![..tabs_strip, body.expand()].expand().into()
 }
@@ -198,6 +209,7 @@ fn build_pane(
     is_active: bool,
     pane: &PaneState,
     devices: &[DiskDevice],
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     #[expect(
@@ -205,7 +217,16 @@ fn build_pane(
         reason = "notches of a wheel, a few at a time"
     )]
     let zoomed = move |notches: f32| Message::ZoomPane(win_id, pane_idx, notches as i32);
-    pane_files(win_id, pane_idx, is_active, pane, devices, cut).on_zoom(zoomed)
+    pane_files(
+        win_id,
+        pane_idx,
+        is_active,
+        pane,
+        devices,
+        busy_devices,
+        cut,
+    )
+    .on_zoom(zoomed)
 }
 
 fn pane_files(
@@ -214,6 +235,7 @@ fn pane_files(
     is_active: bool,
     pane: &PaneState,
     devices: &[DiskDevice],
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
     cut: &Rc<HashSet<String>>,
 ) -> View<Message> {
     if pane.location == Location::Computer {
@@ -237,6 +259,7 @@ fn pane_files(
             })),
             ask_drop: crate::prefs::ask_on_drop(),
             connect_server: Some(Message::OpenConnectServer(win_id)),
+            busy_devices: Rc::clone(busy_devices),
         };
         return computer_page(devices, pane.computer_list_mode, actions);
     }
@@ -2342,6 +2365,7 @@ pub(crate) struct ComputerActions<M> {
     pub on_drop: Option<DeviceDrop<M>>,
     pub ask_drop: bool,
     pub connect_server: Option<M>,
+    pub busy_devices: Rc<HashMap<String, DeviceOp>>,
 }
 
 impl<M> Clone for ComputerActions<M>
@@ -2357,6 +2381,7 @@ where
             on_drop: self.on_drop.clone(),
             ask_drop: self.ask_drop,
             connect_server: self.connect_server.clone(),
+            busy_devices: Rc::clone(&self.busy_devices),
         }
     }
 }
@@ -2574,19 +2599,33 @@ fn device_tile<M: Clone + 'static>(
         dev.subtitle.as_ref().map(|sub| (None, sub.clone()))
     };
 
+    let spinning = actions
+        .busy_devices
+        .get(dev.busy_key())
+        .is_some_and(|op| op.shows_spinner());
     let eject_label = if dev.group == DeviceGroup::Network {
         tr!("disconnect")
     } else {
         tr!("eject")
     };
-    let eject = (actions.eject.as_ref())
-        .filter(|_| dev.is_mounted && dev.can_eject)
-        .map(|eject| {
-            icon_button("media-eject-symbolic", eject_label.clone())
-                .flat()
-                .small()
-                .on_press(eject(dev))
-        });
+    let trailing: Option<View<M>> = if spinning {
+        Some(
+            spinner()
+                .min_size(16.0, 16.0)
+                .align(Align::Center, Align::Center)
+                .key(("computer-spinner", dev.id.clone())),
+        )
+    } else {
+        (actions.eject.as_ref())
+            .filter(|_| dev.is_mounted && dev.can_eject)
+            .map(|eject| {
+                icon_button("media-eject-symbolic", eject_label.clone())
+                    .flat()
+                    .small()
+                    .on_press(eject(dev))
+                    .into()
+            })
+    };
 
     let bar = usage
         .as_ref()
@@ -2616,7 +2655,7 @@ fn device_tile<M: Clone + 'static>(
         ]
         .spacing(4.0)
         .expand_width(),
-        ..eject,
+        ..trailing,
     ]
     .spacing(12.0)
     .margin(Insets::all(if list_mode { 10.0 } else { 14.0 }));

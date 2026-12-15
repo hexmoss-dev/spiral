@@ -85,6 +85,7 @@ pub struct SpiralApp {
     active_window: Option<WindowId>,
     pending_launch: Option<LaunchMode>,
     devices: Rc<Vec<DiskDevice>>,
+    busy_devices: Rc<HashMap<String, disks::DeviceOp>>,
     trash_full: bool,
     jobs: JobManager,
     /// The questions file operations wait on, the first one on screen.
@@ -194,7 +195,11 @@ impl SpiralApp {
         let Some(desktop) = &mut self.desktop else {
             return;
         };
-        let specials = crate::desktop::specials::from_devices(&self.devices, self.trash_full);
+        let specials = crate::desktop::specials::from_devices(
+            &self.devices,
+            self.trash_full,
+            &self.busy_devices,
+        );
         desktop
             .chosen
             .retain(|id| specials.iter().any(|item| &item.id == id));
@@ -209,6 +214,27 @@ impl SpiralApp {
             sender.send(Message::DesktopPlaceFacts(facts));
         })
         .detach();
+    }
+
+    fn set_device_busy(&mut self, key: String, op: disks::DeviceOp) {
+        Rc::make_mut(&mut self.busy_devices).insert(key, op);
+        self.sync_desktop_specials();
+    }
+
+    pub(super) fn clear_device_busy(&mut self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let busy = Rc::make_mut(&mut self.busy_devices);
+        for key in keys {
+            if busy.remove(key).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_desktop_specials();
+        }
     }
 
     fn started(sender: Sender<Message>, display: Option<Display>, file_manager: bool) -> Self {
@@ -284,6 +310,7 @@ impl SpiralApp {
             active_window: None,
             pending_launch: None,
             devices,
+            busy_devices: Rc::new(HashMap::new()),
             trash_full: false,
             jobs,
             asking: VecDeque::new(),
@@ -331,6 +358,7 @@ impl SpiralApp {
             active_window: None,
             pending_launch: None,
             devices: Rc::new(Vec::new()),
+            busy_devices: Rc::new(HashMap::new()),
             trash_full: false,
             jobs: JobManager::new(),
             asking: VecDeque::new(),
@@ -2470,6 +2498,7 @@ impl SpiralApp {
         let content = views::build_content(
             win,
             &self.devices,
+            &self.busy_devices,
             narrow,
             &self.cut,
             taking_tab,
@@ -2485,6 +2514,7 @@ impl SpiralApp {
         let sidebar_view = sidebar::build(
             win,
             &self.devices,
+            &self.busy_devices,
             &self.jobs,
             self.trash_full,
             sidebar_drag,
@@ -4422,6 +4452,9 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
+        if self.busy_devices.contains_key(dev.busy_key()) {
+            return;
+        }
         if let Some(mp) = dev.mount_point {
             let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
             self.navigate_pane(wid, pi, Location::Path(mp));
@@ -4436,10 +4469,11 @@ impl SpiralApp {
                 });
             }
         } else if let Some(obj) = dev.object_path {
+            self.set_device_busy(obj.clone(), disks::DeviceOp::Mounting);
             let sender = self.sender.clone();
             meridian_loop::Task::start(async move {
                 let res = disks::mount_device(&obj).await;
-                sender.send(Message::DeviceMounted(wid, res));
+                sender.send(Message::DeviceMounted(wid, vec![obj], res));
             })
             .detach();
         } else if let Some(remote_uri) = dev.remote_uri
@@ -4457,6 +4491,11 @@ impl SpiralApp {
                 w.dialog = None;
             }
         }
+        let busy_key = dev.busy_key().to_owned();
+        if self.busy_devices.contains_key(&busy_key) {
+            return;
+        }
+        self.set_device_busy(busy_key.clone(), disks::DeviceOp::Ejecting);
         let force_target = (!force)
             .then(|| {
                 dev.vfs_mount_id
@@ -4468,7 +4507,13 @@ impl SpiralApp {
         meridian_loop::Task::start(async move {
             let res = disks::unmount_device(&dev, force).await;
             let retry_dev = (!force).then(|| Box::new(dev));
-            sender.send(Message::DeviceUnmounted(wid, force_target, retry_dev, res));
+            sender.send(Message::DeviceUnmounted(
+                wid,
+                Some(busy_key),
+                force_target,
+                retry_dev,
+                res,
+            ));
         })
         .detach();
     }
@@ -4480,16 +4525,26 @@ impl SpiralApp {
                 w.dialog = None;
             }
         }
+        let busy_key = dev.busy_key().to_owned();
+        if self.busy_devices.contains_key(&busy_key) {
+            return;
+        }
+        self.set_device_busy(busy_key, disks::DeviceOp::Locking);
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             let res = disks::lock_device(&dev, force).await;
-            let retry_dev = (!force).then(|| Box::new(dev));
-            sender.send(Message::DeviceLocked(wid, retry_dev, res));
+            sender.send(Message::DeviceLocked(wid, Box::new(dev), force, res));
         })
         .detach();
     }
 
-    fn on_device_mounted(&mut self, wid: WindowId, res: Result<PathBuf, String>) {
+    fn on_device_mounted(
+        &mut self,
+        wid: WindowId,
+        busy_keys: Vec<String>,
+        res: Result<PathBuf, String>,
+    ) {
+        self.clear_device_busy(&busy_keys);
         self.refresh_devices_async();
         match res {
             Ok(mp) => {
@@ -4511,10 +4566,14 @@ impl SpiralApp {
         let Some(obj) = dev.object_path else {
             return;
         };
+        if self.busy_devices.contains_key(&obj) {
+            return;
+        }
+        self.set_device_busy(obj.clone(), disks::DeviceOp::Mounting);
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             let res = disks::mount_device(&obj).await;
-            sender.send(Message::DesktopDeviceMounted(wid, open, res));
+            sender.send(Message::DesktopDeviceMounted(wid, obj, open, res));
         })
         .detach();
     }
@@ -4522,9 +4581,11 @@ impl SpiralApp {
     fn on_desktop_device_mounted(
         &mut self,
         wid: WindowId,
+        object_path: String,
         open: bool,
         res: Result<PathBuf, String>,
     ) {
+        self.clear_device_busy(&[object_path]);
         self.refresh_devices_async();
         match res {
             Ok(mp) if open => desktop::open_in_files(&Location::Path(mp)),
@@ -4548,6 +4609,9 @@ impl SpiralApp {
             .and_then(|dev_id| self.devices.iter().find(|dev| &dev.id == dev_id))
             .cloned()
         {
+            if self.busy_devices.contains_key(device.busy_key()) {
+                return;
+            }
             if let Some(mp) = device.mount_point {
                 desktop::open_in_files(&Location::Path(mp));
             } else if device.is_encrypted {
@@ -4566,17 +4630,31 @@ impl SpiralApp {
         }
     }
 
-    fn on_device_unlocked(&mut self, wid: WindowId, res: Result<String, String>) {
+    fn on_device_unlocked(
+        &mut self,
+        wid: WindowId,
+        object_path: String,
+        res: Result<String, String>,
+    ) {
         match res {
             Ok(cleartext) => {
+                self.set_device_busy(object_path.clone(), disks::DeviceOp::Mounting);
+                self.set_device_busy(cleartext.clone(), disks::DeviceOp::Mounting);
                 let sender = self.sender.clone();
                 meridian_loop::Task::start(async move {
                     let res = disks::mount_device(&cleartext).await;
-                    sender.send(Message::DeviceMounted(wid, res));
+                    sender.send(Message::DeviceMounted(
+                        wid,
+                        vec![object_path, cleartext],
+                        res,
+                    ));
                 })
                 .detach();
             }
-            Err(e) => self.toast(wid, e, None),
+            Err(e) => {
+                self.clear_device_busy(&[object_path]);
+                self.toast(wid, e, None);
+            }
         }
     }
 
@@ -5676,6 +5754,10 @@ impl SpiralApp {
             ..
         }) = dlg
         {
+            if self.busy_devices.contains_key(&object_path) {
+                return;
+            }
+            self.set_device_busy(object_path.clone(), disks::DeviceOp::Unlocking);
             let sender = self.sender.clone();
             meridian_loop::Task::start(async move {
                 let res = disks::unlock_device(&object_path, passphrase.as_str()).await;
@@ -6446,13 +6528,17 @@ impl SpiralApp {
             Message::ForceEjectDevice(wid, dev) => self.eject_device(wid, *dev, true),
             Message::LockDevice(wid, dev) => self.lock_device(wid, *dev, false),
             Message::ForceLockDevice(wid, dev) => self.lock_device(wid, *dev, true),
-            Message::DeviceMounted(wid, res) => self.on_device_mounted(wid, res),
-            Message::DesktopDeviceMounted(wid, open, res) => {
-                self.on_desktop_device_mounted(wid, open, res)
+            Message::DeviceMounted(wid, busy_keys, res) => {
+                self.on_device_mounted(wid, busy_keys, res)
             }
-            Message::DeviceLocked(wid, device, res) => self.on_device_locked(wid, device, res),
-            Message::DeviceUnmounted(wid, force_target, device, res) => {
-                self.on_device_unmounted_with_force(wid, force_target, device, res)
+            Message::DesktopDeviceMounted(wid, object_path, open, res) => {
+                self.on_desktop_device_mounted(wid, object_path, open, res)
+            }
+            Message::DeviceLocked(wid, device, forced, res) => {
+                self.on_device_locked(wid, device, forced, res)
+            }
+            Message::DeviceUnmounted(wid, busy_key, force_target, device, res) => {
+                self.on_device_unmounted_with_force(wid, busy_key, force_target, device, res)
             }
             Message::ForceDisconnect(wid, mount_id, _name) => {
                 self.on_force_disconnect(wid, mount_id)
@@ -6475,7 +6561,7 @@ impl SpiralApp {
             } => self.on_vfs_mounted(win, tab, pane, generation, target, from_connect, outcome),
             Message::VfsDiscoveredRefreshed(entries) => self.on_vfs_discovered_refreshed(entries),
             Message::VfsEventReceived(event) => self.on_vfs_event(event),
-            Message::DeviceUnlocked(wid, _obj, res) => self.on_device_unlocked(wid, res),
+            Message::DeviceUnlocked(wid, obj, res) => self.on_device_unlocked(wid, obj, res),
             Message::OpenPreferences(wid) => self.handle(Message::OpenPreferencesAt(wid, 0)),
             Message::OpenPreferencesAt(wid, page) => self.on_open_preferences_at(wid, page),
             Message::SetPreferencesPage(wid, page) => self.on_set_preferences_page(wid, page),
@@ -8057,6 +8143,7 @@ mod tests {
                 dimmed: false,
                 locked: false,
                 removable: false,
+                spinning: false,
                 device_id: None,
             };
             desktop.specials = vec![
@@ -9394,6 +9481,7 @@ mod tests {
                 dimmed: false,
                 locked: false,
                 removable: false,
+                spinning: false,
                 device_id: None,
             });
             app.desktop = Some(desk);
@@ -9781,6 +9869,7 @@ mod tests {
         let (mut driver, wid) = driven(dir.path(), &[]);
         driver.send(Message::DeviceUnmounted(
             wid,
+            None,
             Some(("mount-42".into(), "media on nas".into())),
             None,
             Err(crate::disks::UnmountError::Failed("target is busy".into())),
@@ -9830,12 +9919,14 @@ mod tests {
             wid,
             None,
             None,
+            None,
             Ok(crate::disks::UnmountOutcome::UnmountedSiblingsRemain),
         ));
         assert!(driver.shows(&tr!("drive-unmounted-siblings-remain")));
 
         driver.send(Message::DeviceUnmounted(
             wid,
+            None,
             None,
             Some(Box::new(dev.clone())),
             Err(crate::disks::UnmountError::Busy {
@@ -10085,6 +10176,7 @@ mod tests {
             dimmed: !dev.is_mounted,
             locked: dev.is_encrypted && !dev.is_mounted,
             removable: true,
+            spinning: false,
             device_id: Some(dev.id.clone()),
         }
     }
@@ -10165,17 +10257,23 @@ mod tests {
     }
 
     #[test]
-    fn device_locked_shows_toast_and_busy_dialog_with_force_lock() {
+    fn device_locked_shows_named_toast_and_busy_dialog_with_force_lock() {
         let dir = tempfile::tempdir().unwrap();
         let (mut driver, wid) = driven(dir.path(), &[]);
         let dev = test_luks_device("Vault", true, false, false);
 
-        driver.send(Message::DeviceLocked(wid, None, Ok(())));
-        assert!(driver.shows(&tr!("drive-locked")));
+        driver.send(Message::DeviceLocked(
+            wid,
+            Box::new(dev.clone()),
+            false,
+            Ok(()),
+        ));
+        assert!(driver.shows(&tr!("drive-locked", name = "Vault")));
 
         driver.send(Message::DeviceLocked(
             wid,
-            Some(Box::new(dev)),
+            Box::new(dev.clone()),
+            false,
             Err(crate::disks::UnmountError::Busy {
                 holders: vec!["bash".into()],
             }),
@@ -10190,6 +10288,204 @@ mod tests {
                 ..
             }) if holders == &vec!["bash".to_owned()]
         )));
+
+        driver.send(Message::DismissDialog(wid));
+        driver.send(Message::DismissToast(wid));
+        driver.send(Message::DeviceLocked(wid, Box::new(dev), true, Ok(())));
+        assert!(driver.shows(&tr!("drive-locked", name = "Vault")));
+    }
+
+    #[test]
+    fn desktop_window_renders_named_lock_toast_and_tracks_busy_spinner() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state_dir = state.path().to_path_buf();
+        let locked_dev = test_luks_device("Vault", false, true, false);
+        let obj_path = locked_dev.object_path.clone().unwrap();
+        let dev_clone = locked_dev.clone();
+
+        let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+            app.devices = Rc::new(vec![dev_clone]);
+            app.desktop = Some(desktop::Desktop::new(
+                app.windows[0].id,
+                vec![DesktopOutput {
+                    name: "HEADLESS-1".to_owned(),
+                    description: String::new(),
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 800,
+                }],
+                crate::desktop::displays::Displays::open(&state_dir.join("displays")),
+                crate::desktop::positions::Positions::open(&state_dir.join("positions")),
+            ));
+            app.sync_desktop_specials();
+        });
+
+        driver.with(|app| {
+            let special = app
+                .desktop
+                .as_ref()
+                .unwrap()
+                .specials
+                .iter()
+                .find(|item| item.label == "Vault")
+                .expect("Vault desktop icon");
+            assert!(!special.spinning);
+        });
+
+        // Locking emits a visibly rendered overlay toast on WindowKind::Desktop.
+        let unlocked_dev = test_luks_device("Vault", true, false, false);
+        driver.send(Message::DeviceLocked(
+            wid,
+            Box::new(unlocked_dev),
+            false,
+            Ok(()),
+        ));
+        assert!(driver.shows(&tr!("drive-locked", name = "Vault")));
+        driver.with(|app| {
+            let (_, toast, _) =
+                dialogs::desktop_parts(&app.windows[0], None, &app.devices, app.trash_full, None);
+            assert!(toast.is_some());
+            assert!(
+                app.desktop
+                    .as_ref()
+                    .unwrap()
+                    .toast_surface(toast.unwrap())
+                    .is_some()
+            );
+        });
+
+        // Verify desktop spinner flag is rendered when busy and cleared on completion.
+        let state_dir2 = state.path().to_path_buf();
+        let dev_clone2 = locked_dev.clone();
+        let obj_clone = obj_path.clone();
+        drop(driver);
+        let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+            app.devices = Rc::new(vec![dev_clone2]);
+            app.desktop = Some(desktop::Desktop::new(
+                app.windows[0].id,
+                vec![DesktopOutput {
+                    name: "HEADLESS-1".to_owned(),
+                    description: String::new(),
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 800,
+                }],
+                crate::desktop::displays::Displays::open(&state_dir2.join("displays")),
+                crate::desktop::positions::Positions::open(&state_dir2.join("positions")),
+            ));
+            app.set_device_busy(obj_clone, disks::DeviceOp::Mounting);
+        });
+        driver.with(|app| {
+            let special = app
+                .desktop
+                .as_ref()
+                .unwrap()
+                .specials
+                .iter()
+                .find(|item| item.label == "Vault")
+                .expect("Vault desktop icon");
+            assert!(special.spinning);
+        });
+
+        driver.send(Message::DesktopDeviceMounted(
+            wid,
+            obj_path.clone(),
+            false,
+            Err("mount failed".into()),
+        ));
+        driver.with(|app| {
+            assert!(!app.busy_devices.contains_key(&obj_path));
+            let special = app
+                .desktop
+                .as_ref()
+                .unwrap()
+                .specials
+                .iter()
+                .find(|item| item.label == "Vault")
+                .expect("Vault desktop icon");
+            assert!(!special.spinning);
+        });
+        assert!(driver.shows("mount failed"));
+    }
+
+    #[test]
+    fn sidebar_and_computer_busy_state_sets_and_clears_across_unlock_and_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked_dev = test_luks_device("Vault", false, true, false);
+        let obj_path = locked_dev.object_path.clone().unwrap();
+        let cleartext = "/org/freedesktop/UDisks2/block_devices/dm_0".to_owned();
+
+        // Synchronous handler transitions without racing real system D-Bus responses.
+        let root = dir.path().to_path_buf();
+        let locked_sync = locked_dev.clone();
+        let obj_sync = obj_path.clone();
+        let cleartext_sync = cleartext.clone();
+        let _sync_driver = meridian_toolkit::testing::Driver::new(move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            let wid = app.windows[0].id;
+            app.devices = Rc::new(vec![locked_sync.clone()]);
+
+            app.handle(Message::ActivateDevice(wid, Box::new(locked_sync.clone())));
+            app.handle(Message::UnlockPassphrase(
+                wid,
+                meridian_toolkit::Secret::from("secret"),
+            ));
+            app.handle(Message::ConfirmUnlock(wid));
+            assert_eq!(
+                app.busy_devices.get(&obj_sync),
+                Some(&disks::DeviceOp::Unlocking)
+            );
+
+            app.handle(Message::ActivateDevice(wid, Box::new(locked_sync)));
+            assert!(
+                app.win(wid).unwrap().dialog.is_none(),
+                "clicking a busy locked drive must not reopen the unlock dialog"
+            );
+
+            app.handle(Message::DeviceUnlocked(
+                wid,
+                obj_sync.clone(),
+                Ok(cleartext_sync.clone()),
+            ));
+            assert_eq!(
+                app.busy_devices.get(&obj_sync),
+                Some(&disks::DeviceOp::Mounting)
+            );
+            assert_eq!(
+                app.busy_devices.get(&cleartext_sync),
+                Some(&disks::DeviceOp::Mounting)
+            );
+
+            app.handle(Message::DeviceMounted(
+                wid,
+                vec![obj_sync.clone(), cleartext_sync.clone()],
+                Err("mount refused".into()),
+            ));
+            assert!(!app.busy_devices.contains_key(&obj_sync));
+            assert!(!app.busy_devices.contains_key(&cleartext_sync));
+            app
+        });
+        drop(_sync_driver);
+
+        // Verify sidebar, Computer view, and error toast rendering in AppDriver.
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let gen_id = driver.with(|app| app.devices_generation);
+        driver.send(Message::DevicesRefreshed(gen_id, vec![locked_dev]));
+        driver.send(Message::Navigate(wid, 0, Location::Computer));
+        assert!(driver.shows("Vault"));
+
+        driver.send(Message::DeviceUnlocked(
+            wid,
+            obj_path.clone(),
+            Err("incorrect passphrase".into()),
+        ));
+        driver.with(|app| assert!(!app.busy_devices.contains_key(&obj_path)));
+        assert!(driver.shows("incorrect passphrase"));
     }
 
     #[test]

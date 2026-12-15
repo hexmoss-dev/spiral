@@ -408,7 +408,7 @@ impl SpiralApp {
                 .await
                 .map(|()| crate::disks::UnmountOutcome::Ejected)
                 .map_err(crate::disks::UnmountError::Failed);
-            sender.send(Message::DeviceUnmounted(win_id, None, None, res));
+            sender.send(Message::DeviceUnmounted(win_id, None, None, None, res));
         })
         .detach();
     }
@@ -424,10 +424,14 @@ impl SpiralApp {
     pub(super) fn on_device_unmounted_with_force(
         &mut self,
         win_id: WindowId,
+        busy_key: Option<String>,
         force_target: Option<(String, String)>,
         device: Option<Box<crate::disks::DiskDevice>>,
         res: Result<crate::disks::UnmountOutcome, crate::disks::UnmountError>,
     ) {
+        if let Some(key) = busy_key {
+            self.clear_device_busy(&[key]);
+        }
         self.refresh_devices_async();
         match res {
             Ok(crate::disks::UnmountOutcome::Ejected) => {
@@ -463,16 +467,20 @@ impl SpiralApp {
     pub(super) fn on_device_locked(
         &mut self,
         win_id: WindowId,
-        device: Option<Box<crate::disks::DiskDevice>>,
+        device: Box<crate::disks::DiskDevice>,
+        forced: bool,
         res: Result<(), crate::disks::UnmountError>,
     ) {
+        self.clear_device_busy(&[device.busy_key().to_owned()]);
         self.refresh_devices_async();
         match res {
-            Ok(()) => self.toast(win_id, tr!("drive-locked"), None),
+            Ok(()) => self.toast(
+                win_id,
+                tr!("drive-locked", name = device.name.as_str()),
+                None,
+            ),
             Err(crate::disks::UnmountError::Busy { holders }) => {
-                if let Some(device) = device
-                    && let Some(win) = self.win_mut(win_id)
-                {
+                if !forced && let Some(win) = self.win_mut(win_id) {
                     win.dialog = Some(crate::ui::state::WindowDialog::DeviceBusy {
                         device,
                         holders,
