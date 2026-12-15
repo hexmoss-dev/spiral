@@ -492,6 +492,7 @@ count-selected =
         [many] Выделено { $count }
        *[other] Выделено { $count }
     }
+selection-mode = Режим выделения
 done = Готово
 search-files = Искать файлы…
 card-view = В виде карточек

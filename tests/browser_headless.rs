@@ -1387,3 +1387,142 @@ fn path_bar_edit_pencil_stays_visible_when_editing_from_narrow_overflow_menu() {
     driver.press(&tr!("edit-location"));
     assert!(driver.with(|app| !app.windows()[0].pane().location_editing));
 }
+
+#[test]
+fn selection_mode_toggles_from_window_menu_and_shortcut_and_stays_active_at_zero() {
+    let ws = TestWorkspace::new();
+    let sub = ws.create_dir("docs");
+    ws.write_file("alpha.txt", b"a");
+    ws.write_file("beta.txt", b"b");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    let sel_menu = tr!("selection-mode");
+
+    driver.press("Window Menu");
+    assert_eq!(driver.check_state(&sel_menu), Some(CheckState::Unchecked));
+    driver.press(&sel_menu);
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.selection_mode && pane.selection.is_empty()
+    }));
+    assert!(driver.shows(&tr!("count-selected", count = 0)));
+
+    driver.press("Window Menu");
+    assert_eq!(driver.check_state(&sel_menu), Some(CheckState::Checked));
+    driver.press(&sel_menu);
+    assert!(driver.with(|app| !app.windows()[0].pane().selection_mode));
+
+    driver.shortcut("<Control><Shift>s");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.selection_mode && pane.selection.is_empty()
+    }));
+
+    let alpha_idx = index_of(&driver, "alpha.txt");
+    let docs_idx = index_of(&driver, "docs");
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    driver.send(Message::ItemClick(wid, 0, docs_idx, Modifiers::default()));
+    assert_eq!(selected_indices(&driver), vec![docs_idx, alpha_idx]);
+    assert!(driver.shows(&tr!("count-selected", count = 2)));
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().location.clone()),
+        Location::Path(ws.root().to_path_buf())
+    );
+
+    driver.send(Message::ItemClick(wid, 0, docs_idx, Modifiers::default()));
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.selection_mode && pane.selection.is_empty()
+    }));
+    assert!(driver.shows(&tr!("count-selected", count = 0)));
+
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    driver.shortcut("<Control><Shift>s");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.selection_mode && pane.selection.is_empty()
+    }));
+
+    driver.shortcut("<Control><Shift>s");
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    driver.press(&tr!("done"));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.selection_mode && pane.selection.is_empty()
+    }));
+
+    driver.shortcut("<Control><Shift>s");
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.selection_mode && pane.selection.is_empty()
+    }));
+
+    driver.shortcut("<Control><Shift>s");
+    driver.send(Message::Navigate(wid, 0, Location::Path(sub.clone())));
+    wait_loaded(&mut driver, &Location::Path(sub));
+    assert!(driver.with(|app| !app.windows()[0].pane().selection_mode));
+
+    driver.send(Message::Navigate(wid, 0, Location::Computer));
+    driver.shortcut("<Control><Shift>s");
+    assert!(driver.with(|app| !app.windows()[0].pane().selection_mode));
+    driver.press("Window Menu");
+    assert!(!driver.shows(&sel_menu));
+}
+
+#[test]
+fn selection_mode_toggles_without_opening_across_views_and_guards_empty_bulk_actions() {
+    let ws = TestWorkspace::new();
+    ws.create_dir("folder");
+    ws.write_file("note.txt", b"body");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    let root_loc = Location::Path(ws.root().to_path_buf());
+
+    for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+        driver.send(Message::SetViewMode(wid, mode));
+        driver.shortcut("<Control><Shift>s");
+        assert!(driver.with(|app| {
+            let pane = app.windows()[0].pane();
+            pane.selection_mode && pane.selection.is_empty()
+        }));
+
+        driver.open_nothing();
+        let folder_idx = index_of(&driver, "folder");
+        let note_idx = index_of(&driver, "note.txt");
+
+        // Repeated rapid clicks/taps toggle selection and never open files or folders.
+        driver.send(Message::ItemClick(wid, 0, folder_idx, Modifiers::default()));
+        driver.send(Message::ItemClick(wid, 0, folder_idx, Modifiers::default()));
+        driver.send(Message::ItemClick(wid, 0, note_idx, Modifiers::default()));
+        driver.send(Message::ItemClick(wid, 0, note_idx, Modifiers::default()));
+        assert!(driver.opened().is_empty());
+        assert_eq!(
+            driver.with(|app| app.windows()[0].pane().location.clone()),
+            root_loc
+        );
+        assert!(driver.with(|app| {
+            let pane = app.windows()[0].pane();
+            pane.selection_mode && pane.selection.is_empty()
+        }));
+
+        assert!(driver.shows(&tr!("count-selected", count = 0)));
+        assert!(driver.shows(&tr!("copy-2")));
+        assert!(driver.shows(&tr!("cut")));
+        assert!(driver.shows(&tr!("trash")));
+
+        driver.press(&tr!("select-all"));
+        assert_eq!(selected_indices(&driver), vec![folder_idx, note_idx]);
+        assert!(driver.shows(&tr!("count-selected", count = 2)));
+        driver.press(&tr!("copy-2"));
+        assert!(driver.with(|app| app.windows()[0].pane().selection_mode));
+
+        driver.press(&tr!("done"));
+        assert!(driver.with(|app| {
+            let pane = app.windows()[0].pane();
+            !pane.selection_mode && pane.selection.is_empty()
+        }));
+    }
+}
