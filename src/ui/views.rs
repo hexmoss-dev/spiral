@@ -78,7 +78,9 @@ const STAR: f32 = 40.0;
 const STRIP_COLUMN: f32 = 240.0;
 const STRIP_ROW: f32 = 34.0;
 /// How large the lock and the link mark beside an icon are.
-pub(crate) const EMBLEM: f32 = 18.0;
+const EMBLEM: f32 = 18.0;
+/// Inner padding of a grid or desktop icon tile.
+pub(crate) const TILE_PADDING: f32 = 6.0;
 /// How tall a line of a file's name is under its icon in the grid, which
 /// keeps room for two.
 const NAME_LINE: f32 = 20.0;
@@ -734,6 +736,58 @@ pub(crate) fn grid_cell(zoom: f32, captions: f32) -> (f32, f32) {
     )
 }
 
+/// Minimum width of a shrink-wrapped grid or desktop icon tile, keeping a
+/// comfortable hit target while leaving empty canvas inside [`grid_cell`].
+pub(crate) fn grid_tile_min_width(zoom: f32) -> f32 {
+    (zoom + 20.0).max(76.0)
+}
+
+fn tile_icon_row(icon_box: View<Message>, entry: &FileEntry, show_tags: bool) -> View<Message> {
+    let tag_dots: Vec<View<Message>> = if show_tags {
+        entry
+            .tags
+            .iter()
+            .take(4)
+            .filter_map(|name| tags::color_of_tag(name))
+            .map(|rgba| {
+                meridian_toolkit::swatch(rgba)
+                    .min_size(8.0, 8.0)
+                    .max_width(8.0)
+                    .max_height(8.0)
+                    .radius(meridian_style::control_radius(8.0))
+                    .align(Align::Center, Align::Start)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let emblem_views = emblems(entry);
+    if tag_dots.is_empty() && emblem_views.is_empty() {
+        return icon_box.align(Align::Center, Align::Start);
+    }
+    let start_col: View<Message> = if tag_dots.is_empty() {
+        empty().min_size(EMBLEM, 0.0)
+    } else {
+        column(tag_dots)
+            .spacing(3.0)
+            .min_size(EMBLEM, 0.0)
+            .margin(Insets {
+                top: 2.0,
+                ..Insets::default()
+            })
+            .into()
+    };
+    let end_col: View<Message> = if emblem_views.is_empty() {
+        empty().min_size(EMBLEM, 0.0)
+    } else {
+        column(emblem_views).min_size(EMBLEM, 0.0).into()
+    };
+    // Symmetric emblem margins keep the icon centered when tags or emblems appear.
+    row![start_col, icon_box, end_col]
+        .align(Align::Center, Align::Start)
+        .into()
+}
+
 /// How the grid draws the tiles of a pane's files: which are chosen, at
 /// what size, under which captions.
 pub(crate) struct GridTiles {
@@ -818,47 +872,11 @@ impl GridTiles {
             .min_size(zoom, zoom)
             .max_width(zoom)
             .max_height(zoom);
-        let tag_badges: View<Message> = if self.show_tags && !entry.tags.is_empty() {
-            let dots: Vec<View<Message>> = entry
-                .tags
-                .iter()
-                .take(4)
-                .filter_map(|name| tags::color_of_tag(name))
-                .map(|rgba| {
-                    meridian_toolkit::swatch(rgba)
-                        .min_size(8.0, 8.0)
-                        .max_width(8.0)
-                        .max_height(8.0)
-                        .radius(meridian_style::control_radius(8.0))
-                        .align(Align::Center, Align::Start)
-                })
-                .collect();
-            if dots.is_empty() {
-                empty().min_size(EMBLEM, 0.0)
-            } else {
-                column(dots)
-                    .spacing(3.0)
-                    .min_size(EMBLEM, 0.0)
-                    .margin(Insets {
-                        top: 2.0,
-                        ..Insets::default()
-                    })
-                    .into()
-            }
-        } else {
-            empty().min_size(EMBLEM, 0.0)
-        };
-        // Between two margins as wide as an emblem: tag dots at the top of the
-        // start margin and the lock and link marks at the top of the end margin.
-        let icon_box = row![
-            tag_badges,
-            icon_box,
-            column(emblems(entry)).min_size(EMBLEM, 0.0),
-        ]
-        .align(Align::Center, Align::Start);
+        let icon_box = tile_icon_row(icon_box.into(), entry, self.show_tags);
 
+        let text_width = cell_w - 2.0 * TILE_PADDING;
         let alone = self.alone == Some(idx);
-        let truncates = may_truncate(&entry.display_name, cell_w - 16.0);
+        let truncates = may_truncate(&entry.display_name, text_width);
         let overflowing = self.on_wallpaper && alone && truncates;
         let (wp_ink, wp_shadow) = wallpaper_ink(self.wallpaper_light);
         let name_lbl = label(entry.display_name.clone());
@@ -868,7 +886,7 @@ impl GridTiles {
             name_lbl.ellipsize_in_middle().max_lines(2)
         }
         .centered()
-        .max_text_width(cell_w - 16.0);
+        .max_text_width(text_width);
         let name_lbl = if self.on_wallpaper && !overflowing {
             name_lbl.color(wp_ink).drop_shadow(wp_shadow)
         } else {
@@ -885,7 +903,7 @@ impl GridTiles {
                     .font(Font::SMALL)
                     .opacity(DIM)
                     .ellipsize()
-                    .max_text_width(cell_w - 16.0);
+                    .max_text_width(text_width);
                 let caption = if self.on_wallpaper && !overflowing {
                     caption.color(wp_ink).drop_shadow(wp_shadow)
                 } else {
@@ -897,7 +915,7 @@ impl GridTiles {
 
         let inner = column![icon_box, name_lbl, ..cap_views]
             .spacing(4.0)
-            .margin(Insets::all(8.0));
+            .margin(Insets::all(TILE_PADDING));
 
         let gathered = if chosen && !self.selection.is_empty() {
             self.selection.len()
@@ -918,7 +936,7 @@ impl GridTiles {
             }
         };
         let mut tile = overlay![inner]
-            .min_size(cell_w, cell_h)
+            .min_size(grid_tile_min_width(zoom), 0.0)
             .radius(12.0)
             .selected(chosen)
             .washed_item(chosen);
@@ -976,7 +994,8 @@ impl GridTiles {
         } else {
             tile.into()
         };
-        tile.key(entry.path.clone())
+        tile.align(Align::Center, Align::Start)
+            .key(entry.path.clone())
     }
 }
 
@@ -1148,7 +1167,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
     let alone = tiles.alone;
     let grid_view = lazy_grid(4, count, (cell_w, cell_h), move |idx| tiles.tile(idx))
         .raise(alone)
-        .spacing(8.0)
+        .spacing(12.0)
         .fit_columns(1, 16)
         .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
         .on_step(cursor, move |to, keys| {
@@ -3041,6 +3060,224 @@ mod tests {
         assert!(
             narrow_h > wide_h + 20.0,
             "narrow filter strip must wrap onto another row instead of clipping (wide_h={wide_h}, narrow_h={narrow_h})"
+        );
+    }
+
+    fn test_file_entry(name: &str) -> FileEntry {
+        FileEntry {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            size: 1024,
+            mime_type: "application/octet-stream".to_owned(),
+            icon_name: "text-x-generic".to_owned(),
+            ..FileEntry::default()
+        }
+    }
+
+    fn test_grid_tiles(
+        entries: Vec<FileEntry>,
+        zoom: f32,
+        selection: Selection,
+        alone: Option<usize>,
+        on_wallpaper: bool,
+    ) -> GridTiles {
+        let cell = grid_cell(zoom, 0.0);
+        GridTiles {
+            win_id: WindowId(1),
+            pane_idx: 0,
+            entries: Rc::new(entries),
+            selection: Rc::new(selection),
+            sel_mode: false,
+            show_tags: false,
+            zoom,
+            captions: Rc::from([]),
+            cell,
+            cut: Rc::new(HashSet::new()),
+            dragging: Rc::new(HashSet::new()),
+            on_wallpaper,
+            wallpaper_light: false,
+            alone,
+            thumbnails: false,
+            is_network_page: false,
+        }
+    }
+
+    struct InteractionProbe<F> {
+        build: F,
+        messages: Vec<Message>,
+    }
+
+    impl<F> meridian_toolkit::surface::Component for InteractionProbe<F>
+    where
+        F: Fn() -> View<Message>,
+    {
+        type Message = Message;
+
+        fn update(&mut self, message: Self::Message) {
+            self.messages.push(message);
+        }
+
+        fn view(
+            &self,
+            _: &meridian_toolkit::Context,
+        ) -> Vec<meridian_toolkit::surface::Surface<Self::Message>> {
+            vec![meridian_toolkit::surface::window(
+                "interaction-probe",
+                meridian_toolkit::surface::WindowOptions::new(),
+                (self.build)(),
+            )]
+        }
+    }
+
+    #[test]
+    fn grid_tile_shrink_wraps_short_name_and_keeps_touch_target_at_min_zoom() {
+        for zoom in [48.0_f32, 96.0_f32] {
+            let (cell_w, cell_h) = grid_cell(zoom, 0.0);
+            let sizes = probe_sizes(cell_w, cell_h, move || {
+                let tiles = test_grid_tiles(
+                    vec![test_file_entry("big.bin")],
+                    zoom,
+                    Selection::default(),
+                    None,
+                    false,
+                );
+                lazy_grid(1, 1, (cell_w, cell_h), move |idx| {
+                    tiles.tile(idx).on_sized(|w, h| size_msg(0, w, h))
+                })
+                .into()
+            });
+            let (tile_w, tile_h) = sizes[0].expect("grid tile measured");
+            assert!(
+                tile_w < cell_w,
+                "zoom {zoom}: short-name tile width ({tile_w}) must shrink inside cell_w ({cell_w})"
+            );
+            assert!(
+                tile_h < cell_h,
+                "zoom {zoom}: 1-line tile height ({tile_h}) must shrink inside cell_h ({cell_h})"
+            );
+            assert!(
+                tile_w >= 48.0 && tile_h >= 48.0,
+                "zoom {zoom}: touch target ({tile_w}x{tile_h}) must stay >= 48x48"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_empty_canvas_inside_cell_passes_clicks_and_band_drag_to_background() {
+        let zoom = 96.0_f32;
+        let (cell_w, cell_h) = grid_cell(zoom, 0.0);
+        let mut driver =
+            meridian_toolkit::testing::Driver::with_size(cell_w, cell_h, |_| InteractionProbe {
+                build: move || {
+                    let tiles = test_grid_tiles(
+                        vec![test_file_entry("big.bin")],
+                        zoom,
+                        Selection::default(),
+                        None,
+                        false,
+                    );
+                    scroll(
+                        Axis::Down,
+                        lazy_grid(1, 1, (cell_w, cell_h), move |idx| tiles.tile(idx))
+                            .on_band(|band| Message::BandSelect(WindowId(1), 0, band.into())),
+                    )
+                    .expand()
+                    .into()
+                },
+                messages: Vec::new(),
+            });
+
+        // Clicking the side flank or the empty space below a 1-line filename must not hit the item.
+        driver.click_at(2.0, 24.0);
+        driver.click_at(cell_w / 2.0, cell_h - 4.0);
+        let flank_or_bottom_hits = driver.with(|p| {
+            p.messages
+                .iter()
+                .any(|m| matches!(m, Message::ItemClick(..)))
+        });
+        assert!(
+            !flank_or_bottom_hits,
+            "clicks on open canvas beside or below a 1-line tile must not hit ItemClick"
+        );
+
+        // Clicking the icon center hits the item.
+        driver.click_at(cell_w / 2.0, 48.0);
+        assert!(
+            driver.with(|p| {
+                p.messages
+                    .iter()
+                    .any(|m| matches!(m, Message::ItemClick(_, _, 0, _)))
+            }),
+            "click on the icon must hit ItemClick(0)"
+        );
+
+        // Starting a rubber-band drag in the empty space below the 1-line tile selects cell 0.
+        driver.drag_pointer((cell_w / 2.0, cell_h - 4.0), (cell_w / 2.0, 24.0));
+        assert!(
+            driver.with(|p| {
+                p.messages.iter().any(
+                    |m| matches!(m, Message::BandSelect(_, _, band) if band.cells.contains(&0)),
+                )
+            }),
+            "band drag started in empty space below a 1-line tile must select the cell"
+        );
+    }
+
+    #[test]
+    fn single_selected_alone_tile_shrink_wraps_short_name_and_overflows_long_name() {
+        let zoom = 96.0_f32;
+        let (cell_w, cell_h) = grid_cell(zoom, 0.0);
+
+        let mut short_sel = Selection::default();
+        short_sel.press(0, Modifiers::default());
+        let short_sizes = probe_sizes(cell_w, cell_h, move || {
+            let tiles = test_grid_tiles(
+                vec![test_file_entry("big.bin")],
+                zoom,
+                short_sel.clone(),
+                Some(0),
+                false,
+            );
+            lazy_grid(1, 1, (cell_w, cell_h), move |idx| {
+                tiles.tile(idx).on_sized(|w, h| size_msg(0, w, h))
+            })
+            .into()
+        });
+        let (short_w, short_h) = short_sizes[0].expect("short alone tile measured");
+        assert!(
+            short_w < cell_w && short_h < cell_h,
+            "short alone tile ({short_w}x{short_h}) must wrap only the compact tile inside ({cell_w}x{cell_h})"
+        );
+
+        let long_name = "very_long_archive_filename_that_wraps_across_multiple_lines_when_expanded_in_grid.tar.gz";
+        let mut long_sel = Selection::default();
+        long_sel.press(0, Modifiers::default());
+        let mut driver = meridian_toolkit::testing::Driver::with_size(cell_w, cell_h * 2.0, |_| {
+            InteractionProbe {
+                build: move || {
+                    let tiles = test_grid_tiles(
+                        vec![test_file_entry(long_name)],
+                        zoom,
+                        long_sel.clone(),
+                        Some(0),
+                        false,
+                    );
+                    lazy_grid(1, 1, (cell_w, cell_h), move |idx| tiles.tile(idx))
+                        .raise(Some(0))
+                        .into()
+                },
+                messages: Vec::new(),
+            }
+        });
+        driver.click_at(cell_w / 2.0, cell_h + 6.0);
+        assert!(
+            driver.with(|p| {
+                p.messages
+                    .iter()
+                    .any(|m| matches!(m, Message::ItemClick(_, _, 0, _)))
+            }),
+            "expanded alone filename must remain clickable past cell_h"
         );
     }
 }

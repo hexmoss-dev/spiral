@@ -18,8 +18,7 @@ use meridian_toolkit::surface::{
 use meridian_toolkit::{
     Align, DIALOG_RADIUS, DragData, DragPreview, DropData, DropPhase, Font, Insets, Keystroke,
     Keysym, Spring, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook,
-    WidgetMotion, accelerator, column, empty, icon, label, overlay, paint, row, spinner,
-    themed_icon,
+    WidgetMotion, accelerator, column, empty, icon, label, overlay, paint, spinner, themed_icon,
 };
 
 use crate::config::DESKTOP_APP_ID;
@@ -36,8 +35,9 @@ use crate::ui::dialogs::DesktopCard;
 use crate::ui::drag::{self, PileFellow};
 use crate::ui::state::{DesktopOutput, Message, WindowId, WindowState};
 use crate::ui::views::{
-    DRAGGING, DragPreviewFn, EMBLEM, FileMarks, GridTiles, chosen_tile, drop_highlight,
-    dropped_files, file_icon, grid_cell, may_truncate, takes_files, wallpaper_hover, wallpaper_ink,
+    DRAGGING, DragPreviewFn, FileMarks, GridTiles, TILE_PADDING, chosen_tile, drop_highlight,
+    dropped_files, file_icon, grid_cell, grid_tile_min_width, may_truncate, takes_files,
+    wallpaper_hover, wallpaper_ink,
 };
 
 /// How long files dropped from elsewhere are waited for to put them where
@@ -461,6 +461,7 @@ impl Desktop {
                 // Held in a view of its own that glides to a new place, so
                 // the tile's own colours change at their pace.
                 overlay![tile]
+                    .min_size(cell.0, 0.0)
                     .align(Align::Start, Align::Start)
                     .margin(Insets {
                         left: at.x.round() as f32,
@@ -1120,7 +1121,8 @@ fn special_tile(
     pile: Option<&Rc<DesktopPile>>,
 ) -> View<Message> {
     let (wp_ink, wp_shadow) = wallpaper_ink(wallpaper_light);
-    let truncates = may_truncate(&special.label, width - 16.0);
+    let text_width = width - 2.0 * TILE_PADDING;
+    let truncates = may_truncate(&special.label, text_width);
     let overflowing = alone && truncates;
     let caption_views: Vec<View<Message>> = facts
         .map(|facts| {
@@ -1131,7 +1133,7 @@ fn special_tile(
                         .font(Font::SMALL)
                         .opacity(DIM)
                         .ellipsize()
-                        .max_text_width(width - 16.0);
+                        .max_text_width(text_width);
                     let caption = if overflowing {
                         caption
                     } else {
@@ -1150,15 +1152,7 @@ fn special_tile(
     let drag_names = names.clone();
     let drag_pile = (chosen).then(|| pile.cloned()).flatten();
     let lead_place = Place::Special(special.id.clone());
-    let glyph = special_glyph(special, names, zoom);
-    // Between the margins a file's emblems take, so its icon and name
-    // stand where the files' do.
-    let icon = row![
-        empty().min_size(EMBLEM, 0.0),
-        glyph,
-        empty().min_size(EMBLEM, 0.0),
-    ]
-    .align(Align::Center, Align::Start);
+    let icon = special_glyph(special, names, zoom).align(Align::Center, Align::Start);
     let name = label(special.label.clone());
     let name = if alone {
         name.wrap()
@@ -1166,7 +1160,7 @@ fn special_tile(
         name.ellipsize_in_middle().max_lines(2)
     }
     .centered()
-    .max_text_width(width - 16.0);
+    .max_text_width(text_width);
     let name = if overflowing {
         name
     } else {
@@ -1176,9 +1170,9 @@ fn special_tile(
     let mut tile = overlay![
         column![icon, name, ..caption_views]
             .spacing(4.0)
-            .margin(Insets::all(8.0))
+            .margin(Insets::all(TILE_PADDING))
     ]
-    .min_size(width, height)
+    .min_size(grid_tile_min_width(zoom), 0.0)
     .radius(12.0)
     .selected(chosen)
     .washed_item(chosen);
@@ -1234,7 +1228,8 @@ fn special_tile(
     } else {
         tile
     };
-    tile.key(("special", special.id.clone()))
+    tile.align(Align::Center, Align::Start)
+        .key(("special", special.id.clone()))
 }
 
 /// What a drag of the desktop's places carries, to the desktop alone: the
@@ -1575,5 +1570,159 @@ mod tests {
             .menu_anchor(std::slice::from_ref(&entry), true)
             .unwrap();
         assert_ne!(on_icon, center);
+    }
+
+    struct DesktopProbe {
+        win: WindowState,
+        desktop: Desktop,
+        cut: Rc<HashSet<String>>,
+        dragging: Rc<HashSet<String>>,
+        messages: Vec<Message>,
+    }
+
+    impl meridian_toolkit::surface::Component for DesktopProbe {
+        type Message = Message;
+
+        fn update(&mut self, message: Self::Message) {
+            self.messages.push(message);
+        }
+
+        fn view(
+            &self,
+            _: &meridian_toolkit::Context,
+        ) -> Vec<meridian_toolkit::surface::Surface<Self::Message>> {
+            let marks = FileMarks {
+                cut: &self.cut,
+                dragging: &self.dragging,
+            };
+            self.desktop.surfaces(&self.win, Vec::new(), marks)
+        }
+    }
+
+    fn desktop_test_window(path: PathBuf, entries: Vec<FileEntry>) -> WindowState {
+        let mut win = WindowState {
+            id: WindowId(1),
+            kind: crate::ui::state::WindowKind::Desktop,
+            details_visible: false,
+            window_size: None,
+            narrow: false,
+            tabs: vec![crate::ui::state::TabState::new(Location::Path(path))],
+            active_tab: 0,
+            closed_tabs: Vec::new(),
+            sidebar_show_hidden: false,
+            context_menu: None,
+            dialog: None,
+            details_path: None,
+            details_facts: None,
+            toast: None,
+            edit_left_out: false,
+            maximized: false,
+            last_size: None,
+        };
+        win.pane_mut().entries = Rc::new(entries);
+        win
+    }
+
+    #[test]
+    fn desktop_wallpaper_tiles_pass_empty_canvas_clicks_to_background() {
+        let state = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let output = test_output("HEADLESS-1", 0);
+        let mut desktop = Desktop::new(
+            WindowId(1),
+            vec![output.clone()],
+            Displays::open(&state.path().join("displays")),
+            Positions::open(&state.path().join("positions")),
+        );
+        let path = files.path().join("big.bin");
+        std::fs::write(&path, "hi").unwrap();
+        let entry = crate::file_utils::inspect_path(&path, false).unwrap();
+        desktop.specials = vec![SpecialItem {
+            id: "home".to_owned(),
+            label: "Home".to_owned(),
+            icon_name: "user-home".to_owned(),
+            location: Some(Location::Path(files.path().to_path_buf())),
+            removable: false,
+            dimmed: false,
+            locked: false,
+            spinning: false,
+            device_id: None,
+        }];
+        desktop.keep_places(std::slice::from_ref(&entry));
+        let (_, tiles) = desktop
+            .tiles_on(std::slice::from_ref(&entry), &output.name)
+            .unwrap();
+        let prefs = crate::prefs::desktop();
+        let (cell_w, cell_h) = grid_cell(icon_size(&prefs), captions(&prefs).len() as f32);
+        let pos_of = |target: Place| {
+            tiles
+                .iter()
+                .find(|(place, _)| *place == target)
+                .map(|(_, at)| *at)
+                .unwrap()
+        };
+        let file_at = pos_of(Place::File("big.bin".to_owned()));
+        let home_at = pos_of(Place::Special("home".to_owned()));
+        let win = desktop_test_window(files.path().to_path_buf(), vec![entry]);
+
+        let mut driver = meridian_toolkit::testing::Driver::with_size(
+            output.width as f32,
+            output.height as f32,
+            |_| DesktopProbe {
+                win,
+                desktop,
+                cut: Rc::new(HashSet::new()),
+                dragging: Rc::new(HashSet::new()),
+                messages: Vec::new(),
+            },
+        );
+        fn unwrapped(msg: &Message) -> &Message {
+            match msg {
+                Message::DesktopOn(_, inner) => inner.as_ref(),
+                other => other,
+            }
+        }
+
+        for at in [file_at, home_at] {
+            let (x, y) = (at.x.round() as f32, at.y.round() as f32);
+            driver.click_at(x + 2.0, y + 24.0);
+            driver.click_at(x + cell_w / 2.0, y + cell_h - 4.0);
+        }
+        assert!(driver.with(|p| {
+            p.messages
+                .iter()
+                .all(|m| matches!(unwrapped(m), Message::ClearSelection(_)))
+                && p.messages.len() >= 4
+        }));
+
+        driver.click_at(
+            file_at.x.round() as f32 + cell_w / 2.0,
+            file_at.y.round() as f32 + 32.0,
+        );
+        driver.click_at(
+            home_at.x.round() as f32 + cell_w / 2.0,
+            home_at.y.round() as f32 + 32.0,
+        );
+        assert!(driver.with(|p| {
+            p.messages
+                .iter()
+                .any(|m| matches!(unwrapped(m), Message::ItemClick(_, _, 0, _)))
+        }));
+        assert!(driver.with(|p| {
+            p.messages.iter().any(
+                |m| matches!(unwrapped(m), Message::DesktopSpecialClick(_, id, _) if id == "home"),
+            )
+        }));
+
+        let (fx, fy) = (file_at.x.round() as f32, file_at.y.round() as f32);
+        driver.drag_pointer(
+            (fx + cell_w / 2.0, fy + cell_h - 4.0),
+            (fx + 4.0, fy + 24.0),
+        );
+        assert!(driver.with(|p| {
+            p.messages
+                .iter()
+                .any(|m| matches!(unwrapped(m), Message::DesktopBand(..)))
+        }));
     }
 }
