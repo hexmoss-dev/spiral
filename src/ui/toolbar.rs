@@ -11,7 +11,7 @@ use meridian_toolkit::{
 use crate::enums::{SortKey, ViewMode};
 use crate::location::Location;
 use crate::ops::JobManager;
-use crate::ui::state::{Message, WindowId, WindowState};
+use crate::ui::state::{Message, PaneState, WindowId, WindowState};
 
 /// The key of a window's search entry pill.
 pub(crate) fn search_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
@@ -44,22 +44,31 @@ pub(crate) fn capsule_icon_button<M>(
         .radius_within(CAPSULE_RADIUS, CAPSULE_ROOM)
 }
 
-/// Attach toolbar controls, middle bar, page menu, and selection action pill to `page`.
-pub fn decorate(
-    mut page: Page<Message>,
-    win: &WindowState,
-    jobs: &JobManager,
-    narrow: bool,
-) -> Page<Message> {
-    let win_id = win.id;
-    let pane = win.pane();
-    let pane_idx = win.tab().active_pane;
-
-    if pane.selection_mode {
-        let count = pane.selection.len() as u32;
-        let title = tr!("count-selected", count = count);
-        let has_sel = count > 0;
-        let actions = [
+fn selection_mode_actions(win_id: WindowId, pane: &PaneState) -> Vec<PillAction<Message>> {
+    let has_sel = !pane.selection.is_empty();
+    match pane.location {
+        Location::Computer | Location::Network | Location::RemoteHost(_) => Vec::new(),
+        Location::Trash => {
+            let can_restore = has_sel
+                && pane
+                    .selected_entries()
+                    .iter()
+                    .all(|entry| entry.trash_original.is_some());
+            vec![
+                PillAction::new(
+                    "edit-undo-symbolic",
+                    tr!("restore"),
+                    can_restore.then_some(Message::RestoreSelected(win_id)),
+                ),
+                PillAction::new(
+                    "user-trash-symbolic",
+                    tr!("delete-permanently"),
+                    has_sel.then_some(Message::AskDeleteSelected(win_id)),
+                )
+                .destructive(),
+            ]
+        }
+        _ => vec![
             PillAction::new(
                 "edit-copy-symbolic",
                 tr!("copy-2"),
@@ -76,8 +85,26 @@ pub fn decorate(
                 has_sel.then_some(Message::TrashSelected(win_id)),
             )
             .destructive(),
-        ];
-        return page
+        ],
+    }
+}
+
+/// Attach toolbar controls, middle bar, page menu, and selection action pill to `page`.
+pub fn decorate(
+    mut page: Page<Message>,
+    win: &WindowState,
+    jobs: &JobManager,
+    narrow: bool,
+) -> Page<Message> {
+    let win_id = win.id;
+    let pane = win.pane();
+    let pane_idx = win.tab().active_pane;
+
+    if pane.selection_mode {
+        let count = pane.selection.len() as u32;
+        let title = tr!("count-selected", count = count);
+        let actions = selection_mode_actions(win_id, pane);
+        page = page
             .title(title)
             .action(button(tr!("select-all")).on_press(Message::SelectAll(win_id)))
             .action(
@@ -88,8 +115,11 @@ pub fn decorate(
             .menu(vec![
                 MenuItem::new(tr!("selection-mode"), Message::ToggleSelectionMode(win_id))
                     .checked(true),
-            ])
-            .action_pill(actions);
+            ]);
+        if !actions.is_empty() {
+            page = page.action_pill(actions);
+        }
+        return page;
     }
 
     // History Back / Forward and Up beside the sidebar button (app-window.md).
@@ -393,10 +423,12 @@ pub fn decorate(
             MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
                 .checked(pane.show_hidden),
         );
-        page_menu.push(
-            MenuItem::new(tr!("selection-mode"), Message::ToggleSelectionMode(win_id))
-                .checked(pane.selection_mode),
-        );
+        if pane.supports_selection_mode() {
+            page_menu.push(
+                MenuItem::new(tr!("selection-mode"), Message::ToggleSelectionMode(win_id))
+                    .checked(pane.selection_mode),
+            );
+        }
     }
     if !narrow {
         page_menu.push(

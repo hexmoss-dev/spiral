@@ -540,6 +540,13 @@ impl PaneState {
         }
     }
 
+    pub fn supports_selection_mode(&self) -> bool {
+        !matches!(
+            self.location,
+            Location::Computer | Location::Network | Location::RemoteHost(_)
+        )
+    }
+
     pub fn selected_entries(&self) -> Vec<&FileEntry> {
         let list = self.visible_entries();
         self.selection

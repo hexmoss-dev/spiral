@@ -380,17 +380,13 @@ fn escape_dismissal_chain_clears_overlays_in_order() {
 
     let (mut driver, wid) = spawn_browser(ws.root());
 
-    driver.send(Message::EnterSelectionMode(wid));
     driver.send(Message::StartEditLocation(wid));
     driver.send(Message::OpenNewFolder(wid));
     driver.send(Message::OpenBgMenu(wid, 0, (40.0, 40.0)));
 
     assert!(driver.with(|app| {
         let w = &app.windows()[0];
-        w.context_menu.is_some()
-            && w.dialog.is_some()
-            && w.pane().location_editing
-            && w.pane().selection_mode
+        w.context_menu.is_some() && w.dialog.is_some() && w.pane().location_editing
     }));
 
     driver.send(Message::DismissMenu(wid));
@@ -406,16 +402,15 @@ fn escape_dismissal_chain_clears_overlays_in_order() {
     }));
 
     driver.send(Message::CancelEditLocation(wid));
-    assert!(driver.with(|app| {
-        let pane = app.windows()[0].pane();
-        !pane.location_editing && pane.selection_mode
-    }));
+    assert!(driver.with(|app| !app.windows()[0].pane().location_editing));
 
     driver.send(Message::ToggleSearch(wid));
     assert!(driver.with(|app| app.windows()[0].pane().search_open));
     driver.send(Message::ClearSearch(wid));
     assert!(driver.with(|app| !app.windows()[0].pane().search_open));
 
+    driver.send(Message::EnterSelectionMode(wid));
+    assert!(driver.with(|app| app.windows()[0].pane().selection_mode));
     driver.send(Message::ExitSelectionMode(wid));
     assert!(driver.with(|app| !app.windows()[0].pane().selection_mode));
 }
@@ -1525,4 +1520,183 @@ fn selection_mode_toggles_without_opening_across_views_and_guards_empty_bulk_act
             !pane.selection_mode && pane.selection.is_empty()
         }));
     }
+}
+
+#[test]
+fn selection_mode_search_location_and_escape_precedence() {
+    let ws = TestWorkspace::new();
+    ws.write_file("alpha.txt", b"a");
+    ws.write_file("beta.txt", b"b");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+
+    // Type-to-search while in Selection Mode must not mutate hidden search state.
+    driver.shortcut("<Control><Shift>s");
+    let alpha_idx = index_of(&driver, "alpha.txt");
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    driver.send(Message::TypeToSearch(wid, "beta".into()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.selection_mode && !pane.search_open && pane.search.text.is_empty()
+    }));
+
+    // Ctrl+F exits Selection Mode and opens the visible search bar; Escape then closes search.
+    driver.shortcut("<Control>f");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.selection_mode && pane.selection.is_empty() && pane.search_open
+    }));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| !app.windows()[0].pane().search_open));
+
+    // Ctrl+L exits Selection Mode and opens visible location editing; Escape cancels editing.
+    driver.shortcut("<Control><Shift>s");
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    driver.shortcut("<Control>l");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.selection_mode && pane.selection.is_empty() && pane.location_editing
+    }));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| !app.windows()[0].pane().location_editing));
+
+    // EnterSelectionMode clears active location editing and completion.
+    driver.send(Message::StartEditLocation(wid));
+    driver.send(Message::LocationCompleted(
+        wid,
+        ws.root().to_string_lossy().into_owned(),
+        "/sub".into(),
+    ));
+    driver.send(Message::EnterSelectionMode(wid));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.selection_mode && !pane.location_editing && pane.location_completion.is_none()
+    }));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| !app.windows()[0].pane().selection_mode));
+
+    // Entering Selection Mode from open search results makes Escape exit Selection Mode first,
+    // then a second Escape dismisses search.
+    driver.shortcut("<Control>f");
+    driver.send(Message::SearchInput(wid, "alpha".into()));
+    wait_search_done(&mut driver);
+    driver.shortcut("<Control><Shift>s");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.selection_mode && pane.search_open
+    }));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.selection_mode && pane.search_open
+    }));
+    driver.shortcut("Escape");
+    assert!(driver.with(|app| !app.windows()[0].pane().search_open));
+}
+
+#[test]
+fn selection_mode_actions_for_trash_network_and_split_pane() {
+    let ws = TestWorkspace::new();
+    let trashed = ws.write_file("old.txt", b"old");
+    ws.write_file("keep.txt", b"keep");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    let sel_menu = tr!("selection-mode");
+
+    // Split pane: toggling Selection Mode in pane 0 leaves pane 1 independent.
+    driver.send(Message::ToggleSplitPane(wid));
+    driver.send(Message::FocusPane(wid, 0));
+    driver.shortcut("<Control><Shift>s");
+    assert!(driver.with(|app| app.windows()[0].tab().panes[0].selection_mode));
+    assert!(driver.with(|app| !app.windows()[0].tab().panes[1].selection_mode));
+    driver.send(Message::FocusPane(wid, 1));
+    assert!(!driver.shows(&tr!("done")));
+    driver.send(Message::FocusPane(wid, 0));
+    assert!(driver.shows(&tr!("done")));
+    driver.send(Message::ToggleSplitPane(wid));
+
+    // Network and RemoteHost views reject Selection Mode and hide it from the window menu.
+    for loc in [
+        Location::Network,
+        Location::RemoteHost(spiral_vfs_common::RemoteUri::parse("smb://nas.local/").unwrap()),
+    ] {
+        driver.send(Message::Navigate(wid, 0, loc));
+        driver.shortcut("<Control><Shift>s");
+        driver.send(Message::EnterSelectionMode(wid));
+        assert!(driver.with(|app| !app.windows()[0].pane().selection_mode));
+        driver.press("Window Menu");
+        assert!(!driver.shows(&sel_menu));
+        driver.shortcut("Escape");
+    }
+
+    // Trash view Selection Mode shows Restore + Delete Permanently (not Trash or Cut).
+    let mut entry = spiral_core::file_utils::inspect_path(&trashed, false).unwrap();
+    entry.trash_original = Some(ws.path("restored.txt"));
+    let next_gen = driver.with(|app| app.windows()[0].pane().load_gen) + 1;
+    let sender = driver.sender();
+    sender.send(Message::Navigate(wid, 0, Location::Trash));
+    sender.send(Message::FolderLoaded {
+        win: wid,
+        tab: 0,
+        pane: 0,
+        generation: next_gen,
+        entries: vec![entry],
+        error: None,
+        finished: true,
+    });
+    driver.settle();
+
+    driver.shortcut("<Control><Shift>s");
+    assert!(driver.with(|app| app.windows()[0].pane().selection_mode));
+    assert!(driver.shows(&tr!("restore")));
+    assert!(driver.shows(&tr!("delete-permanently")));
+    assert!(!driver.shows(&tr!("cut")));
+
+    driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+    driver.press(&tr!("delete-permanently"));
+    assert!(driver.with(|app| matches!(
+        app.windows()[0].dialog,
+        Some(WindowDialog::ConfirmDelete { ref paths }) if paths == std::slice::from_ref(&trashed)
+    )));
+}
+
+#[test]
+fn selection_mode_preserves_multi_selection_on_context_menu_arrows_and_shift() {
+    let ws = TestWorkspace::new();
+    ws.write_file("a.txt", b"a");
+    ws.write_file("b.txt", b"b");
+    ws.write_file("c.txt", b"c");
+    ws.write_file("d.txt", b"d");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.shortcut("<Control><Shift>s");
+
+    let a = index_of(&driver, "a.txt");
+    let b = index_of(&driver, "b.txt");
+    let c = index_of(&driver, "c.txt");
+    let d = index_of(&driver, "d.txt");
+
+    driver.send(Message::ItemClick(wid, 0, a, Modifiers::default()));
+    driver.send(Message::ItemClick(wid, 0, c, Modifiers::default()));
+    assert_eq!(selected_indices(&driver), vec![a, c]);
+
+    // Right-clicking an unselected item in Selection Mode adds it instead of wiping [a, c].
+    driver.send(Message::OpenItemMenu(wid, 0, b, (10.0, 10.0), false));
+    assert_eq!(selected_indices(&driver), vec![a, b, c]);
+
+    // Plain arrow navigation moves cursor without wiping the existing multi-selection.
+    driver.send(Message::Step(wid, 0, d, Modifiers::default()));
+    assert_eq!(selected_indices(&driver), vec![a, b, c]);
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().cursor.clone()),
+        Some(ws.path("d.txt"))
+    );
+
+    // Shift-click extends range additively from the anchor without wiping earlier selections.
+    driver.send(Message::ItemClick(wid, 0, b, Modifiers::default()));
+    assert_eq!(selected_indices(&driver), vec![a, c]);
+    driver.send(Message::ItemClick(wid, 0, c, Modifiers::default()));
+    driver.send(Message::ItemClick(wid, 0, b, Modifiers::default()));
+    driver.send(Message::ItemClick(wid, 0, d, shift()));
+    assert_eq!(selected_indices(&driver), vec![a, b, c, d]);
 }
