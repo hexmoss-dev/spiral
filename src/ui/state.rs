@@ -1302,15 +1302,14 @@ pub enum Message {
     SetIcon(WindowId, PathBuf, Option<PathBuf>),
     /// A folder's icon was set, or could not be.
     IconSet(WindowId, PathBuf, bool),
-    /// Home, the trash and the drives, read for the desktop.
-    DesktopSpecials(
-        Vec<crate::desktop::specials::SpecialItem>,
-        HashMap<String, crate::ui::desktop::PlaceFacts>,
-    ),
+    /// Captions read off-thread for the desktop's special items.
+    DesktopPlaceFacts(HashMap<String, crate::ui::desktop::PlaceFacts>),
     /// What the desktop's surface on this display told.
     DesktopOn(String, Box<Message>),
-    /// Home, the trash or a drive opened from the desktop.
-    DesktopOpenSpecial(Location),
+    /// Home, the trash or a drive opened from the desktop, by its id.
+    DesktopOpenSpecial(WindowId, String),
+    /// Mount a drive from the desktop (`open`: whether to open it once mounted).
+    DesktopMountDevice(WindowId, Box<DiskDevice>, bool),
     /// Home, the trash or a drive on the desktop pressed, by its id.
     DesktopSpecialClick(WindowId, String, Modifiers),
     DesktopSpecialMenu(WindowId, String, (f32, f32)),
@@ -1357,6 +1356,7 @@ pub enum Message {
     EjectDevice(WindowId, Box<DiskDevice>),
     ForceEjectDevice(WindowId, Box<DiskDevice>),
     DeviceMounted(WindowId, Result<PathBuf, String>),
+    DesktopDeviceMounted(WindowId, bool, Result<PathBuf, String>),
     DeviceUnmounted(
         WindowId,
         Option<(String, String)>,

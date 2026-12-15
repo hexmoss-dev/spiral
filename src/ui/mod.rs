@@ -184,26 +184,29 @@ impl SpiralApp {
                 &crate::desktop::positions::Positions::default_path(),
             ),
         ));
-        app.read_specials();
+        app.sync_desktop_specials();
         app
     }
 
-    /// Reads home, the trash and the drives the desktop shows off the main
-    /// thread.
-    fn read_specials(&self) {
+    /// Rebuilds desktop special icons from the live `devices` and `trash_full`
+    /// state and refreshes caption metadata off-thread when captions are shown.
+    fn sync_desktop_specials(&mut self) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        let specials = crate::desktop::specials::from_devices(&self.devices, self.trash_full);
+        desktop
+            .chosen
+            .retain(|id| specials.iter().any(|item| &item.id == id));
+        desktop.specials = specials.clone();
+        if !crate::prefs::desktop().show_captions {
+            desktop.facts.clear();
+            return;
+        }
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let (specials, facts) = blocking::unblock(|| {
-                let specials = crate::desktop::specials::list();
-                let facts = if crate::prefs::desktop().show_captions {
-                    desktop::place_facts(&specials)
-                } else {
-                    HashMap::new()
-                };
-                (specials, facts)
-            })
-            .await;
-            sender.send(Message::DesktopSpecials(specials, facts));
+            let facts = blocking::unblock(move || desktop::place_facts(&specials)).await;
+            sender.send(Message::DesktopPlaceFacts(facts));
         })
         .detach();
     }
@@ -2271,7 +2274,7 @@ impl SpiralApp {
         output: &str,
         message: &Message,
         pressed_unchosen: bool,
-    ) -> (Vec<Location>, Option<Vec<usize>>) {
+    ) -> (Vec<String>, Option<Vec<usize>>) {
         let mut places_opened = Vec::new();
         let mut all_shown = None;
         desktop.on = Some(output.to_owned());
@@ -2292,7 +2295,7 @@ impl SpiralApp {
                     .specials
                     .iter()
                     .filter(|special| desktop.chosen.contains(&special.id))
-                    .map(|special| special.location.clone())
+                    .map(|special| special.id.clone())
                     .collect();
             }
             Message::SelectAll(_) => {
@@ -2339,8 +2342,8 @@ impl SpiralApp {
             self.refresh_details_metadata(wid);
             return;
         }
-        for location in places_opened {
-            desktop::open_in_files(&location);
+        for id in places_opened {
+            self.activate_desktop_special(wid, &id);
         }
         self.handle(message);
     }
@@ -4474,10 +4477,76 @@ impl SpiralApp {
         self.refresh_devices_async();
         match res {
             Ok(mp) => {
-                let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
-                self.navigate_pane(wid, pi, Location::Path(mp));
+                if self.desktop.is_some() {
+                    desktop::open_in_files(&Location::Path(mp));
+                } else {
+                    let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
+                    self.navigate_pane(wid, pi, Location::Path(mp));
+                }
             }
             Err(e) => self.toast(wid, e, None),
+        }
+    }
+
+    fn mount_desktop_device(&mut self, wid: WindowId, dev: DiskDevice, open: bool) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        let Some(obj) = dev.object_path else {
+            return;
+        };
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let res = disks::mount_device(&obj).await;
+            sender.send(Message::DesktopDeviceMounted(wid, open, res));
+        })
+        .detach();
+    }
+
+    fn on_desktop_device_mounted(
+        &mut self,
+        wid: WindowId,
+        open: bool,
+        res: Result<PathBuf, String>,
+    ) {
+        self.refresh_devices_async();
+        match res {
+            Ok(mp) if open => desktop::open_in_files(&Location::Path(mp)),
+            Ok(_) => {}
+            Err(e) => self.toast(wid, e, None),
+        }
+    }
+
+    fn activate_desktop_special(&mut self, wid: WindowId, id: &str) {
+        let Some(special) = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.specials.iter().find(|item| item.id == id))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(device) = special
+            .device_id
+            .as_ref()
+            .and_then(|dev_id| self.devices.iter().find(|dev| &dev.id == dev_id))
+            .cloned()
+        {
+            if let Some(mp) = device.mount_point {
+                desktop::open_in_files(&Location::Path(mp));
+            } else if device.is_encrypted {
+                self.on_activate_device(wid, Box::new(device));
+            } else if device.object_path.is_some() {
+                self.mount_desktop_device(wid, device, true);
+            } else if let Some(uri) = device.remote_uri
+                && let Some(target) = Location::from_uri(&uri)
+            {
+                desktop::open_in_files(&target);
+            }
+            return;
+        }
+        if let Some(location) = special.location {
+            desktop::open_in_files(&location);
         }
     }
 
@@ -5725,8 +5794,11 @@ impl SpiralApp {
     fn on_settings_reloaded(&mut self) {
         crate::prefs::invalidate();
         if let Some(id) = self.desktop.as_ref().map(|desktop| desktop.win) {
-            self.read_specials();
+            self.sync_desktop_specials();
             let prefs = crate::prefs::desktop();
+            if prefs.show_drives {
+                self.refresh_devices_async();
+            }
             let sorted = self
                 .win(id)
                 .map(|w| (w.pane().sort_key, w.pane().sort_reversed));
@@ -5736,13 +5808,8 @@ impl SpiralApp {
         }
     }
 
-    fn on_desktop_specials(
-        &mut self,
-        specials: Vec<crate::desktop::specials::SpecialItem>,
-        facts: HashMap<String, crate::ui::desktop::PlaceFacts>,
-    ) {
+    fn on_desktop_place_facts(&mut self, facts: HashMap<String, crate::ui::desktop::PlaceFacts>) {
         if let Some(desktop) = &mut self.desktop {
-            desktop.specials = specials;
             desktop.facts = facts;
         }
     }
@@ -5809,19 +5876,15 @@ impl SpiralApp {
             desktop.last_click = Some((id.clone(), now));
             if crate::prefs::single_click() || is_double {
                 desktop.last_click = None;
-                open = desktop
-                    .specials
-                    .iter()
-                    .find(|special| special.id == id)
-                    .map(|special| special.location.clone());
+                open = Some(id.clone());
             }
             desktop.chosen = HashSet::from([id]);
             if let Some(w) = self.win_mut(wid) {
                 w.pane_mut().selection.clear();
             }
         }
-        if let Some(location) = open {
-            desktop::open_in_files(&location);
+        if let Some(special_id) = open {
+            self.activate_desktop_special(wid, &special_id);
         }
     }
 
@@ -5829,21 +5892,24 @@ impl SpiralApp {
         let Some(desktop) = &mut self.desktop else {
             return;
         };
-        let alone = !desktop.chosen.contains(&id);
-        if alone {
-            desktop.chosen = HashSet::from([id.clone()]);
-        }
         let special = desktop
             .specials
             .iter()
             .find(|special| special.id == id)
             .cloned();
+        let is_drive = special
+            .as_ref()
+            .is_some_and(|item| item.device_id.is_some());
+        let alone = is_drive || !desktop.chosen.contains(&id);
+        if alone {
+            desktop.chosen = HashSet::from([id]);
+        }
         if let Some(w) = self.win_mut(wid) {
             if alone {
                 w.pane_mut().selection.clear();
             }
             let paths = w.pane().selected_paths();
-            w.context_menu = if paths.is_empty() {
+            w.context_menu = if is_drive || paths.is_empty() {
                 special.map(|special| ContextMenu::DesktopPlace {
                     at,
                     special: Box::new(special),
@@ -6105,10 +6171,12 @@ impl SpiralApp {
                     return None;
                 }
                 self.devices = Rc::new(devs);
+                self.sync_desktop_specials();
                 self.refresh_trash_async();
             }
             Message::TrashFullRefreshed(full) => {
                 self.trash_full = full;
+                self.sync_desktop_specials();
             }
             Message::DirWatchedChanged(dir) => {
                 self.reload_panes_in(&[dir]);
@@ -6361,6 +6429,9 @@ impl SpiralApp {
             Message::EjectDevice(wid, dev) => self.eject_device(wid, *dev, false),
             Message::ForceEjectDevice(wid, dev) => self.eject_device(wid, *dev, true),
             Message::DeviceMounted(wid, res) => self.on_device_mounted(wid, res),
+            Message::DesktopDeviceMounted(wid, open, res) => {
+                self.on_desktop_device_mounted(wid, open, res)
+            }
             Message::DeviceUnmounted(wid, force_target, device, res) => {
                 self.on_device_unmounted_with_force(wid, force_target, device, res)
             }
@@ -6718,7 +6789,7 @@ impl SpiralApp {
                     desktop.set_outputs(outputs);
                 }
             }
-            Message::DesktopSpecials(specials, facts) => self.on_desktop_specials(specials, facts),
+            Message::DesktopPlaceFacts(facts) => self.on_desktop_place_facts(facts),
             Message::DesktopOn(output, message) => self.dispatch_desktop_on(output, *message),
             Message::DragBegan(wid, _) => self.close_menu(wid),
             Message::DesktopPlaceDrag(wid, id, drag) => self.drag_desktop_place(wid, id, drag),
@@ -6737,7 +6808,10 @@ impl SpiralApp {
     fn route_desktop_menus_and_jobs(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::DesktopSpecialMenu(wid, id, at) => self.on_desktop_special_menu(wid, id, at),
-            Message::DesktopOpenSpecial(location) => desktop::open_in_files(&location),
+            Message::DesktopOpenSpecial(wid, id) => self.activate_desktop_special(wid, &id),
+            Message::DesktopMountDevice(wid, dev, open) => {
+                self.mount_desktop_device(wid, *dev, open)
+            }
             Message::SetDesktopArrangement(wid, arrangement) => {
                 self.close_menu(wid);
                 crate::prefs::change_desktop(|desktop| desktop.arrangement = arrangement);
@@ -7960,8 +8034,8 @@ mod tests {
                 id: id.to_owned(),
                 label: id.to_owned(),
                 icon_name: String::new(),
-                location,
-                can_eject: false,
+                location: Some(location),
+                dimmed: false,
                 device_id: None,
             };
             desktop.specials = vec![
@@ -9295,8 +9369,8 @@ mod tests {
                 id: "home".to_owned(),
                 label: "Home".to_owned(),
                 icon_name: "user-home".to_owned(),
-                location: Location::Path(home_dir),
-                can_eject: false,
+                location: Some(Location::Path(home_dir)),
+                dimmed: false,
                 device_id: None,
             });
             app.desktop = Some(desk);
@@ -9805,6 +9879,137 @@ mod tests {
             assert_eq!(app.devices[0].name, "Fresh");
             app
         });
+    }
+
+    #[test]
+    fn desktop_specials_sync_from_devices_and_drive_menu_always_shows_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let kept = state.path().to_path_buf();
+        let (mut driver, wid) = driven_as(dir.path(), &["note.txt"], move |app| {
+            app.windows[0].kind = WindowKind::Desktop;
+            let output = DesktopOutput {
+                name: "HEADLESS-1".to_owned(),
+                description: String::new(),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            };
+            app.desktop = Some(desktop::Desktop::new(
+                app.windows[0].id,
+                vec![output],
+                crate::desktop::displays::Displays::open(&kept.join("displays")),
+                crate::desktop::positions::Positions::open(&kept.join("positions")),
+            ));
+        });
+
+        let make = |id: &str, mounted: bool, encrypted: bool, siblings: bool| DiskDevice {
+            id: id.to_owned(),
+            object_path: Some(format!("/org/freedesktop/UDisks2/block_devices/{id}")),
+            drive_path: Some("/org/freedesktop/UDisks2/drives/usb".to_owned()),
+            encrypted_path: encrypted
+                .then(|| format!("/org/freedesktop/UDisks2/block_devices/{id}")),
+            name: id.to_owned(),
+            mount_point: mounted.then(|| PathBuf::from(format!("/run/media/ada/{id}"))),
+            device_path: Some(format!("/dev/{id}")),
+            fs_type: "vfat".into(),
+            icon_name: "drive-removable-media".into(),
+            group: crate::disks::DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: mounted,
+            is_encrypted: encrypted,
+            can_eject: true,
+            ejectable: false,
+            can_power_off: true,
+            has_active_siblings: siblings,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+
+        let usb_mounted = make("usb1", true, false, false);
+        let usb_siblings = make("usb2", true, false, true);
+        let usb_unmounted = make("usb3", false, false, false);
+        let usb_locked = make("luks1", false, true, false);
+        let generation = driver.with(|app| app.devices_generation);
+        driver.send(Message::DevicesRefreshed(
+            generation,
+            vec![
+                usb_mounted.clone(),
+                usb_siblings.clone(),
+                usb_unmounted.clone(),
+                usb_locked.clone(),
+            ],
+        ));
+
+        let specials = driver.with(|app| app.desktop.as_ref().unwrap().specials.clone());
+        let find = |id: &str| specials.iter().find(|item| item.id == id).cloned();
+        let s1 = find("drive:usb1").expect("mounted drive on desktop");
+        assert!(!s1.dimmed);
+        let s3 = find("drive:usb3").expect("unmounted drive on desktop");
+        assert!(s3.dimmed);
+        let s4 = find("drive:luks1").expect("locked drive on desktop");
+        assert!(s4.dimmed);
+
+        let menu_labels = |special: &crate::desktop::specials::SpecialItem| -> Vec<String> {
+            driver.with(|app| {
+                dialogs::desktop_place_menu(wid, special, &app.devices, app.trash_full)
+                    .into_iter()
+                    .flatten()
+                    .map(|item| item.label().to_owned())
+                    .collect()
+            })
+        };
+        assert_eq!(menu_labels(&s1), vec![tr!("open"), tr!("eject")]);
+        assert_eq!(
+            menu_labels(&find("drive:usb2").unwrap()),
+            vec![tr!("open"), tr!("unmount")]
+        );
+        assert_eq!(menu_labels(&s3), vec![tr!("mount"), tr!("eject")]);
+        assert_eq!(menu_labels(&s4), vec![tr!("unlock"), tr!("eject")]);
+
+        // Even with a desktop file selected, right-clicking a drive opens DesktopPlace.
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        driver.send(Message::DesktopOn(
+            "HEADLESS-1".to_owned(),
+            Box::new(Message::ItemClick(wid, 0, 0, Modifiers::default())),
+        ));
+        driver.send(Message::DesktopSpecialClick(wid, "drive:usb1".into(), ctrl));
+        driver.send(Message::DesktopSpecialMenu(
+            wid,
+            "drive:usb1".into(),
+            (10.0, 10.0),
+        ));
+        assert!(driver.with(|app| matches!(
+            app.windows[0].context_menu,
+            Some(ContextMenu::DesktopPlace { ref special, .. }) if special.id == "drive:usb1"
+        )));
+
+        // Activating a locked drive opens the unlock dialog card.
+        driver.send(Message::DesktopOpenSpecial(wid, "drive:luks1".into()));
+        assert!(driver.with(|app| matches!(
+            app.windows[0].dialog,
+            Some(WindowDialog::UnlockDevice { ref name, .. }) if name == "luks1"
+        )));
+
+        // Ejecting/unplugging removes the drive icon from desktop.specials immediately.
+        driver.send(Message::DevicesRefreshed(generation, Vec::new()));
+        assert!(driver.with(|app| {
+            app.desktop
+                .as_ref()
+                .unwrap()
+                .specials
+                .iter()
+                .all(|item| item.device_id.is_none())
+        }));
     }
 
     #[test]
