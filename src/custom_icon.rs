@@ -136,7 +136,7 @@ pub fn watch_theme(on_change: impl Fn() + Clone + 'static) -> Option<meridian_lo
     })
 }
 
-fn active_theme() -> String {
+pub(crate) fn active_theme() -> String {
     let mut guard = ACTIVE_THEME.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(theme) = guard.as_ref() {
         return theme.clone();

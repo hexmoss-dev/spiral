@@ -17,14 +17,14 @@ use meridian_toolkit::surface::{
 use meridian_toolkit::{
     Align, DIALOG_RADIUS, DragData, DragPreview, DropData, DropPhase, Font, Insets, Keystroke,
     Keysym, Spring, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook,
-    WidgetMotion, accelerator, column, empty, label, overlay, paint, row, themed_icon,
+    WidgetMotion, accelerator, column, empty, icon, label, overlay, paint, row, themed_icon,
 };
 
 use crate::config::DESKTOP_APP_ID;
 use crate::desktop::displays::{Displays, Layout, Monitor};
 use crate::desktop::placement::{self, Point};
 use crate::desktop::positions::{Place, Positions};
-use crate::desktop::specials::SpecialItem;
+use crate::desktop::specials::{ENCRYPTED_HARDDISK_ICON, ENCRYPTED_REMOVABLE_ICON, SpecialItem};
 use crate::enums::{Alignment, Arrangement};
 use crate::file_utils::FileEntry;
 use crate::location::Location;
@@ -1067,6 +1067,34 @@ impl DesktopPile {
     }
 }
 
+fn theme_has_encrypted_drive_icon(removable: bool) -> bool {
+    let theme = meridian_icons::IconTheme::cached(&crate::custom_icon::active_theme());
+    let primary = if removable {
+        ENCRYPTED_REMOVABLE_ICON
+    } else {
+        ENCRYPTED_HARDDISK_ICON
+    };
+    theme.find(primary, 48, 1).is_some() || theme.find(ENCRYPTED_HARDDISK_ICON, 48, 1).is_some()
+}
+
+fn special_glyph(special: &SpecialItem, names: Vec<String>, zoom: f32) -> View<Message> {
+    let base: View<Message> =
+        if special.locked && !theme_has_encrypted_drive_icon(special.removable) {
+            let badge = icon("changes-prevent-symbolic", (zoom * 0.4).round())
+                .align(Align::End, Align::End);
+            overlay![themed_icon(names, zoom), badge]
+                .min_size(zoom, zoom)
+                .into()
+        } else {
+            themed_icon(names, zoom).into()
+        };
+    if special.dimmed {
+        base.filter(DIMMED_FILTER).opacity(DIMMED_OPACITY)
+    } else {
+        base
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "desktop special tile presentation inputs"
@@ -1108,19 +1136,12 @@ fn special_tile(
     let menu_id = special.id.clone();
     let finger_menu_id = special.id.clone();
     let drag_id = special.id.clone();
-    let names = vec![special.icon_name.clone(), "folder".to_owned()];
+    let names = special.icon_names();
     let drag_names = names.clone();
     let drag_pile = (chosen).then(|| pile.cloned()).flatten();
     let lead_place = Place::Special(special.id.clone());
     let lead_label = special.label.clone();
-    let glyph: View<Message> = if special.dimmed {
-        themed_icon(names, zoom)
-            .filter(DIMMED_FILTER)
-            .opacity(DIMMED_OPACITY)
-            .into()
-    } else {
-        themed_icon(names, zoom).into()
-    };
+    let glyph = special_glyph(special, names, zoom);
     // Between the margins a file's emblems take, so its icon and name
     // stand where the files' do.
     let icon = row![
@@ -1486,6 +1507,8 @@ mod tests {
             icon_name: String::new(),
             location: Some(Location::Path(folder.path().to_path_buf())),
             dimmed: false,
+            locked: false,
+            removable: false,
             device_id,
         };
         let facts = place_facts(&[place("home", None), place("drive", Some("sdb1".to_owned()))]);

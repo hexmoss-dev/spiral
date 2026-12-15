@@ -1,10 +1,13 @@
 //! Special desktop items shown alongside files in `~/Desktop`: Home, Trash,
 //! and external drives derived directly from the live `devices` list.
 
-use crate::disks::DiskDevice;
+use crate::disks::{DeviceGroup, DiskDevice};
 use crate::location::Location;
 use crate::prefs::DesktopPrefs;
 use crate::tr;
+
+pub(crate) const ENCRYPTED_REMOVABLE_ICON: &str = "drive-removable-media-encrypted";
+pub(crate) const ENCRYPTED_HARDDISK_ICON: &str = "drive-harddisk-encrypted";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecialItem {
@@ -13,7 +16,51 @@ pub struct SpecialItem {
     pub icon_name: String,
     pub location: Option<Location>,
     pub dimmed: bool,
+    pub locked: bool,
+    pub removable: bool,
     pub device_id: Option<String>,
+}
+
+fn push_unique(names: &mut Vec<String>, candidate: &str) {
+    if !candidate.is_empty() && !names.iter().any(|existing| existing == candidate) {
+        names.push(candidate.to_owned());
+    }
+}
+
+impl SpecialItem {
+    /// Icon lookup chain for desktop special items. Drive tiles always fall
+    /// back to drive icons and never to a generic folder icon.
+    pub fn icon_names(&self) -> Vec<String> {
+        if self.device_id.is_none() {
+            return vec![self.icon_name.clone(), "folder".to_owned()];
+        }
+        let mut names = Vec::with_capacity(4);
+        if self.locked {
+            if self.icon_name != ENCRYPTED_HARDDISK_ICON {
+                push_unique(&mut names, &self.icon_name);
+            }
+            if self.removable {
+                push_unique(&mut names, ENCRYPTED_REMOVABLE_ICON);
+                push_unique(&mut names, ENCRYPTED_HARDDISK_ICON);
+                push_unique(&mut names, "drive-removable-media");
+                push_unique(&mut names, "drive-harddisk");
+            } else {
+                push_unique(&mut names, ENCRYPTED_HARDDISK_ICON);
+                push_unique(&mut names, "drive-harddisk");
+                push_unique(&mut names, "drive-removable-media");
+            }
+            return names;
+        }
+        push_unique(&mut names, &self.icon_name);
+        if self.removable {
+            push_unique(&mut names, "drive-removable-media");
+            push_unique(&mut names, "drive-harddisk");
+        } else {
+            push_unique(&mut names, "drive-harddisk");
+            push_unique(&mut names, "drive-removable-media");
+        }
+        names
+    }
 }
 
 pub fn from_devices(devices: &[DiskDevice], trash_full: bool) -> Vec<SpecialItem> {
@@ -33,6 +80,8 @@ pub fn from_devices_with_prefs(
             icon_name: "user-home".to_owned(),
             location: Some(Location::home()),
             dimmed: false,
+            locked: false,
+            removable: false,
             device_id: None,
         });
     }
@@ -48,6 +97,8 @@ pub fn from_devices_with_prefs(
             icon_name: icon.to_owned(),
             location: Some(Location::Trash),
             dimmed: false,
+            locked: false,
+            removable: false,
             device_id: None,
         });
     }
@@ -65,6 +116,8 @@ pub fn from_devices_with_prefs(
                 icon_name: dev.icon_name.clone(),
                 location: dev.mount_point.clone().map(Location::Path),
                 dimmed: !dev.is_mounted,
+                locked: dev.is_encrypted && !dev.is_mounted,
+                removable: dev.group == DeviceGroup::Removable,
                 device_id: Some(dev.id.clone()),
             });
         }
@@ -153,5 +206,54 @@ mod tests {
         let after_eject = from_devices_with_prefs(&[], false, &prefs);
         assert_eq!(after_eject.len(), 2);
         assert_eq!(after_eject[1].icon_name, "user-trash");
+    }
+
+    #[test]
+    fn drive_icon_names_never_fall_back_to_folder() {
+        let prefs = DesktopPrefs {
+            show_home: true,
+            show_trash: true,
+            show_drives: true,
+            ..DesktopPrefs::default()
+        };
+        let locked_usb = sample_dev("luks1", false, true, DeviceGroup::Removable);
+        let mut locked_hdd = sample_dev("luks2", false, true, DeviceGroup::Local);
+        locked_hdd.can_power_off = true;
+        let unlocked_usb = sample_dev("usb1", true, false, DeviceGroup::Removable);
+        let items = from_devices_with_prefs(&[locked_usb, locked_hdd, unlocked_usb], false, &prefs);
+
+        let home = items.iter().find(|i| i.id == "home").unwrap();
+        assert_eq!(home.icon_names(), vec!["user-home", "folder"]);
+
+        let d1 = items.iter().find(|i| i.id == "drive:luks1").unwrap();
+        assert!(d1.locked);
+        assert_eq!(
+            d1.icon_names(),
+            vec![
+                "drive-removable-media-encrypted",
+                "drive-harddisk-encrypted",
+                "drive-removable-media",
+                "drive-harddisk",
+            ]
+        );
+        assert!(!d1.icon_names().iter().any(|name| name == "folder"));
+
+        let d2 = items.iter().find(|i| i.id == "drive:luks2").unwrap();
+        assert!(d2.locked);
+        assert_eq!(
+            d2.icon_names(),
+            vec![
+                "drive-harddisk-encrypted",
+                "drive-harddisk",
+                "drive-removable-media",
+            ]
+        );
+
+        let d3 = items.iter().find(|i| i.id == "drive:usb1").unwrap();
+        assert!(!d3.locked);
+        assert_eq!(
+            d3.icon_names(),
+            vec!["drive-removable-media", "drive-harddisk"]
+        );
     }
 }
