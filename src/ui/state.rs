@@ -1152,7 +1152,8 @@ pub enum Message {
         path: PathBuf,
         facts: Option<Arc<Facts>>,
     },
-    DevicesRefreshed(Vec<DiskDevice>),
+    DevicesChanged,
+    DevicesRefreshed(u64, Vec<DiskDevice>),
     TrashFullRefreshed(bool),
     DirWatchedChanged(PathBuf),
 

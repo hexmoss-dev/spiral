@@ -111,6 +111,7 @@ pub struct SpiralApp {
     preview_generation: u64,
     props_generation: u64,
     folder_chooser_gen: u64,
+    devices_generation: u64,
     /// Counts the folder reads begun, in any pane, so that a read's
     /// result goes to no other pane come to its place.
     folder_reads: u64,
@@ -125,6 +126,7 @@ pub struct SpiralApp {
     _jobs_rx_task: Option<meridian_loop::Task>,
     _theme_watch: Option<meridian_loop::Source>,
     _vfs_watch_task: Option<meridian_loop::Task>,
+    _device_watch: Option<disks::DeviceWatch>,
     discovery_lease: Option<crate::vfs::DiscoveryLease>,
 }
 
@@ -255,6 +257,13 @@ impl SpiralApp {
             vfs_sender.send(Message::VfsEventReceived(event));
         });
 
+        let device_watch = display.is_some().then(|| {
+            let device_sender = sender.clone();
+            disks::watch_devices(move || {
+                device_sender.send(Message::DevicesChanged);
+            })
+        });
+
         let notifier = (file_manager && display.is_some()).then(|| Notifier::new(APP_ID, "Spiral"));
         let (transfers, transfers_task, transfers_rx_task) = if display.is_some() {
             let app_id = if file_manager { APP_ID } else { DESKTOP_APP_ID };
@@ -264,7 +273,7 @@ impl SpiralApp {
         } else {
             (None, None, None)
         };
-        let app = Self {
+        let mut app = Self {
             sender,
             display,
             next_win_id: 1,
@@ -291,6 +300,7 @@ impl SpiralApp {
             preview_generation: 0,
             props_generation: 0,
             folder_chooser_gen: 0,
+            devices_generation: 0,
             folder_reads: 0,
             tab_drag: None,
             sidebar_drag: None,
@@ -301,6 +311,7 @@ impl SpiralApp {
             _jobs_rx_task: Some(jobs_rx_task),
             _theme_watch: theme_watch,
             _vfs_watch_task: Some(vfs_watch_task),
+            _device_watch: device_watch,
             discovery_lease: None,
         };
         app.refresh_devices_async();
@@ -336,6 +347,7 @@ impl SpiralApp {
             preview_generation: 0,
             props_generation: 0,
             folder_chooser_gen: 0,
+            devices_generation: 0,
             folder_reads: 0,
             tab_drag: None,
             sidebar_drag: None,
@@ -346,6 +358,7 @@ impl SpiralApp {
             _jobs_rx_task: None,
             _theme_watch: None,
             _vfs_watch_task: None,
+            _device_watch: None,
             discovery_lease: None,
         };
         app.open_window(start);
@@ -1307,11 +1320,13 @@ impl SpiralApp {
         .detach();
     }
 
-    fn refresh_devices_async(&self) {
+    pub(super) fn refresh_devices_async(&mut self) {
+        self.devices_generation = self.devices_generation.wrapping_add(1);
+        let generation = self.devices_generation;
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             let devs = disks::list_devices_async().await;
-            sender.send(Message::DevicesRefreshed(devs));
+            sender.send(Message::DevicesRefreshed(generation, devs));
         })
         .detach();
     }
@@ -6084,7 +6099,11 @@ impl SpiralApp {
             Message::DetailsFactsReady { win, path, facts } => {
                 self.on_details_facts_ready(win, path, facts)
             }
-            Message::DevicesRefreshed(devs) => {
+            Message::DevicesChanged => self.refresh_devices_async(),
+            Message::DevicesRefreshed(generation, devs) => {
+                if generation != self.devices_generation {
+                    return None;
+                }
                 self.devices = Rc::new(devs);
                 self.refresh_trash_async();
             }
@@ -9732,6 +9751,60 @@ mod tests {
             app.win(wid).unwrap().dialog,
             Some(WindowDialog::DeviceBusy { ref holders, .. }) if holders == &vec!["bash".to_owned(), "vim".to_owned()]
         )));
+    }
+
+    #[test]
+    fn stale_devices_refreshed_generation_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let make = |name: &str| DiskDevice {
+            id: format!("uuid:{name}"),
+            object_path: None,
+            drive_path: None,
+            encrypted_path: None,
+            name: name.to_owned(),
+            mount_point: Some(PathBuf::from(format!("/run/media/ada/{name}"))),
+            device_path: None,
+            fs_type: "vfat".into(),
+            icon_name: "drive-removable-media".into(),
+            group: crate::disks::DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: true,
+            ejectable: false,
+            can_power_off: true,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+        let _driver = meridian_toolkit::testing::Driver::new(move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            App::update(&mut app, Message::DevicesChanged);
+            let gen1 = app.devices_generation;
+            App::update(&mut app, Message::DevicesChanged);
+            let latest = app.devices_generation;
+            assert!(latest > gen1 && latest >= 2);
+            App::update(
+                &mut app,
+                Message::DevicesRefreshed(latest, vec![make("Fresh")]),
+            );
+            assert_eq!(app.devices.len(), 1);
+            assert_eq!(app.devices[0].name, "Fresh");
+
+            App::update(
+                &mut app,
+                Message::DevicesRefreshed(latest - 1, vec![make("Stale")]),
+            );
+            assert_eq!(app.devices.len(), 1);
+            assert_eq!(app.devices[0].name, "Fresh");
+            app
+        });
     }
 
     #[test]
