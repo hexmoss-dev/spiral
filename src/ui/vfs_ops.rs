@@ -443,8 +443,11 @@ impl SpiralApp {
                 if let Some(device) = device
                     && let Some(win) = self.win_mut(win_id)
                 {
-                    win.dialog =
-                        Some(crate::ui::state::WindowDialog::DeviceBusy { device, holders });
+                    win.dialog = Some(crate::ui::state::WindowDialog::DeviceBusy {
+                        device,
+                        holders,
+                        action: crate::ui::state::DeviceBusyAction::Eject,
+                    });
                 } else {
                     self.toast(win_id, tr!("drive-busy-generic"), None);
                 }
@@ -453,6 +456,34 @@ impl SpiralApp {
                 let action = force_target
                     .map(|(mount_id, name)| ToastAction::ForceDisconnect(mount_id, name));
                 self.toast(win_id, err, action);
+            }
+        }
+    }
+
+    pub(super) fn on_device_locked(
+        &mut self,
+        win_id: WindowId,
+        device: Option<Box<crate::disks::DiskDevice>>,
+        res: Result<(), crate::disks::UnmountError>,
+    ) {
+        self.refresh_devices_async();
+        match res {
+            Ok(()) => self.toast(win_id, tr!("drive-locked"), None),
+            Err(crate::disks::UnmountError::Busy { holders }) => {
+                if let Some(device) = device
+                    && let Some(win) = self.win_mut(win_id)
+                {
+                    win.dialog = Some(crate::ui::state::WindowDialog::DeviceBusy {
+                        device,
+                        holders,
+                        action: crate::ui::state::DeviceBusyAction::Lock,
+                    });
+                } else {
+                    self.toast(win_id, tr!("drive-busy-generic"), None);
+                }
+            }
+            Err(crate::disks::UnmountError::Failed(err)) => {
+                self.toast(win_id, err, None);
             }
         }
     }

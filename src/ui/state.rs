@@ -98,6 +98,12 @@ pub enum DropChoice {
     Link,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceBusyAction {
+    Eject,
+    Lock,
+}
+
 #[derive(Debug, Clone)]
 pub enum WindowDialog {
     Preferences {
@@ -200,6 +206,7 @@ pub enum WindowDialog {
     DeviceBusy {
         device: Box<DiskDevice>,
         holders: Vec<String>,
+        action: DeviceBusyAction,
     },
     /// Which columns the list shows beside the names.
     VisibleColumns,
@@ -1355,8 +1362,15 @@ pub enum Message {
     ActivateDevice(WindowId, Box<DiskDevice>),
     EjectDevice(WindowId, Box<DiskDevice>),
     ForceEjectDevice(WindowId, Box<DiskDevice>),
+    LockDevice(WindowId, Box<DiskDevice>),
+    ForceLockDevice(WindowId, Box<DiskDevice>),
     DeviceMounted(WindowId, Result<PathBuf, String>),
     DesktopDeviceMounted(WindowId, bool, Result<PathBuf, String>),
+    DeviceLocked(
+        WindowId,
+        Option<Box<DiskDevice>>,
+        Result<(), crate::disks::UnmountError>,
+    ),
     DeviceUnmounted(
         WindowId,
         Option<(String, String)>,

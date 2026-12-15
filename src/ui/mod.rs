@@ -4473,6 +4473,22 @@ impl SpiralApp {
         .detach();
     }
 
+    fn lock_device(&mut self, wid: WindowId, dev: DiskDevice, force: bool) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            if matches!(w.dialog, Some(WindowDialog::DeviceBusy { .. })) {
+                w.dialog = None;
+            }
+        }
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let res = disks::lock_device(&dev, force).await;
+            let retry_dev = (!force).then(|| Box::new(dev));
+            sender.send(Message::DeviceLocked(wid, retry_dev, res));
+        })
+        .detach();
+    }
+
     fn on_device_mounted(&mut self, wid: WindowId, res: Result<PathBuf, String>) {
         self.refresh_devices_async();
         match res {
@@ -6428,10 +6444,13 @@ impl SpiralApp {
             Message::ActivateDevice(wid, dev) => self.on_activate_device(wid, dev),
             Message::EjectDevice(wid, dev) => self.eject_device(wid, *dev, false),
             Message::ForceEjectDevice(wid, dev) => self.eject_device(wid, *dev, true),
+            Message::LockDevice(wid, dev) => self.lock_device(wid, *dev, false),
+            Message::ForceLockDevice(wid, dev) => self.lock_device(wid, *dev, true),
             Message::DeviceMounted(wid, res) => self.on_device_mounted(wid, res),
             Message::DesktopDeviceMounted(wid, open, res) => {
                 self.on_desktop_device_mounted(wid, open, res)
             }
+            Message::DeviceLocked(wid, device, res) => self.on_device_locked(wid, device, res),
             Message::DeviceUnmounted(wid, force_target, device, res) => {
                 self.on_device_unmounted_with_force(wid, force_target, device, res)
             }
@@ -8036,6 +8055,8 @@ mod tests {
                 icon_name: String::new(),
                 location: Some(location),
                 dimmed: false,
+                locked: false,
+                removable: false,
                 device_id: None,
             };
             desktop.specials = vec![
@@ -9371,6 +9392,8 @@ mod tests {
                 icon_name: "user-home".to_owned(),
                 location: Some(Location::Path(home_dir)),
                 dimmed: false,
+                locked: false,
+                removable: false,
                 device_id: None,
             });
             app.desktop = Some(desk);
@@ -10010,6 +10033,163 @@ mod tests {
                 .iter()
                 .all(|item| item.device_id.is_none())
         }));
+    }
+
+    fn test_luks_device(id: &str, mounted: bool, locked: bool, is_system: bool) -> DiskDevice {
+        DiskDevice {
+            id: id.to_owned(),
+            object_path: Some(format!("/org/freedesktop/UDisks2/block_devices/{id}")),
+            drive_path: Some("/org/freedesktop/UDisks2/drives/usb".to_owned()),
+            encrypted_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".to_owned()),
+            name: id.to_owned(),
+            mount_point: mounted.then(|| PathBuf::from(format!("/run/media/ada/{id}"))),
+            device_path: Some(format!("/dev/{id}")),
+            fs_type: "ext4".into(),
+            icon_name: if locked {
+                "drive-harddisk-encrypted".into()
+            } else {
+                "drive-removable-media".into()
+            },
+            group: crate::disks::DeviceGroup::Removable,
+            is_system,
+            is_mounted: mounted,
+            is_encrypted: locked,
+            can_eject: true,
+            ejectable: false,
+            can_power_off: true,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        }
+    }
+
+    fn menu_labels(sections: Vec<Vec<meridian_toolkit::MenuItem<Message>>>) -> Vec<String> {
+        sections
+            .into_iter()
+            .flatten()
+            .map(|item| item.label().to_owned())
+            .collect()
+    }
+
+    fn special_for_device(dev: &DiskDevice) -> crate::desktop::specials::SpecialItem {
+        crate::desktop::specials::SpecialItem {
+            id: format!("drive:{}", dev.id),
+            label: dev.name.clone(),
+            icon_name: dev.icon_name.clone(),
+            location: dev.mount_point.clone().map(Location::Path),
+            dimmed: !dev.is_mounted,
+            locked: dev.is_encrypted && !dev.is_mounted,
+            removable: true,
+            device_id: Some(dev.id.clone()),
+        }
+    }
+
+    #[test]
+    fn unlocked_luks_desktop_and_item_menus_offer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (driver, wid) = driven(dir.path(), &[]);
+        let mounted = test_luks_device("dm_0", true, false, false);
+        let unmounted = test_luks_device("dm_1", false, false, false);
+        let locked = test_luks_device("sdb1", false, true, false);
+        let all = vec![mounted.clone(), unmounted.clone(), locked.clone()];
+        let mp = mounted.mount_point.clone().unwrap();
+
+        driver.with(|app| {
+            let win = app.win(wid).unwrap();
+            let desk_m =
+                dialogs::desktop_place_menu(wid, &special_for_device(&mounted), &all, false);
+            let desk_u =
+                dialogs::desktop_place_menu(wid, &special_for_device(&unmounted), &all, false);
+            let desk_l =
+                dialogs::desktop_place_menu(wid, &special_for_device(&locked), &all, false);
+            assert!(menu_labels(desk_m).contains(&tr!("lock")));
+            assert!(menu_labels(desk_u).contains(&tr!("lock")));
+            assert!(!menu_labels(desk_l).contains(&tr!("lock")));
+            assert!(
+                menu_labels(dialogs::item_menu(win, &[mp], &all, false)).contains(&tr!("lock"))
+            );
+        });
+    }
+
+    #[test]
+    fn unlocked_luks_sidebar_and_computer_menus_offer_lock_except_system_and_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (driver, wid) = driven(dir.path(), &[]);
+        let mounted = test_luks_device("dm_0", true, false, false);
+        let unmounted = test_luks_device("dm_1", false, false, false);
+        let locked = test_luks_device("sdb1", false, true, false);
+        let system_root = test_luks_device("dm_root", true, false, true);
+        let mp = Location::Path(mounted.mount_point.clone().unwrap());
+        let root = Location::Path(PathBuf::from("/"));
+
+        driver.with(|app| {
+            let win = app.win(wid).unwrap();
+            let sb = |loc, dev| {
+                menu_labels(dialogs::sidebar_place_menu(
+                    win,
+                    "d",
+                    loc,
+                    Some(dev),
+                    false,
+                    false,
+                    false,
+                ))
+            };
+            assert!(sb(Some(&mp), &mounted).contains(&tr!("lock")));
+            assert!(sb(None, &unmounted).contains(&tr!("lock")));
+            assert!(!sb(None, &locked).contains(&tr!("lock")));
+            assert!(!sb(Some(&root), &system_root).contains(&tr!("lock")));
+
+            assert!(
+                menu_labels(dialogs::computer_tile_menu(wid, &mounted, false))
+                    .contains(&tr!("lock"))
+            );
+            assert!(
+                menu_labels(dialogs::computer_tile_menu(wid, &unmounted, false))
+                    .contains(&tr!("lock"))
+            );
+            assert!(
+                !menu_labels(dialogs::computer_tile_menu(wid, &locked, false))
+                    .contains(&tr!("lock"))
+            );
+            assert!(
+                !menu_labels(dialogs::computer_tile_menu(wid, &system_root, false))
+                    .contains(&tr!("lock"))
+            );
+        });
+    }
+
+    #[test]
+    fn device_locked_shows_toast_and_busy_dialog_with_force_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let dev = test_luks_device("Vault", true, false, false);
+
+        driver.send(Message::DeviceLocked(wid, None, Ok(())));
+        assert!(driver.shows(&tr!("drive-locked")));
+
+        driver.send(Message::DeviceLocked(
+            wid,
+            Some(Box::new(dev)),
+            Err(crate::disks::UnmountError::Busy {
+                holders: vec!["bash".into()],
+            }),
+        ));
+        assert!(driver.shows(&tr!("drive-is-in-use", name = "Vault")));
+        assert!(driver.shows(&tr!("force-lock")));
+        assert!(driver.with(|app| matches!(
+            app.win(wid).unwrap().dialog,
+            Some(WindowDialog::DeviceBusy {
+                action: crate::ui::state::DeviceBusyAction::Lock,
+                ref holders,
+                ..
+            }) if holders == &vec!["bash".to_owned()]
+        )));
     }
 
     #[test]

@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use crate::tr;
 use futures_util::StreamExt;
-use meridian_drives::{DriveError, RemoveOutcome, Volume as ExternalVolume, VolumeState};
+use meridian_drives::{
+    DriveError, LockOutcome, RemoveOutcome, Volume as ExternalVolume, VolumeState,
+};
 use meridian_loop::bus::Objects;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -73,6 +75,10 @@ impl DiskDevice {
 
     pub fn is_external(&self) -> bool {
         self.group == DeviceGroup::Removable || self.can_safely_remove()
+    }
+
+    pub fn can_lock(&self) -> bool {
+        !self.is_system && self.encrypted_path.is_some() && !self.is_encrypted
     }
 
     pub fn to_volume(&self) -> Option<ExternalVolume> {
@@ -1882,11 +1888,32 @@ pub async fn unmount_device(
                 let holders = blocking::unblock(move || resolve_holder_names(pids)).await;
                 Err(UnmountError::Busy { holders })
             }
-            Err(DriveError::Locked) => Err(UnmountError::Failed(DriveError::Locked.to_string())),
+            Err(error @ (DriveError::Locked | DriveError::NotEncrypted)) => {
+                Err(UnmountError::Failed(error.to_string()))
+            }
             Err(DriveError::Call(why)) => Err(UnmountError::Failed(why)),
         };
     }
     unmount_fallback(device).await
+}
+
+/// Unmounts (if mounted) and locks an unlocked LUKS volume without ejecting or
+/// powering off the underlying drive.
+pub async fn lock_device(device: &DiskDevice, force: bool) -> Result<(), UnmountError> {
+    let Some(volume) = device.to_volume() else {
+        return Err(UnmountError::Failed(DriveError::NotEncrypted.to_string()));
+    };
+    match meridian_drives::lock(&volume, force).await {
+        Ok(LockOutcome::Locked | LockOutcome::AlreadyLocked) => Ok(()),
+        Err(DriveError::Busy(pids)) => {
+            let holders = blocking::unblock(move || resolve_holder_names(pids)).await;
+            Err(UnmountError::Busy { holders })
+        }
+        Err(error @ (DriveError::Locked | DriveError::NotEncrypted)) => {
+            Err(UnmountError::Failed(error.to_string()))
+        }
+        Err(DriveError::Call(why)) => Err(UnmountError::Failed(why)),
+    }
 }
 
 async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, UnmountError> {
