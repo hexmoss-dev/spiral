@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
 use meridian_toolkit::testing::AppDriver;
-use meridian_toolkit::{App, ClipboardFiles, Modifiers, Role};
+use meridian_toolkit::{App, CheckState, ClipboardFiles, Modifiers, Role};
 use spiral_core::enums::{Scope, SortKey, ViewMode};
 use spiral_core::file_utils;
 use spiral_core::location::Location;
@@ -1292,4 +1292,98 @@ fn source_items_dim_during_drag_and_clear_on_end_or_cancel() {
             "dragged source URIs must clear on cancel in {mode:?}"
         );
     }
+}
+
+#[test]
+fn path_bar_edit_pencil_toggles_editing_and_clears_state_on_cancel_or_outside_click() {
+    let ws = TestWorkspace::new();
+    let docs = ws.create_dir("Documents");
+    ws.write_file("alpha.txt", b"hello");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    let edit_label = tr!("edit-location");
+
+    assert_eq!(driver.check_state(&edit_label), Some(CheckState::Unchecked));
+
+    driver.press(&edit_label);
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.location_editing && pane.location_input == ws.root().display().to_string()
+    }));
+    assert_eq!(driver.check_state(&edit_label), Some(CheckState::Checked));
+
+    driver.press(&edit_label);
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.location_editing
+            && pane.location_input.is_empty()
+            && pane.location_completion.is_none()
+    }));
+    assert_eq!(driver.check_state(&edit_label), Some(CheckState::Unchecked));
+
+    driver.press(&edit_label);
+    let prefix = format!("{}/Doc", ws.root().display());
+    driver.type_into_key(("location-bar", wid), &prefix);
+    driver.run_until("location completion resolved", |d| {
+        d.with(|app| app.windows()[0].pane().location_completion.as_deref() == Some("uments/"))
+    });
+    let alpha_idx = index_of(&driver, "alpha.txt");
+    driver.send(Message::ItemClick(wid, 0, alpha_idx, Modifiers::default()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.location_editing
+            && pane.location_input.is_empty()
+            && pane.location_completion.is_none()
+    }));
+
+    driver.press(&edit_label);
+    driver.send(Message::ClearSelection(wid));
+    assert!(driver.with(|app| !app.windows()[0].pane().location_editing));
+
+    driver.send(Message::ToggleSplitPane(wid));
+    driver.send(Message::FocusPane(wid, 0));
+    driver.press(&edit_label);
+    assert!(driver.with(|app| app.windows()[0].pane().location_editing));
+    driver.send(Message::FocusPane(wid, 1));
+    assert!(driver.with(|app| {
+        let panes = &app.windows()[0].tab().panes;
+        !panes[0].location_editing && !panes[1].location_editing
+    }));
+
+    driver.send(Message::ToggleSplitPane(wid));
+    driver.send(Message::Navigate(wid, 0, Location::Trash));
+    wait_loaded(&mut driver, &Location::Trash);
+    driver.press(&edit_label);
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.location_editing && pane.location_input == "trash:///"
+    }));
+    driver.type_into_key(("location-bar", wid), &docs.display().to_string());
+    driver.shortcut("Return");
+    wait_loaded(&mut driver, &Location::Path(docs));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.location_editing && pane.location_completion.is_none()
+    }));
+}
+
+#[test]
+fn path_bar_edit_pencil_stays_visible_when_editing_from_narrow_overflow_menu() {
+    let ws = TestWorkspace::new();
+    let deep = ws.create_dir("very-long-directory-name/nested-level");
+    let (mut driver, _wid) = spawn_browser(&deep);
+    driver.resize(360.0, 640.0);
+
+    assert!(
+        driver.with(|app| app.windows()[0].edit_left_out),
+        "edit pencil should overflow at 360px width"
+    );
+
+    driver.press("Window Menu");
+    driver.press(&tr!("navigation"));
+    driver.press(&tr!("edit-location"));
+    assert!(driver.with(|app| app.windows()[0].pane().location_editing));
+
+    driver.press(&tr!("edit-location"));
+    assert!(driver.with(|app| !app.windows()[0].pane().location_editing));
 }

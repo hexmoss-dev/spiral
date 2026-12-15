@@ -3178,6 +3178,9 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             let tab = w.tab_mut();
             if pane_idx < tab.panes.len() {
+                if tab.active_pane != pane_idx {
+                    tab.pane_mut().cancel_location_edit();
+                }
                 tab.active_pane = pane_idx;
             }
         }
@@ -3338,18 +3341,33 @@ impl SpiralApp {
         }
     }
 
+    fn on_cancel_edit_location(&mut self, wid: WindowId) {
+        let pane_idx = self.win_mut(wid).map(|w| {
+            let pi = w.tab().active_pane;
+            w.pane_mut().cancel_location_edit();
+            pi
+        });
+        if let Some(pi) = pane_idx {
+            self.focus_pane_files(wid, pi);
+        }
+    }
+
     fn on_submit_location(&mut self, wid: WindowId) {
-        let parsed = self.win_mut(wid).and_then(|w| {
+        let outcome = self.win_mut(wid).map(|w| {
             let pi = w.tab().active_pane;
             let pane = w.pane_mut();
-            pane.location_editing = false;
             let current = pane.location.clone();
-            Location::from_user_input(&pane.location_input, &current).map(|l| (pi, l))
+            let parsed = Location::from_user_input(&pane.location_input, &current);
+            pane.cancel_location_edit();
+            (pi, parsed)
         });
-        if let Some((pi, loc)) = parsed {
-            self.navigate_pane(wid, pi, loc);
-        } else {
-            self.toast(wid, tr!("location-does-not-exist"), None);
+        match outcome {
+            Some((pi, Some(loc))) => self.navigate_pane(wid, pi, loc),
+            Some((pi, None)) => {
+                self.toast(wid, tr!("location-does-not-exist"), None);
+                self.focus_pane_files(wid, pi);
+            }
+            None => {}
         }
     }
 
@@ -3360,7 +3378,7 @@ impl SpiralApp {
             if pane.location == Location::Computer {
                 return None;
             }
-            pane.location_editing = false;
+            pane.cancel_location_edit();
             pane.search_open = !pane.search_open;
             if pane.search_open {
                 Some((true, pane_idx))
@@ -3783,8 +3801,12 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
             let tab = w.tab_mut();
+            if tab.active_pane != pane_idx {
+                tab.pane_mut().cancel_location_edit();
+            }
             tab.active_pane = pane_idx;
             let pane = tab.pane_mut();
+            pane.cancel_location_edit();
             pane.cursor = pane
                 .visible_entries()
                 .get(idx)
@@ -3817,8 +3839,12 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
             let tab = w.tab_mut();
+            if tab.active_pane != pane_idx {
+                tab.pane_mut().cancel_location_edit();
+            }
             tab.active_pane = pane_idx;
             let pane = tab.pane_mut();
+            pane.cancel_location_edit();
             let base = pane
                 .band_base
                 .get_or_insert_with(|| Rc::clone(&pane.selection));
@@ -3858,8 +3884,12 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
             let tab = w.tab_mut();
+            if tab.active_pane != pane_idx {
+                tab.pane_mut().cancel_location_edit();
+            }
             tab.active_pane = pane_idx;
             let pane = tab.pane_mut();
+            pane.cancel_location_edit();
             pane.cursor = pane
                 .visible_entries()
                 .get(to)
@@ -3900,7 +3930,7 @@ impl SpiralApp {
         if pane.location == Location::Computer {
             return;
         }
-        pane.location_editing = false;
+        pane.cancel_location_edit();
         pane.search_open = true;
         pane.search.text.push_str(&typed);
         self.sender.focus_typing(toolbar::search_bar_key(wid));
@@ -3958,6 +3988,7 @@ impl SpiralApp {
     fn on_clear_selection(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             let pane = w.pane_mut();
+            pane.cancel_location_edit();
             pane.clear_selection();
             pane.selection_mode = false;
         }
@@ -6449,13 +6480,7 @@ impl SpiralApp {
                 self.on_location_completed(wid, typed, suffix)
             }
             Message::SubmitLocation(wid) => self.on_submit_location(wid),
-            Message::CancelEditLocation(wid) => {
-                if let Some(w) = self.win_mut(wid) {
-                    let pane = w.pane_mut();
-                    pane.location_editing = false;
-                    pane.location_completion = None;
-                }
-            }
+            Message::CancelEditLocation(wid) => self.on_cancel_edit_location(wid),
             Message::ToggleSearch(wid) => self.on_toggle_search(wid),
             Message::SearchInput(wid, text) => self.on_search_input(wid, text),
             Message::SearchKindChanged(wid, kind) => self.on_search_kind_changed(wid, kind),

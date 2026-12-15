@@ -561,6 +561,13 @@ impl PaneState {
         self.reveal = true;
     }
 
+    /// Leaves location-bar editing and drops any unsubmitted text or completion.
+    pub fn cancel_location_edit(&mut self) {
+        self.location_editing = false;
+        self.location_input.clear();
+        self.location_completion = None;
+    }
+
     /// Closes search and reveals `files` in the current folder; returns whether
     /// the folder still needs to be read before `files` can be shown.
     pub fn reveal_here(&mut self, files: Vec<PathBuf>, needs_hidden: bool) -> bool {
@@ -568,7 +575,7 @@ impl PaneState {
         self.search_open = false;
         self.search_results = None;
         self.search = SearchQuery::default();
-        self.location_editing = false;
+        self.cancel_location_edit();
         self.selection_mode = false;
         let unhid = needs_hidden && !self.show_hidden;
         if unhid {
@@ -797,7 +804,7 @@ impl PaneState {
         self.search_results = None;
         self.search = SearchQuery::default();
         self.cursor = None;
-        self.location_editing = false;
+        self.cancel_location_edit();
         self.expanded_dirs.clear();
         self.expanded_children.clear();
         self.tree_rows = Rc::new(Vec::new());
