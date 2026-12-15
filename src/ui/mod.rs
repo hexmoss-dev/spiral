@@ -3,6 +3,7 @@
 mod desktop;
 pub mod details;
 pub mod dialogs;
+pub(crate) mod drag;
 mod jobs;
 pub mod preview;
 pub mod sidebar;
