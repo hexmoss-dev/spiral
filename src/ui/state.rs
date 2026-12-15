@@ -13,6 +13,7 @@ use meridian_toolkit::video::VideoEvent;
 use meridian_toolkit::{Band, Drag, DragPhase, Modifiers, Secret, Selection};
 
 use crate::dbus::file_manager1::FileManager1Request;
+use crate::dbus::transfers::TransferEvent;
 use crate::disks::DiskDevice;
 use crate::enums::{
     Alignment, Arrangement, ClickPolicy, DateFormat, Scope, SizeUnits, SortKey, StartLocation,
@@ -1535,6 +1536,7 @@ pub enum Message {
 
     // Background job and D-Bus streams
     JobEventReceived(Arc<std::sync::Mutex<Option<JobEvent>>>),
+    TransferEvent(TransferEvent),
     NotificationAction(meridian_toolkit::notifications::NotificationAction),
     BackgroundNotifyDone,
     FileManager1(FileManager1Request),

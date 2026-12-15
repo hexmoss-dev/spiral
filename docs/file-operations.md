@@ -88,7 +88,10 @@ Stop aborts at the next await; a file being written at that moment is removed. A
 tools are killed and their working directory deleted.
 
 Running jobs keep the application alive, so closing every window while a copy is going
-does not stop it. A notification then counts the operations still running, and its "Show
+does not stop it. Active operations from both the file manager and desktop process are
+reported over `io.github.meridian_de.Transfers` so the dock's Transfers applet can show
+progress and offer inline cancellation or reopening the window. When no dock applet is
+showing transfers, a notification counts the operations still running, and its "Show
 Details" opens the main window where the sidebar footer lists progress; when the last one
 ends another says they are all done, and one that fails says what went wrong. Dialogs a
 job needs open a fresh window if none is left, and starting `spiral` again opens the main

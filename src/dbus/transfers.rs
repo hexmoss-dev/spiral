@@ -1,0 +1,603 @@
+//! Session-bus client for `io.github.meridian_de.Transfers`, reporting active
+//! file operations to the desktop shell's dock applet and forwarding inline
+//! Cancel and Open actions back to Spiral.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use futures_util::future::{Either, select};
+use zbus::fdo::DBusProxy;
+use zbus::names::{BusName, MemberName, UniqueName};
+use zbus::zvariant::Value;
+use zbus::{MatchRule, MessageStream};
+
+use crate::ops::job::{JobId, JobSnapshot, JobStatus};
+use crate::tr;
+
+pub const BUS_NAME: &str = "io.github.meridian_de.Shell";
+pub const OBJECT_PATH: &str = "/io/github/meridian_de/Transfers";
+pub const INTERFACE: &str = "io.github.meridian_de.Transfers";
+
+/// Minimum spacing between progress-only D-Bus updates for the same job;
+/// state transitions and removals flush immediately.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferEvent {
+    /// Whether the shell currently displays reported transfers in the dock.
+    Shown(bool),
+    Cancel(JobId),
+    Open(Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferState {
+    Running,
+    Waiting,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+impl TransferState {
+    pub fn from_job_status(status: JobStatus) -> Self {
+        match status {
+            JobStatus::Running => Self::Running,
+            JobStatus::Waiting => Self::Waiting,
+            JobStatus::Done => Self::Done,
+            JobStatus::Cancelled => Self::Cancelled,
+            JobStatus::Failed => Self::Failed,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransferReport {
+    pub id: JobId,
+    pub title: String,
+    pub detail: String,
+    pub progress: f64,
+    pub state: TransferState,
+    pub cancellable: bool,
+    pub can_open: bool,
+    pub app_id: &'static str,
+}
+
+impl TransferReport {
+    pub fn from_snapshot(snapshot: &JobSnapshot, can_open: bool, app_id: &'static str) -> Self {
+        let title = if snapshot.description.trim().is_empty() {
+            tr!("file-operations")
+        } else {
+            snapshot.description.clone()
+        };
+        let progress = match snapshot.status {
+            JobStatus::Done => 1.0,
+            JobStatus::Running if !snapshot.fraction.is_finite() || snapshot.fraction <= 0.0 => {
+                -1.0
+            }
+            _ if !snapshot.fraction.is_finite() => -1.0,
+            _ => snapshot.fraction.clamp(0.0, 1.0),
+        };
+        Self {
+            id: snapshot.id,
+            title,
+            detail: snapshot.detail.clone(),
+            progress,
+            state: TransferState::from_job_status(snapshot.status),
+            cancellable: !snapshot.is_finished(),
+            can_open,
+            app_id,
+        }
+    }
+
+    pub fn to_properties(&self) -> HashMap<&'static str, Value<'_>> {
+        let mut props = HashMap::with_capacity(7);
+        props.insert("title", Value::from(self.title.as_str()));
+        props.insert("detail", Value::from(self.detail.as_str()));
+        props.insert("progress", Value::from(self.progress));
+        props.insert("state", Value::from(self.state.as_str()));
+        props.insert("cancellable", Value::from(self.cancellable));
+        props.insert("can-open", Value::from(self.can_open));
+        props.insert("app-id", Value::from(self.app_id));
+        props
+    }
+}
+
+#[derive(Debug)]
+enum Command {
+    Report(TransferReport),
+    Remove(JobId),
+    Clear,
+}
+
+#[derive(Clone)]
+pub struct TransfersClient {
+    tx: async_channel::Sender<Command>,
+    can_open: bool,
+    app_id: &'static str,
+}
+
+impl TransfersClient {
+    pub fn report(&self, snapshot: &JobSnapshot) {
+        let report = TransferReport::from_snapshot(snapshot, self.can_open, self.app_id);
+        let _ = self.tx.try_send(Command::Report(report));
+    }
+
+    pub fn remove(&self, id: JobId) {
+        let _ = self.tx.try_send(Command::Remove(id));
+    }
+
+    pub fn clear(&self) {
+        let _ = self.tx.try_send(Command::Clear);
+    }
+}
+
+/// Starts the background D-Bus client for `io.github.meridian_de.Transfers`.
+pub fn start(
+    can_open: bool,
+    app_id: &'static str,
+) -> (
+    TransfersClient,
+    async_channel::Receiver<TransferEvent>,
+    meridian_loop::Task,
+) {
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (event_tx, event_rx) = async_channel::unbounded();
+    let task = meridian_loop::Task::start(async move {
+        if let Err(err) = run_client(cmd_rx, event_tx).await {
+            tracing::debug!("transfers client stopped: {err}");
+        }
+    });
+    let client = TransfersClient {
+        tx: cmd_tx,
+        can_open,
+        app_id,
+    };
+    (client, event_rx, task)
+}
+
+#[derive(Debug)]
+struct Tracked {
+    report: TransferReport,
+    last_sent: Instant,
+    dirty: bool,
+}
+
+#[derive(Debug, Default)]
+struct ReportTracker {
+    entries: HashMap<JobId, Tracked>,
+}
+
+impl ReportTracker {
+    fn record(&mut self, report: TransferReport, now: Instant) -> Option<TransferReport> {
+        if let Some(entry) = self.entries.get_mut(&report.id)
+            && entry.report.state == report.state
+            && now.saturating_duration_since(entry.last_sent) < PROGRESS_INTERVAL
+        {
+            entry.report = report;
+            entry.dirty = true;
+            return None;
+        }
+        self.entries.insert(
+            report.id,
+            Tracked {
+                report: report.clone(),
+                last_sent: now,
+                dirty: false,
+            },
+        );
+        Some(report)
+    }
+
+    fn remove(&mut self, id: JobId) -> bool {
+        self.entries.remove(&id).is_some()
+    }
+
+    fn clear(&mut self) -> Vec<JobId> {
+        self.entries.drain().map(|(id, _)| id).collect()
+    }
+
+    fn next_flush_delay(&self, now: Instant) -> Option<Duration> {
+        self.entries
+            .values()
+            .filter(|entry| entry.dirty)
+            .map(|entry| {
+                PROGRESS_INTERVAL.saturating_sub(now.saturating_duration_since(entry.last_sent))
+            })
+            .min()
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<TransferReport> {
+        let mut due = Vec::new();
+        for entry in self.entries.values_mut() {
+            if entry.dirty && now.saturating_duration_since(entry.last_sent) >= PROGRESS_INTERVAL {
+                entry.dirty = false;
+                entry.last_sent = now;
+                due.push(entry.report.clone());
+            }
+        }
+        due
+    }
+
+    fn republish_all(&mut self, now: Instant) -> Vec<TransferReport> {
+        let mut reports = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.values_mut() {
+            entry.dirty = false;
+            entry.last_sent = now;
+            reports.push(entry.report.clone());
+        }
+        reports
+    }
+}
+
+fn parse_signal(message: &zbus::Message, expected_owner: Option<&str>) -> Option<TransferEvent> {
+    let owner = expected_owner?;
+    let header = message.header();
+    let sender = header.sender().map(UniqueName::as_str)?;
+    if sender != owner {
+        return None;
+    }
+    match header.member().map(MemberName::as_str) {
+        Some("Cancel") => {
+            let (raw_id,): (String,) = message.body().deserialize().ok()?;
+            let id = raw_id.parse::<u64>().ok()?;
+            Some(TransferEvent::Cancel(JobId(id)))
+        }
+        Some("Open") => {
+            let (_raw_id, token): (String, String) = message.body().deserialize().ok()?;
+            Some(TransferEvent::Open((!token.is_empty()).then_some(token)))
+        }
+        _ => None,
+    }
+}
+
+struct ClientState {
+    conn: zbus::Connection,
+    event_tx: async_channel::Sender<TransferEvent>,
+    tracker: ReportTracker,
+    shell_owner: Option<String>,
+    last_shown: bool,
+}
+
+impl ClientState {
+    fn set_shown(&mut self, shown: bool) {
+        if self.last_shown != shown {
+            self.last_shown = shown;
+            let _ = self.event_tx.try_send(TransferEvent::Shown(shown));
+        }
+    }
+
+    async fn send_report(&mut self, report: &TransferReport) {
+        let id = report.id.0.to_string();
+        let props = report.to_properties();
+        match self
+            .conn
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "Report",
+                &(id, props),
+            )
+            .await
+        {
+            Ok(reply) => match reply.body().deserialize::<bool>() {
+                Ok(shown) => self.set_shown(shown),
+                Err(err) => {
+                    tracing::debug!("transfers Report reply decode failed: {err}");
+                    self.set_shown(false);
+                }
+            },
+            Err(err) => {
+                tracing::debug!("transfers Report skipped: {err}");
+                self.set_shown(false);
+            }
+        }
+    }
+
+    async fn send_remove(&self, id: JobId) {
+        let raw_id = id.0.to_string();
+        if let Err(err) = self
+            .conn
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "Remove",
+                &(&raw_id,),
+            )
+            .await
+        {
+            tracing::debug!("transfers Remove skipped for {raw_id}: {err}");
+        }
+    }
+
+    async fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::Report(report) => {
+                if let Some(immediate) = self.tracker.record(report, Instant::now()) {
+                    self.send_report(&immediate).await;
+                }
+            }
+            Command::Remove(id) => {
+                if self.tracker.remove(id) {
+                    self.send_remove(id).await;
+                }
+            }
+            Command::Clear => {
+                for id in self.tracker.clear() {
+                    self.send_remove(id).await;
+                }
+            }
+        }
+    }
+
+    async fn handle_owner_change(&mut self, new_owner: String) {
+        if new_owner.is_empty() {
+            self.shell_owner = None;
+            self.set_shown(false);
+            return;
+        }
+        self.shell_owner = Some(new_owner);
+        for report in self.tracker.republish_all(Instant::now()) {
+            self.send_report(&report).await;
+        }
+    }
+
+    async fn flush_due(&mut self) {
+        for report in self.tracker.take_due(Instant::now()) {
+            self.send_report(&report).await;
+        }
+    }
+}
+
+enum BusInput {
+    Command(Option<Command>),
+    Owner(Option<String>),
+    Signal(Option<zbus::Message>),
+}
+
+async fn next_input(
+    cmd_rx: &async_channel::Receiver<Command>,
+    owner_stream: &mut zbus::fdo::NameOwnerChangedStream,
+    signal_stream: &mut MessageStream,
+) -> BusInput {
+    let recv_cmd = std::pin::pin!(cmd_rx.recv());
+    let next_owner = std::pin::pin!(owner_stream.next());
+    let next_sig = std::pin::pin!(signal_stream.next());
+    match select(recv_cmd, select(next_owner, next_sig)).await {
+        Either::Left((cmd, _)) => BusInput::Command(cmd.ok()),
+        Either::Right((Either::Left((owner_sig, _)), _)) => {
+            let new_owner = owner_sig.and_then(|sig| {
+                sig.args()
+                    .ok()
+                    .map(|args| args.new_owner().as_deref().unwrap_or_default().to_owned())
+            });
+            BusInput::Owner(new_owner)
+        }
+        Either::Right((Either::Right((msg, _)), _)) => BusInput::Signal(msg.and_then(Result::ok)),
+    }
+}
+
+async fn connect_streams(
+    conn: &zbus::Connection,
+) -> Result<
+    (
+        Option<String>,
+        zbus::fdo::NameOwnerChangedStream,
+        MessageStream,
+    ),
+    zbus::Error,
+> {
+    let dbus = DBusProxy::new(conn).await?;
+    let bus_name = BusName::try_from(BUS_NAME)?;
+    let shell_owner = dbus
+        .get_name_owner(bus_name)
+        .await
+        .ok()
+        .map(|owner| owner.to_string());
+    let owner_stream = dbus
+        .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
+        .await?;
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .path(OBJECT_PATH)?
+        .interface(INTERFACE)?
+        .build();
+    let signal_stream = MessageStream::for_match_rule(rule, conn, None).await?;
+    Ok((shell_owner, owner_stream, signal_stream))
+}
+
+async fn run_client(
+    cmd_rx: async_channel::Receiver<Command>,
+    event_tx: async_channel::Sender<TransferEvent>,
+) -> Result<(), zbus::Error> {
+    let conn = zbus::Connection::session().await?;
+    let (shell_owner, mut owner_stream, mut signal_stream) = connect_streams(&conn).await?;
+    let mut state = ClientState {
+        conn,
+        event_tx,
+        tracker: ReportTracker::default(),
+        shell_owner,
+        last_shown: false,
+    };
+
+    loop {
+        let input = if let Some(delay) = state.tracker.next_flush_delay(Instant::now()) {
+            let incoming =
+                std::pin::pin!(next_input(&cmd_rx, &mut owner_stream, &mut signal_stream));
+            let wait = std::pin::pin!(meridian_loop::sleep(delay));
+            match select(incoming, wait).await {
+                Either::Left((input, _)) => input,
+                Either::Right(_) => {
+                    state.flush_due().await;
+                    continue;
+                }
+            }
+        } else {
+            next_input(&cmd_rx, &mut owner_stream, &mut signal_stream).await
+        };
+
+        match input {
+            BusInput::Command(Some(command)) => state.handle_command(command).await,
+            BusInput::Owner(Some(owner)) => state.handle_owner_change(owner).await,
+            BusInput::Signal(Some(message)) => {
+                if let Some(event) = parse_signal(&message, state.shell_owner.as_deref()) {
+                    let _ = state.event_tx.try_send(event);
+                }
+            }
+            BusInput::Command(None) | BusInput::Owner(None) | BusInput::Signal(None) => {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{APP_ID, DESKTOP_APP_ID};
+
+    fn snapshot(id: u64, fraction: f64, status: JobStatus) -> JobSnapshot {
+        JobSnapshot {
+            id: JobId(id),
+            description: "Copying “archive.tar” to “Backup”".into(),
+            detail: "50 MB of 100 MB".into(),
+            fraction,
+            status,
+        }
+    }
+
+    #[test]
+    fn report_payload_maps_progress_states_and_desktop_flags() {
+        let preparing =
+            TransferReport::from_snapshot(&snapshot(1, 0.0, JobStatus::Running), true, APP_ID);
+        assert_eq!(preparing.progress, -1.0);
+        assert_eq!(preparing.state, TransferState::Running);
+        assert!(preparing.cancellable);
+        assert!(preparing.can_open);
+        assert_eq!(preparing.app_id, APP_ID);
+
+        let waiting = TransferReport::from_snapshot(
+            &snapshot(2, 0.4, JobStatus::Waiting),
+            false,
+            DESKTOP_APP_ID,
+        );
+        let props = waiting.to_properties();
+        assert_eq!(props.get("state"), Some(&Value::from("waiting")));
+        assert_eq!(props.get("progress"), Some(&Value::from(0.4)));
+        assert_eq!(props.get("can-open"), Some(&Value::from(false)));
+        assert_eq!(props.get("cancellable"), Some(&Value::from(true)));
+        assert_eq!(props.get("app-id"), Some(&Value::from(DESKTOP_APP_ID)));
+
+        let done = TransferReport::from_snapshot(&snapshot(3, 0.9, JobStatus::Done), true, APP_ID);
+        assert_eq!(done.progress, 1.0);
+        assert!(!done.cancellable);
+        assert_eq!(done.state.as_str(), "done");
+    }
+
+    #[test]
+    fn tracker_coalesces_progress_within_interval_and_flushes_state_changes_immediately() {
+        let mut tracker = ReportTracker::default();
+        let t0 = Instant::now();
+        let first =
+            TransferReport::from_snapshot(&snapshot(1, 0.1, JobStatus::Running), true, APP_ID);
+        assert!(tracker.record(first, t0).is_some());
+        assert!(tracker.next_flush_delay(t0).is_none());
+
+        let t1 = t0 + Duration::from_millis(50);
+        let mid =
+            TransferReport::from_snapshot(&snapshot(1, 0.3, JobStatus::Running), true, APP_ID);
+        assert!(tracker.record(mid, t1).is_none());
+        let delay = tracker
+            .next_flush_delay(t1)
+            .expect("dirty entry schedules flush");
+        assert_eq!(delay, Duration::from_millis(100));
+
+        let t2 = t0 + Duration::from_millis(150);
+        let flushed = tracker.take_due(t2);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].progress, 0.3);
+        assert!(tracker.next_flush_delay(t2).is_none());
+
+        // State transitions bypass the progress throttle immediately.
+        let t3 = t2 + Duration::from_millis(20);
+        let waiting =
+            TransferReport::from_snapshot(&snapshot(1, 0.3, JobStatus::Waiting), true, APP_ID);
+        let immediate = tracker
+            .record(waiting, t3)
+            .expect("state transition flushes immediately");
+        assert_eq!(immediate.state, TransferState::Waiting);
+
+        // Removing clears the entry and suppresses any queued report.
+        assert!(tracker.remove(JobId(1)));
+        assert!(!tracker.remove(JobId(1)));
+    }
+
+    #[test]
+    fn tracker_republishes_active_entries_when_shell_restarts() {
+        let mut tracker = ReportTracker::default();
+        let t0 = Instant::now();
+        tracker.record(
+            TransferReport::from_snapshot(&snapshot(7, 0.5, JobStatus::Running), true, APP_ID),
+            t0,
+        );
+        let republished = tracker.republish_all(t0 + Duration::from_millis(10));
+        assert_eq!(republished.len(), 1);
+        assert_eq!(republished[0].id, JobId(7));
+        assert!(
+            tracker
+                .next_flush_delay(t0 + Duration::from_millis(10))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_signal_authenticates_shell_owner_and_decodes_cancel_and_open() {
+        let cancel = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Cancel")
+            .unwrap()
+            .sender(":1.50")
+            .unwrap()
+            .build(&("42",))
+            .unwrap();
+        assert_eq!(
+            parse_signal(&cancel, Some(":1.50")),
+            Some(TransferEvent::Cancel(JobId(42)))
+        );
+        assert_eq!(parse_signal(&cancel, Some(":1.99")), None);
+        assert_eq!(parse_signal(&cancel, None), None);
+
+        let open = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Open")
+            .unwrap()
+            .sender(":1.50")
+            .unwrap()
+            .build(&("42", "tok-abc"))
+            .unwrap();
+        assert_eq!(
+            parse_signal(&open, Some(":1.50")),
+            Some(TransferEvent::Open(Some("tok-abc".into())))
+        );
+
+        let open_empty = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Open")
+            .unwrap()
+            .sender(":1.50")
+            .unwrap()
+            .build(&("42", ""))
+            .unwrap();
+        assert_eq!(
+            parse_signal(&open_empty, Some(":1.50")),
+            Some(TransferEvent::Open(None))
+        );
+    }
+}
