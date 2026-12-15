@@ -137,6 +137,7 @@ fn dialog_tag(dlg: &WindowDialog) -> &'static str {
         | WindowDialog::RemoveTag { .. } => "confirm",
         WindowDialog::OpenWith { .. } => "open-with",
         WindowDialog::UnlockDevice { .. } => "unlock",
+        WindowDialog::DeviceBusy { .. } => "device-busy",
         WindowDialog::VisibleColumns => "visible-columns",
         WindowDialog::Captions => "captions",
         WindowDialog::SelectPattern { .. } => "select-pattern",
@@ -167,6 +168,9 @@ fn dialog_title(dlg: &WindowDialog) -> String {
         WindowDialog::TrustExecutable { .. } => tr!("run-program"),
         WindowDialog::OpenWith { .. } => tr!("open-with"),
         WindowDialog::UnlockDevice { .. } => tr!("unlock-drive"),
+        WindowDialog::DeviceBusy { device, .. } => {
+            tr!("drive-is-in-use", name = device.name.as_str())
+        }
         WindowDialog::VisibleColumns => tr!("visible-columns"),
         WindowDialog::Captions => tr!("captions"),
         WindowDialog::SelectPattern { .. } => tr!("select-items-matching"),
@@ -497,6 +501,7 @@ fn build_dialog(
         WindowDialog::UnlockDevice {
             name, passphrase, ..
         } => unlock_dialog(win_id, name, passphrase),
+        WindowDialog::DeviceBusy { device, holders } => device_busy_dialog(win_id, device, holders),
         WindowDialog::VisibleColumns => visible_columns_dialog(win_id),
         WindowDialog::Captions => captions_dialog(win_id),
         WindowDialog::SelectPattern { pattern } => select_pattern_dialog(win_id, pattern),
@@ -1051,6 +1056,29 @@ fn unlock_dialog(
         Message::DismissDialog(win_id),
         Message::ConfirmUnlock(win_id),
     )
+}
+
+fn device_busy_dialog(win_id: WindowId, device: &DiskDevice, holders: &[String]) -> View<Message> {
+    let body = if holders.is_empty() {
+        tr!("drive-busy-generic")
+    } else {
+        format!("{}\n{}", tr!("drive-busy-apps"), holders.join("\n"))
+    };
+    alert(tr!("drive-is-in-use", name = device.name.as_str()))
+        .body(body)
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+        .answer(
+            tr!("retry"),
+            Answer::Plain,
+            Message::EjectDevice(win_id, Box::new(device.clone())),
+        )
+        .answer(
+            tr!("force-eject"),
+            Answer::Destructive,
+            Message::ForceEjectDevice(win_id, Box::new(device.clone())),
+        )
+        .no_scrim()
+        .into()
 }
 
 /// Switches the list's optional columns on and off.
@@ -2693,6 +2721,12 @@ fn sidebar_device_menu_items(
             label,
             Message::ActivateDevice(win_id, Box::new(device.clone())),
         ));
+        if device.can_safely_remove() && !device.has_active_siblings {
+            naming.push(MenuItem::new(
+                tr!("eject"),
+                Message::EjectDevice(win_id, Box::new(device.clone())),
+            ));
+        }
         if device.is_saved_server
             && let Some(uri) = &device.remote_uri
         {
@@ -2707,7 +2741,7 @@ fn sidebar_device_menu_items(
     } else if !device.is_system {
         let label = if device.group == crate::disks::DeviceGroup::Network {
             tr!("disconnect")
-        } else if device.can_eject {
+        } else if device.can_eject && !device.has_active_siblings {
             tr!("eject")
         } else {
             tr!("unmount")
@@ -2916,11 +2950,18 @@ fn computer_tile_menu(
     if device.is_mounted && device.can_eject {
         let label = if device.group == crate::disks::DeviceGroup::Network {
             tr!("disconnect")
-        } else {
+        } else if !device.has_active_siblings {
             tr!("eject")
+        } else {
+            tr!("unmount")
         };
         primary.push(MenuItem::new(
             label,
+            Message::EjectDevice(win_id, Box::new(device.clone())),
+        ));
+    } else if !device.is_mounted && device.can_safely_remove() && !device.has_active_siblings {
+        primary.push(MenuItem::new(
+            tr!("eject"),
             Message::EjectDevice(win_id, Box::new(device.clone())),
         ));
     }

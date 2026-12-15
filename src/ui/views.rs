@@ -2745,6 +2745,8 @@ mod tests {
         DiskDevice {
             id: id.to_owned(),
             object_path: None,
+            drive_path: None,
+            encrypted_path: None,
             name: id.to_owned(),
             mount_point: mounted.then(|| PathBuf::from(format!("/{id}"))),
             device_path: device_path.map(str::to_owned),
@@ -2755,6 +2757,9 @@ mod tests {
             is_mounted: mounted,
             is_encrypted: false,
             can_eject: false,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
             protocol_tag: None,
             free_bytes: free,
             total_bytes: total,

@@ -4432,19 +4432,25 @@ impl SpiralApp {
         }
     }
 
-    fn on_eject_device(&mut self, wid: WindowId, dev: Box<DiskDevice>) {
-        let dev = *dev;
+    fn eject_device(&mut self, wid: WindowId, dev: DiskDevice, force: bool) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
+            if matches!(w.dialog, Some(WindowDialog::DeviceBusy { .. })) {
+                w.dialog = None;
+            }
         }
-        let force_target = dev
-            .vfs_mount_id
-            .as_ref()
-            .map(|id| (id.clone(), dev.name.clone()));
+        let force_target = (!force)
+            .then(|| {
+                dev.vfs_mount_id
+                    .as_ref()
+                    .map(|id| (id.clone(), dev.name.clone()))
+            })
+            .flatten();
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let res = disks::unmount_device(&dev).await;
-            sender.send(Message::DeviceUnmounted(wid, force_target, res));
+            let res = disks::unmount_device(&dev, force).await;
+            let retry_dev = (!force).then(|| Box::new(dev));
+            sender.send(Message::DeviceUnmounted(wid, force_target, retry_dev, res));
         })
         .detach();
     }
@@ -6333,10 +6339,11 @@ impl SpiralApp {
                 }
             }
             Message::ActivateDevice(wid, dev) => self.on_activate_device(wid, dev),
-            Message::EjectDevice(wid, dev) => self.on_eject_device(wid, dev),
+            Message::EjectDevice(wid, dev) => self.eject_device(wid, *dev, false),
+            Message::ForceEjectDevice(wid, dev) => self.eject_device(wid, *dev, true),
             Message::DeviceMounted(wid, res) => self.on_device_mounted(wid, res),
-            Message::DeviceUnmounted(wid, force_target, res) => {
-                self.on_device_unmounted_with_force(wid, force_target, res)
+            Message::DeviceUnmounted(wid, force_target, device, res) => {
+                self.on_device_unmounted_with_force(wid, force_target, device, res)
             }
             Message::ForceDisconnect(wid, mount_id, _name) => {
                 self.on_force_disconnect(wid, mount_id)
@@ -9389,6 +9396,8 @@ mod tests {
         let make_dev = |id: &str, mounted: bool, encrypted: bool, can_eject: bool| DiskDevice {
             id: id.to_owned(),
             object_path: None,
+            drive_path: None,
+            encrypted_path: None,
             name: id.to_owned(),
             mount_point: mounted.then(|| PathBuf::from(format!("/mnt/{id}"))),
             device_path: Some(format!("/dev/{id}")),
@@ -9399,6 +9408,9 @@ mod tests {
             is_mounted: mounted,
             is_encrypted: encrypted,
             can_eject,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
             protocol_tag: None,
             free_bytes: None,
             total_bytes: None,
@@ -9654,7 +9666,8 @@ mod tests {
         driver.send(Message::DeviceUnmounted(
             wid,
             Some(("mount-42".into(), "media on nas".into())),
-            Err("target is busy".into()),
+            None,
+            Err(crate::disks::UnmountError::Failed("target is busy".into())),
         ));
         driver.with(|app| {
             let toast = app.win(wid).unwrap().toast.as_ref().expect("toast");
@@ -9664,6 +9677,61 @@ mod tests {
             ));
         });
         assert!(driver.shows(&tr!("force-disconnect")));
+    }
+
+    #[test]
+    fn unmount_outcomes_and_busy_dialog_report_honest_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let dev = DiskDevice {
+            id: "uuid:usb-1".into(),
+            object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".into()),
+            drive_path: Some("/org/freedesktop/UDisks2/drives/usb".into()),
+            encrypted_path: None,
+            name: "Thumb Drive".into(),
+            mount_point: Some(PathBuf::from("/run/media/ada/Thumb")),
+            device_path: Some("/dev/sdb1".into()),
+            fs_type: "vfat".into(),
+            icon_name: "drive-removable-media".into(),
+            group: crate::disks::DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: true,
+            ejectable: false,
+            can_power_off: true,
+            has_active_siblings: true,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+
+        driver.send(Message::DeviceUnmounted(
+            wid,
+            None,
+            None,
+            Ok(crate::disks::UnmountOutcome::UnmountedSiblingsRemain),
+        ));
+        assert!(driver.shows(&tr!("drive-unmounted-siblings-remain")));
+
+        driver.send(Message::DeviceUnmounted(
+            wid,
+            None,
+            Some(Box::new(dev.clone())),
+            Err(crate::disks::UnmountError::Busy {
+                holders: vec!["bash".into(), "vim".into()],
+            }),
+        ));
+        assert!(driver.shows(&tr!("drive-is-in-use", name = "Thumb Drive")));
+        assert!(driver.shows(&tr!("force-eject")));
+        assert!(driver.with(|app| matches!(
+            app.win(wid).unwrap().dialog,
+            Some(WindowDialog::DeviceBusy { ref holders, .. }) if holders == &vec!["bash".to_owned(), "vim".to_owned()]
+        )));
     }
 
     #[test]

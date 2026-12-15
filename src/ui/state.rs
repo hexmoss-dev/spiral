@@ -14,7 +14,7 @@ use meridian_toolkit::{Band, Drag, DragPhase, Modifiers, Secret, Selection};
 
 use crate::dbus::file_manager1::FileManager1Request;
 use crate::dbus::transfers::TransferEvent;
-use crate::disks::DiskDevice;
+use crate::disks::{DiskDevice, UnmountError, UnmountOutcome};
 use crate::enums::{
     Alignment, Arrangement, ClickPolicy, DateFormat, Scope, SizeUnits, SortKey, StartLocation,
     ViewMode,
@@ -196,6 +196,10 @@ pub enum WindowDialog {
         object_path: String,
         name: String,
         passphrase: Secret,
+    },
+    DeviceBusy {
+        device: Box<DiskDevice>,
+        holders: Vec<String>,
     },
     /// Which columns the list shows beside the names.
     VisibleColumns,
@@ -1350,8 +1354,14 @@ pub enum Message {
     ToggleComputerShowHidden(WindowId),
     ActivateDevice(WindowId, Box<DiskDevice>),
     EjectDevice(WindowId, Box<DiskDevice>),
+    ForceEjectDevice(WindowId, Box<DiskDevice>),
     DeviceMounted(WindowId, Result<PathBuf, String>),
-    DeviceUnmounted(WindowId, Option<(String, String)>, Result<(), String>),
+    DeviceUnmounted(
+        WindowId,
+        Option<(String, String)>,
+        Option<Box<DiskDevice>>,
+        Result<UnmountOutcome, UnmountError>,
+    ),
     ForceDisconnect(WindowId, String, String),
     ForgetServer(WindowId, String),
     OpenConnectServer(WindowId),

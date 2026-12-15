@@ -1,12 +1,15 @@
 //! Mounted filesystems, disk space, UDisks2 block devices, and system summary.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::tr;
+use meridian_drives::{DriveError, RemoveOutcome, Volume as ExternalVolume, VolumeState};
+use meridian_loop::bus::Objects;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +25,10 @@ pub struct DiskDevice {
     pub id: String,
     /// UDisks2 object path when backed by a block device.
     pub object_path: Option<String>,
+    /// Backing UDisks2 Drive object path, resolved through `CryptoBackingDevice`.
+    pub drive_path: Option<String>,
+    /// Backing UDisks2 Encrypted object path for locked or unlocked LUKS volumes.
+    pub encrypted_path: Option<String>,
     pub name: String,
     pub mount_point: Option<PathBuf>,
     pub device_path: Option<String>,
@@ -32,6 +39,9 @@ pub struct DiskDevice {
     pub is_mounted: bool,
     pub is_encrypted: bool,
     pub can_eject: bool,
+    pub ejectable: bool,
+    pub can_power_off: bool,
+    pub has_active_siblings: bool,
     pub protocol_tag: Option<String>,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
@@ -41,7 +51,75 @@ pub struct DiskDevice {
     pub subtitle: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmountOutcome {
+    Ejected,
+    Unmounted,
+    UnmountedSiblingsRemain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnmountError {
+    Busy { holders: Vec<String> },
+    Failed(String),
+}
+
 impl DiskDevice {
+    pub fn can_safely_remove(&self) -> bool {
+        self.ejectable || self.can_power_off
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.group == DeviceGroup::Removable || self.can_safely_remove()
+    }
+
+    pub fn to_volume(&self) -> Option<ExternalVolume> {
+        let object_path = OwnedObjectPath::try_from(self.object_path.clone()?).ok()?;
+        let state = if let Some(mount_point) = &self.mount_point {
+            VolumeState::Mounted {
+                mount_point: mount_point.clone(),
+                mount_points: vec![mount_point.clone()],
+            }
+        } else if self.is_encrypted {
+            VolumeState::Locked
+        } else {
+            VolumeState::Unmounted
+        };
+        let drive = self
+            .can_safely_remove()
+            .then(|| {
+                self.drive_path
+                    .as_ref()
+                    .and_then(|path| OwnedObjectPath::try_from(path.clone()).ok())
+            })
+            .flatten();
+        let encrypted = self
+            .encrypted_path
+            .as_ref()
+            .and_then(|path| OwnedObjectPath::try_from(path.clone()).ok())
+            .or_else(|| self.is_encrypted.then(|| object_path.clone()));
+        Some(ExternalVolume {
+            object_path,
+            device: self
+                .device_path
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+            uuid: self.id.strip_prefix("uuid:").unwrap_or_default().to_owned(),
+            label: self.name.clone(),
+            fs_type: self.fs_type.clone(),
+            size: self.total_bytes.unwrap_or(0),
+            name: self.name.clone(),
+            icon: self.icon_name.clone(),
+            state,
+            drive,
+            encrypted,
+            removable: self.group == DeviceGroup::Removable,
+            ejectable: self.ejectable,
+            can_power_off: self.can_power_off,
+            read_only: false,
+        })
+    }
     pub fn used_fraction(&self) -> Option<f32> {
         let total = self.total_bytes.filter(|&t| t > 0)?;
         let free = self.free_bytes?;
@@ -564,7 +642,7 @@ fn volume_of(device: &str) -> zbus::Result<Option<Volume>> {
         "GetManagedObjects",
         &(),
     )?;
-    let objects: ManagedObjects = reply.body().deserialize()?;
+    let objects: Objects = reply.body().deserialize()?;
     let objects: HashMap<String, &HashMap<String, Props>> = objects
         .iter()
         .map(|(path, ifaces)| (path.to_string(), ifaces))
@@ -686,22 +764,67 @@ fn format_of(block: &Props) -> Option<String> {
     })
 }
 
+/// Last successful UDisks2 managed-object snapshot and parsed devices, kept so
+/// transient bus errors never wipe unmounted drives from the list.
+static LAST_OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
+static LAST_UDISKS: Mutex<Option<(Vec<DiskDevice>, HashSet<PathBuf>)>> = Mutex::new(None);
+
 /// Discover mounted and unmounted disks from `/proc/self/mounts` and UDisks2.
 pub fn list_devices() -> Vec<DiskDevice> {
+    let places = Places::read();
+    let proc_mounts = parse_proc_mounts();
+    list_devices_from(fetch_udisks2_objects(), &proc_mounts, &places, &LAST_UDISKS)
+}
+
+fn list_devices_from(
+    fetched: zbus::Result<Objects>,
+    proc_mounts: &[ProcMount],
+    places: &Places,
+    cache: &Mutex<Option<(Vec<DiskDevice>, HashSet<PathBuf>)>>,
+) -> Vec<DiskDevice> {
     let mut devices = Vec::new();
     let mut seen_mounts = HashSet::new();
-    let places = Places::read();
 
-    if let Ok(udisks) = list_udisks2(&places) {
-        for dev in udisks {
-            if let Some(mp) = &dev.mount_point {
-                seen_mounts.insert(mp.clone());
+    match fetched {
+        Ok(objects) => {
+            if let Ok(mut guard) = LAST_OBJECTS.lock() {
+                *guard = Some(objects.clone());
             }
-            devices.push(dev);
+            let (udisks, udisks_mounts) = list_udisks2_in(&objects, proc_mounts, places);
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((udisks.clone(), udisks_mounts.clone()));
+            }
+            seen_mounts.extend(udisks_mounts);
+            devices.extend(udisks);
+        }
+        Err(err) => {
+            tracing::debug!("UDisks2 GetManagedObjects failed, keeping previous snapshot: {err}");
+            if let Ok(guard) = cache.lock()
+                && let Some((cached, cached_mounts)) = guard.as_ref()
+            {
+                seen_mounts.extend(cached_mounts.iter().cloned());
+                devices.extend(cached.iter().cloned());
+            }
         }
     }
 
-    for m in parse_proc_mounts() {
+    append_proc_mounts(&mut devices, &mut seen_mounts, proc_mounts, places);
+
+    devices.sort_by(|a, b| {
+        b.is_system
+            .cmp(&a.is_system)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    devices
+}
+
+fn append_proc_mounts(
+    devices: &mut Vec<DiskDevice>,
+    seen_mounts: &mut HashSet<PathBuf>,
+    proc_mounts: &[ProcMount],
+    places: &Places,
+) {
+    for m in proc_mounts {
         if seen_mounts.contains(&m.mount_point) {
             continue;
         }
@@ -710,8 +833,8 @@ pub fn list_devices() -> Vec<DiskDevice> {
             continue;
         }
         let is_system = m.mount_point == Path::new("/");
-        let (group, protocol_tag) = classify_mount(&m);
-        let can_eject = can_user_unmount(&m);
+        let (group, protocol_tag) = classify_mount(m);
+        let can_eject = can_user_unmount(m);
         let name = if is_system {
             tr!("system")
         } else {
@@ -741,16 +864,21 @@ pub fn list_devices() -> Vec<DiskDevice> {
         devices.push(DiskDevice {
             id,
             object_path: None,
+            drive_path: None,
+            encrypted_path: None,
             name,
-            mount_point: Some(m.mount_point),
-            device_path: m.source.starts_with("/dev/").then_some(m.source),
-            fs_type: m.fs_type,
+            mount_point: Some(m.mount_point.clone()),
+            device_path: m.source.starts_with("/dev/").then(|| m.source.clone()),
+            fs_type: m.fs_type.clone(),
             icon_name,
             group,
             is_system,
             is_mounted: true,
             is_encrypted: false,
             can_eject,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
             protocol_tag,
             free_bytes,
             total_bytes,
@@ -760,13 +888,6 @@ pub fn list_devices() -> Vec<DiskDevice> {
             subtitle: None,
         });
     }
-
-    devices.sort_by(|a, b| {
-        b.is_system
-            .cmp(&a.is_system)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    devices
 }
 
 struct ProcMount {
@@ -1000,8 +1121,6 @@ fn can_user_unmount(m: &ProcMount) -> bool {
         || m.options.split(',').any(|o| o == "user" || o == "users")
 }
 
-type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
-
 /// Whether a block is an encrypted container already unlocked: its
 /// cleartext block is the one listed, mounted or not.
 fn unlocked(ifaces: &HashMap<String, HashMap<String, OwnedValue>>) -> bool {
@@ -1012,170 +1131,392 @@ fn unlocked(ifaces: &HashMap<String, HashMap<String, OwnedValue>>) -> bool {
         .is_some_and(|cleartext| cleartext.as_str() != "/")
 }
 
-fn list_udisks2(places: &Places) -> zbus::Result<Vec<DiskDevice>> {
+fn fetch_udisks2_objects() -> zbus::Result<Objects> {
     let conn = zbus::blocking::Connection::system()?;
     let reply = conn.call_method(
-        Some("org.freedesktop.UDisks2"),
-        "/org/freedesktop/UDisks2",
+        Some(meridian_drives::UDISKS_SERVICE),
+        meridian_drives::UDISKS_ROOT,
         Some("org.freedesktop.DBus.ObjectManager"),
         "GetManagedObjects",
         &(),
     )?;
-    let objects: ManagedObjects = reply.body().deserialize()?;
+    reply.body().deserialize()
+}
 
-    let mut drives: HashMap<String, (bool, String)> = HashMap::new();
-    for (path, ifaces) in &objects {
-        if let Some(drive) = ifaces.get("org.freedesktop.UDisks2.Drive") {
-            let removable = drive
-                .get("Removable")
-                .and_then(|v| bool::try_from(v).ok())
-                .unwrap_or(false)
-                || drive
-                    .get("Ejectable")
-                    .and_then(|v| bool::try_from(v).ok())
-                    .unwrap_or(false);
-            let model = drive
-                .get("Model")
-                .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
-                .unwrap_or_default();
-            drives.insert(path.to_string(), (removable, model));
+fn proc_options<'a>(mount_point: &Path, proc_mounts: &'a [ProcMount]) -> &'a str {
+    proc_mounts
+        .iter()
+        .find(|mount| mount.mount_point == mount_point)
+        .map(|mount| mount.options.as_str())
+        .unwrap_or("")
+}
+
+fn is_gvfs_hidden(mount_point: &Path, proc_mounts: &[ProcMount], places: &Places) -> bool {
+    let live = proc_options(mount_point, proc_mounts);
+    let fstab = places.fstab_options(mount_point);
+    live.split(',')
+        .chain(fstab.split(','))
+        .any(|opt| opt == "x-gvfs-hide")
+}
+
+fn device_id_from_parts(
+    uuid: Option<&str>,
+    device_path: Option<&str>,
+    object_path: &OwnedObjectPath,
+) -> String {
+    if let Some(u) = uuid.filter(|s| !s.is_empty()) {
+        format!("uuid:{u}")
+    } else if let Some(dev) = device_path {
+        format!("device:{dev}")
+    } else {
+        object_path.to_string()
+    }
+}
+
+fn device_space(
+    mount_point: Option<&Path>,
+    fallback_size: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    mount_point
+        .and_then(space)
+        .map(|(free, total)| (Some(free), Some(total)))
+        .unwrap_or((None, fallback_size))
+}
+
+fn empty_device(id: String, name: String, group: DeviceGroup) -> DiskDevice {
+    DiskDevice {
+        id,
+        object_path: None,
+        drive_path: None,
+        encrypted_path: None,
+        name,
+        mount_point: None,
+        device_path: None,
+        fs_type: String::new(),
+        icon_name: "drive-harddisk".to_owned(),
+        group,
+        is_system: false,
+        is_mounted: false,
+        is_encrypted: false,
+        can_eject: false,
+        ejectable: false,
+        can_power_off: false,
+        has_active_siblings: false,
+        protocol_tag: None,
+        free_bytes: None,
+        total_bytes: None,
+        vfs_mount_id: None,
+        remote_uri: None,
+        is_saved_server: false,
+        subtitle: None,
+    }
+}
+
+fn device_from_external_volume(volume: ExternalVolume, objects: &Objects) -> DiskDevice {
+    let has_active_siblings = volume.drive.as_ref().is_some_and(|drive| {
+        meridian_drives::has_active_siblings(
+            objects,
+            drive,
+            &volume.object_path,
+            volume.encrypted.as_ref(),
+        )
+    });
+    let mount_point = volume.mount_point().map(Path::to_path_buf);
+    let is_locked = volume.is_locked();
+    let device_path = (!volume.device.as_os_str().is_empty())
+        .then(|| volume.device.to_string_lossy().into_owned());
+    let id = device_id_from_parts(
+        Some(&volume.uuid),
+        device_path.as_deref(),
+        &volume.object_path,
+    );
+    let (free_bytes, total_bytes) = device_space(
+        mount_point.as_deref(),
+        (volume.size > 0).then_some(volume.size),
+    );
+    DiskDevice {
+        object_path: Some(volume.object_path.to_string()),
+        drive_path: volume.drive.map(|path| path.to_string()),
+        encrypted_path: volume.encrypted.map(|path| path.to_string()),
+        is_mounted: mount_point.is_some(),
+        mount_point,
+        device_path,
+        fs_type: volume.fs_type,
+        icon_name: if is_locked {
+            "drive-harddisk-encrypted".to_owned()
+        } else {
+            volume.icon
+        },
+        is_encrypted: is_locked,
+        can_eject: true,
+        ejectable: volume.ejectable,
+        can_power_off: volume.can_power_off,
+        has_active_siblings,
+        free_bytes,
+        total_bytes,
+        ..empty_device(id, volume.name, DeviceGroup::Removable)
+    }
+}
+
+fn decode_mount_points(fs: &HashMap<String, OwnedValue>) -> Vec<PathBuf> {
+    fs.get("MountPoints")
+        .and_then(|v| Vec::<Vec<u8>>::try_from(v.try_clone().ok()?).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| {
+            let bytes = raw.split(|&byte| byte == 0).next().unwrap_or(&[]);
+            (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes)))
+        })
+        .collect()
+}
+
+fn block_flag(block: &HashMap<String, OwnedValue>, key: &str) -> bool {
+    block
+        .get(key)
+        .and_then(|value| bool::try_from(value).ok())
+        .unwrap_or(false)
+}
+
+fn block_string(block: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    block
+        .get(key)
+        .and_then(|value| String::try_from(value.try_clone().ok()?).ok())
+        .filter(|text| !text.is_empty())
+}
+
+fn block_object_path(block: &HashMap<String, OwnedValue>, key: &str) -> Option<OwnedObjectPath> {
+    block
+        .get(key)
+        .and_then(|value| OwnedObjectPath::try_from(value.try_clone().ok()?).ok())
+        .filter(|path| path.as_str() != "/")
+}
+
+fn block_has_config_option(block: &HashMap<String, OwnedValue>, option: &str) -> bool {
+    let Some(entries) = block.get("Configuration").and_then(|v| {
+        Vec::<(String, HashMap<String, OwnedValue>)>::try_from(v.try_clone().ok()?).ok()
+    }) else {
+        return false;
+    };
+    entries.iter().any(|(_, map)| {
+        map.get("opts")
+            .and_then(|v| Vec::<u8>::try_from(v.try_clone().ok()?).ok())
+            .is_some_and(|raw| {
+                let bytes = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+                String::from_utf8_lossy(bytes)
+                    .split(',')
+                    .any(|item| item == option)
+            })
+    })
+}
+
+fn internal_device_name(
+    is_system: bool,
+    label: Option<String>,
+    model: &str,
+    mount_point: Option<&Path>,
+    size: Option<u64>,
+) -> String {
+    if is_system {
+        tr!("system")
+    } else if let Some(label) = label {
+        label
+    } else if !model.is_empty() {
+        model.to_owned()
+    } else if let Some(mp) = mount_point {
+        mp.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| mp.display().to_string())
+    } else if let Some(bytes) = size {
+        tr!("size-volume", size = crate::prefs::size(bytes))
+    } else {
+        tr!("volume")
+    }
+}
+
+struct InternalBlock<'a> {
+    path: &'a OwnedObjectPath,
+    block: &'a HashMap<String, OwnedValue>,
+    backing: Option<&'a HashMap<String, OwnedValue>>,
+    crypto_backing: Option<OwnedObjectPath>,
+    mount_point: Option<PathBuf>,
+    fs_type: String,
+    is_system: bool,
+    is_locked: bool,
+}
+
+fn block_device_node(block: &HashMap<String, OwnedValue>) -> Option<String> {
+    block
+        .get("Device")
+        .and_then(|v| Vec::<u8>::try_from(v.try_clone().ok()?).ok())
+        .map(|raw| {
+            let bytes = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+            PathBuf::from(OsStr::from_bytes(bytes))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|text| !text.is_empty())
+}
+
+fn internal_device_from_object(
+    objects: &Objects,
+    path: &OwnedObjectPath,
+    ifaces: &HashMap<String, HashMap<String, OwnedValue>>,
+    proc_mounts: &[ProcMount],
+    places: &Places,
+) -> Option<(DiskDevice, Vec<PathBuf>)> {
+    let block = ifaces.get(meridian_drives::BLOCK_IFACE)?;
+    let crypto_backing = block_object_path(block, "CryptoBackingDevice");
+    let backing = crypto_backing
+        .as_ref()
+        .and_then(|b| objects.get(b))
+        .and_then(|map| map.get(meridian_drives::BLOCK_IFACE));
+    if block_flag(block, "HintIgnore") || backing.is_some_and(|b| block_flag(b, "HintIgnore")) {
+        return None;
+    }
+    let is_fs = ifaces.contains_key(meridian_drives::FILESYSTEM_IFACE);
+    let is_locked = ifaces.contains_key(meridian_drives::ENCRYPTED_IFACE);
+    if (!is_fs && !is_locked) || unlocked(ifaces) {
+        return None;
+    }
+    let mount_points = ifaces
+        .get(meridian_drives::FILESYSTEM_IFACE)
+        .map(decode_mount_points)
+        .unwrap_or_default();
+    let mount_point = meridian_drives::pick_mount_point(&mount_points);
+    let is_system = mount_point.as_deref() == Some(Path::new("/"));
+    let fs_type = block_string(block, "IdType").unwrap_or_default();
+    if let Some(mp) = &mount_point {
+        if !is_system && !places.shows(mp, &fs_type, proc_options(mp, proc_mounts)) {
+            return None;
+        }
+    } else {
+        let hint_system =
+            block_flag(block, "HintSystem") || backing.is_some_and(|b| block_flag(b, "HintSystem"));
+        if hint_system && !block_has_config_option(block, "x-gvfs-show") {
+            return None;
         }
     }
+    let dev = build_internal_device(
+        objects,
+        InternalBlock {
+            path,
+            block,
+            backing,
+            crypto_backing,
+            mount_point,
+            fs_type,
+            is_system,
+            is_locked,
+        },
+    );
+    Some((dev, mount_points))
+}
 
-    let mut out = Vec::new();
-    for (path, ifaces) in &objects {
-        let Some(block) = ifaces.get("org.freedesktop.UDisks2.Block") else {
-            continue;
-        };
-        let hint_ignore = block
-            .get("HintIgnore")
-            .and_then(|v| bool::try_from(v).ok())
-            .unwrap_or(false);
-        if hint_ignore {
-            continue;
-        }
-        let is_fs = ifaces.contains_key("org.freedesktop.UDisks2.Filesystem");
-        let is_encrypted = ifaces.contains_key("org.freedesktop.UDisks2.Encrypted");
-        if !is_fs && !is_encrypted || unlocked(ifaces) {
-            continue;
-        }
-        let device_path = block
-            .get("Device")
-            .and_then(|v| Vec::<u8>::try_from(v.try_clone().ok()?).ok())
-            .map(|b| {
-                String::from_utf8_lossy(b.split(|&x| x == 0).next().unwrap_or(&[])).into_owned()
-            })
-            .filter(|s| !s.is_empty());
-        let uuid = block
-            .get("IdUUID")
-            .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
-            .filter(|s| !s.is_empty());
-        let label = block
-            .get("IdLabel")
-            .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
-            .filter(|s| !s.is_empty());
-        let fs_type = block
-            .get("IdType")
-            .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
-            .unwrap_or_default();
-        let size = block
-            .get("Size")
-            .and_then(|v| u64::try_from(v).ok())
-            .filter(|&s| s > 0);
-        let drive_path = block
-            .get("Drive")
-            .and_then(|v| OwnedObjectPath::try_from(v.try_clone().ok()?).ok())
-            .map(|p| p.to_string());
-        let (removable, model) = drive_path
-            .as_ref()
-            .and_then(|p| drives.get(p))
-            .cloned()
-            .unwrap_or((false, String::new()));
+fn drive_model_for(
+    objects: &Objects,
+    block: &HashMap<String, OwnedValue>,
+    backing: Option<&HashMap<String, OwnedValue>>,
+) -> (Option<String>, String) {
+    let drive = block_object_path(block, "Drive")
+        .or_else(|| backing.and_then(|b| block_object_path(b, "Drive")));
+    let model = drive
+        .as_ref()
+        .and_then(|path| objects.get(path))
+        .and_then(|map| map.get(meridian_drives::DRIVE_IFACE))
+        .and_then(|props| block_string(props, "Model"))
+        .unwrap_or_default();
+    (drive.map(|path| path.to_string()), model)
+}
 
-        let mount_point = ifaces
-            .get("org.freedesktop.UDisks2.Filesystem")
-            .and_then(|fs| fs.get("MountPoints"))
-            .and_then(|v| Vec::<Vec<u8>>::try_from(v.try_clone().ok()?).ok())
-            .and_then(|mps| mps.into_iter().next())
-            .map(|b| {
-                let slice = b.split(|&x| x == 0).next().unwrap_or(&[]);
-                PathBuf::from(String::from_utf8_lossy(slice).into_owned())
-            });
-
-        let is_system = mount_point.as_deref() == Some(Path::new("/"));
-        let is_mounted = mount_point.is_some();
-        if let Some(mp) = &mount_point
-            && !is_system
-            && !places.shows(mp, &fs_type, "")
-        {
-            continue;
-        }
-        let id = uuid
-            .map(|u| format!("uuid:{u}"))
-            .or_else(|| device_path.as_ref().map(|d| format!("device:{d}")))
-            .unwrap_or_else(|| path.to_string());
-        let name = if is_system {
-            tr!("system")
-        } else if let Some(l) = label {
-            l
-        } else if !model.is_empty() {
-            model
-        } else if let Some(mp) = &mount_point {
-            mp.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| mp.display().to_string())
-        } else if let Some(s) = size {
-            tr!("size-volume", size = crate::prefs::size(s))
-        } else {
-            tr!("volume")
-        };
-
-        let group = if removable {
-            DeviceGroup::Removable
-        } else {
-            DeviceGroup::Local
-        };
-        let icon_name = if is_encrypted && !is_mounted {
+fn build_internal_device(objects: &Objects, src: InternalBlock<'_>) -> DiskDevice {
+    let device_path = block_device_node(src.block);
+    let size = src
+        .block
+        .get("Size")
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&bytes| bytes > 0);
+    let (drive_path, model) = drive_model_for(objects, src.block, src.backing);
+    let uuid = block_string(src.block, "IdUUID");
+    let id = device_id_from_parts(uuid.as_deref(), device_path.as_deref(), src.path);
+    let name = internal_device_name(
+        src.is_system,
+        block_string(src.block, "IdLabel"),
+        &model,
+        src.mount_point.as_deref(),
+        size,
+    );
+    let is_mounted = src.mount_point.is_some();
+    let (free_bytes, total_bytes) = device_space(src.mount_point.as_deref(), size);
+    let encrypted_path = src
+        .is_locked
+        .then(|| src.path.to_string())
+        .or_else(|| src.crypto_backing.map(|b| b.to_string()));
+    let can_eject = !src.is_system
+        && src
+            .mount_point
+            .as_deref()
+            .is_some_and(|mp| mp.starts_with("/run/media") || mp.starts_with("/media"));
+    DiskDevice {
+        object_path: Some(src.path.to_string()),
+        drive_path,
+        encrypted_path,
+        mount_point: src.mount_point,
+        device_path,
+        fs_type: src.fs_type,
+        icon_name: if src.is_locked && !is_mounted {
             "drive-harddisk-encrypted".to_owned()
-        } else if removable {
-            "drive-removable-media".to_owned()
         } else {
             "drive-harddisk".to_owned()
-        };
-        let (free_bytes, total_bytes) = mount_point
-            .as_deref()
-            .and_then(space)
-            .map(|(f, t)| (Some(f), Some(t)))
-            .unwrap_or((None, size));
-        let can_eject = !is_system
-            && (removable
-                || mount_point
-                    .as_deref()
-                    .is_some_and(|p| p.starts_with("/run/media") || p.starts_with("/media")));
-
-        out.push(DiskDevice {
-            id,
-            object_path: Some(path.to_string()),
-            name,
-            mount_point,
-            device_path,
-            fs_type,
-            icon_name,
-            group,
-            is_system,
-            is_mounted,
-            is_encrypted,
-            can_eject,
-            protocol_tag: None,
-            free_bytes,
-            total_bytes,
-            vfs_mount_id: None,
-            remote_uri: None,
-            is_saved_server: false,
-            subtitle: None,
-        });
+        },
+        is_system: src.is_system,
+        is_mounted,
+        is_encrypted: src.is_locked,
+        can_eject,
+        free_bytes,
+        total_bytes,
+        ..empty_device(id, name, DeviceGroup::Local)
     }
-    Ok(out)
+}
+
+fn list_udisks2_in(
+    objects: &Objects,
+    proc_mounts: &[ProcMount],
+    places: &Places,
+) -> (Vec<DiskDevice>, HashSet<PathBuf>) {
+    let mut out = Vec::new();
+    let mut seen_objects = HashSet::new();
+    let mut seen_mounts = HashSet::new();
+
+    for volume in meridian_drives::external_volumes_in(objects) {
+        if let VolumeState::Mounted {
+            mount_point,
+            mount_points,
+        } = &volume.state
+        {
+            if is_gvfs_hidden(mount_point, proc_mounts, places) {
+                seen_objects.insert(volume.object_path.clone());
+                seen_mounts.extend(mount_points.iter().cloned());
+                continue;
+            }
+            seen_mounts.extend(mount_points.iter().cloned());
+        }
+        seen_objects.insert(volume.object_path.clone());
+        out.push(device_from_external_volume(volume, objects));
+    }
+
+    for (path, ifaces) in objects {
+        if seen_objects.contains(path) {
+            continue;
+        }
+        if let Some((dev, mounts)) =
+            internal_device_from_object(objects, path, ifaces, proc_mounts, places)
+        {
+            seen_mounts.extend(mounts);
+            out.push(dev);
+        }
+    }
+
+    (out, seen_mounts)
 }
 
 fn managed_mount_device(mount: &spiral_vfs_common::MountInfo, read_space: bool) -> DiskDevice {
@@ -1199,6 +1540,8 @@ fn managed_mount_device(mount: &spiral_vfs_common::MountInfo, read_space: bool) 
     DiskDevice {
         id: format!("vfs:{}", mount.id),
         object_path: None,
+        drive_path: None,
+        encrypted_path: None,
         name: mount.display_name.clone(),
         mount_point: Some(mp),
         device_path: None,
@@ -1216,6 +1559,9 @@ fn managed_mount_device(mount: &spiral_vfs_common::MountInfo, read_space: bool) 
         is_mounted: true,
         is_encrypted: false,
         can_eject: true,
+        ejectable: false,
+        can_power_off: false,
+        has_active_siblings: false,
         protocol_tag: (!mount.is_removable)
             .then(|| mount.protocol_tag.clone())
             .filter(|tag| !tag.is_empty()),
@@ -1236,6 +1582,8 @@ fn discovered_mtp_device(entry: &spiral_vfs_common::DiscoveredEntry) -> DiskDevi
     DiskDevice {
         id: format!("mtp:{}", entry.id),
         object_path: None,
+        drive_path: None,
+        encrypted_path: None,
         name: entry.display_name.clone(),
         mount_point: None,
         device_path: (!entry.bus_device.is_empty()).then(|| entry.bus_device.clone()),
@@ -1250,6 +1598,9 @@ fn discovered_mtp_device(entry: &spiral_vfs_common::DiscoveredEntry) -> DiskDevi
         is_mounted: false,
         is_encrypted: false,
         can_eject: false,
+        ejectable: false,
+        can_power_off: false,
+        has_active_siblings: false,
         protocol_tag: None,
         free_bytes: None,
         total_bytes: None,
@@ -1264,6 +1615,8 @@ fn saved_server_device(uri: &spiral_vfs_common::RemoteUri) -> DiskDevice {
     DiskDevice {
         id: format!("server:{}", uri.as_str()),
         object_path: None,
+        drive_path: None,
+        encrypted_path: None,
         name: crate::vfs::saved_server_label(uri),
         mount_point: None,
         device_path: None,
@@ -1274,6 +1627,9 @@ fn saved_server_device(uri: &spiral_vfs_common::RemoteUri) -> DiskDevice {
         is_mounted: false,
         is_encrypted: false,
         can_eject: false,
+        ejectable: false,
+        can_power_off: false,
+        has_active_siblings: false,
         protocol_tag: Some(uri.scheme().protocol_tag().to_owned()),
         free_bytes: None,
         total_bytes: None,
@@ -1361,24 +1717,48 @@ pub async fn list_devices_async() -> Vec<DiskDevice> {
     .await
 }
 
-/// Mount a UDisks2 filesystem object, returning its mount point.
+/// Mount a UDisks2 filesystem object via `meridian-drives`, returning its mount point.
 pub async fn mount_device(object_path: &str) -> Result<PathBuf, String> {
-    let conn = zbus::Connection::system()
+    let object_path = OwnedObjectPath::try_from(object_path.to_owned())
+        .map_err(|err| format!("invalid UDisks2 object path: {err}"))?;
+    let volume = ExternalVolume {
+        object_path,
+        device: PathBuf::new(),
+        uuid: String::new(),
+        label: String::new(),
+        fs_type: String::new(),
+        size: 0,
+        name: String::new(),
+        icon: String::new(),
+        state: VolumeState::Unmounted,
+        drive: None,
+        encrypted: None,
+        removable: false,
+        ejectable: false,
+        can_power_off: false,
+        read_only: false,
+    };
+    meridian_drives::mount(&volume)
         .await
-        .map_err(|e| e.to_string())?;
-    let opts: HashMap<&str, Value<'_>> = HashMap::new();
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.UDisks2"),
-            object_path,
-            Some("org.freedesktop.UDisks2.Filesystem"),
-            "Mount",
-            &(opts,),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let mp: String = reply.body().deserialize().map_err(|e| e.to_string())?;
-    Ok(PathBuf::from(mp))
+        .map_err(|err| err.to_string())
+}
+
+fn resolve_holder_names(pids: Vec<u32>) -> Vec<String> {
+    let own = std::process::id();
+    let mut names = Vec::new();
+    for pid in pids {
+        if pid == own {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            continue;
+        };
+        let name = raw.trim();
+        if !name.is_empty() && !names.iter().any(|kept| kept == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 fn managed_unmount_target(device: &DiskDevice) -> Option<Result<String, String>> {
@@ -1396,12 +1776,21 @@ fn managed_unmount_target(device: &DiskDevice) -> Option<Result<String, String>>
     )
 }
 
-/// Unmount a managed VFS mount, UDisks2 filesystem object, or fallback FUSE/user mount.
-pub async fn unmount_device(device: &DiskDevice) -> Result<(), String> {
+/// Safely remove or unmount a managed VFS mount, UDisks2 volume (unmount, lock
+/// encrypted backing container, and eject/power off when no sibling partition
+/// remains active), or fallback FUSE/user mount.
+pub async fn unmount_device(
+    device: &DiskDevice,
+    force: bool,
+) -> Result<UnmountOutcome, UnmountError> {
     if let Some(target) = managed_unmount_target(device) {
-        return crate::vfs::unmount(&target?, false).await;
+        let mount_id = target.map_err(UnmountError::Failed)?;
+        return crate::vfs::unmount(&mount_id, force)
+            .await
+            .map(|()| UnmountOutcome::Ejected)
+            .map_err(UnmountError::Failed);
     }
-    if let Some(mp) = device.mount_point.clone() {
+    if !force && let Some(mp) = device.mount_point.clone() {
         let dev_snapshot = device.clone();
         blocking::unblock(move || {
             if should_empty_trash_on_unmount(&dev_snapshot) {
@@ -1410,49 +1799,57 @@ pub async fn unmount_device(device: &DiskDevice) -> Result<(), String> {
         })
         .await;
     }
-    if let Some(obj) = &device.object_path {
-        let conn = zbus::Connection::system()
-            .await
-            .map_err(|e| e.to_string())?;
-        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-        conn.call_method(
-            Some("org.freedesktop.UDisks2"),
-            obj.as_str(),
-            Some("org.freedesktop.UDisks2.Filesystem"),
-            "Unmount",
-            &(opts,),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    if let Some(mp) = &device.mount_point {
-        let mp = mp.clone();
-        let is_fuse = device.fs_type.starts_with("fuse.");
-        blocking::unblock(move || {
-            let fuse_ok = is_fuse
-                && std::process::Command::new("fusermount3")
-                    .arg("-u")
-                    .arg(&mp)
-                    .status()
-                    .is_ok_and(|s| s.success());
-            if fuse_ok {
-                return Ok(());
+    if let Some(volume) = device.to_volume() {
+        let snapshot = LAST_OBJECTS
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_default();
+        return match meridian_drives::remove(&volume, &snapshot, force).await {
+            Ok(RemoveOutcome::Ejected) => Ok(UnmountOutcome::Ejected),
+            Ok(RemoveOutcome::Unmounted) => Ok(UnmountOutcome::Unmounted),
+            Ok(RemoveOutcome::UnmountedSiblingsRemain) => {
+                Ok(UnmountOutcome::UnmountedSiblingsRemain)
             }
-            let status = std::process::Command::new("umount")
+            Err(DriveError::Busy(pids)) => {
+                let holders = blocking::unblock(move || resolve_holder_names(pids)).await;
+                Err(UnmountError::Busy { holders })
+            }
+            Err(DriveError::Locked) => Err(UnmountError::Failed(DriveError::Locked.to_string())),
+            Err(DriveError::Call(why)) => Err(UnmountError::Failed(why)),
+        };
+    }
+    unmount_fallback(device).await
+}
+
+async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, UnmountError> {
+    let Some(mp) = device.mount_point.clone() else {
+        return Err(UnmountError::Failed(tr!("device-is-not-mounted")));
+    };
+    let is_fuse = device.fs_type.starts_with("fuse.");
+    blocking::unblock(move || {
+        let fuse_ok = is_fuse
+            && std::process::Command::new("fusermount3")
+                .arg("-u")
                 .arg(&mp)
                 .status()
-                .map_err(|e| e.to_string())?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("unmount exited with {status}"))
-            }
-        })
-        .await
-    } else {
-        Err(tr!("device-is-not-mounted"))
-    }
+                .is_ok_and(|s| s.success());
+        if fuse_ok {
+            return Ok(UnmountOutcome::Unmounted);
+        }
+        let status = std::process::Command::new("umount")
+            .arg(&mp)
+            .status()
+            .map_err(|e| UnmountError::Failed(e.to_string()))?;
+        if status.success() {
+            Ok(UnmountOutcome::Unmounted)
+        } else {
+            Err(UnmountError::Failed(format!(
+                "unmount exited with {status}"
+            )))
+        }
+    })
+    .await
 }
 
 /// Unlock an encrypted LUKS device with `passphrase`, returning the cleartext UDisks2 object path.
@@ -1658,6 +2055,8 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
         let make = |group: DeviceGroup, fs_type: &str, mp: &str| DiskDevice {
             id: mp.to_owned(),
             object_path: None,
+            drive_path: None,
+            encrypted_path: None,
             name: "dev".to_owned(),
             mount_point: Some(PathBuf::from(mp)),
             device_path: None,
@@ -1668,6 +2067,9 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
             is_mounted: true,
             is_encrypted: false,
             can_eject: true,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
             protocol_tag: None,
             free_bytes: None,
             total_bytes: None,
@@ -1833,6 +2235,214 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
         assert_eq!(
             unescape_mount("/mnt/bad\\777esc"),
             PathBuf::from("/mnt/bad\\777esc")
+        );
+    }
+
+    fn obj_path(path: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(path.to_owned()).unwrap()
+    }
+
+    fn bytes_nul(text: &str) -> Vec<u8> {
+        let mut out = text.as_bytes().to_vec();
+        out.push(0);
+        out
+    }
+
+    fn val<T: Into<Value<'static>>>(v: T) -> OwnedValue {
+        OwnedValue::try_from(v.into()).unwrap()
+    }
+
+    #[test]
+    fn external_usb_ssd_luks_siblings_and_transient_error_cache() {
+        let mut objects: Objects = HashMap::new();
+        let usb_drive = obj_path("/org/freedesktop/UDisks2/drives/usb_ssd");
+        objects.insert(
+            usb_drive.clone(),
+            HashMap::from([(
+                meridian_drives::DRIVE_IFACE.to_owned(),
+                HashMap::from([
+                    ("ConnectionBus".to_owned(), val("usb")),
+                    ("CanPowerOff".to_owned(), val(true)),
+                    ("Removable".to_owned(), val(false)),
+                    ("Ejectable".to_owned(), val(false)),
+                    ("Model".to_owned(), val("Portable SSD")),
+                ]),
+            )]),
+        );
+        // Partition 1: mounted at /mnt/backup with HintSystem=true (must NOT vanish on mount!)
+        let part1 = obj_path("/org/freedesktop/UDisks2/block_devices/sdb1");
+        objects.insert(
+            part1.clone(),
+            HashMap::from([
+                (
+                    meridian_drives::BLOCK_IFACE.to_owned(),
+                    HashMap::from([
+                        ("Device".to_owned(), val(bytes_nul("/dev/sdb1"))),
+                        ("IdUUID".to_owned(), val("uuid-p1")),
+                        ("IdLabel".to_owned(), val("Backup")),
+                        ("IdType".to_owned(), val("ext4")),
+                        ("HintSystem".to_owned(), val(true)),
+                        ("Drive".to_owned(), val(usb_drive.clone())),
+                    ]),
+                ),
+                (
+                    meridian_drives::FILESYSTEM_IFACE.to_owned(),
+                    HashMap::from([(
+                        "MountPoints".to_owned(),
+                        val(vec![bytes_nul("/mnt/backup")]),
+                    )]),
+                ),
+            ]),
+        );
+        // Partition 2: unlocked LUKS backing block + cleartext block on the same drive
+        let part2_enc = obj_path("/org/freedesktop/UDisks2/block_devices/sdb2");
+        let part2_clear = obj_path("/org/freedesktop/UDisks2/block_devices/dm_0");
+        objects.insert(
+            part2_enc.clone(),
+            HashMap::from([
+                (
+                    meridian_drives::BLOCK_IFACE.to_owned(),
+                    HashMap::from([
+                        ("Device".to_owned(), val(bytes_nul("/dev/sdb2"))),
+                        ("Drive".to_owned(), val(usb_drive.clone())),
+                    ]),
+                ),
+                (
+                    meridian_drives::ENCRYPTED_IFACE.to_owned(),
+                    HashMap::from([("CleartextDevice".to_owned(), val(part2_clear.clone()))]),
+                ),
+            ]),
+        );
+        objects.insert(
+            part2_clear.clone(),
+            HashMap::from([
+                (
+                    meridian_drives::BLOCK_IFACE.to_owned(),
+                    HashMap::from([
+                        ("Device".to_owned(), val(bytes_nul("/dev/dm-0"))),
+                        ("IdUUID".to_owned(), val("uuid-secret")),
+                        ("IdLabel".to_owned(), val("Vault")),
+                        ("IdType".to_owned(), val("ext4")),
+                        ("Drive".to_owned(), val(obj_path("/"))),
+                        ("CryptoBackingDevice".to_owned(), val(part2_enc.clone())),
+                    ]),
+                ),
+                (
+                    meridian_drives::FILESYSTEM_IFACE.to_owned(),
+                    HashMap::from([(
+                        "MountPoints".to_owned(),
+                        val(vec![bytes_nul("/run/media/ada/Vault")]),
+                    )]),
+                ),
+            ]),
+        );
+        // Unmounted internal HintSystem partition must be filtered out
+        let efi = obj_path("/org/freedesktop/UDisks2/block_devices/nvme0n1p1");
+        objects.insert(
+            efi,
+            HashMap::from([
+                (
+                    meridian_drives::BLOCK_IFACE.to_owned(),
+                    HashMap::from([
+                        ("Device".to_owned(), val(bytes_nul("/dev/nvme0n1p1"))),
+                        ("IdLabel".to_owned(), val("EFI")),
+                        ("IdType".to_owned(), val("vfat")),
+                        ("HintSystem".to_owned(), val(true)),
+                        ("Drive".to_owned(), val(obj_path("/"))),
+                    ]),
+                ),
+                (
+                    meridian_drives::FILESYSTEM_IFACE.to_owned(),
+                    HashMap::from([("MountPoints".to_owned(), val(Vec::<Vec<u8>>::new()))]),
+                ),
+            ]),
+        );
+
+        let places = Places {
+            home: PathBuf::from("/home/ada"),
+            user: Some("ada".to_owned()),
+            fstab: String::new(),
+        };
+        let cache = Mutex::new(None);
+        let devices = list_devices_from(Ok(objects), &[], &places, &cache);
+        assert_eq!(
+            devices.len(),
+            2,
+            "EFI filtered, outer LUKS hidden: {devices:?}"
+        );
+
+        let backup = devices.iter().find(|d| d.name == "Backup").expect("Backup");
+        assert_eq!(backup.group, DeviceGroup::Removable);
+        assert!(backup.can_power_off);
+        assert!(backup.has_active_siblings);
+        assert_eq!(
+            backup.mount_point.as_deref(),
+            Some(Path::new("/mnt/backup"))
+        );
+
+        let vault = devices.iter().find(|d| d.name == "Vault").expect("Vault");
+        assert_eq!(vault.group, DeviceGroup::Removable);
+        assert!(!vault.is_encrypted);
+        assert_eq!(
+            vault.encrypted_path.as_deref(),
+            Some("/org/freedesktop/UDisks2/block_devices/sdb2")
+        );
+        assert_eq!(
+            vault.drive_path.as_deref(),
+            Some("/org/freedesktop/UDisks2/drives/usb_ssd")
+        );
+        assert!(vault.has_active_siblings);
+        let vol = vault.to_volume().expect("round-trip volume");
+        assert_eq!(
+            vol.encrypted.as_ref().map(|p| p.as_str()),
+            Some("/org/freedesktop/UDisks2/block_devices/sdb2")
+        );
+
+        let cached = list_devices_from(
+            Err(zbus::Error::Failure("bus temporarily unavailable".into())),
+            &[],
+            &places,
+            &cache,
+        );
+        assert_eq!(cached.len(), 2);
+        assert!(cached.iter().any(|d| d.name == "Backup"));
+        assert!(cached.iter().any(|d| d.name == "Vault"));
+    }
+
+    #[test]
+    fn to_volume_omits_drive_when_device_cannot_safely_remove() {
+        let mut dev = DiskDevice {
+            id: "uuid:internal-data".into(),
+            object_path: Some("/org/freedesktop/UDisks2/block_devices/nvme0n1p3".into()),
+            drive_path: Some("/org/freedesktop/UDisks2/drives/nvme0".into()),
+            encrypted_path: None,
+            name: "Data".into(),
+            mount_point: Some(PathBuf::from("/media/Data")),
+            device_path: Some("/dev/nvme0n1p3".into()),
+            fs_type: "ext4".into(),
+            icon_name: "drive-harddisk".into(),
+            group: DeviceGroup::Local,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: true,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+        assert_eq!(dev.to_volume().unwrap().drive, None);
+
+        dev.can_power_off = true;
+        assert_eq!(
+            dev.to_volume().unwrap().drive.as_ref().map(|p| p.as_str()),
+            Some("/org/freedesktop/UDisks2/drives/nvme0")
         );
     }
 }

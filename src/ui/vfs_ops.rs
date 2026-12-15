@@ -404,8 +404,11 @@ impl SpiralApp {
     pub(super) fn on_force_disconnect(&mut self, win_id: WindowId, mount_id: String) {
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let res = vfs::unmount(&mount_id, true).await;
-            sender.send(Message::DeviceUnmounted(win_id, None, res));
+            let res = vfs::unmount(&mount_id, true)
+                .await
+                .map(|()| crate::disks::UnmountOutcome::Ejected)
+                .map_err(crate::disks::UnmountError::Failed);
+            sender.send(Message::DeviceUnmounted(win_id, None, None, res));
         })
         .detach();
     }
@@ -422,12 +425,31 @@ impl SpiralApp {
         &mut self,
         win_id: WindowId,
         force_target: Option<(String, String)>,
-        res: Result<(), String>,
+        device: Option<Box<crate::disks::DiskDevice>>,
+        res: Result<crate::disks::UnmountOutcome, crate::disks::UnmountError>,
     ) {
         self.refresh_devices_async();
         match res {
-            Ok(()) => self.toast(win_id, tr!("drive-ejected"), None),
-            Err(err) => {
+            Ok(crate::disks::UnmountOutcome::Ejected) => {
+                self.toast(win_id, tr!("drive-ejected"), None);
+            }
+            Ok(crate::disks::UnmountOutcome::Unmounted) => {
+                self.toast(win_id, tr!("drive-unmounted"), None);
+            }
+            Ok(crate::disks::UnmountOutcome::UnmountedSiblingsRemain) => {
+                self.toast(win_id, tr!("drive-unmounted-siblings-remain"), None);
+            }
+            Err(crate::disks::UnmountError::Busy { holders }) => {
+                if let Some(device) = device
+                    && let Some(win) = self.win_mut(win_id)
+                {
+                    win.dialog =
+                        Some(crate::ui::state::WindowDialog::DeviceBusy { device, holders });
+                } else {
+                    self.toast(win_id, tr!("drive-busy-generic"), None);
+                }
+            }
+            Err(crate::disks::UnmountError::Failed(err)) => {
                 let action = force_target
                     .map(|(mount_id, name)| ToastAction::ForceDisconnect(mount_id, name));
                 self.toast(win_id, err, action);
