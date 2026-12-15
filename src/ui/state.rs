@@ -226,7 +226,6 @@ pub enum WindowDialog {
     },
     ConnectServer(crate::ui::vfs_dialogs::ConnectServerState),
     VfsPrompt(crate::ui::vfs_dialogs::VfsPromptState),
-    Operations,
 }
 
 /// What a folder's Disk page shows: nothing yet, the disk it is on, or

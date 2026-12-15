@@ -2342,14 +2342,8 @@ impl SpiralApp {
             .front()
             .filter(|_| self.asking_window() == Some(wid));
         let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
-        let (over, toast, cards) = dialogs::desktop_parts(
-            win,
-            asking,
-            &self.jobs,
-            &self.devices,
-            self.trash_full,
-            preview_size,
-        );
+        let (over, toast, cards) =
+            dialogs::desktop_parts(win, asking, &self.devices, self.trash_full, preview_size);
         let mut surfaces = self
             .desktop
             .as_ref()
@@ -2411,7 +2405,7 @@ impl SpiralApp {
             .asking
             .front()
             .filter(|_| self.asking_window() == Some(wid));
-        let overlays = dialogs::overlays(win, asking, &self.jobs, &self.devices, self.trash_full);
+        let overlays = dialogs::overlays(win, asking, &self.devices, self.trash_full);
         let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
         let sidebar_view = sidebar::build(
             win,
@@ -2551,14 +2545,7 @@ impl SpiralApp {
             return;
         }
         self.pending_launch = None;
-        let was_empty = self.windows.is_empty();
-        let wid = self.open_window(Self::default_start_location());
-        if was_empty
-            && self.jobs.running() > 0
-            && let Some(w) = self.win_mut(wid)
-        {
-            w.dialog = Some(WindowDialog::Operations);
-        }
+        self.open_window(Self::default_start_location());
     }
 
     fn on_open_targets(&mut self, targets: Vec<OpenTarget>) {
@@ -2569,12 +2556,7 @@ impl SpiralApp {
         let locs: Vec<Location> = targets.into_iter().filter_map(location_of_target).collect();
         if locs.is_empty() {
             if self.windows.is_empty() {
-                let wid = self.open_window(Self::default_start_location());
-                if self.jobs.running() > 0
-                    && let Some(w) = self.win_mut(wid)
-                {
-                    w.dialog = Some(WindowDialog::Operations);
-                }
+                self.open_window(Self::default_start_location());
             }
             return;
         }
@@ -6699,10 +6681,7 @@ impl SpiralApp {
                 self.edit_question(|asking| asking.password = password);
             }
             Message::Answer(reply) => self.answer(reply),
-            Message::ForgetFinishedJobs => {
-                self.jobs.forget_finished();
-                self.close_empty_operations_dialogs();
-            }
+            Message::ForgetFinishedJobs => self.jobs.forget_finished(),
             Message::ShowFiles(wid, folder, files) => self.on_show_files(wid, folder, files),
             Message::JobEventReceived(slot) => {
                 if let Some(event) = slot.lock().ok().and_then(|mut g| g.take()) {
@@ -9272,7 +9251,7 @@ mod tests {
         driver.with(|app| {
             let win = &app.windows[0];
             let (over, toast, cards) =
-                dialogs::desktop_parts(win, None, &app.jobs, &app.devices, app.trash_full, None);
+                dialogs::desktop_parts(win, None, &app.devices, app.trash_full, None);
             assert!(over.is_empty());
             assert!(toast.is_some());
             assert_eq!(cards.len(), 1);
@@ -9285,16 +9264,9 @@ mod tests {
         driver.send(Message::OpenPreview(wid));
         driver.run_until("preview card shown", |d| {
             d.with(|app| {
-                !dialogs::desktop_parts(
-                    &app.windows[0],
-                    None,
-                    &app.jobs,
-                    &app.devices,
-                    app.trash_full,
-                    None,
-                )
-                .2
-                .is_empty()
+                !dialogs::desktop_parts(&app.windows[0], None, &app.devices, app.trash_full, None)
+                    .2
+                    .is_empty()
             })
         });
         driver.send(Message::DesktopPreviewSized(wid, (900.0, 680.0)));
@@ -9304,7 +9276,6 @@ mod tests {
             let (_, _, cards) = dialogs::desktop_parts(
                 &app.windows[0],
                 None,
-                &app.jobs,
                 &app.devices,
                 app.trash_full,
                 Some((900.0, 680.0)),
@@ -10241,15 +10212,24 @@ mod tests {
         assert!(driver.with(|app| !app.quit_requested));
         assert_eq!(driver.with(|app| app.running_notice_count), Some(1));
 
-        // Reopening withdraws the running notice and shows the Operations dialog.
+        // Reopening withdraws the running notice and opens a normal main window
+        // (progress is visible at the foot of the sidebar without a modal sheet).
         driver.send(Message::OpenArguments(Vec::new()));
         assert_eq!(driver.with(|app| app.windows.len()), 1);
         assert_eq!(driver.with(|app| app.running_notice_count), None);
-        assert!(driver.with(|app| matches!(app.windows[0].dialog, Some(WindowDialog::Operations))));
+        assert!(driver.with(|app| app.windows[0].dialog.is_none()));
 
-        // Close again, finish the job in the background, and verify Spiral requests exit.
+        // Close again and verify ShowOperations reopens a normal window without a modal dialog.
         let wid2 = driver.with(|app| app.windows[0].id);
         driver.send(Message::CloseWindow(wid2));
+        assert_eq!(driver.with(|app| app.running_notice_count), Some(1));
+        driver.send(Message::ShowOperations);
+        assert_eq!(driver.with(|app| app.windows.len()), 1);
+        assert!(driver.with(|app| app.windows[0].dialog.is_none()));
+
+        // Close again, finish the job in the background, and verify Spiral requests exit.
+        let wid3 = driver.with(|app| app.windows[0].id);
+        driver.send(Message::CloseWindow(wid3));
         assert_eq!(driver.with(|app| app.running_notice_count), Some(1));
         driver.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(
             crate::ops::JobEvent::Finished {
