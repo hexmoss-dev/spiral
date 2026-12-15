@@ -2535,6 +2535,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23d52ec1d51ac6723c9dcaa1d3a7d6ad6e49c13b66ef16d8b9227b87a5f71a46"
 
 [[package]]
+name = "meridian-drives"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a15642a4ff4359c611816d62d30898d23a1e263bb49eb403c4c960b776dba04"
+dependencies = [
+ "meridian-loop",
+ "thiserror 2.0.21",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
 name = "meridian-files"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4779,6 +4791,7 @@ dependencies = [
  "meridian-config",
  "meridian-desktop",
  "meridian-dirs",
+ "meridian-drives",
  "meridian-files",
  "meridian-i18n",
  "meridian-icons",

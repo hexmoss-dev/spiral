@@ -1179,7 +1179,18 @@ impl PortalApp {
             Message::EjectDevice(id, dev) => {
                 let sender = self.sender.clone();
                 meridian_loop::Task::start(async move {
-                    let res = crate::disks::unmount_device(&dev).await;
+                    let res = crate::disks::unmount_device(&dev, false)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| match err {
+                            crate::disks::UnmountError::Busy { holders } if !holders.is_empty() => {
+                                format!("{} {}", crate::tr!("drive-busy-apps"), holders.join(", "))
+                            }
+                            crate::disks::UnmountError::Busy { .. } => {
+                                crate::tr!("drive-busy-generic")
+                            }
+                            crate::disks::UnmountError::Failed(why) => why,
+                        });
                     sender.send(Message::DeviceUnmounted(id, res));
                 })
                 .detach();
@@ -3335,6 +3346,8 @@ mod tests {
         let locked = DiskDevice {
             id: "luks-1".into(),
             object_path: Some("/org/freedesktop/UDisks2/block_devices/sda1".into()),
+            drive_path: None,
+            encrypted_path: Some("/org/freedesktop/UDisks2/block_devices/sda1".into()),
             name: "Encrypted Backup".into(),
             mount_point: None,
             device_path: Some("/dev/sda1".into()),
@@ -3345,6 +3358,9 @@ mod tests {
             is_mounted: false,
             is_encrypted: true,
             can_eject: false,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
             protocol_tag: None,
             free_bytes: None,
             total_bytes: None,
