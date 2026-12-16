@@ -829,3 +829,4 @@ unit-mib = МиБ
 unit-gib = ГиБ
 unit-tib = ТиБ
 unit-pib = ПиБ
+preview-truncated = Показаны первые { $limit } этого файла.
