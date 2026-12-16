@@ -10,10 +10,10 @@ use std::time::Duration;
 use meridian_style::DIM;
 use meridian_toolkit::video::{VideoEvent, VideoPlayer};
 use meridian_toolkit::{
-    Align, CodeEditorHandle, Display, Drag, DragPhase, Font, Insets, KeptPicture, Phase, Pinch,
-    ScrollDelta, SyntaxHighlighter, Transform, View, Widget, WidgetAccess, WidgetInput,
-    WidgetLayout, WidgetLook, capsule, code_editor, column, dialog, fitted_picture, icon_button,
-    label, overlay, spinner, themed_icon,
+    Align, CodeEditorHandle, Display, Drag, DragPhase, Font, Insets, KeptPicture, Keystroke,
+    Keysym, Phase, Pinch, ScrollDelta, SyntaxHighlighter, Transform, View, Widget, WidgetAccess,
+    WidgetInput, WidgetLayout, WidgetLook, capsule, code_editor, column, dialog, fitted_picture,
+    icon_button, label, overlay, spinner, themed_icon,
 };
 
 use crate::file_utils::{self, FileEntry};
@@ -658,6 +658,7 @@ pub(crate) fn load(entry: &FileEntry) -> Shown {
         )
         .is_ok()
         {
+            crate::ui::syntax::prime();
             return Shown::Text(TextPreview::from_limited_bytes(bytes));
         }
     }
@@ -800,14 +801,21 @@ fn build_card(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<Me
         video_page(win_id, video, shape)
     } else {
         match (&preview.shown, preview.loading) {
-            (Shown::Text(text), _) => match &preview.text_editor {
-                Some(editor) => text_page(editor, preview.generation, shape),
-                None => text_page(
-                    &TextEditor::new(&preview.entry.path, text),
-                    preview.generation,
-                    shape,
-                ),
-            },
+            (Shown::Text(text), _) => {
+                let step = Some((
+                    Message::PreviewStep(win_id, -1),
+                    Message::PreviewStep(win_id, 1),
+                ));
+                match &preview.text_editor {
+                    Some(editor) => text_page(editor, preview.generation, shape, step),
+                    None => text_page(
+                        &TextEditor::new(&preview.entry.path, text),
+                        preview.generation,
+                        shape,
+                        step,
+                    ),
+                }
+            }
             (Shown::Picture(..) | Shown::Pages { .. }, _) => picture_page(win_id, preview, shape),
             (Shown::Nothing | Shown::VideoShape(_), true) => {
                 loading_frame(preview.entry.thumbnail.as_ref(), shape)
@@ -871,8 +879,28 @@ fn video_page(win_id: WindowId, video: &Video, shape: (f32, f32)) -> View<Messag
         .into()
 }
 
+fn preview_step_key<M: Clone>(keystroke: &Keystroke, prev: &M, next: &M) -> Option<M> {
+    if !keystroke.pressed {
+        return None;
+    }
+    let keys = keystroke.modifiers;
+    if keys.control || keys.alt || keys.logo || keys.shift {
+        return None;
+    }
+    match keystroke.keysym {
+        Keysym::Left | Keysym::KP_Left => Some(prev.clone()),
+        Keysym::Right | Keysym::KP_Right => Some(next.clone()),
+        _ => None,
+    }
+}
+
 /// Read-only syntax-highlighted text preview backed by [`meridian_toolkit::CodeEditor`].
-fn text_page<M: 'static>(editor: &TextEditor, key_id: u64, shape: (f32, f32)) -> View<M> {
+fn text_page<M: Clone + 'static>(
+    editor: &TextEditor,
+    key_id: u64,
+    shape: (f32, f32),
+    step_messages: Option<(M, M)>,
+) -> View<M> {
     let code = code_editor(&editor.handle)
         .highlighter_rc(Rc::clone(&editor.highlighter) as Rc<dyn SyntaxHighlighter>)
         .show_line_numbers(true)
@@ -882,12 +910,17 @@ fn text_page<M: 'static>(editor: &TextEditor, key_id: u64, shape: (f32, f32)) ->
         .tab_width(TAB_WIDTH)
         .accessible_name(tr!("quick-preview"))
         .key(("preview-code", key_id));
+    let code: View<M> = match step_messages {
+        Some((prev, next)) => code
+            .on_key(move |keystroke| preview_step_key(keystroke, &prev, &next))
+            .into(),
+        None => code.into(),
+    };
     if !editor.truncated {
         return code
             .min_size(shape.0, shape.1)
             .max_width(shape.0)
-            .max_height(shape.1)
-            .into();
+            .max_height(shape.1);
     }
     let notice = label(tr!(
         "preview-truncated",
@@ -1060,8 +1093,8 @@ pub(crate) fn quick_card<M: Clone + 'static>(
     };
     let body: View<M> = match (shown, loading) {
         (Shown::Text(text), _) => match text_editor {
-            Some(editor) => text_page(editor, generation, shape),
-            None => text_page(&TextEditor::new(&entry.path, text), generation, shape),
+            Some(editor) => text_page(editor, generation, shape, None),
+            None => text_page(&TextEditor::new(&entry.path, text), generation, shape, None),
         },
         (Shown::Picture(path, _), _) => fitted_frame(path.clone(), shape),
         (Shown::Pages { pages, .. }, _) => loading_frame(

@@ -8545,6 +8545,36 @@ mod tests {
     }
 
     #[test]
+    fn quick_preview_steps_with_left_and_right_while_code_editor_is_focused() {
+        let dir = tempfile::tempdir().unwrap();
+        let rs_source = "pub fn greet() -> u32 {\n    42\n}\n";
+        let toml_source = "[package]\nname = \"spiral\"\n";
+        fs::write(dir.path().join("a.rs"), rs_source).unwrap();
+        fs::write(dir.path().join("b.toml"), toml_source).unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let preview_name = tr!("quick-preview");
+
+        driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::OpenPreview(wid));
+        wait_text_preview(&mut driver, "a.rs");
+
+        driver.focus(&preview_name);
+        assert_eq!(driver.focused().as_deref(), Some(preview_name.as_str()));
+
+        driver.shortcut("Right");
+        wait_text_preview(&mut driver, "b.toml");
+        assert_eq!(driver.value_of(&preview_name).as_deref(), Some(toml_source));
+
+        driver.focus(&preview_name);
+        assert_eq!(driver.focused().as_deref(), Some(preview_name.as_str()));
+
+        driver.shortcut("Left");
+        wait_text_preview(&mut driver, "a.rs");
+        assert_eq!(driver.value_of(&preview_name).as_deref(), Some(rs_source));
+    }
+
+    #[test]
     fn quick_preview_shows_truncation_notice_for_oversized_text_and_skips_binary() {
         let dir = tempfile::tempdir().unwrap();
         let big = "line of log output\n".repeat(20_000);

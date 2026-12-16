@@ -84,6 +84,11 @@ static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
     builder.add(toml);
     builder.build()
 });
+
+/// Forces initialization of the shared syntax set off the UI thread.
+pub(crate) fn prime() {
+    LazyLock::force(&SYNTAX_SET);
+}
 static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 static DARK_HIGHLIGHTER: LazyLock<Highlighter<'static>> =
     LazyLock::new(|| Highlighter::new(theme_for(true)));
