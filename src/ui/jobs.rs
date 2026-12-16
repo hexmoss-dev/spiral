@@ -7,16 +7,16 @@ use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::notifications::{Notification, NotificationAction};
 use meridian_toolkit::{
-    Align, Answer, Font, Insets, Secret, Side, Spring, View, Widget, WidgetAccess, WidgetInput,
-    WidgetLayout, WidgetLook, WidgetMotion, alert, button, column, empty, entry, expander_row,
-    icon, icon_button, label, overlay, paint, password_entry, popover_card, progress, row, section,
-    spinner, switch_row, themed_icon,
+    Align, Answer, Font, Insets, Paint, Secret, Side, Spring, View, Widget, WidgetAccess,
+    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, alert, button, column, empty, entry,
+    expander_row, icon, icon_button, label, overlay, paint, password_entry, popover_card, progress,
+    row, section, spinner, switch_row, themed_icon,
 };
 
 use crate::config::APP_ID;
 use crate::dbus::transfers::TransferEvent;
 use crate::file_utils::{self, FileEntry};
-use crate::ops::job::{JobKind, JobStatus, Resolution, name};
+use crate::ops::job::{JobKind, JobSnapshot, JobStatus, Resolution, name};
 use crate::ops::manager::{Ended, changed_folders};
 use crate::ops::{ErrorChoice, JobEvent, JobId, JobManager, Question, Verb};
 use crate::ui::SpiralApp;
@@ -105,13 +105,24 @@ impl SpiralApp {
             .and_then(|asking| self.job_window(asking.id))
     }
 
+    pub(super) fn pause_job(&mut self, id: JobId) {
+        if self.jobs.pause(id) {
+            self.report_transfer(id);
+        }
+    }
+
+    pub(super) fn resume_job(&mut self, id: JobId) {
+        if self.jobs.resume(id) {
+            self.report_transfer(id);
+        }
+    }
+
     pub(super) fn job_event(&mut self, event: JobEvent) {
         match event {
             JobEvent::Progress(snapshot) => {
-                if let Some(transfers) = &self.transfers {
-                    transfers.report(&snapshot);
-                }
+                let id = snapshot.id;
                 self.jobs.on_progress(snapshot);
+                self.report_transfer(id);
             }
             JobEvent::Asked(asked) => {
                 if let Question::Conflict {
@@ -183,6 +194,8 @@ impl SpiralApp {
                     self.sync_running_notification();
                 }
             }
+            TransferEvent::Pause(id) => self.pause_job(id),
+            TransferEvent::Resume(id) => self.resume_job(id),
             TransferEvent::Cancel(id) => self.jobs.cancel(id),
             TransferEvent::Open(token) => self.on_show_operations(token),
         }
@@ -777,11 +790,39 @@ fn background_end_notice(
     None
 }
 
+fn pause_resume_button(job: &JobSnapshot) -> Option<View<Message>> {
+    if !job.pausable {
+        return None;
+    }
+    match job.status {
+        JobStatus::Running => Some(
+            icon_button("media-playback-pause-symbolic", tr!("pause"))
+                .flat()
+                .small()
+                .on_press(Message::PauseJob(job.id))
+                .into(),
+        ),
+        JobStatus::Paused => Some(
+            icon_button("media-playback-start-symbolic", tr!("resume"))
+                .flat()
+                .small()
+                .on_press(Message::ResumeJob(job.id))
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
 fn jobs_rows(jobs: &JobManager) -> Vec<View<Message>> {
     jobs.jobs()
         .into_iter()
         .map(|job| {
             let id = job.id;
+            let bar_paint = if job.status == JobStatus::Paused {
+                Paint::Foreground(DIM)
+            } else {
+                paint::ACCENT
+            };
             column![
                 row![
                     label(job.description.clone())
@@ -789,6 +830,7 @@ fn jobs_rows(jobs: &JobManager) -> Vec<View<Message>> {
                         .ellipsize()
                         .align(Align::Start, Align::Center)
                         .expand_width(),
+                    ..pause_resume_button(&job),
                     ..(!job.is_finished()).then(|| {
                         icon_button("process-stop-symbolic", tr!("cancel"))
                             .flat()
@@ -797,7 +839,7 @@ fn jobs_rows(jobs: &JobManager) -> Vec<View<Message>> {
                     }),
                 ]
                 .spacing(8.0),
-                progress(paint::ACCENT, job.fraction as f32),
+                progress(bar_paint, job.fraction as f32),
                 label(job.detail)
                     .font(Font::SMALL)
                     .opacity(DIM)
@@ -824,6 +866,113 @@ pub fn jobs_list(jobs: &JobManager) -> View<Message> {
     )
 }
 
+fn finished_job_line(job: &JobSnapshot) -> View<Message> {
+    let badge: View<Message> = match job.status {
+        JobStatus::Cancelled => icon("action-unavailable-symbolic", 16.0)
+            .opacity(DIM)
+            .align(Align::Start, Align::Center)
+            .into(),
+        JobStatus::Failed => icon("dialog-error-symbolic", 16.0)
+            .foreground(paint::ERROR_TEXT)
+            .align(Align::Start, Align::Center)
+            .into(),
+        _ => icon("object-select-symbolic", 16.0)
+            .align(Align::Start, Align::Center)
+            .into(),
+    };
+    let title = label(job.description.clone())
+        .ellipsize()
+        .align(Align::Start, Align::Center)
+        .expand_width();
+    let title = if job.status == JobStatus::Cancelled {
+        title.opacity(DIM)
+    } else {
+        title
+    };
+    row![badge, title]
+        .spacing(9.0)
+        .key(("job-line", job.id.0))
+        .into()
+}
+
+fn paused_job_line(job: &JobSnapshot) -> View<Message> {
+    if job.fraction > 0.0 {
+        let pct = (job.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+        return column![
+            row![
+                label(job.description.clone())
+                    .ellipsize()
+                    .align(Align::Start, Align::Center)
+                    .expand_width(),
+                label(format!("{pct}% · {}", tr!("paused")))
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .align(Align::End, Align::Center),
+            ]
+            .spacing(6.0),
+            progress(Paint::Foreground(DIM), job.fraction as f32),
+        ]
+        .spacing(4.0)
+        .key(("job-line", job.id.0))
+        .into();
+    }
+    row![
+        icon("media-playback-pause-symbolic", 16.0)
+            .opacity(DIM)
+            .align(Align::Start, Align::Center),
+        label(job.description.clone())
+            .ellipsize()
+            .align(Align::Start, Align::Center)
+            .expand_width(),
+        label(tr!("paused"))
+            .font(Font::SMALL)
+            .opacity(DIM)
+            .align(Align::End, Align::Center),
+    ]
+    .spacing(9.0)
+    .key(("job-line", job.id.0))
+    .into()
+}
+
+fn jobs_button_line(job: &JobSnapshot) -> View<Message> {
+    if job.is_finished() {
+        return finished_job_line(job);
+    }
+    if job.status == JobStatus::Paused {
+        return paused_job_line(job);
+    }
+    if job.fraction > 0.0 {
+        let pct = (job.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+        return column![
+            row![
+                label(job.description.clone())
+                    .ellipsize()
+                    .align(Align::Start, Align::Center)
+                    .expand_width(),
+                label(format!("{pct}%"))
+                    .font(Font::SMALL)
+                    .opacity(DIM)
+                    .align(Align::End, Align::Center),
+            ]
+            .spacing(6.0),
+            progress(paint::ACCENT, job.fraction as f32),
+        ]
+        .spacing(4.0)
+        .key(("job-line", job.id.0))
+        .into();
+    }
+    row![
+        spinner().align(Align::Start, Align::Center),
+        label(job.description.clone())
+            .ellipsize()
+            .align(Align::Start, Align::Center)
+            .expand_width(),
+    ]
+    .spacing(9.0)
+    .key(("job-line", job.id.0))
+    .into()
+}
+
 /// What shows at the foot of the sidebar while file operations run or have just ended:
 /// a line for each, opening [`jobs_list`].
 pub fn jobs_button(jobs: &JobManager) -> Option<View<Message>> {
@@ -831,72 +980,7 @@ pub fn jobs_button(jobs: &JobManager) -> Option<View<Message>> {
     if shown.is_empty() {
         return None;
     }
-    let lines: Vec<View<Message>> = shown
-        .iter()
-        .map(|job| {
-            if job.is_finished() {
-                let badge: View<Message> = match job.status {
-                    JobStatus::Done => icon("object-select-symbolic", 16.0)
-                        .align(Align::Start, Align::Center)
-                        .into(),
-                    JobStatus::Cancelled => icon("action-unavailable-symbolic", 16.0)
-                        .opacity(DIM)
-                        .align(Align::Start, Align::Center)
-                        .into(),
-                    JobStatus::Failed => icon("dialog-error-symbolic", 16.0)
-                        .foreground(paint::ERROR_TEXT)
-                        .align(Align::Start, Align::Center)
-                        .into(),
-                    _ => icon("object-select-symbolic", 16.0)
-                        .align(Align::Start, Align::Center)
-                        .into(),
-                };
-                let title = label(job.description.clone())
-                    .ellipsize()
-                    .align(Align::Start, Align::Center)
-                    .expand_width();
-                let title = if job.status == JobStatus::Cancelled {
-                    title.opacity(DIM)
-                } else {
-                    title
-                };
-                row![badge, title]
-                    .spacing(9.0)
-                    .key(("job-line", job.id.0))
-                    .into()
-            } else if job.fraction > 0.0 {
-                let pct = (job.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-                column![
-                    row![
-                        label(job.description.clone())
-                            .ellipsize()
-                            .align(Align::Start, Align::Center)
-                            .expand_width(),
-                        label(format!("{pct}%"))
-                            .font(Font::SMALL)
-                            .opacity(DIM)
-                            .align(Align::End, Align::Center),
-                    ]
-                    .spacing(6.0),
-                    progress(paint::ACCENT, job.fraction as f32),
-                ]
-                .spacing(4.0)
-                .key(("job-line", job.id.0))
-                .into()
-            } else {
-                row![
-                    spinner().align(Align::Start, Align::Center),
-                    label(job.description.clone())
-                        .ellipsize()
-                        .align(Align::Start, Align::Center)
-                        .expand_width(),
-                ]
-                .spacing(9.0)
-                .key(("job-line", job.id.0))
-                .into()
-            }
-        })
-        .collect();
+    let lines: Vec<View<Message>> = shown.iter().map(jobs_button_line).collect();
     Some(
         overlay![column(lines).spacing(6.0).margin(Insets::all(10.0))]
             .radius(10.0)
@@ -967,6 +1051,7 @@ mod tests {
             detail: format!("12.3 MB of 210.0 MB, 4 seconds left ({long_name})"),
             fraction: 0.4,
             status: JobStatus::Running,
+            pausable: true,
         });
 
         let driver = Driver::with_size(1280.0, 720.0, |_| PopoverProbe {
@@ -1025,6 +1110,7 @@ mod tests {
                     detail: String::new(),
                     fraction: 1.0,
                     status: JobStatus::Done,
+                    pausable: false,
                 },
                 failure: None,
                 outcome: crate::ops::Outcome::default(),
@@ -1041,5 +1127,90 @@ mod tests {
             assert!(app.jobs.snapshot(id).is_some());
             app
         });
+    }
+
+    struct ButtonsProbe {
+        jobs: JobManager,
+        paused: Vec<JobId>,
+        resumed: Vec<JobId>,
+    }
+
+    impl Component for ButtonsProbe {
+        type Message = Message;
+
+        fn update(&mut self, message: Self::Message) {
+            match message {
+                Message::PauseJob(id) => {
+                    self.paused.push(id);
+                    self.jobs.pause(id);
+                }
+                Message::ResumeJob(id) => {
+                    self.resumed.push(id);
+                    self.jobs.resume(id);
+                }
+                _ => {}
+            }
+        }
+
+        fn view(&self, _: &meridian_toolkit::Context) -> Vec<Surface<Self::Message>> {
+            let sidebar = jobs_button(&self.jobs).unwrap_or_else(empty);
+            let content = meridian_toolkit::column![jobs_list(&self.jobs), sidebar].spacing(8.0);
+            vec![window("jobs-buttons-probe", WindowOptions::new(), content)]
+        }
+    }
+
+    #[test]
+    fn jobs_list_shows_pause_and_resume_buttons_for_pausable_jobs_only() {
+        let mut jobs = JobManager::new();
+        let copy_id = jobs.start(JobKind::Transfer {
+            pairs: vec![(
+                PathBuf::from("/nonexistent/src.bin"),
+                PathBuf::from("/nonexistent/dest"),
+            )],
+            is_move: false,
+        });
+        jobs.on_progress(JobSnapshot {
+            id: copy_id,
+            description: "Copying src.bin".into(),
+            detail: "50 MB of 100 MB".into(),
+            fraction: 0.5,
+            status: JobStatus::Running,
+            pausable: true,
+        });
+        let mut driver = Driver::with_size(640.0, 480.0, |_| ButtonsProbe {
+            jobs,
+            paused: Vec::new(),
+            resumed: Vec::new(),
+        });
+
+        driver.press(&tr!("pause"));
+        assert_eq!(driver.with(|p| p.paused.clone()), vec![copy_id]);
+        assert!(driver.shows(&tr!("paused")));
+
+        driver.press(&tr!("resume"));
+        assert_eq!(driver.with(|p| p.resumed.clone()), vec![copy_id]);
+
+        let mut archive_jobs = JobManager::new();
+        let archive_id = archive_jobs.start(JobKind::Compress {
+            files: vec![PathBuf::from("/nonexistent/a")],
+            dest: PathBuf::from("/nonexistent"),
+            file_name: "out.tar.gz".into(),
+            password: None,
+        });
+        archive_jobs.on_progress(JobSnapshot {
+            id: archive_id,
+            description: "Compressing".into(),
+            detail: String::new(),
+            fraction: 0.25,
+            status: JobStatus::Running,
+            pausable: false,
+        });
+        let non_pausable = Driver::with_size(640.0, 480.0, |_| ButtonsProbe {
+            jobs: archive_jobs,
+            paused: Vec::new(),
+            resumed: Vec::new(),
+        });
+        assert!(!non_pausable.shows(&tr!("pause")));
+        assert!(!non_pausable.shows(&tr!("resume")));
     }
 }

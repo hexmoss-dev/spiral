@@ -25,6 +25,7 @@ struct Entry {
     role: Role,
     started: Instant,
     finished: Option<Instant>,
+    resuming: bool,
 }
 
 /// How a job ended, for the window to tell and to follow.
@@ -90,6 +91,7 @@ impl JobManager {
             detail: String::new(),
             fraction: 0.0,
             status: JobStatus::Running,
+            pausable: kind.is_pausable(),
         };
         let (worker_kind, worker_cancel, tx) =
             (kind.clone(), cancel.clone(), self.events_tx.clone());
@@ -111,6 +113,7 @@ impl JobManager {
                 role,
                 started: Instant::now(),
                 finished: None,
+                resuming: false,
             },
         ));
         id
@@ -135,6 +138,7 @@ impl JobManager {
                 role,
                 started: Instant::now(),
                 finished: Some(Instant::now()),
+                resuming: false,
             },
         ));
         let _ = self.events_tx.send_blocking(JobEvent::Finished {
@@ -148,6 +152,47 @@ impl JobManager {
         if let Some((_, entry)) = self.jobs.iter().find(|(job, _)| *job == id) {
             entry.cancel.cancel();
         }
+    }
+
+    pub fn pause(&mut self, id: JobId) -> bool {
+        let Some((_, entry)) = self.jobs.iter_mut().find(|(job, _)| *job == id) else {
+            return false;
+        };
+        if !entry.snapshot.pausable
+            || entry.finished.is_some()
+            || entry.snapshot.status != JobStatus::Running
+        {
+            return false;
+        }
+        entry.resuming = false;
+        entry.cancel.pause();
+        entry.snapshot.status = JobStatus::Paused;
+        entry.snapshot.detail = crate::tr!("paused");
+        true
+    }
+
+    pub fn resume(&mut self, id: JobId) -> bool {
+        let Some((_, entry)) = self.jobs.iter_mut().find(|(job, _)| *job == id) else {
+            return false;
+        };
+        if !entry.snapshot.pausable
+            || entry.finished.is_some()
+            || entry.snapshot.status != JobStatus::Paused
+        {
+            return false;
+        }
+        entry.resuming = true;
+        entry.cancel.resume();
+        entry.snapshot.status = JobStatus::Running;
+        true
+    }
+
+    #[cfg(test)]
+    pub fn is_paused(&self, id: JobId) -> bool {
+        self.jobs
+            .iter()
+            .find(|(job, _)| *job == id)
+            .is_some_and(|(_, entry)| entry.cancel.is_paused())
     }
 
     #[cfg(test)]
@@ -165,10 +210,22 @@ impl JobManager {
         }
     }
 
-    pub fn on_progress(&mut self, snapshot: JobSnapshot) {
-        if let Some((_, entry)) = self.jobs.iter_mut().find(|(id, _)| *id == snapshot.id) {
-            entry.snapshot = snapshot;
+    pub fn on_progress(&mut self, mut snapshot: JobSnapshot) {
+        let Some((_, entry)) = self.jobs.iter_mut().find(|(id, _)| *id == snapshot.id) else {
+            return;
+        };
+        if entry.finished.is_some() {
+            return;
         }
+        if snapshot.status == JobStatus::Running && entry.cancel.is_paused() {
+            snapshot.status = JobStatus::Paused;
+            snapshot.detail = entry.snapshot.detail.clone();
+        } else if snapshot.status == JobStatus::Paused && entry.resuming {
+            return;
+        } else if snapshot.status == JobStatus::Running {
+            entry.resuming = false;
+        }
+        entry.snapshot = snapshot;
     }
 
     /// A job ended: what the window has to know of it. Undo and redo follow what it did.
@@ -906,6 +963,7 @@ mod tests {
             detail: String::new(),
             fraction: 0.0,
             status: JobStatus::Running,
+            pausable: false,
         };
         mgr.record_spawn_failure(
             id,
@@ -961,10 +1019,12 @@ mod tests {
                         detail: String::new(),
                         fraction: 1.0,
                         status: JobStatus::Done,
+                        pausable: false,
                     },
                     cancel: CancelToken::default(),
                     started: t0,
                     finished: Some(finished_at),
+                    resuming: false,
                 },
             )
         };
@@ -1124,5 +1184,68 @@ mod tests {
             fs::read_to_string(src_tree.join("sub/nested.txt")).unwrap(),
             "nested-src"
         );
+    }
+
+    fn active_entry(id: u64, kind: JobKind, detail: &str, fraction: f64) -> (JobId, Entry) {
+        let pausable = kind.is_pausable();
+        (
+            JobId(id),
+            Entry {
+                snapshot: JobSnapshot {
+                    id: JobId(id),
+                    description: kind.description(),
+                    detail: detail.into(),
+                    fraction,
+                    status: JobStatus::Running,
+                    pausable,
+                },
+                kind,
+                cancel: CancelToken::default(),
+                role: Role::Asked,
+                started: Instant::now(),
+                finished: None,
+                resuming: false,
+            },
+        )
+    }
+
+    #[test]
+    fn pause_and_resume_only_apply_to_pausable_jobs_and_keep_running_count() {
+        let mut mgr = JobManager::new();
+        mgr.jobs.push(active_entry(
+            1,
+            JobKind::Transfer {
+                pairs: vec![(PathBuf::from("/a"), PathBuf::from("/b"))],
+                is_move: false,
+            },
+            "50 MB of 100 MB, 5 seconds left (10 MB/s)",
+            0.5,
+        ));
+        mgr.jobs.push(active_entry(
+            2,
+            JobKind::Compress {
+                files: vec![PathBuf::from("/a")],
+                dest: PathBuf::from("/b"),
+                file_name: "archive.tar.gz".into(),
+                password: None,
+            },
+            "",
+            0.2,
+        ));
+
+        assert!(!mgr.pause(JobId(2)));
+        assert!(!mgr.is_paused(JobId(2)));
+        assert_eq!(mgr.snapshot(JobId(2)).unwrap().status, JobStatus::Running);
+
+        assert!(mgr.pause(JobId(1)));
+        assert!(mgr.is_paused(JobId(1)));
+        assert_eq!(mgr.snapshot(JobId(1)).unwrap().status, JobStatus::Paused);
+        assert!(!mgr.pause(JobId(1)));
+        assert_eq!(mgr.running(), 2);
+
+        assert!(mgr.resume(JobId(1)));
+        assert!(!mgr.is_paused(JobId(1)));
+        assert_eq!(mgr.snapshot(JobId(1)).unwrap().status, JobStatus::Running);
+        assert!(!mgr.resume(JobId(1)));
     }
 }

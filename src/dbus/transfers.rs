@@ -29,6 +29,8 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum TransferEvent {
     /// Whether the shell currently displays reported transfers in the dock.
     Shown(bool),
+    Pause(JobId),
+    Resume(JobId),
     Cancel(JobId),
     Open(Option<String>),
 }
@@ -37,6 +39,7 @@ pub enum TransferEvent {
 pub enum TransferState {
     Running,
     Waiting,
+    Paused,
     Done,
     Cancelled,
     Failed,
@@ -47,6 +50,7 @@ impl TransferState {
         match status {
             JobStatus::Running => Self::Running,
             JobStatus::Waiting => Self::Waiting,
+            JobStatus::Paused => Self::Paused,
             JobStatus::Done => Self::Done,
             JobStatus::Cancelled => Self::Cancelled,
             JobStatus::Failed => Self::Failed,
@@ -57,6 +61,7 @@ impl TransferState {
         match self {
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Paused => "paused",
             Self::Done => "done",
             Self::Cancelled => "cancelled",
             Self::Failed => "failed",
@@ -71,6 +76,7 @@ pub struct TransferReport {
     pub detail: String,
     pub progress: f64,
     pub state: TransferState,
+    pub pausable: bool,
     pub cancellable: bool,
     pub can_open: bool,
     pub app_id: &'static str,
@@ -97,6 +103,7 @@ impl TransferReport {
             detail: snapshot.detail.clone(),
             progress,
             state: TransferState::from_job_status(snapshot.status),
+            pausable: snapshot.pausable && !snapshot.is_finished(),
             cancellable: !snapshot.is_finished(),
             can_open,
             app_id,
@@ -104,11 +111,12 @@ impl TransferReport {
     }
 
     pub fn to_properties(&self) -> HashMap<&'static str, Value<'_>> {
-        let mut props = HashMap::with_capacity(7);
+        let mut props = HashMap::with_capacity(8);
         props.insert("title", Value::from(self.title.as_str()));
         props.insert("detail", Value::from(self.detail.as_str()));
         props.insert("progress", Value::from(self.progress));
         props.insert("state", Value::from(self.state.as_str()));
+        props.insert("pausable", Value::from(self.pausable));
         props.insert("cancellable", Value::from(self.cancellable));
         props.insert("can-open", Value::from(self.can_open));
         props.insert("app-id", Value::from(self.app_id));
@@ -293,13 +301,18 @@ impl ReportTracker {
             entry.last_sent = now;
             if matches!(
                 entry.report.state,
-                TransferState::Running | TransferState::Waiting
+                TransferState::Running | TransferState::Waiting | TransferState::Paused
             ) {
                 reports.push(entry.report.clone());
             }
         }
         reports
     }
+}
+
+fn parse_job_id(message: &zbus::Message) -> Option<JobId> {
+    let (raw_id,): (String,) = message.body().deserialize().ok()?;
+    raw_id.parse::<u64>().ok().map(JobId)
 }
 
 fn parse_signal(message: &zbus::Message, expected_owner: Option<&str>) -> Option<TransferEvent> {
@@ -310,11 +323,9 @@ fn parse_signal(message: &zbus::Message, expected_owner: Option<&str>) -> Option
         return None;
     }
     match header.member().map(MemberName::as_str) {
-        Some("Cancel") => {
-            let (raw_id,): (String,) = message.body().deserialize().ok()?;
-            let id = raw_id.parse::<u64>().ok()?;
-            Some(TransferEvent::Cancel(JobId(id)))
-        }
+        Some("Pause") => parse_job_id(message).map(TransferEvent::Pause),
+        Some("Resume") => parse_job_id(message).map(TransferEvent::Resume),
+        Some("Cancel") => parse_job_id(message).map(TransferEvent::Cancel),
         Some("Open") => {
             let (_raw_id, token): (String, String) = message.body().deserialize().ok()?;
             Some(TransferEvent::Open((!token.is_empty()).then_some(token)))
@@ -590,6 +601,7 @@ mod tests {
             detail: "50 MB of 100 MB".into(),
             fraction,
             status,
+            pausable: true,
         }
     }
 
@@ -783,5 +795,70 @@ mod tests {
             started.elapsed() < Duration::from_millis(200),
             "closed client must not wait for FLUSH_TIMEOUT"
         );
+    }
+
+    #[test]
+    fn report_encodes_paused_state_pausable_flag_and_republishes_paused_entries() {
+        let mut paused_snap = snapshot(20, 0.5, JobStatus::Paused);
+        paused_snap.pausable = true;
+        let report = TransferReport::from_snapshot(&paused_snap, true, APP_ID);
+        assert_eq!(report.state, TransferState::Paused);
+        assert!(report.pausable);
+        assert!(report.cancellable);
+        let props = report.to_properties();
+        assert_eq!(props.get("state"), Some(&Value::from("paused")));
+        assert_eq!(props.get("pausable"), Some(&Value::from(true)));
+
+        let mut non_pausable = snapshot(21, 0.3, JobStatus::Running);
+        non_pausable.pausable = false;
+        let non_pausable_report = TransferReport::from_snapshot(&non_pausable, true, APP_ID);
+        assert!(!non_pausable_report.pausable);
+        assert_eq!(
+            non_pausable_report.to_properties().get("pausable"),
+            Some(&Value::from(false))
+        );
+
+        let mut finished = snapshot(22, 1.0, JobStatus::Done);
+        finished.pausable = true;
+        let finished_report = TransferReport::from_snapshot(&finished, true, APP_ID);
+        assert!(!finished_report.pausable);
+
+        let mut tracker = ReportTracker::default();
+        let t0 = Instant::now();
+        tracker.record(report, t0);
+        tracker.record(finished_report, t0);
+        let republished = tracker.republish_all(t0 + Duration::from_millis(10));
+        assert_eq!(republished.len(), 1);
+        assert_eq!(republished[0].id, JobId(20));
+        assert_eq!(republished[0].state, TransferState::Paused);
+    }
+
+    #[test]
+    fn parse_signal_authenticates_shell_owner_and_decodes_pause_and_resume() {
+        let pause = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Pause")
+            .unwrap()
+            .sender(":1.50")
+            .unwrap()
+            .build(&("7",))
+            .unwrap();
+        assert_eq!(
+            parse_signal(&pause, Some(":1.50")),
+            Some(TransferEvent::Pause(JobId(7)))
+        );
+        assert_eq!(parse_signal(&pause, Some(":1.99")), None);
+        assert_eq!(parse_signal(&pause, None), None);
+
+        let resume = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Resume")
+            .unwrap()
+            .sender(":1.50")
+            .unwrap()
+            .build(&("7",))
+            .unwrap();
+        assert_eq!(
+            parse_signal(&resume, Some(":1.50")),
+            Some(TransferEvent::Resume(JobId(7)))
+        );
+        assert_eq!(parse_signal(&resume, Some(":1.99")), None);
+        assert_eq!(parse_signal(&resume, None), None);
     }
 }

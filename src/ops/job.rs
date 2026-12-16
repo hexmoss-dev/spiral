@@ -191,6 +191,11 @@ impl JobKind {
         }
     }
 
+    /// Whether this operation can be paused and resumed mid-run.
+    pub fn is_pausable(&self) -> bool {
+        matches!(self, Self::Transfer { .. })
+    }
+
     /// What the job did, said once it is done.
     pub fn done_message(&self) -> String {
         match self {
@@ -332,6 +337,7 @@ pub enum JobStatus {
     Running,
     /// A question is on screen.
     Waiting,
+    Paused,
     Done,
     Cancelled,
     Failed,
@@ -346,6 +352,7 @@ pub struct JobSnapshot {
     pub detail: String,
     pub fraction: f64,
     pub status: JobStatus,
+    pub pausable: bool,
 }
 
 impl JobSnapshot {
@@ -444,5 +451,50 @@ mod tests {
     fn a_file_is_named_by_its_last_component() {
         assert_eq!(name(Path::new("/home/me/a b.txt")), "a b.txt");
         assert_eq!(name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn only_transfers_are_pausable_and_paused_status_stays_active() {
+        let copy = JobKind::Transfer {
+            pairs: vec![(p("/a"), p("/b"))],
+            is_move: false,
+        };
+        let mv = JobKind::Transfer {
+            pairs: vec![(p("/a"), p("/b"))],
+            is_move: true,
+        };
+        let compress = JobKind::Compress {
+            files: vec![p("/a")],
+            dest: p("/b"),
+            file_name: "out.tar.gz".into(),
+            password: None,
+        };
+        let extract = JobKind::Extract {
+            archives: vec![p("/a.tar.gz")],
+            dest: p("/b"),
+        };
+        let rename = JobKind::Rename {
+            renames: vec![(p("/a"), "b".into())],
+        };
+        let mkdir = JobKind::CreateFolder {
+            parent: p("/"),
+            name: "dir".into(),
+        };
+        assert!(copy.is_pausable());
+        assert!(mv.is_pausable());
+        assert!(!compress.is_pausable());
+        assert!(!extract.is_pausable());
+        assert!(!rename.is_pausable());
+        assert!(!mkdir.is_pausable());
+
+        let paused = JobSnapshot {
+            id: JobId(1),
+            description: copy.description(),
+            detail: "Paused".into(),
+            fraction: 0.5,
+            status: JobStatus::Paused,
+            pausable: true,
+        };
+        assert!(!paused.is_finished());
     }
 }
