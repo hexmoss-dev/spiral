@@ -4,7 +4,7 @@
 %global app_id io.github.meridian_de.spiral
 
 Name:           spiral
-Version:        0.22.0
+Version:        0.23.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -336,6 +336,12 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Wed Dec 16 2026 sachesi <xsachesi@pm.me> - 0.23.0-1
+- Release 0.23.0 against Meridian 0.4.0
+- Report active transfers to the dock applet and unify drive handling through meridian-drives
+- Add stacked thumbnail drag cards, Selection Mode controls, compact tile hitboxes, and localized size units
+- Guard destination replacements, FUSE busy unmounts and symlinks, MTP/WebDAV transfers, and async preferences writes
+
 * Mon Dec 14 2026 sachesi <xsachesi@pm.me> - 0.22.0-1
 - Release 0.22.0 against Meridian 0.3.0
 - Split Fedora packaging into desktop, portal, and VFS subpackages
