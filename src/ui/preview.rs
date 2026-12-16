@@ -10,14 +10,16 @@ use std::time::Duration;
 use meridian_style::DIM;
 use meridian_toolkit::video::{VideoEvent, VideoPlayer};
 use meridian_toolkit::{
-    Align, Axis, Display, Drag, DragPhase, Font, Insets, KeptPicture, Phase, Pinch, ScrollDelta,
-    Transform, View, WidgetInput, WidgetLayout, WidgetLook, capsule, column, dialog,
-    fitted_picture, icon_button, label, lazy_grid, overlay, row, scroll, spinner, themed_icon,
+    Align, CodeEditorHandle, Display, Drag, DragPhase, Font, Insets, KeptPicture, Phase, Pinch,
+    ScrollDelta, SyntaxHighlighter, Transform, View, Widget, WidgetAccess, WidgetInput,
+    WidgetLayout, WidgetLook, capsule, code_editor, column, dialog, fitted_picture, icon_button,
+    label, overlay, spinner, themed_icon,
 };
 
 use crate::file_utils::{self, FileEntry};
 use crate::tr;
 use crate::ui::state::{DragStep, Message, WindowId};
+use crate::ui::syntax::SyntectHighlighter;
 
 /// How much of a text file is read; a log of any size still opens at once.
 const TEXT_LIMIT: usize = 256 * 1024;
@@ -33,12 +35,6 @@ pub(crate) const LOAD_DELAY: Duration = Duration::from_millis(120);
 /// How long a preview waits before it shows, for its file's shape and picture: one that
 /// comes sooner opens the card at its own size, with nothing in its place before.
 pub(crate) const REVEAL_DELAY: Duration = Duration::from_millis(150);
-/// A monospace character's advance and a line's height, in the font's size.
-const MONOSPACE_ADVANCE: f32 = 0.6;
-const MONOSPACE_LINE: f32 = 1.45;
-/// Between the line numbers and the lines, and around the text.
-const GUTTER_GAP: f32 = 12.0;
-const TEXT_MARGIN: f32 = 12.0;
 /// How many characters wide a tab is drawn.
 const TAB_WIDTH: usize = 4;
 /// How much of the window the preview may take, and the room it has while the window has
@@ -94,7 +90,7 @@ impl Drop for TempDirGuard {
 pub enum Shown {
     #[default]
     Nothing,
-    Text(Arc<TextLines>),
+    Text(TextPreview),
     /// A picture, and its own size upright where its header says it.
     Picture(PathBuf, Option<(f32, f32)>),
     /// The pages of a PDF, each drawn once it is turned to, and the size of the first.
@@ -176,59 +172,88 @@ fn upright_video((w, h): (u32, u32), transform: Transform) -> (f32, f32) {
     }
 }
 
-/// The lines of a text file as they are drawn, tabs spread out, and how many characters
-/// the widest takes.
-#[derive(Debug, Default, PartialEq)]
-pub struct TextLines {
-    pub lines: Vec<String>,
-    pub widest: usize,
+/// Loaded text content for a preview, bounded to [`TEXT_LIMIT`] bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextPreview {
+    pub text: Arc<str>,
+    pub truncated: bool,
 }
 
-impl TextLines {
-    fn of(text: &str) -> Self {
-        let mut lines: Vec<String> = text.lines().map(spread_tabs).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        let widest = lines.iter().map(|line| columns(line)).max().unwrap_or(0);
-        Self { lines, widest }
-    }
-}
-
-/// `line` with each tab spread to the next tab stop.
-fn spread_tabs(line: &str) -> String {
-    if !line.contains('\t') {
-        return line.to_owned();
-    }
-    let mut spread = String::with_capacity(line.len() + TAB_WIDTH);
-    let mut at = 0;
-    for c in line.chars() {
-        if c == '\t' {
-            let to = (at / TAB_WIDTH + 1) * TAB_WIDTH;
-            spread.extend(std::iter::repeat_n(' ', to - at));
-            at = to;
-        } else {
-            spread.push(c);
-            at += char_columns(c);
+impl TextPreview {
+    #[cfg(test)]
+    pub(crate) fn full(text: &str) -> Self {
+        Self {
+            text: Arc::from(text),
+            truncated: false,
         }
     }
-    spread
+
+    fn from_limited_bytes(mut bytes: Vec<u8>) -> Self {
+        let truncated = bytes.len() > TEXT_LIMIT;
+        if truncated {
+            bytes.truncate(TEXT_LIMIT);
+            trim_incomplete_utf8_tail(&mut bytes);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        Self {
+            text: Arc::from(text.as_ref()),
+            truncated,
+        }
+    }
 }
 
-/// How many monospace cells `line` takes.
-fn columns(line: &str) -> usize {
-    line.chars().map(char_columns).sum()
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    let Some(mut start) = bytes.len().checked_sub(1) else {
+        return;
+    };
+    let floor = bytes.len().saturating_sub(4);
+    while start > floor && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    if let Err(err) = std::str::from_utf8(&bytes[start..])
+        && err.error_len().is_none()
+    {
+        bytes.truncate(start + err.valid_up_to());
+    }
 }
 
-/// How many monospace cells `c` takes: two for the wide characters of East Asian
-/// scripts, which monospace fonts draw twice as wide.
-fn char_columns(c: char) -> usize {
-    let wide = matches!(u32::from(c),
-        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1F64F
-        | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD);
-    if wide { 2 } else { 1 }
+/// Read-only code editor handle and syntax highlighter held on the UI thread.
+#[derive(Clone)]
+pub struct TextEditor {
+    pub(crate) handle: CodeEditorHandle,
+    pub(crate) highlighter: Rc<SyntectHighlighter>,
+    pub(crate) truncated: bool,
+}
+
+impl TextEditor {
+    pub(crate) fn new(path: &Path, preview: &TextPreview) -> Self {
+        let handle = CodeEditorHandle::from_str(&preview.text);
+        let first_line = preview.text.lines().next();
+        let highlighter = Rc::new(SyntectHighlighter::for_document(Some(path), first_line));
+        Self {
+            handle,
+            highlighter,
+            truncated: preview.truncated,
+        }
+    }
+}
+
+impl PartialEq for TextEditor {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+            && Rc::ptr_eq(&self.highlighter, &other.highlighter)
+            && self.truncated == other.truncated
+    }
+}
+
+impl std::fmt::Debug for TextEditor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TextEditor")
+            .field("handle", &self.handle)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 /// The picture a preview has read ahead of showing it, kept read while the preview
@@ -290,6 +315,7 @@ pub struct Preview {
     /// its place and shape.
     pub picture_read: bool,
     pub reading: Option<Reading>,
+    pub text_editor: Option<TextEditor>,
     pub video: Option<Video>,
     /// Bumped when the video worker reports position or state changes so controls redraw.
     pub video_tick: u64,
@@ -311,9 +337,19 @@ impl Preview {
             revealed: false,
             picture_read: false,
             reading: None,
+            text_editor: None,
             video: None,
             video_tick: 0,
         }
+    }
+
+    pub(crate) fn apply_loaded(&mut self, shown: Shown) {
+        self.text_editor = match &shown {
+            Shown::Text(text) => Some(TextEditor::new(&self.entry.path, text)),
+            _ => None,
+        };
+        self.shown = shown;
+        self.loading = false;
     }
 
     /// The preview of `entry`, stepped to from this one: shown at once, in this one's
@@ -614,14 +650,15 @@ pub(crate) fn load(entry: &FileEntry) -> Shown {
     if db.is_a(mime, "text/plain")
         && let Ok(file) = fs::File::open(&entry.path)
     {
-        let mut bytes = Vec::with_capacity(TEXT_LIMIT.min(entry.size as usize));
+        let cap = (TEXT_LIMIT + 1).min(entry.size.saturating_add(1) as usize);
+        let mut bytes = Vec::with_capacity(cap);
         if std::io::Read::read_to_end(
-            &mut std::io::Read::take(file, TEXT_LIMIT as u64),
+            &mut std::io::Read::take(file, (TEXT_LIMIT + 1) as u64),
             &mut bytes,
         )
         .is_ok()
         {
-            return Shown::Text(Arc::new(TextLines::of(&String::from_utf8_lossy(&bytes))));
+            return Shown::Text(TextPreview::from_limited_bytes(bytes));
         }
     }
     match &entry.thumbnail {
@@ -763,7 +800,14 @@ fn build_card(win_id: WindowId, preview: &Preview, shape: (f32, f32)) -> View<Me
         video_page(win_id, video, shape)
     } else {
         match (&preview.shown, preview.loading) {
-            (Shown::Text(text), _) => text_page(text, shape),
+            (Shown::Text(text), _) => match &preview.text_editor {
+                Some(editor) => text_page(editor, preview.generation, shape),
+                None => text_page(
+                    &TextEditor::new(&preview.entry.path, text),
+                    preview.generation,
+                    shape,
+                ),
+            },
             (Shown::Picture(..) | Shown::Pages { .. }, _) => picture_page(win_id, preview, shape),
             (Shown::Nothing | Shown::VideoShape(_), true) => {
                 loading_frame(preview.entry.thumbnail.as_ref(), shape)
@@ -827,40 +871,32 @@ fn video_page(win_id: WindowId, video: &Video, shape: (f32, f32)) -> View<Messag
         .into()
 }
 
-/// Text to read: numbered down the side, its lines as written and scrolled sideways for
-/// the long ones, since source is read the way it was written. Only the lines in sight
-/// are laid out, so a long file opens as fast as a short one.
-fn text_page<M: 'static>(text: &Arc<TextLines>, shape: (f32, f32)) -> View<M> {
-    let size = Font::MONOSPACE.pixels();
-    let (advance, line) = (size * MONOSPACE_ADVANCE, (size * MONOSPACE_LINE).round());
-    let count = text.lines.len();
-    #[expect(clippy::cast_precision_loss, reason = "a count of characters")]
-    let (gutter, wide) = (
-        count.to_string().len() as f32 * advance,
-        text.widest as f32 * advance,
-    );
-    let width = (gutter + GUTTER_GAP + wide).ceil();
-    let lines = Arc::clone(text);
-    let rows = lazy_grid(1, count, (width, line), move |at| {
-        row![
-            overlay![
-                label((at + 1).to_string())
-                    .font(Font::MONOSPACE)
-                    .opacity(DIM)
-                    .align(Align::End, Align::Center)
-            ]
-            .min_size(gutter, line)
-            .max_width(gutter),
-            label(lines.lines.get(at).cloned().unwrap_or_default())
-                .font(Font::MONOSPACE)
-                .align(Align::Start, Align::Center),
-        ]
-        .spacing(GUTTER_GAP)
-    });
-    let page = scroll(Axis::Down, rows.margin(Insets::all(TEXT_MARGIN)))
-        .min_size(0.0, shape.1)
-        .max_height(shape.1);
-    scroll(Axis::Across, page)
+/// Read-only syntax-highlighted text preview backed by [`meridian_toolkit::CodeEditor`].
+fn text_page<M: 'static>(editor: &TextEditor, key_id: u64, shape: (f32, f32)) -> View<M> {
+    let code = code_editor(&editor.handle)
+        .highlighter_rc(Rc::clone(&editor.highlighter) as Rc<dyn SyntaxHighlighter>)
+        .show_line_numbers(true)
+        .highlight_current_line(false)
+        .word_wrap(false)
+        .read_only(true)
+        .tab_width(TAB_WIDTH)
+        .accessible_name(tr!("quick-preview"))
+        .key(("preview-code", key_id));
+    if !editor.truncated {
+        return code
+            .min_size(shape.0, shape.1)
+            .max_width(shape.0)
+            .max_height(shape.1)
+            .into();
+    }
+    let notice = label(tr!(
+        "preview-truncated",
+        limit = crate::prefs::size(TEXT_LIMIT as u64)
+    ))
+    .font(Font::SMALL)
+    .opacity(DIM)
+    .margin(Insets::xy(12.0, 6.0));
+    column![code.expand(), notice]
         .min_size(shape.0, shape.1)
         .max_width(shape.0)
         .max_height(shape.1)
@@ -998,6 +1034,8 @@ fn info_page<M: 'static>(entry: &FileEntry, shape: (f32, f32)) -> View<M> {
 pub(crate) fn quick_card<M: Clone + 'static>(
     entry: &FileEntry,
     shown: &Shown,
+    text_editor: Option<&TextEditor>,
+    generation: u64,
     loading: bool,
     window: Option<(f32, f32)>,
     on_close: M,
@@ -1021,7 +1059,10 @@ pub(crate) fn quick_card<M: Clone + 'static>(
         },
     };
     let body: View<M> = match (shown, loading) {
-        (Shown::Text(text), _) => text_page(text, shape),
+        (Shown::Text(text), _) => match text_editor {
+            Some(editor) => text_page(editor, generation, shape),
+            None => text_page(&TextEditor::new(&entry.path, text), generation, shape),
+        },
         (Shown::Picture(path, _), _) => fitted_frame(path.clone(), shape),
         (Shown::Pages { pages, .. }, _) => loading_frame(
             pages.first().and_then(|p| p.as_ref().map(|r| &r.path)),
@@ -1132,11 +1173,19 @@ mod tests {
     }
 
     #[test]
-    fn text_is_drawn_with_its_tabs_spread_and_as_wide_as_its_widest_line() {
-        let text = TextLines::of("a\tb\n\tc\n漢字x\n");
-        assert_eq!(text.lines, ["a   b", "    c", "漢字x"]);
-        assert_eq!(text.widest, 5);
-        assert_eq!(TextLines::of("").lines, [""], "an empty file has a line");
+    fn text_preview_caps_large_files_without_splitting_utf8_sequences() {
+        let short = TextPreview::from_limited_bytes(b"let x = 1;\n".to_vec());
+        assert!(!short.truncated);
+        assert_eq!(short.text.as_ref(), "let x = 1;\n");
+
+        // Place a 3-byte character so TEXT_LIMIT cuts through its middle.
+        let mut oversized = vec![b'a'; TEXT_LIMIT - 1];
+        oversized.extend_from_slice("漢".as_bytes());
+        oversized.push(b'z');
+        let clipped = TextPreview::from_limited_bytes(oversized);
+        assert!(clipped.truncated);
+        assert_eq!(clipped.text.len(), TEXT_LIMIT - 1);
+        assert!(!clipped.text.contains('\u{FFFD}'));
     }
 
     #[test]

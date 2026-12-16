@@ -63,6 +63,7 @@ enum Mode {
 struct ChooserPreview {
     entry: FileEntry,
     shown: crate::ui::preview::Shown,
+    text_editor: Option<crate::ui::preview::TextEditor>,
     loading: bool,
     generation: u64,
 }
@@ -965,6 +966,7 @@ impl PortalApp {
             s.preview = Some(ChooserPreview {
                 entry: entry.clone(),
                 shown: crate::ui::preview::Shown::Nothing,
+                text_editor: None,
                 loading: true,
                 generation,
             });
@@ -1357,6 +1359,12 @@ impl PortalApp {
                     && let Some(preview) = &mut s.preview
                     && preview.generation == generation
                 {
+                    preview.text_editor = match &shown {
+                        crate::ui::preview::Shown::Text(text) => Some(
+                            crate::ui::preview::TextEditor::new(&preview.entry.path, text),
+                        ),
+                        _ => None,
+                    };
                     preview.shown = shown;
                     preview.loading = false;
                 }
@@ -2617,6 +2625,8 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         overlays.push(crate::ui::preview::quick_card(
             &preview.entry,
             &preview.shown,
+            preview.text_editor.as_ref(),
+            preview.generation,
             preview.loading,
             s.window_size,
             Message::DismissPreview(id),

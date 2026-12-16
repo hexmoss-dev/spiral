@@ -766,3 +766,4 @@ unit-mib = MiB
 unit-gib = GiB
 unit-tib = TiB
 unit-pib = PiB
+preview-truncated = Showing the first { $limit } of this file.
