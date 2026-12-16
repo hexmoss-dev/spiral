@@ -1543,6 +1543,8 @@ pub enum Message {
     OpenSelectPattern(WindowId),
     SelectPatternInput(WindowId, String),
     ConfirmSelectPattern(WindowId),
+    PauseJob(JobId),
+    ResumeJob(JobId),
     CancelJob(JobId),
     DismissDialog(WindowId),
     DismissToast(WindowId),

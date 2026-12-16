@@ -11,9 +11,8 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, Timespec, Timestamps};
@@ -48,17 +47,78 @@ pub enum JobEvent {
     },
 }
 
-/// Stops a job at the next step it takes.
+#[derive(Default)]
+struct CancelState {
+    paused: bool,
+    cancelled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlState {
+    Running,
+    Paused,
+    Cancelled,
+}
+
+/// Stops a job or holds it paused at the next checkpoint.
 #[derive(Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<(Mutex<CancelState>, Condvar)>);
 
 impl CancelToken {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.0;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        cvar.notify_all();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        let (lock, _) = &*self.0;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    pub fn pause(&self) {
+        let (lock, cvar) = &*self.0;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.paused = true;
+        cvar.notify_all();
+    }
+
+    pub fn resume(&self) {
+        let (lock, cvar) = &*self.0;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.paused = false;
+        cvar.notify_all();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        let (lock, _) = &*self.0;
+        let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.paused && !state.cancelled
+    }
+
+    fn state(&self) -> ControlState {
+        let (lock, _) = &*self.0;
+        let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            ControlState::Cancelled
+        } else if state.paused {
+            ControlState::Paused
+        } else {
+            ControlState::Running
+        }
+    }
+
+    /// Blocks while paused until resumed or cancelled; returns `false` if cancelled.
+    fn wait_until_resumed(&self) -> bool {
+        let (lock, cvar) = &*self.0;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.paused && !state.cancelled {
+            state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        !state.cancelled
     }
 }
 
@@ -80,7 +140,14 @@ pub fn execute(
     tx: async_channel::Sender<JobEvent>,
     create_dest_dirs: bool,
 ) {
-    let mut run = Run::new(id, kind.description(), cancel, tx, create_dest_dirs);
+    let mut run = Run::new(
+        id,
+        kind.description(),
+        kind.is_pausable(),
+        cancel,
+        tx,
+        create_dest_dirs,
+    );
     run.report(true);
     let result = run.run(kind);
     let (status, failure) = match result {
@@ -93,7 +160,7 @@ pub fn execute(
         JobStatus::Done => snapshot.fraction = 1.0,
         JobStatus::Cancelled => snapshot.detail = tr!("cancelled"),
         JobStatus::Failed => snapshot.detail = tr!("failed"),
-        JobStatus::Running | JobStatus::Waiting => {}
+        JobStatus::Running | JobStatus::Waiting | JobStatus::Paused => {}
     }
     // The window may be gone, and the job with it.
     let _ = run.tx.send_blocking(JobEvent::Finished {
@@ -107,6 +174,7 @@ pub fn execute(
 pub(super) struct Run {
     id: JobId,
     description: String,
+    pausable: bool,
     cancel: CancelToken,
     tx: async_channel::Sender<JobEvent>,
     pub(super) files_done: u64,
@@ -123,7 +191,7 @@ pub(super) struct Run {
     pub(super) outcome: Outcome,
     apply_all: Option<Resolution>,
     /// When the work itself began, for speed and time left; moved on by the time a
-    /// question was on screen.
+    /// question was on screen or the job was paused.
     started: Instant,
     last_report: Option<Instant>,
     /// What it is doing, in place of how far it is, where that says more.
@@ -133,12 +201,15 @@ pub(super) struct Run {
     create_dest_dirs: bool,
     /// Reusable userspace scratch buffer when `copy_file_range` falls back to read/write.
     copy_buf: Vec<u8>,
+    #[cfg(test)]
+    on_chunk: Option<Box<dyn FnMut(u64) + Send>>,
 }
 
 impl Run {
     fn new(
         id: JobId,
         description: String,
+        pausable: bool,
         cancel: CancelToken,
         tx: async_channel::Sender<JobEvent>,
         create_dest_dirs: bool,
@@ -146,6 +217,7 @@ impl Run {
         Self {
             id,
             description,
+            pausable,
             cancel,
             tx,
             files_done: 0,
@@ -161,6 +233,8 @@ impl Run {
             detail: None,
             create_dest_dirs,
             copy_buf: Vec::new(),
+            #[cfg(test)]
+            on_chunk: None,
         }
     }
 
@@ -176,6 +250,27 @@ impl Run {
         }
     }
 
+    pub(super) fn check_pause_or_cancel(&mut self) -> Res<()> {
+        if !self.pausable {
+            return self.check();
+        }
+        match self.cancel.state() {
+            ControlState::Cancelled => return Err(Fail::Cancelled),
+            ControlState::Running => return Ok(()),
+            ControlState::Paused => {}
+        }
+        let since = Instant::now();
+        let paused = self.snapshot(JobStatus::Paused);
+        self.last_report = Some(since);
+        let _ = self.tx.send_blocking(JobEvent::Progress(paused));
+        if !self.cancel.wait_until_resumed() {
+            return Err(Fail::Cancelled);
+        }
+        self.started += since.elapsed();
+        self.report(true);
+        Ok(())
+    }
+
     /// Counting is over; the clock for speed and time left starts now.
     pub(super) fn start_clock(&mut self) {
         self.started = Instant::now();
@@ -185,6 +280,74 @@ impl Run {
     pub(super) fn set_detail(&mut self, detail: Option<String>) {
         self.detail = detail;
         self.report(true);
+    }
+
+    fn paused_detail(&self, bytes_total: u64, files_total: u64) -> String {
+        if bytes_total > 0 {
+            let done = tr!(
+                "done-of-total",
+                done = crate::prefs::size(self.bytes_done),
+                total = crate::prefs::size(bytes_total)
+            );
+            format!("{done} · {}", tr!("paused"))
+        } else if self.files_done > 0 && files_total > 0 {
+            let done = tr!(
+                "done-of-total-file",
+                done = self.files_done,
+                total = files_total
+            );
+            format!("{done} · {}", tr!("paused"))
+        } else {
+            tr!("paused")
+        }
+    }
+
+    fn detail_for(&self, status: JobStatus, bytes_total: u64, files_total: u64) -> String {
+        if status == JobStatus::Paused {
+            return self.paused_detail(bytes_total, files_total);
+        }
+        if let Some(detail) = &self.detail {
+            return detail.clone();
+        }
+        if bytes_total == 0 {
+            return tr!(
+                "done-of-total-file",
+                done = self.files_done,
+                total = files_total
+            );
+        }
+        let done = self.bytes_done;
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let detail = tr!(
+            "done-of-total",
+            done = crate::prefs::size(done),
+            total = crate::prefs::size(bytes_total)
+        );
+        // A rate needs a second of history before it means anything.
+        if done == 0 || done >= bytes_total || elapsed < 1.0 {
+            return detail;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a rate to show")]
+        let rate = done as f64 / elapsed;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "seconds left, rounded up, from a positive rate"
+        )]
+        let left = ((bytes_total - done) as f64 / rate).ceil() as u64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a positive rate in bytes"
+        )]
+        let rate = rate as u64;
+        tr!(
+            "done-time-left-rate-s",
+            done = detail,
+            time = crate::ops::job::time_left(left),
+            rate = crate::prefs::size(rate)
+        )
     }
 
     fn snapshot(&self, status: JobStatus) -> JobSnapshot {
@@ -204,54 +367,14 @@ impl Run {
         } else {
             0.0
         };
-        let detail = if let Some(detail) = &self.detail {
-            detail.clone()
-        } else if bytes_total > 0 {
-            let done = self.bytes_done;
-            let elapsed = self.started.elapsed().as_secs_f64();
-            let mut detail = tr!(
-                "done-of-total",
-                done = crate::prefs::size(done),
-                total = crate::prefs::size(bytes_total)
-            );
-            // A rate needs a second of history before it means anything.
-            if done > 0 && done < bytes_total && elapsed >= 1.0 {
-                #[expect(clippy::cast_precision_loss, reason = "a rate to show")]
-                let rate = done as f64 / elapsed;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    clippy::cast_precision_loss,
-                    reason = "seconds left, rounded up, from a positive rate"
-                )]
-                let left = ((bytes_total - done) as f64 / rate).ceil() as u64;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "a positive rate in bytes"
-                )]
-                let rate = rate as u64;
-                detail = tr!(
-                    "done-time-left-rate-s",
-                    done = detail,
-                    time = crate::ops::job::time_left(left),
-                    rate = crate::prefs::size(rate)
-                );
-            }
-            detail
-        } else {
-            tr!(
-                "done-of-total-file",
-                done = self.files_done,
-                total = files_total
-            )
-        };
+        let detail = self.detail_for(status, bytes_total, files_total);
         JobSnapshot {
             id: self.id,
             description: self.description.clone(),
             detail,
             fraction: fraction.clamp(0.0, 1.0),
             status,
+            pausable: self.pausable,
         }
     }
 
@@ -350,7 +473,7 @@ impl Run {
                 let dir = parent.join(folder);
                 fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
                 self.outcome.created.push(dir.clone());
-                self.count(files);
+                self.count(files)?;
                 for src in files {
                     if let Some(went) = self.transfer_one(src, &dir, &name(src), true)? {
                         self.outcome.moved.push((src.clone(), went.path));
@@ -359,7 +482,7 @@ impl Run {
             }
             JobKind::Unfold { folder, pairs } => {
                 let items: Vec<PathBuf> = pairs.iter().map(|(item, _)| item.clone()).collect();
-                self.count(&items);
+                self.count(&items)?;
                 for (item, to) in pairs {
                     if let Some(went) = self.transfer_one(item, to, &name(item), true)? {
                         self.outcome.moved.push((item.clone(), went.path));
@@ -374,7 +497,7 @@ impl Run {
                 files,
                 folders,
             } => {
-                self.count(std::slice::from_ref(folder));
+                self.count(std::slice::from_ref(folder))?;
                 // A mode is set on an item whatever it weighs, so this one goes by items.
                 self.bytes_total = 0;
                 let mut failed = 0u32;
@@ -449,11 +572,11 @@ impl Run {
             self.start_clock();
         } else {
             let sources: Vec<PathBuf> = pairs.iter().map(|(src, _)| src.clone()).collect();
-            self.count(&sources);
+            self.count(&sources)?;
         }
         let mut warned = false;
         for (src, dest_dir) in pairs {
-            self.check()?;
+            self.check_pause_or_cancel()?;
             let same_parent = same_dir(src.parent(), dest_dir);
             if same_parent && is_move {
                 continue;
@@ -588,25 +711,24 @@ impl Run {
 
     /// The first counting pass: total files and bytes, so progress means something.
     /// What cannot be read is left out.
-    fn count(&mut self, files: &[PathBuf]) {
+    fn count(&mut self, files: &[PathBuf]) -> Res<()> {
         let (mut items, mut bytes) = (0, 0);
         for file in files {
-            if self.is_cancelled() {
-                break;
-            }
-            self.count_one(file, &mut items, &mut bytes);
+            self.check_pause_or_cancel()?;
+            self.count_one(file, &mut items, &mut bytes)?;
         }
         self.files_total = items;
         self.bytes_total = bytes;
         self.counted = true;
         self.start_clock();
+        Ok(())
     }
 
-    fn count_one(&mut self, file: &Path, items: &mut u64, bytes: &mut u64) {
+    fn count_one(&mut self, file: &Path, items: &mut u64, bytes: &mut u64) -> Res<()> {
         let Ok((parent, name)) = opened_parent(file) else {
-            return;
+            return Ok(());
         };
-        self.count_at(parent.as_fd(), &name, file, items, bytes);
+        self.count_at(parent.as_fd(), &name, file, items, bytes)
     }
 
     fn count_at(
@@ -616,28 +738,27 @@ impl Run {
         file: &Path,
         items: &mut u64,
         bytes: &mut u64,
-    ) {
+    ) -> Res<()> {
         let Ok(stat) = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) else {
-            return;
+            return Ok(());
         };
         *items += 1;
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             *bytes += u64::try_from(stat.st_size).unwrap_or(0);
-            return;
+            return Ok(());
         }
         let Some(dir) = opened_folder(parent, name) else {
-            return;
+            return Ok(());
         };
         let before = (*items - 1, *bytes);
         for child in names_in(&dir) {
-            if self.is_cancelled() {
-                return;
-            }
-            self.count_at(dir.as_fd(), &child, &file.join(&child), items, bytes);
+            self.check_pause_or_cancel()?;
+            self.count_at(dir.as_fd(), &child, &file.join(&child), items, bytes)?;
             self.report_counting(*items);
         }
         self.weights
             .insert(file.to_owned(), (*items - before.0, *bytes - before.1));
+        Ok(())
     }
 
     /// Sets the job `files_before` + `files` items and `bytes_before` + `bytes` on.
@@ -702,7 +823,7 @@ impl Run {
         let mut overwrite = false;
         let before = (self.files_done, self.bytes_done);
         loop {
-            self.check()?;
+            self.check_pause_or_cancel()?;
             let dest = Anchored {
                 parent: dest_parent,
                 name: &dest_name_os,
@@ -847,7 +968,7 @@ impl Run {
         let cross_dev = rustix::fs::fstat(dest.parent)
             .is_ok_and(|dest_stat| dest_stat.st_dev != src_stat.st_dev);
         if cross_dev {
-            self.count_cross_device_dir(src, is_dir, weight);
+            self.count_cross_device_dir(src, is_dir, weight)?;
             return Ok(Attempt::Fallthrough);
         }
         let (renamed, parked) = if taken && !is_dir && !taken_is_dir {
@@ -879,7 +1000,7 @@ impl Run {
                     restore_parked_at(dest.parent, &parked, dest.name);
                 }
                 if e.kind() == io::ErrorKind::CrossesDevices {
-                    self.count_cross_device_dir(src, is_dir, weight);
+                    self.count_cross_device_dir(src, is_dir, weight)?;
                     Ok(Attempt::Fallthrough)
                 } else if e.kind() == io::ErrorKind::AlreadyExists {
                     Ok(Attempt::Retry {
@@ -897,13 +1018,14 @@ impl Run {
         src: &Anchored<'_>,
         is_dir: bool,
         weight: &mut (u64, u64),
-    ) {
+    ) -> Res<()> {
         if is_dir && !self.counted && !self.weights.contains_key(src.path) {
             let (mut items, mut bytes) = (0, 0);
-            self.count_at(src.parent, src.name, src.path, &mut items, &mut bytes);
+            self.count_at(src.parent, src.name, src.path, &mut items, &mut bytes)?;
             self.files_total += items.saturating_sub(1);
             *weight = (items, 0);
         }
+        Ok(())
     }
 
     fn park_dest_or_ask(
@@ -1198,7 +1320,7 @@ impl Run {
         let mut done = 0u64;
         let mut in_kernel = true;
         loop {
-            if self.is_cancelled() {
+            if self.check_pause_or_cancel().is_err() {
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
             }
             let moved = if in_kernel {
@@ -1239,6 +1361,10 @@ impl Run {
             done += moved as u64;
             self.credit(bytes_before + done);
             self.report(false);
+            #[cfg(test)]
+            if let Some(hook) = self.on_chunk.as_mut() {
+                hook(done);
+            }
         }
     }
 
@@ -1275,7 +1401,7 @@ impl Run {
     fn delete_all(&mut self, files: &[PathBuf]) -> Res<Vec<PathBuf>> {
         self.files_done = 0;
         self.bytes_done = 0;
-        self.count(files);
+        self.count(files)?;
         self.bytes_total = 0;
         let mut gone = Vec::new();
         for file in files {
@@ -2197,7 +2323,14 @@ mod tests {
         fs::create_dir(&dest_parent).unwrap();
 
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(1), String::new(), CancelToken::default(), tx, false);
+        let mut run = Run::new(
+            JobId(1),
+            String::new(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
         let copied = run
             .transfer_one(&src, &dest_parent, "src", false)
             .ok()
@@ -2249,7 +2382,14 @@ mod tests {
         let stat =
             rustix::fs::statat(src_parent.as_fd(), &src_name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(2), String::new(), CancelToken::default(), tx, false);
+        let mut run = Run::new(
+            JobId(2),
+            String::new(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
         let err = run
             .copy_file_at(
                 src_parent.as_fd(),
@@ -2277,7 +2417,14 @@ mod tests {
         fs::write(existing_dir.join("nested").join("old.txt"), "old").unwrap();
 
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(3), String::new(), CancelToken::default(), tx, false);
+        let mut run = Run::new(
+            JobId(3),
+            String::new(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
         run.apply_all = Some(Resolution::Replace);
         let written = run
             .transfer_one(&src, &dest_dir, "note.txt", false)
@@ -2311,7 +2458,14 @@ mod tests {
         fs::create_dir(&dest_dir).unwrap();
 
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(4), String::new(), CancelToken::default(), tx, false);
+        let mut run = Run::new(
+            JobId(4),
+            String::new(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
         let copied = run
             .transfer_one(&src, &dest_dir, "readonly.txt", false)
             .ok()
@@ -2371,7 +2525,7 @@ mod tests {
         let cancel = CancelToken::default();
         cancel.cancel();
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(5), String::new(), cancel, tx, false);
+        let mut run = Run::new(JobId(5), String::new(), false, cancel, tx, false);
         let res = run.run(&JobKind::Link {
             files: vec![src],
             dest: dest.clone(),
@@ -2437,7 +2591,14 @@ mod tests {
             asked_for_parent
         });
 
-        let mut run = Run::new(JobId(6), String::new(), CancelToken::default(), tx, false);
+        let mut run = Run::new(
+            JobId(6),
+            String::new(),
+            false,
+            CancelToken::default(),
+            tx,
+            false,
+        );
         assert!(run.restore(&[(item.clone(), original.clone())]).is_ok());
         drop(run);
         assert!(
@@ -2454,7 +2615,14 @@ mod tests {
         assert!(!expected.is_empty());
 
         let (tx, _rx) = async_channel::unbounded();
-        let mut run = Run::new(JobId(7), String::new(), CancelToken::default(), tx, false);
+        let mut run = Run::new(
+            JobId(7),
+            String::new(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
         assert!(run.copy_buf.is_empty());
 
         let first = root.path().join("first");
@@ -2476,5 +2644,95 @@ mod tests {
             buf_ptr,
             "second fallback copy must reuse the existing 1 MiB buffer"
         );
+    }
+
+    fn wait_for_status(rx: &async_channel::Receiver<JobEvent>, wanted: JobStatus) -> JobSnapshot {
+        loop {
+            match rx.recv_blocking().unwrap() {
+                JobEvent::Progress(snap) if snap.status == wanted => return snap,
+                JobEvent::Progress(_) => {}
+                other => panic!("unexpected event while waiting for {wanted:?}: {other:?}"),
+            }
+        }
+    }
+
+    struct PausedCopyRun {
+        cancel: CancelToken,
+        rx: async_channel::Receiver<JobEvent>,
+        worker: std::thread::JoinHandle<(Res<()>, Duration)>,
+    }
+
+    fn spawn_pause_after_first_chunk(id: JobId, src: PathBuf, dest_dir: PathBuf) -> PausedCopyRun {
+        let cancel = CancelToken::default();
+        let pause_token = cancel.clone();
+        let paused_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = async_channel::unbounded();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let mut run = Run::new(id, "Copying file".into(), true, worker_cancel, tx, false);
+            run.on_chunk = Some(Box::new(move |_| {
+                if !paused_once.swap(true, Ordering::SeqCst) {
+                    pause_token.pause();
+                }
+            }));
+            let res = run.transfer(&[(src, dest_dir)], false);
+            (res, run.started.elapsed())
+        });
+        PausedCopyRun { cancel, rx, worker }
+    }
+
+    #[test]
+    fn multi_chunk_copy_pauses_blocks_progress_resumes_identically_and_excludes_pause_from_clock() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("payload.bin");
+        let dest_dir = root.path().join("dest");
+        fs::create_dir(&dest_dir).unwrap();
+
+        let payload: Vec<u8> = (0..(COPY_CHUNK * 3))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+        fs::write(&src, &payload).unwrap();
+
+        let run = spawn_pause_after_first_chunk(JobId(10), src, dest_dir.clone());
+        let paused = wait_for_status(&run.rx, JobStatus::Paused);
+        assert!(paused.pausable);
+        assert!(paused.fraction > 0.0 && paused.fraction < 1.0);
+        assert!(paused.detail.contains(&tr!("paused")));
+        assert!(!paused.detail.contains("/s"));
+
+        let dest_file = dest_dir.join("payload.bin");
+        assert_eq!(fs::metadata(&dest_file).unwrap().len(), COPY_CHUNK as u64);
+
+        let pause_sleep = Duration::from_millis(250);
+        std::thread::sleep(pause_sleep);
+        assert!(run.rx.try_recv().is_err());
+        assert_eq!(fs::metadata(&dest_file).unwrap().len(), COPY_CHUNK as u64);
+
+        run.cancel.resume();
+        assert!(wait_for_status(&run.rx, JobStatus::Running).pausable);
+        let (res, effective_elapsed) = run.worker.join().unwrap();
+        assert!(res.is_ok());
+        assert_eq!(fs::read(&dest_file).unwrap(), payload);
+        assert!(effective_elapsed < pause_sleep);
+    }
+
+    #[test]
+    fn cancelling_a_paused_copy_wakes_immediately_and_removes_partial_file() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("big.bin");
+        let dest_dir = root.path().join("dest");
+        fs::create_dir(&dest_dir).unwrap();
+        fs::write(&src, vec![0xABu8; COPY_CHUNK * 3]).unwrap();
+
+        let run = spawn_pause_after_first_chunk(JobId(11), src, dest_dir.clone());
+        let _ = wait_for_status(&run.rx, JobStatus::Paused);
+        assert!(dest_dir.join("big.bin").exists());
+
+        let cancel_at = Instant::now();
+        run.cancel.cancel();
+        let (res, _) = run.worker.join().unwrap();
+        assert!(matches!(res, Err(Fail::Cancelled)));
+        assert!(cancel_at.elapsed() < Duration::from_millis(500));
+        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 0);
     }
 }

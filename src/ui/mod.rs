@@ -7081,6 +7081,8 @@ impl SpiralApp {
             Message::OpenSelectPattern(wid) => self.on_open_select_pattern(wid),
             Message::SelectPatternInput(wid, p) => self.on_select_pattern_input(wid, p),
             Message::ConfirmSelectPattern(wid) => self.on_confirm_select_pattern(wid),
+            Message::PauseJob(id) => self.pause_job(id),
+            Message::ResumeJob(id) => self.resume_job(id),
             Message::CancelJob(id) => {
                 self.jobs.cancel(id);
             }
@@ -11761,6 +11763,7 @@ mod tests {
                     detail: String::new(),
                     fraction: 1.0,
                     status: crate::ops::JobStatus::Done,
+                    pausable: true,
                 },
                 failure: None,
                 outcome: crate::ops::Outcome::default(),
@@ -11798,6 +11801,7 @@ mod tests {
                     detail: String::new(),
                     fraction: 0.0,
                     status: crate::ops::JobStatus::Cancelled,
+                    pausable: true,
                 },
                 failure: None,
                 outcome: crate::ops::Outcome::default(),
@@ -11879,6 +11883,7 @@ mod tests {
                     detail: String::new(),
                     fraction: 1.0,
                     status: crate::ops::JobStatus::Done,
+                    pausable: true,
                 },
                 failure: None,
                 outcome: crate::ops::Outcome::default(),
@@ -12042,5 +12047,51 @@ mod tests {
                 )
             })
         });
+    }
+
+    #[test]
+    fn transfer_events_pause_and_resume_keep_paused_job_alive_when_window_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("file.txt");
+        fs::write(&src, "source").unwrap();
+        fs::write(dst_dir.join("file.txt"), "existing").unwrap();
+
+        let (client, test_rx) = transfers::TransfersClient::for_test(true, APP_ID);
+        let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
+            app.transfers = Some(client);
+        });
+        driver.send(Message::DropAs(wid, dst_dir, vec![src], DropChoice::Copy));
+        let job_id = driver.with(|app| app.jobs.jobs()[0].id);
+        let _ = test_rx.drain_kinds();
+
+        driver.send(Message::TransferEvent(
+            crate::dbus::transfers::TransferEvent::Pause(job_id),
+        ));
+        assert!(driver.with(|app| app.jobs.is_paused(job_id)));
+        assert_eq!(
+            driver.with(|app| app.jobs.snapshot(job_id).unwrap().status),
+            crate::ops::JobStatus::Paused
+        );
+        assert_eq!(test_rx.drain_kinds(), vec!["report"]);
+
+        // Closing the last window while paused must keep Spiral alive.
+        driver.send(Message::CloseWindow(wid));
+        assert!(driver.with(|app| app.windows.is_empty()));
+        assert!(driver.with(|app| !app.quit_requested));
+        assert_eq!(driver.with(|app| app.jobs.running()), 1);
+
+        driver.send(Message::TransferEvent(
+            crate::dbus::transfers::TransferEvent::Resume(job_id),
+        ));
+        assert!(driver.with(|app| !app.jobs.is_paused(job_id)));
+        assert_eq!(
+            driver.with(|app| app.jobs.snapshot(job_id).unwrap().status),
+            crate::ops::JobStatus::Running
+        );
+        assert_eq!(test_rx.drain_kinds(), vec!["report"]);
     }
 }
