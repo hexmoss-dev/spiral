@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.23.1
+Version:        0.24.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,12 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Wed Dec 16 2026 sachesi <xsachesi@pm.me> - 0.24.0-1
+- Release 0.24.0 against Meridian 0.5.0
+- Render syntax-highlighted text previews in a read-only CodeEditor with keyboard stepping and localized truncation notices
+- Use fixed desktop sizing across views, the sidebar, and the file chooser
+- Run fusermount3 under the C locale and return DeviceBusy over D-Bus on busy VFS unmounts
+
 * Wed Dec 16 2026 sachesi <xsachesi@pm.me> - 0.23.1-1
 - Release 0.23.1
 - Support pausing and resuming copy and move transfers across the operations popover, sidebar footer, and dock Transfers applet
