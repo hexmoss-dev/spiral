@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   check:
-    name: Check and test${{ matrix.fedora != '44' && format(' on Fedora {0}', matrix.fedora) || '' }}
+    name: Check${{ matrix.fedora != '44' && format(' on Fedora {0}', matrix.fedora) || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -61,12 +61,45 @@ jobs:
           chown -R builder:builder /home/builder/.cargo "$PWD/target"
       - name: Lint
         run: runuser -u builder -- env HOME=/home/builder CARGO_HOME=/home/builder/.cargo XDG_RUNTIME_DIR=/run/user/builder just check
-      - name: Test
-        run: runuser -u builder -- env HOME=/home/builder CARGO_HOME=/home/builder/.cargo XDG_RUNTIME_DIR=/run/user/builder just test
       - name: Validate Fedora spec
         run: |
           rpmspec -P packaging/fedora/spiral.spec > /dev/null
           rpmlint packaging/fedora/spiral.spec
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:44
+    steps:
+      - name: Install the build dependencies
+        run: >
+          dnf install -y --setopt=install_weak_deps=False
+          git-core shadow-utils rust cargo just clang-devel cmake
+          fontconfig-devel libxkbcommon-devel libseccomp-devel
+          pipewire-devel wayland-devel opus-devel shared-mime-info
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare unprivileged build user
+        run: |
+          useradd -m builder
+          mkdir -p /run/user/builder /home/builder/.cargo
+          chown -R builder:builder "$PWD" /run/user/builder /home/builder/.cargo
+          chmod 0700 /run/user/builder
+          git config --global --add safe.directory "$PWD"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # zizmor: ignore[cache-poisoning] test-only job; release runs isolated without cache
+        env:
+          CARGO_HOME: /home/builder/.cargo
+        with:
+          key: test-fedora-44
+          cache-on-failure: true
+      - name: Grant build user access to Cargo cache
+        run: |
+          mkdir -p /home/builder/.cargo "$PWD/target"
+          chown -R builder:builder /home/builder/.cargo "$PWD/target"
+      - name: Test
+        run: runuser -u builder -- env HOME=/home/builder CARGO_HOME=/home/builder/.cargo XDG_RUNTIME_DIR=/run/user/builder just test
 
   deny:
     name: Dependencies
@@ -79,7 +112,7 @@ jobs:
 
   release:
     name: Release
-    needs: [check, deny]
+    needs: [check, test, deny]
     if: startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/release.yml
     permissions:
