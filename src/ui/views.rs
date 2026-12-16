@@ -11,9 +11,9 @@ use meridian_toolkit::{
     Align, Axis, Cursor, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font,
     Insets, IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
-    button, check, column, density_sized, empty, empty_state, fitted_picture, icon, icon_button,
-    label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row, scroll, spinner, table,
-    themed_icon, touch_density, wrap_box,
+    button, check, column, empty, empty_state, fitted_picture, icon, icon_button, label, lazy_grid,
+    level_bar, memo, overlay, paint, popover_card, row, scroll, spinner, table, themed_icon,
+    wrap_box,
 };
 
 use crate::disks::{DeviceGroup, DeviceOp, DiskDevice};
@@ -128,7 +128,7 @@ pub(crate) fn may_truncate(name: &str, text_width: f32) -> bool {
 
 /// Width of the draggable divider between split panes.
 pub(crate) fn split_divider_width() -> f32 {
-    density_sized(7.0, 22.0)
+    7.0
 }
 
 fn split_divider(win_id: WindowId, divider_w: f32) -> View<Message> {
@@ -518,7 +518,7 @@ fn filter_dropdown(
     .arrow_navigation()
     .role(Role::Menu);
 
-    let pill_h = density_sized(28.0, 40.0);
+    let pill_h = 28.0;
     overlay![
         row![
             label(current)
@@ -1070,7 +1070,6 @@ struct GridKey {
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
     icon_gen: u64,
-    touch: bool,
 }
 
 impl PartialEq for GridKey {
@@ -1091,7 +1090,6 @@ impl PartialEq for GridKey {
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
-            && self.touch == other.touch
     }
 }
 
@@ -1119,7 +1117,6 @@ fn build_grid(
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
-        touch: touch_density(),
     };
     memo(key, render_grid).expand()
 }
@@ -1221,7 +1218,6 @@ struct ListKey {
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
     icon_gen: u64,
-    touch: bool,
 }
 
 impl PartialEq for ListKey {
@@ -1258,7 +1254,6 @@ impl PartialEq for ListKey {
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
-            && self.touch == other.touch
     }
 }
 
@@ -1300,7 +1295,6 @@ fn build_list(
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
-        touch: touch_density(),
     };
     memo(key, render_list).expand()
 }
@@ -1711,7 +1705,7 @@ fn build_list_table(
         Some(entry) => decorate_file_row(row, &row_ctx, at, entry),
         None => row,
     })
-    .row_height((icon_size + 12.0).max(density_sized(0.0, 48.0)))
+    .row_height(icon_size + 12.0)
     .row_spacing(8.0)
     .washed()
     .fill_min_width(NAME_LEAST)
@@ -1762,7 +1756,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         thumbnails: crate::prefs::thumbnails_for(&key.location),
         show_tags,
         icon_size: key.list_zoom.clamp(16, 64) as f32,
-        expander_w: density_sized(EXPANDER, 40.0),
+        expander_w: EXPANDER,
         col_ids: Rc::clone(&cols.ids),
         is_network_page: key.location == Location::Network,
     };
@@ -1888,7 +1882,7 @@ fn list_icon_size(pane: &PaneState) -> f32 {
 
 /// How tall a row of the Columns view holding an icon `icon_size` large is.
 fn strip_row_height(icon_size: f32) -> f32 {
-    (icon_size + 12.0).max(density_sized(STRIP_ROW, 48.0))
+    (icon_size + 12.0).max(STRIP_ROW)
 }
 
 /// Horizontal row of up to `limit` tag colour dots for list and Columns rows.

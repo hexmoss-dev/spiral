@@ -9,9 +9,8 @@ use meridian_files::user::Folder;
 use meridian_style::DISABLED;
 use meridian_toolkit::{
     Align, DragData, DropData, DropEvent, DropPhase, Insets, Spring, View, Widget, WidgetAccess,
-    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, density_sized, empty, icon,
-    icon_button, label, memo, overlay, paint, row, sidebar, sidebar_item, sidebar_title, spinner,
-    swatch, touch_density,
+    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, empty, icon, icon_button, label,
+    memo, overlay, paint, row, sidebar, sidebar_item, sidebar_title, spinner, swatch,
 };
 
 use crate::bookmarks;
@@ -207,7 +206,6 @@ struct SidebarKey {
     prefs_gen: u64,
     bookmarks_gen: u64,
     user_dirs_gen: u64,
-    touch: bool,
     drag: Option<SidebarDrag>,
     devices: Rc<Vec<DiskDevice>>,
     busy_devices: Rc<HashMap<String, DeviceOp>>,
@@ -223,7 +221,6 @@ impl PartialEq for SidebarKey {
             && self.prefs_gen == other.prefs_gen
             && self.bookmarks_gen == other.bookmarks_gen
             && self.user_dirs_gen == other.user_dirs_gen
-            && self.touch == other.touch
             && self.drag == other.drag
             && Rc::ptr_eq(&self.devices, &other.devices)
             && Rc::ptr_eq(&self.busy_devices, &other.busy_devices)
@@ -247,7 +244,6 @@ pub fn build(
         prefs_gen: crate::prefs::generation(),
         bookmarks_gen: bookmarks::generation(),
         user_dirs_gen: crate::file_utils::user_dirs_generation(),
-        touch: touch_density(),
         drag: drag.cloned(),
         devices: Rc::clone(devices),
         busy_devices: Rc::clone(busy_devices),
@@ -418,7 +414,7 @@ fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Me
                 .key(("bm", spec.row_key))
         })
         .collect();
-    let row_h = density_sized(40.0, 48.0);
+    let row_h = 40.0;
     for (at, spec) in movable.into_iter().enumerate() {
         let row = if lifted_bm == Some(at) {
             lifted_bookmark_slot(ctx.win_id, spec.row_key, at, Rc::clone(&bookmarks), row_h)
@@ -510,7 +506,7 @@ fn devices_section(
     if sec_hidden && !ctx.show_hidden {
         return None;
     }
-    let row_h = density_sized(40.0, 48.0);
+    let row_h = 40.0;
     let mut items = Vec::new();
     let use_network = crate::prefs::use_network();
     for dev in devices {
@@ -693,7 +689,7 @@ fn tags_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message
         ctx.drag,
         SidebarSection::Tags,
     );
-    let row_h = density_sized(40.0, 48.0);
+    let row_h = 40.0;
     let items: Vec<View<Message>> = visible_tags
         .into_iter()
         .enumerate()
