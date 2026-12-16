@@ -2,6 +2,8 @@
 %bcond system_opus 1
 
 %global app_id io.github.meridian_de.spiral
+# Line-table debuginfo preserves -debuginfo/-debugsource packages with half the link memory.
+%global rustflags_debuginfo 1
 
 Name:           spiral
 Version:        0.23.0
@@ -178,9 +180,9 @@ PY
 %endif
 
 %build
-# Limit concurrent thin-LTO debuginfo=2 rustc links to fit builder memory.
+# Limit concurrent thin-LTO debuginfo=1 rustc links to 3 on 8 GiB Copr builders.
 # Export RPM_BUILD_NCPUS explicitly because RPM 6 expands %%{_smp_mflags} to it.
-%constrain_build -m 8192
+%constrain_build -m 2400
 export RPM_BUILD_NCPUS="%{_smp_build_ncpus}"
 export SPIRAL_LIBEXECDIR="%{_libexecdir}"
 %{cargo_build} --workspace
