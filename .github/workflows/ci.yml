@@ -44,14 +44,25 @@ jobs:
       - name: Prepare unprivileged build user
         run: |
           useradd -m builder
-          mkdir -p /run/user/builder
-          chown -R builder:builder "$PWD" /run/user/builder
+          mkdir -p /run/user/builder /home/builder/.cargo
+          chown -R builder:builder "$PWD" /run/user/builder /home/builder/.cargo
           chmod 0700 /run/user/builder
           git config --global --add safe.directory "$PWD"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # zizmor: ignore[cache-poisoning] check-only job; release runs isolated without cache
+        env:
+          CARGO_HOME: /home/builder/.cargo
+        with:
+          key: check-fedora-${{ matrix.fedora }}
+          cache-on-failure: true
+      - name: Grant build user access to Cargo cache
+        run: |
+          mkdir -p /home/builder/.cargo "$PWD/target"
+          chown -R builder:builder /home/builder/.cargo "$PWD/target"
       - name: Lint
-        run: runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR=/run/user/builder just check
+        run: runuser -u builder -- env HOME=/home/builder CARGO_HOME=/home/builder/.cargo XDG_RUNTIME_DIR=/run/user/builder just check
       - name: Test
-        run: runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR=/run/user/builder just test
+        run: runuser -u builder -- env HOME=/home/builder CARGO_HOME=/home/builder/.cargo XDG_RUNTIME_DIR=/run/user/builder just test
       - name: Validate Fedora spec
         run: |
           rpmspec -P packaging/fedora/spiral.spec > /dev/null
