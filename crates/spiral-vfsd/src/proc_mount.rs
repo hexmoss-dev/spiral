@@ -86,9 +86,34 @@ fn parse_octal_escape(digits: &[u8]) -> Option<u8> {
     d0.checked_mul(64)?.checked_add(d1 * 8)?.checked_add(d2)
 }
 
+pub(crate) fn classify_fusermount_failure(
+    mount_path: &Path,
+    stderr: &[u8],
+    exit_status: impl std::fmt::Display,
+) -> VfsdError {
+    let text = String::from_utf8_lossy(stderr).trim().to_owned();
+    let message = if text.is_empty() {
+        format!("fusermount3 exited with {exit_status}")
+    } else {
+        text
+    };
+    if message.to_ascii_lowercase().contains("busy") {
+        VfsdError::DeviceBusy {
+            path: mount_path.to_path_buf(),
+            message,
+        }
+    } else {
+        VfsdError::UnmountFailed {
+            path: mount_path.to_path_buf(),
+            message,
+        }
+    }
+}
+
 pub async fn run_fusermount(mount_path: &Path, lazy: bool) -> Result<(), VfsdError> {
     let flag = if lazy { "-uz" } else { "-u" };
     let child = Command::new("fusermount3")
+        .env("LC_ALL", "C")
         .arg(flag)
         .arg("--")
         .arg(mount_path)
@@ -118,16 +143,11 @@ pub async fn run_fusermount(mount_path: &Path, lazy: bool) -> Result<(), VfsdErr
     if output.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let message = if stderr.is_empty() {
-        format!("fusermount3 exited with {}", output.status)
-    } else {
-        stderr
-    };
-    Err(VfsdError::UnmountFailed {
-        path: mount_path.to_path_buf(),
-        message,
-    })
+    Err(classify_fusermount_failure(
+        mount_path,
+        &output.stderr,
+        output.status,
+    ))
 }
 
 pub async fn wait_for_pid_exit(pid: u32, start_ticks: u64, timeout: Duration) -> bool {

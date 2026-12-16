@@ -932,3 +932,33 @@ fn unmount_clean_detaches_before_waiting_or_stopping_worker() {
     .expect("clean unmount should succeed");
     assert_eq!(*order.lock().expect("lock"), vec!["detach", "wait", "stop"]);
 }
+
+#[test]
+fn fusermount_busy_stderr_maps_to_device_busy_dbus_error() {
+    use zbus::DBusError;
+
+    use crate::error::VfsdDbusError;
+    use crate::proc_mount::classify_fusermount_failure;
+
+    let path = PathBuf::from("/run/user/1000/spiral-vfs/mtp-1");
+    let busy_err = classify_fusermount_failure(
+        &path,
+        b"fusermount3: failed to unmount /run/user/1000/spiral-vfs/mtp-1: Device or resource busy\n",
+        "exit status: 1",
+    );
+    assert!(matches!(busy_err, VfsdError::DeviceBusy { .. }));
+    let dbus_busy: VfsdDbusError = busy_err.into();
+    assert_eq!(
+        dbus_busy.name().as_str(),
+        "io.github.meridian_de.Spiral.Vfs1.Error.DeviceBusy"
+    );
+
+    let other_err =
+        classify_fusermount_failure(&path, b"fusermount3: entry not found\n", "exit status: 1");
+    assert!(matches!(other_err, VfsdError::UnmountFailed { .. }));
+    let dbus_other: VfsdDbusError = other_err.into();
+    assert_eq!(
+        dbus_other.name().as_str(),
+        "org.freedesktop.DBus.Error.Failed"
+    );
+}

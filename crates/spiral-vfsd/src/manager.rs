@@ -26,7 +26,7 @@ use zbus::{Connection, interface};
 use zvariant::ObjectPath;
 
 use crate::discovery::DiscoveryHub;
-use crate::error::{SharedError, VfsdError};
+use crate::error::{SharedError, VfsdDbusError, VfsdError};
 use crate::known_hosts::{default_ssh_dir, record_accepted_host_key};
 use crate::proc_mount::{
     cleanup_mount_artifacts, is_enotconn, is_path_mounted, is_pid_instance_alive,
@@ -864,7 +864,7 @@ impl VfsManager {
             .map_err(Into::into)
     }
 
-    async fn unmount(&self, mount_id: &str, force: bool) -> fdo::Result<()> {
+    async fn unmount(&self, mount_id: &str, force: bool) -> Result<(), VfsdDbusError> {
         self.supervisor
             .unmount(mount_id, force)
             .await

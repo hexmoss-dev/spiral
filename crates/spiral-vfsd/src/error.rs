@@ -3,12 +3,16 @@ use std::path::PathBuf;
 
 use spiral_vfs_common::{IpcError, PathError, StateError, UriError};
 use thiserror::Error;
-use zbus::fdo;
+use zbus::names::ErrorName;
+use zbus::{DBusError, fdo};
+
+pub const DEVICE_BUSY_ERROR_NAME: &str = "io.github.meridian_de.Spiral.Vfs1.Error.DeviceBusy";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
     InvalidArgs,
     AccessDenied,
+    DeviceBusy,
     Failed,
 }
 
@@ -24,8 +28,58 @@ impl From<SharedError> for fdo::Error {
         match err.kind {
             ErrorKind::InvalidArgs => Self::InvalidArgs(err.message),
             ErrorKind::AccessDenied => Self::AccessDenied(err.message),
-            ErrorKind::Failed => Self::Failed(err.message),
+            ErrorKind::DeviceBusy | ErrorKind::Failed => Self::Failed(err.message),
         }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum VfsdDbusError {
+    #[error("{0}")]
+    DeviceBusy(String),
+    #[error(transparent)]
+    Fdo(#[from] fdo::Error),
+}
+
+impl DBusError for VfsdDbusError {
+    fn create_reply(&self, msg: &zbus::message::Header<'_>) -> zbus::Result<zbus::Message> {
+        match self {
+            Self::DeviceBusy(detail) => {
+                zbus::Message::error(msg, DEVICE_BUSY_ERROR_NAME)?.build(&(detail.as_str(),))
+            }
+            Self::Fdo(err) => err.create_reply(msg),
+        }
+    }
+
+    fn name(&self) -> ErrorName<'_> {
+        match self {
+            Self::DeviceBusy(_) => ErrorName::from_static_str_unchecked(DEVICE_BUSY_ERROR_NAME),
+            Self::Fdo(err) => err.name(),
+        }
+    }
+
+    fn description(&self) -> Option<&str> {
+        match self {
+            Self::DeviceBusy(detail) => Some(detail.as_str()),
+            Self::Fdo(err) => err.description(),
+        }
+    }
+}
+
+impl From<SharedError> for VfsdDbusError {
+    fn from(err: SharedError) -> Self {
+        match err.kind {
+            ErrorKind::DeviceBusy => Self::DeviceBusy(err.message),
+            ErrorKind::InvalidArgs | ErrorKind::AccessDenied | ErrorKind::Failed => {
+                Self::Fdo(err.into())
+            }
+        }
+    }
+}
+
+impl From<VfsdError> for VfsdDbusError {
+    fn from(err: VfsdError) -> Self {
+        err.to_shared().into()
     }
 }
 
@@ -55,6 +109,8 @@ pub enum VfsdError {
     UnexpectedMessage { stage: &'static str },
     #[error("worker failed ({code}): {message}")]
     Worker { code: String, message: String },
+    #[error("mount is busy at {path}: {message}")]
+    DeviceBusy { path: PathBuf, message: String },
     #[error("unmount failed for {path}: {message}")]
     UnmountFailed { path: PathBuf, message: String },
     #[error("filesystem operation failed for {path}: {source}")]
@@ -77,6 +133,7 @@ impl VfsdError {
             | Self::ExportsUnsupported { .. }
             | Self::UnknownMount(_)
             | Self::InvalidHostKey(_) => ErrorKind::InvalidArgs,
+            Self::DeviceBusy { .. } => ErrorKind::DeviceBusy,
             Self::Worker { code, .. } if code == "permission_denied" || code == "auth" => {
                 ErrorKind::AccessDenied
             }
