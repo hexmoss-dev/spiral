@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.23.0
+Version:        0.23.1
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Wed Dec 16 2026 sachesi <xsachesi@pm.me> - 0.23.1-1
+- Release 0.23.1
+- Support pausing and resuming copy and move transfers across the operations popover, sidebar footer, and dock Transfers applet
+- Use line-table debuginfo and 2400 MiB per-job build constraint for RPM builds
+
 * Wed Dec 16 2026 sachesi <xsachesi@pm.me> - 0.23.0-1
 - Release 0.23.0 against Meridian 0.4.0
 - Report active transfers to the dock applet and unify drive handling through meridian-drives

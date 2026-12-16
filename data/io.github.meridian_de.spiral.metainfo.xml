@@ -77,6 +77,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.23.1" date="2026-12-16">
+      <description>
+        <p>Copy and move operations can be paused and resumed from the operations popover or the desktop dock Transfers applet, pausing at chunk and item boundaries. Paused intervals are excluded from transfer speed and remaining-time estimates, paused transfers cancel immediately with partial files removed, and the sidebar footer shows muted progress while all active transfers are paused.</p>
+        <p xml:lang="uk">Операції копіювання й переміщення можна призупиняти та продовжувати у спливному списку операцій або в аплеті передавань у доку із зупинкою на межах блоків та елементів. Час паузи виключається з розрахунку швидкості й часу до завершення, призупинені передавання одразу скасовуються з видаленням неповних файлів, а нижня частина бічної панелі показує приглушений індикатор перебігу, коли всі активні передавання призупинено.</p>
+        <p xml:lang="ru">Операции копирования и перемещения можно приостанавливать и продолжать во всплывающем списке операций или в апплете передач в доке с остановкой на границах блоков и элементов. Время паузы исключается из расчёта скорости и оставшегося времени, приостановленные передачи отменяются сразу с удалением неполных файлов, а нижняя часть боковой панели показывает приглушённый индикатор хода, когда все активные передачи приостановлены.</p>
+      </description>
+    </release>
     <release version="0.23.0" date="2026-12-16">
       <description>
         <p>Spiral builds against Meridian 0.4.0, reports active file transfers to the dock applet with inline cancellation and window activation, and manages external and encrypted drives through meridian-drives with live device watching, LUKS locking, unlock and mount spinner badges, and busy-drive confirmations. Desktop drive icons follow live mounted, unmounted, and locked devices with fallback encrypted icons.</p>
