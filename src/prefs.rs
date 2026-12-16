@@ -292,17 +292,23 @@ static PREFS_GEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static SETTINGS: RefCell<Settings> = RefCell::new(new_settings());
+    static FOLDER_GEN: Cell<u64> = const { Cell::new(0) };
     static RELOAD_GEN: Cell<u64> = const { Cell::new(0) };
-    static GENERAL_CACHE: RefCell<(u64, Option<General>)> = const { RefCell::new((0, None)) };
-    static VIEWS_CACHE: RefCell<(u64, Option<Views>)> = const { RefCell::new((0, None)) };
-    static DESKTOP_CACHE: RefCell<(u64, Option<DesktopPrefs>)> = const { RefCell::new((0, None)) };
-    static WINDOW_CACHE: RefCell<(u64, Option<WindowPrefs>)> = const { RefCell::new((0, None)) };
+    static GENERAL_CACHE: RefCell<(u64, Option<General>, usize)> = const { RefCell::new((0, None, 0)) };
+    static VIEWS_CACHE: RefCell<(u64, Option<Views>, usize)> = const { RefCell::new((0, None, 0)) };
+    static DESKTOP_CACHE: RefCell<(u64, Option<DesktopPrefs>, usize)> = const { RefCell::new((0, None, 0)) };
+    static WINDOW_CACHE: RefCell<(u64, Option<WindowPrefs>, usize)> = const { RefCell::new((0, None, 0)) };
 }
 
 /// Redirects this thread's settings storage to `dir` for isolated tests.
 #[doc(hidden)]
 pub fn use_folder(dir: &Path) {
     SETTINGS.with(|s| *s.borrow_mut() = Settings::in_folder(dir));
+    FOLDER_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+    GENERAL_CACHE.with(|c| *c.borrow_mut() = (0, None, 0));
+    VIEWS_CACHE.with(|c| *c.borrow_mut() = (0, None, 0));
+    DESKTOP_CACHE.with(|c| *c.borrow_mut() = (0, None, 0));
+    WINDOW_CACHE.with(|c| *c.borrow_mut() = (0, None, 0));
     invalidate();
 }
 
@@ -346,10 +352,10 @@ macro_rules! cached_group {
                 let current = RELOAD_GEN.with(Cell::get);
                 let ready = {
                     let c = cache.borrow();
-                    c.0 == current && c.1.is_some()
+                    c.1.is_some() && (c.0 == current || c.2 > 0)
                 };
                 if !ready && let Ok(mut c) = cache.try_borrow_mut() {
-                    if c.0 != current || c.1.is_none() {
+                    if c.2 == 0 && (c.0 != current || c.1.is_none()) {
                         c.0 = current;
                         c.1 = Some(settings().get());
                     }
@@ -389,7 +395,11 @@ macro_rules! change_cached_group {
                 let current = RELOAD_GEN.with(Cell::get);
                 let mut value = {
                     let c = cache.borrow();
-                    if c.0 == current { c.1.clone() } else { None }
+                    if c.1.is_some() && (c.0 == current || c.2 > 0) {
+                        c.1.clone()
+                    } else {
+                        None
+                    }
                 }
                 .unwrap_or_else(|| settings().get::<$ty>());
                 f(&mut value);
@@ -400,7 +410,36 @@ macro_rules! change_cached_group {
                 value
             });
             PREFS_GEN.fetch_add(1, Ordering::Release);
-            settings().change(move |slot: &mut $ty| *slot = updated);
+            let target = settings();
+            let folder_gen = FOLDER_GEN.with(Cell::get);
+            let to_write = updated.clone();
+            let queued = meridian_loop::try_spawn(async move {
+                if let Err(err) = target
+                    .try_change(move |slot: &mut $ty| *slot = to_write)
+                    .await
+                {
+                    tracing::warn!(
+                        "{} was not changed: {err}",
+                        <$ty as meridian_config::Group>::NAME
+                    );
+                }
+                if FOLDER_GEN.with(Cell::get) == folder_gen {
+                    $cell.with(|cache| {
+                        if let Ok(mut c) = cache.try_borrow_mut() {
+                            c.2 = c.2.saturating_sub(1);
+                        }
+                    });
+                }
+            });
+            if queued {
+                $cell.with(|cache| {
+                    if let Ok(mut c) = cache.try_borrow_mut() {
+                        c.2 = c.2.saturating_add(1);
+                    }
+                });
+            } else {
+                settings().change(move |slot: &mut $ty| *slot = updated);
+            }
         }
     };
 }
@@ -644,5 +683,33 @@ mod tests {
         );
         move_list_view("tag:///Work", None);
         assert!(remembered_view("tag:///Work").is_none());
+    }
+
+    #[test]
+    fn invalidate_keeps_cached_views_while_async_write_is_in_flight() {
+        struct Dummy;
+        impl meridian_toolkit::surface::Component for Dummy {
+            type Message = ();
+            fn update(&mut self, (): ()) {}
+            fn view(
+                &self,
+                _: &meridian_toolkit::Context,
+            ) -> Vec<meridian_toolkit::surface::Surface<()>> {
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let _driver = meridian_toolkit::testing::Driver::new(move |_| {
+            use_folder(&root);
+            change_views(|v| v.grid_zoom = 64);
+            change_views(|v| v.grid_zoom = 48);
+            // Simulate a SettingsReloaded inotify event arriving before the queued
+            // background write flushes to disk.
+            invalidate();
+            assert_eq!(views().grid_zoom, 48);
+            Dummy
+        });
     }
 }
