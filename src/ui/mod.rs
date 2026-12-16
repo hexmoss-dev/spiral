@@ -8,6 +8,7 @@ mod jobs;
 pub mod preview;
 pub mod sidebar;
 pub mod state;
+pub(crate) mod syntax;
 pub mod toolbar;
 pub mod vfs_dialogs;
 mod vfs_ops;
@@ -5316,8 +5317,7 @@ impl SpiralApp {
             && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
             && preview.generation == generation
         {
-            preview.shown = shown;
-            preview.loading = false;
+            preview.apply_loaded(shown);
             self.read_preview_picture(win);
         }
     }
@@ -8408,10 +8408,7 @@ mod tests {
         driver.run_until("a.txt shown", |driver| {
             previewed(driver).is_some_and(|(_, loading, _)| !loading)
         });
-        let text = preview::Shown::Text(std::sync::Arc::new(preview::TextLines {
-            lines: vec!["one".into(), "two".into()],
-            widest: 3,
-        }));
+        let text = preview::Shown::Text(preview::TextPreview::full("one\ntwo\n"));
         assert_eq!(
             previewed(&driver).map(|(name, _, shown)| (name, shown)),
             Some(("a.txt".into(), text.clone()))
@@ -8441,6 +8438,152 @@ mod tests {
             Some("a.txt"),
             "the folder before it is passed over, and nothing is before that"
         );
+    }
+
+    fn wait_text_preview(
+        driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>,
+        expected: &str,
+    ) {
+        driver.run_until("preview loaded", |d| {
+            d.with(|app| match &app.windows[0].dialog {
+                Some(WindowDialog::Preview(p)) => {
+                    p.entry.name == expected && !p.loading && p.text_editor.is_some()
+                }
+                _ => false,
+            })
+        });
+    }
+
+    #[test]
+    fn quick_preview_renders_read_only_code_editor_and_dismisses_when_focused() {
+        let dir = tempfile::tempdir().unwrap();
+        let rs_source = "pub fn greet() -> u32 {\n    42\n}\n";
+        fs::write(dir.path().join("a.rs"), rs_source).unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let preview_name = tr!("quick-preview");
+
+        driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::OpenPreview(wid));
+        wait_text_preview(&mut driver, "a.rs");
+
+        assert_eq!(driver.value_of(&preview_name).as_deref(), Some(rs_source));
+        let rs_handle = driver.with(|app| {
+            let Some(WindowDialog::Preview(p)) = &app.windows[0].dialog else {
+                panic!("expected preview dialog");
+            };
+            let ed = p.text_editor.as_ref().expect("text editor");
+            assert_eq!(ed.highlighter.syntax_name(), "Rust");
+            ed.handle.clone()
+        });
+
+        driver.focus(&preview_name);
+        assert_eq!(driver.focused().as_deref(), Some(preview_name.as_str()));
+        driver.shortcut("a");
+        driver.shortcut("BackSpace");
+        assert_eq!(rs_handle.text(), rs_source);
+        driver.shortcut("space");
+        assert!(driver.with(|app| app.windows[0].dialog.is_none()));
+
+        driver.send(Message::OpenPreview(wid));
+        wait_text_preview(&mut driver, "a.rs");
+        driver.focus(&preview_name);
+        driver.shortcut("Escape");
+        assert!(driver.with(|app| app.windows[0].dialog.is_none()));
+    }
+
+    #[test]
+    fn quick_preview_swaps_code_editor_handle_and_syntax_when_stepping() {
+        let dir = tempfile::tempdir().unwrap();
+        let rs_source = "pub fn greet() -> u32 {\n    42\n}\n";
+        let toml_source = "[package]\nname = \"spiral\"\n";
+        let plain_source = "plain notes\n";
+        fs::write(dir.path().join("a.rs"), rs_source).unwrap();
+        fs::write(dir.path().join("b.toml"), toml_source).unwrap();
+        fs::write(dir.path().join("c.txt"), plain_source).unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        let preview_name = tr!("quick-preview");
+
+        driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::OpenPreview(wid));
+        wait_text_preview(&mut driver, "a.rs");
+        let first_handle = driver.with(|app| {
+            let Some(WindowDialog::Preview(p)) = &app.windows[0].dialog else {
+                panic!("expected preview dialog");
+            };
+            p.text_editor.as_ref().unwrap().handle.clone()
+        });
+
+        driver.shortcut("Right");
+        wait_text_preview(&mut driver, "b.toml");
+        assert_eq!(driver.value_of(&preview_name).as_deref(), Some(toml_source));
+        let second_handle = driver.with(|app| {
+            let Some(WindowDialog::Preview(p)) = &app.windows[0].dialog else {
+                panic!("expected preview dialog");
+            };
+            let ed = p.text_editor.as_ref().expect("toml text editor");
+            assert_eq!(ed.highlighter.syntax_name(), "TOML");
+            assert_ne!(ed.handle, first_handle);
+            ed.handle.clone()
+        });
+
+        driver.shortcut("Right");
+        wait_text_preview(&mut driver, "c.txt");
+        assert_eq!(
+            driver.value_of(&preview_name).as_deref(),
+            Some(plain_source)
+        );
+        driver.with(|app| {
+            let Some(WindowDialog::Preview(p)) = &app.windows[0].dialog else {
+                panic!("expected preview dialog");
+            };
+            let ed = p.text_editor.as_ref().expect("plain text editor");
+            assert_eq!(ed.highlighter.syntax_name(), "Plain Text");
+            assert_ne!(ed.handle, second_handle);
+        });
+    }
+
+    #[test]
+    fn quick_preview_shows_truncation_notice_for_oversized_text_and_skips_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "line of log output\n".repeat(20_000);
+        fs::write(dir.path().join("a.log"), &big).unwrap();
+        fs::write(dir.path().join("b.bin"), [0x7F, b'E', b'L', b'F', 0, 1, 2]).unwrap();
+
+        let (mut driver, wid) = driven(dir.path(), &[]);
+        driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
+        driver.send(Message::OpenPreview(wid));
+        driver.run_until("truncated log loaded", |d| {
+            d.with(|app| match &app.windows[0].dialog {
+                Some(WindowDialog::Preview(p)) => !p.loading,
+                _ => false,
+            })
+        });
+        assert!(driver.with(|app| {
+            matches!(
+                &app.windows[0].dialog,
+                Some(WindowDialog::Preview(p))
+                    if p.text_editor.as_ref().is_some_and(|ed| ed.truncated)
+            )
+        }));
+        let truncated_notice = tr!("preview-truncated", limit = crate::prefs::size(256 * 1024));
+        assert!(driver.shows(&truncated_notice));
+
+        driver.shortcut("Right");
+        driver.run_until("binary info loaded", |d| {
+            d.with(|app| match &app.windows[0].dialog {
+                Some(WindowDialog::Preview(p)) => p.entry.name == "b.bin" && !p.loading,
+                _ => false,
+            })
+        });
+        assert!(driver.with(|app| {
+            matches!(
+                &app.windows[0].dialog,
+                Some(WindowDialog::Preview(p))
+                    if p.shown == preview::Shown::Nothing && p.text_editor.is_none()
+            )
+        }));
     }
 
     #[test]
