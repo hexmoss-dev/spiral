@@ -23,10 +23,9 @@ use meridian_toolkit::{
     Align, Answer, App, Axis, Body, Context, Crumb, Display, ExtraWindow, Font, Insets, Keystroke,
     Keysym, MenuItem, Modifiers, Page, Paint, Program, Secret, Selection, Sender, Sorted,
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, alert, button,
-    capsule, check, column, combo_row, density_sized, dropdown, empty, empty_state, entry,
-    entry_row, first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar,
-    pill, row, scroll, search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row,
-    table,
+    capsule, check, column, combo_row, dropdown, empty, empty_state, entry, entry_row,
+    first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar, pill, row,
+    scroll, search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row, table,
 };
 
 use crate::config::APP_ID;
@@ -2285,7 +2284,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     } else {
                         content
                     }]
-                    .min_size(0.0, density_sized(40.0, 48.0))
+                    .min_size(0.0, 40.0)
                     .radius(8.0)
                     .hover_background(paint::LIST_ROW_HOVER)
                     .pressed_background(paint::LIST_ROW_PRESSED)
@@ -2527,7 +2526,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                 row
             }
         })
-        .row_height((icon_size + 12.0).max(density_sized(0.0, 48.0)))
+        .row_height(icon_size + 12.0)
         .row_spacing(8.0)
         .washed()
         .on_band(move |band| Message::BandSelect(id, band.into()))
@@ -2685,7 +2684,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
 
 fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message> {
     let id = s.id;
-    let height = density_sized(34.0, 44.0);
+    let height = 34.0;
     let save_input = matches!(s.mode, Mode::Save).then(|| {
         overlay![
             entry(&s.save_name)
