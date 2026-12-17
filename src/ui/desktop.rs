@@ -2,6 +2,7 @@
 //! the drives beside them, as icons on a layer under the windows of each
 //! display it is shown on, drawn and handled as the grid of a window.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -35,9 +36,9 @@ use crate::ui::dialogs::DesktopCard;
 use crate::ui::drag::{self, PileFellow};
 use crate::ui::state::{DesktopOutput, Message, WindowId, WindowState};
 use crate::ui::views::{
-    DRAGGING, DragPreviewFn, FileMarks, GridTiles, TILE_PADDING, chosen_tile, drop_highlight,
-    dropped_files, file_icon, grid_cell, grid_tile_min_width, may_truncate, takes_files,
-    wallpaper_hover, wallpaper_ink,
+    DRAGGING, DragPreviewFn, FileMarks, GridTiles, chosen_tile, drop_highlight, dropped_files,
+    file_icon, grid_cell_for, grid_tile_min_width, grid_tile_padding, may_truncate, takes_files,
+    wallpaper_ink, wallpaper_tile,
 };
 
 /// How long files dropped from elsewhere are waited for to put them where
@@ -92,6 +93,8 @@ pub(crate) struct Desktop {
     pub(crate) preview_size: Option<(f32, f32)>,
     /// Whether the wallpaper behind each output is light (true => dark ink).
     shades: HashMap<String, bool>,
+    /// Last static density tier observed in `surfaces()`, kept for `update()` placement math.
+    density: Cell<meridian_toolkit::Density>,
 }
 
 /// What the captions under a place are made of: its folder as a file's,
@@ -207,6 +210,7 @@ impl Desktop {
             facts: HashMap::new(),
             preview_size: None,
             shades: HashMap::new(),
+            density: Cell::new(meridian_toolkit::Density::Default),
         };
         desktop.set_outputs(outputs);
         desktop
@@ -335,6 +339,14 @@ impl Desktop {
         by_output
     }
 
+    fn cell_size(&self, prefs: &DesktopPrefs) -> (f32, f32) {
+        grid_cell_for(
+            self.density.get(),
+            icon_size(prefs),
+            captions(prefs).len() as f32,
+        )
+    }
+
     /// A layer surface on each display the desktop is shown on, the window's
     /// menus and dialogs on the one last pressed on.
     pub(crate) fn surfaces(
@@ -349,7 +361,9 @@ impl Desktop {
         let by_output = self.items_by_output(&entries);
         let zoom = icon_size(&prefs);
         let captions = captions(&prefs);
-        let cell = grid_cell(zoom, captions.len() as f32);
+        let density = meridian_toolkit::density();
+        self.density.set(density);
+        let cell = grid_cell_for(density, zoom, captions.len() as f32);
         let chosen_alone =
             |count: usize| count == 1 && pane.selection.len() + self.chosen.len() == 1;
         let alone_file =
@@ -531,7 +545,7 @@ impl Desktop {
         let by_output = self.items_by_output(entries);
         let items = by_output.get(output)?;
         let shown = self.outputs.iter().find(|shown| shown.name == output)?;
-        let cell = grid_cell(icon_size(&prefs), captions(&prefs).len() as f32);
+        let cell = self.cell_size(&prefs);
         let (_, grid, placed) = self.arranged(shown, items, cell, &prefs);
         let tiles = items
             .iter()
@@ -646,7 +660,7 @@ impl Desktop {
         to: (&str, (f32, f32)),
     ) {
         let prefs = crate::prefs::desktop();
-        let cell = grid_cell(icon_size(&prefs), captions(&prefs).len() as f32);
+        let cell = self.cell_size(&prefs);
         let point = |(x, y): (f32, f32)| Point::new(f64::from(x), f64::from(y));
         let (grab, drop) = (point(from.1), point(to.1));
         let output_named = |name: &str| {
@@ -756,7 +770,7 @@ impl Desktop {
             self.displays.save();
         }
         let prefs = crate::prefs::desktop();
-        let cell = grid_cell(icon_size(&prefs), captions(&prefs).len() as f32);
+        let cell = self.cell_size(&prefs);
         let by_output = self.items_by_output(entries);
         let Some(items) = by_output.get(output) else {
             return;
@@ -820,7 +834,7 @@ impl Desktop {
         if prefs.arrangement == Arrangement::Auto {
             return;
         }
-        let cell = grid_cell(icon_size(&prefs), captions(&prefs).len() as f32);
+        let cell = self.cell_size(&prefs);
         let mut changed = Vec::new();
         for (name, items) in self.items_by_output(entries) {
             let Some(output) = self.outputs.iter().find(|output| output.name == name) else {
@@ -857,7 +871,7 @@ impl Desktop {
     /// Lines the icons up once in the sort order, where they then stay.
     pub(crate) fn sort_now(&mut self, entries: &[FileEntry]) {
         let prefs = crate::prefs::desktop();
-        let cell = grid_cell(icon_size(&prefs), captions(&prefs).len() as f32);
+        let cell = self.cell_size(&prefs);
         let mut kept = Vec::new();
         for (name, items) in self.items_by_output(entries) {
             let Some(output) = self.outputs.iter().find(|output| output.name == name) else {
@@ -1100,7 +1114,7 @@ fn desktop_spinner_badge(zoom: f32) -> View<Message> {
             .align(Align::Center, Align::Center)
     ]
     .min_size(badge_size, badge_size)
-    .radius(badge_size / 2.0)
+    .radius(meridian_style::control_radius(badge_size))
     .part(Tier::Bar)
     .align(Align::End, Align::End)
     .into()
@@ -1121,7 +1135,8 @@ fn special_tile(
     pile: Option<&Rc<DesktopPile>>,
 ) -> View<Message> {
     let (wp_ink, wp_shadow) = wallpaper_ink(wallpaper_light);
-    let text_width = width - 2.0 * TILE_PADDING;
+    let tile_pad = grid_tile_padding();
+    let text_width = width - 2.0 * tile_pad;
     let truncates = may_truncate(&special.label, text_width);
     let overflowing = alone && truncates;
     let caption_views: Vec<View<Message>> = facts
@@ -1167,19 +1182,15 @@ fn special_tile(
         name.color(wp_ink).drop_shadow(wp_shadow)
     }
     .align(Align::Center, Align::Start);
-    let mut tile = overlay![
+    let base = overlay![
         column![icon, name, ..caption_views]
             .spacing(4.0)
-            .margin(Insets::all(TILE_PADDING))
+            .margin(Insets::all(tile_pad))
     ]
     .min_size(grid_tile_min_width(zoom), 0.0)
     .radius(12.0)
-    .selected(chosen)
-    .washed_item(chosen);
-    if !chosen {
-        let (hover, pressed) = wallpaper_hover(wallpaper_light);
-        tile = tile.hover_background(hover).pressed_background(pressed);
-    }
+    .selected(chosen);
+    let mut tile = wallpaper_tile(base, chosen, wallpaper_light);
     if truncates {
         tile = tile.tooltip(special.label.clone());
     }
@@ -1284,6 +1295,7 @@ pub(crate) fn open_in_files(location: &Location) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::views::grid_cell;
 
     fn test_output(name: &str, x: i32) -> DesktopOutput {
         DesktopOutput {
@@ -1724,5 +1736,58 @@ mod tests {
                 .iter()
                 .any(|m| matches!(unwrapped(m), Message::DesktopBand(..)))
         }));
+    }
+
+    #[test]
+    fn desktop_spinner_badge_uses_squircle_radii_across_corner_tiers() {
+        use crate::ui::views::tests::{StyleProbe, assert_squircle_radius};
+
+        let mut radii = Vec::new();
+        for corner_scale in [1.0_f32, 1.5_f32] {
+            let choices = meridian_style::Choices {
+                corner_scale,
+                simple_corners: false,
+                ..meridian_style::Choices::default()
+            };
+            let driver = meridian_toolkit::testing::Driver::with_size(120.0, 120.0, |_| {
+                StyleProbe::new(choices, || desktop_spinner_badge(64.0).key("spinner-badge"))
+            });
+            let rect = driver
+                .drawn_background_of_key("spinner-badge")
+                .expect("desktop spinner badge background drawn");
+            radii.push(assert_squircle_radius("spinner badge", corner_scale, &rect));
+        }
+        assert!(radii[1] > radii[0]);
+    }
+
+    #[test]
+    fn desktop_update_placement_keeps_cached_density_outside_view() {
+        let state = tempfile::tempdir().unwrap();
+        let output = test_output("HEADLESS-1", 0);
+        let desktop = Desktop::new(
+            WindowId(1),
+            vec![output],
+            Displays::open(&state.path().join("displays")),
+            Positions::open(&state.path().join("positions")),
+        );
+        let prefs = crate::prefs::desktop();
+        desktop.density.set(meridian_toolkit::Density::Compact);
+        assert_eq!(
+            desktop.cell_size(&prefs),
+            grid_cell_for(
+                meridian_toolkit::Density::Compact,
+                icon_size(&prefs),
+                captions(&prefs).len() as f32
+            )
+        );
+        desktop.density.set(meridian_toolkit::Density::Comfortable);
+        assert_eq!(
+            desktop.cell_size(&prefs),
+            grid_cell_for(
+                meridian_toolkit::Density::Comfortable,
+                icon_size(&prefs),
+                captions(&prefs).len() as f32
+            )
+        );
     }
 }
