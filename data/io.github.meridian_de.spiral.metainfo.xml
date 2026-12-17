@@ -77,6 +77,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.25.0" date="2026-12-17">
+      <description>
+        <p>Spiral builds against Meridian 0.6.0 and scales file grid padding, list and column rows, sidebar items, desktop icon cells, folder chooser rows, and toolbar capsules from the active desktop density setting. Browser toolbar groups, quick preview zoom controls, and portal file chooser buttons sit inside matched capsules, and the chooser filename field matches the active button height.</p>
+        <p xml:lang="uk">Spiral збирається з Meridian 0.6.0 і масштабує відступи сітки файлів, рядки списку й стовпчиків, елементи бічної панелі, клітинки піктограм стільниці, рядки вибору тек і капсули панелі інструментів відповідно до активної щільності інтерфейсу. Групи панелі інструментів, кнопки масштабування швидкого перегляду та кнопки діалогу вибору файлів об’єднано в узгоджені капсули, а поле імені файла відповідає активній висоті кнопок.</p>
+        <p xml:lang="ru">Spiral собирается с Meridian 0.6.0 и масштабирует отступы сетки файлов, строки списка и столбцов, элементы боковой панели, ячейки значков рабочего стола, строки выбора папок и капсулы панели инструментов в соответствии с активной плотностью интерфейса. Группы панели инструментов, кнопки масштабирования быстрого просмотра и кнопки диалога выбора файлов объединены в согласованные капсулы, а поле имени файла соответствует активной высоте кнопок.</p>
+        <p>Hover and pressed highlights across grid tiles, column rows, desktop icons, and chooser entries share accent-tinted fills, while selection pills, filter controls, desktop spinner badges, and drag badges round to the active control radius. Drag previews render translucent stacked cards with matching badge borders.</p>
+        <p xml:lang="uk">Підсвічування під час наведення й натискання на плитках сітки, рядках стовпчиків, піктограмах стільниці та елементах вибору використовує спільні заливки з акцентним відтінком, а позначки вибору, елементи фільтрів, індикатори на стільниці та значки перетягування заокруглюються за активним радіусом елементів керування. Під час перетягування показуються напівпрозорі картки зі збіжними рамками значків.</p>
+        <p xml:lang="ru">Подсветка при наведении и нажатии на плитках сетки, строках столбцов, значках рабочего стола и элементах выбора использует общие заливки с акцентным оттенком, а отметки выбора, элементы фильтров, индикаторы на рабочем столе и значки перетаскивания скругляются по активному радиусу элементов управления. При перетаскивании отображаются полупрозрачные карточки с согласованными рамками значков.</p>
+      </description>
+    </release>
     <release version="0.24.1" date="2026-12-17">
       <description>
         <p>Spiral builds against Meridian 0.5.1 and paces writeback while copying or moving files onto removable drives so transfer progress reflects actual media throughput. Large files flush progressively with sliding-window writeback, and each file finishes with a data sync while the transfer indicator shows a syncing state.</p>
