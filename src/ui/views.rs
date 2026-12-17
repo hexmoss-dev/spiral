@@ -69,18 +69,75 @@ pub(crate) fn entry_opacity(
     }
     item_opacity(cut, dragging, &entry.uri(), entry.is_hidden)
 }
-/// A small button wide: an unfolded folder's expander, and how far in each
-/// folder it is unfolded in sets a row.
-const EXPANDER: f32 = 28.0;
-/// The list's star column: one small button wide, with room around it.
-const STAR: f32 = 40.0;
-/// A column of the Columns view, and a row in it.
+/// Extra horizontal room around the list's star button.
+const STAR_ROOM: f32 = 12.0;
+/// A column of the Columns view.
 const STRIP_COLUMN: f32 = 240.0;
-const STRIP_ROW: f32 = 34.0;
 /// How large the lock and the link mark beside an icon are.
 const EMBLEM: f32 = 16.0;
-/// Inner padding of a grid or desktop icon tile.
+/// Default inner padding of a grid or desktop icon tile.
 pub(crate) const TILE_PADDING: f32 = 6.0;
+
+/// Inner padding of a grid or desktop icon tile at `density`.
+pub(crate) fn grid_tile_padding_for(density: meridian_toolkit::Density) -> f32 {
+    match density {
+        meridian_toolkit::Density::Compact => 4.0,
+        meridian_toolkit::Density::Default => TILE_PADDING,
+        meridian_toolkit::Density::Comfortable => 8.0,
+    }
+}
+
+/// Inner padding of a grid or desktop icon tile at the active density tier.
+pub(crate) fn grid_tile_padding() -> f32 {
+    grid_tile_padding_for(meridian_toolkit::density())
+}
+
+/// Accent-washed hover and pressed fills shared by file tiles and chooser rows.
+pub(crate) fn washed_tile<W: WidgetLook>(widget: W, chosen: bool) -> W {
+    let pressed = if chosen {
+        paint::ACCENT_SOFT.opacity(1.6)
+    } else {
+        paint::LIST_ROW_PRESSED
+    };
+    widget.washed_item(chosen).pressed_background(pressed)
+}
+
+/// Wallpaper-aware hover and pressed fills for desktop tiles.
+pub(crate) fn wallpaper_tile<W: WidgetLook>(widget: W, chosen: bool, light: bool) -> W {
+    if chosen {
+        washed_tile(widget, true)
+    } else {
+        let (hover, pressed) = wallpaper_hover(light);
+        widget
+            .washed_item(false)
+            .hover_background(hover)
+            .pressed_background(pressed)
+    }
+}
+
+/// Cell spacing and outer margin for folder grids at the active density tier.
+pub(crate) fn grid_spacing() -> f32 {
+    match meridian_toolkit::density() {
+        meridian_toolkit::Density::Compact => 8.0,
+        meridian_toolkit::Density::Default => 12.0,
+        meridian_toolkit::Density::Comfortable => 16.0,
+    }
+}
+
+/// Row height for list and Columns rows holding an icon `icon_size` large.
+pub(crate) fn list_row_height(icon_size: f32) -> f32 {
+    let metrics = meridian_toolkit::density_metrics();
+    (icon_size + 2.0 * metrics.row_ends).max(metrics.table_row)
+}
+
+/// Vertical gap between list rows at the active density tier.
+pub(crate) fn list_row_spacing() -> f32 {
+    match meridian_toolkit::density() {
+        meridian_toolkit::Density::Compact => 6.0,
+        meridian_toolkit::Density::Default => 8.0,
+        meridian_toolkit::Density::Comfortable => 10.0,
+    }
+}
 /// How tall a line of a file's name is under its icon in the grid, which
 /// keeps room for two.
 const NAME_LINE: f32 = 20.0;
@@ -414,6 +471,7 @@ fn pane_files(
             SelPillKey {
                 entries: pane.visible_entries_rc(),
                 selection: Rc::clone(&pane.selection),
+                density: meridian_toolkit::density(),
             },
             render_sel_pill,
         )
@@ -443,11 +501,14 @@ fn pane_files(
 struct SelPillKey {
     entries: Rc<Vec<FileEntry>>,
     selection: Rc<Selection>,
+    density: meridian_toolkit::Density,
 }
 
 impl PartialEq for SelPillKey {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.entries, &other.entries) && Rc::ptr_eq(&self.selection, &other.selection)
+        Rc::ptr_eq(&self.entries, &other.entries)
+            && Rc::ptr_eq(&self.selection, &other.selection)
+            && self.density == other.density
     }
 }
 
@@ -474,15 +535,18 @@ fn render_sel_pill(key: &SelPillKey) -> View<Message> {
     } else {
         tr!("count-item-selected", count = count)
     };
-    overlay![label(summary).font(Font::SMALL).margin(Insets {
-        top: 5.0,
-        right: 12.0,
-        bottom: 5.0,
-        left: 12.0,
-    })]
-    .radius(14.0)
+    let pill_h = key.density.metrics().small_button;
+    overlay![
+        label(summary)
+            .font(Font::SMALL)
+            .align(Align::Center, Align::Center)
+            .margin(Insets::x(12.0))
+    ]
+    .min_size(0.0, pill_h)
+    .radius(meridian_style::control_radius(pill_h))
     .background(paint::WINDOW)
     .border(1.0, Paint::Foreground(0.12))
+    .key("selection-pill-body")
     .into()
 }
 
@@ -492,6 +556,7 @@ fn filter_dropdown(
     choices: Vec<(String, bool, Message)>,
     key: &'static str,
 ) -> View<Message> {
+    let metrics = meridian_toolkit::density_metrics();
     let menu = column(choices.into_iter().map(|(text, chosen, msg)| {
         let item = overlay![
             row![
@@ -506,7 +571,7 @@ fn filter_dropdown(
             .align(Align::Fill, Align::Center)
             .margin(Insets::x(10.0))
         ]
-        .min_size(0.0, 32.0)
+        .min_size(0.0, metrics.menu_item)
         .radius(8.0)
         .hover_background(paint::ROW_HOVER)
         .pressed_background(paint::LIST_ROW_PRESSED)
@@ -518,7 +583,7 @@ fn filter_dropdown(
     .arrow_navigation()
     .role(Role::Menu);
 
-    let pill_h = 28.0;
+    let pill_h = metrics.small_button;
     overlay![
         row![
             label(current)
@@ -531,7 +596,7 @@ fn filter_dropdown(
         .margin(Insets::x(12.0))
     ]
     .min_size(0.0, pill_h)
-    .radius(pill_h / 2.0)
+    .radius(meridian_style::control_radius(pill_h))
     .background(if active {
         paint::ACCENT_SOFT
     } else {
@@ -546,7 +611,7 @@ fn filter_dropdown(
     .pressed_background(Paint::Foreground(0.18))
     .color_transition(Spring::QUICK)
     .role(Role::ComboBox)
-    .popover_on_press(Side::Bottom, popover_card(menu), None)
+    .popover_on_press(Side::Bottom, popover_card(menu).key((key, "menu")), None)
     .align(Align::Start, Align::Center)
     .key(key)
     .into()
@@ -728,12 +793,23 @@ pub(crate) fn protocol_sticker<M: 'static>(tag: &str) -> View<M> {
 }
 
 /// How large a grid's cell is for icons `zoom` large over a name of two
+/// lines and `captions` lines under it at `density`.
+pub(crate) fn grid_cell_for(
+    density: meridian_toolkit::Density,
+    zoom: f32,
+    captions: f32,
+) -> (f32, f32) {
+    let pad_delta = grid_tile_padding_for(density) - TILE_PADDING;
+    (
+        (zoom + 44.0 + 2.0 * pad_delta).max(108.0 + 2.0 * pad_delta),
+        zoom + 52.0 + 2.0 * pad_delta + NAME_LINE + captions * 16.0,
+    )
+}
+
+/// How large a grid's cell is for icons `zoom` large over a name of two
 /// lines and `captions` lines under it.
 pub(crate) fn grid_cell(zoom: f32, captions: f32) -> (f32, f32) {
-    (
-        (zoom + 44.0).max(108.0),
-        zoom + 52.0 + NAME_LINE + captions * 16.0,
-    )
+    grid_cell_for(meridian_toolkit::density(), zoom, captions)
 }
 
 /// Minimum width of a shrink-wrapped grid or desktop icon tile, keeping a
@@ -874,7 +950,8 @@ impl GridTiles {
             .max_height(zoom);
         let icon_box = tile_icon_row(icon_box.into(), entry, self.show_tags);
 
-        let text_width = cell_w - 2.0 * TILE_PADDING;
+        let tile_pad = grid_tile_padding();
+        let text_width = cell_w - 2.0 * tile_pad;
         let alone = self.alone == Some(idx);
         let truncates = may_truncate(&entry.display_name, text_width);
         let overflowing = self.on_wallpaper && alone && truncates;
@@ -915,7 +992,7 @@ impl GridTiles {
 
         let inner = column![icon_box, name_lbl, ..cap_views]
             .spacing(4.0)
-            .margin(Insets::all(TILE_PADDING));
+            .margin(Insets::all(tile_pad));
 
         let gathered = if chosen && !self.selection.is_empty() {
             self.selection.len()
@@ -935,21 +1012,15 @@ impl GridTiles {
                 drag::grid_drag_preview(&drag_entries, idx, &drag_selection, preview, gathered)
             }
         };
-        let mut tile = overlay![inner]
+        let base = overlay![inner]
             .min_size(grid_tile_min_width(zoom), 0.0)
             .radius(12.0)
-            .selected(chosen)
-            .washed_item(chosen);
-        if self.on_wallpaper {
-            if !chosen {
-                let (hover, pressed) = wallpaper_hover(self.wallpaper_light);
-                tile = tile.hover_background(hover).pressed_background(pressed);
-            }
+            .selected(chosen);
+        let mut tile = if self.on_wallpaper {
+            wallpaper_tile(base, chosen, self.wallpaper_light)
         } else {
-            tile = tile
-                .hover_background(paint::LIST_ROW_HOVER)
-                .pressed_background(paint::LIST_ROW_PRESSED);
-        }
+            washed_tile(base, chosen)
+        };
         if truncates {
             tile = tile.tooltip(entry.display_name.clone());
         }
@@ -1070,6 +1141,7 @@ struct GridKey {
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
     icon_gen: u64,
+    density: meridian_toolkit::Density,
 }
 
 impl PartialEq for GridKey {
@@ -1090,6 +1162,7 @@ impl PartialEq for GridKey {
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
+            && self.density == other.density
     }
 }
 
@@ -1117,6 +1190,7 @@ fn build_grid(
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
+        density: meridian_toolkit::density(),
     };
     memo(key, render_grid).expand()
 }
@@ -1162,9 +1236,10 @@ fn render_grid(key: &GridKey) -> View<Message> {
         is_network_page: key.location == Location::Network,
     };
     let alone = tiles.alone;
+    let spacing = grid_spacing();
     let grid_view = lazy_grid(4, count, (cell_w, cell_h), move |idx| tiles.tile(idx))
         .raise(alone)
-        .spacing(12.0)
+        .spacing(spacing)
         .fit_columns(1, 16)
         .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
         .on_step(cursor, move |to, keys| {
@@ -1185,7 +1260,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
         Axis::Down,
         grid_view
             .key(pane_focus_key(win_id, pane_idx))
-            .margin(Insets::all(12.0)),
+            .margin(Insets::all(spacing)),
     )
     .scroll_insets(0.0, 0.0)
     .expand()
@@ -1218,6 +1293,7 @@ struct ListKey {
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
     icon_gen: u64,
+    density: meridian_toolkit::Density,
 }
 
 impl PartialEq for ListKey {
@@ -1254,6 +1330,7 @@ impl PartialEq for ListKey {
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
+            && self.density == other.density
     }
 }
 
@@ -1295,6 +1372,7 @@ fn build_list(
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
+        density: meridian_toolkit::density(),
     };
     memo(key, render_list).expand()
 }
@@ -1403,7 +1481,7 @@ fn list_columns(key: &ListKey, visible_cols: &[String]) -> ListColumns {
     let star = ListColumnSpec {
         id: "star",
         title: String::new(),
-        width: Some(STAR),
+        width: Some(key.density.metrics().small_button + STAR_ROOM),
         sort: None,
         shows: shown("star"),
     };
@@ -1461,7 +1539,7 @@ impl ListCellCtx {
                 .key("chevron")
         ]
         .min_size(self.expander_w, self.expander_w)
-        .radius(6.0)
+        .radius(meridian_style::control_radius(self.expander_w))
         .hover_background(paint::LIST_ROW_HOVER)
         .pressed_background(paint::LIST_ROW_PRESSED)
         .color_transition(Spring::QUICK)
@@ -1705,8 +1783,8 @@ fn build_list_table(
         Some(entry) => decorate_file_row(row, &row_ctx, at, entry),
         None => row,
     })
-    .row_height(icon_size + 12.0)
-    .row_spacing(8.0)
+    .row_height(list_row_height(icon_size))
+    .row_spacing(list_row_spacing())
     .washed()
     .fill_min_width(NAME_LEAST)
     .scroll_insets(0.0, 8.0)
@@ -1756,7 +1834,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         thumbnails: crate::prefs::thumbnails_for(&key.location),
         show_tags,
         icon_size: key.list_zoom.clamp(16, 64) as f32,
-        expander_w: EXPANDER,
+        expander_w: key.density.metrics().small_button,
         col_ids: Rc::clone(&cols.ids),
         is_network_page: key.location == Location::Network,
     };
@@ -1882,7 +1960,7 @@ fn list_icon_size(pane: &PaneState) -> f32 {
 
 /// How tall a row of the Columns view holding an icon `icon_size` large is.
 fn strip_row_height(icon_size: f32) -> f32 {
-    (icon_size + 12.0).max(STRIP_ROW)
+    list_row_height(icon_size)
 }
 
 /// Horizontal row of up to `limit` tag colour dots for list and Columns rows.
@@ -1968,8 +2046,6 @@ fn strip_row(entry: &FileEntry, at: usize, chosen: bool, style: StripRowStyle) -
         .margin(Insets::x(10.0))
     ]
     .radius(8.0)
-    .hover_background(paint::LIST_ROW_HOVER)
-    .pressed_background(paint::LIST_ROW_PRESSED)
     .into()
 }
 
@@ -2036,9 +2112,7 @@ fn strip_column(
                 sel_mode: false,
                 is_network_page: false,
             };
-            let row = strip_row(entry, at, chosen, style)
-                .selected(chosen)
-                .washed_item(chosen)
+            let row = washed_tile(strip_row(entry, at, chosen, style).selected(chosen), chosen)
                 .on_press(pressed)
                 .on_secondary_press(move |x, y| {
                     Message::OpenStripMenu(Box::new(StripMenuTarget {
@@ -2170,10 +2244,9 @@ fn here_column_rows(
                 return empty();
             };
             let chosen = row_ctx.selection.is_chosen(at);
-            let row: View<Message> = strip_row(entry, at, chosen, style)
-                .selected(chosen)
-                .washed_item(chosen)
-                .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
+            let row: View<Message> =
+                washed_tile(strip_row(entry, at, chosen, style).selected(chosen), chosen)
+                    .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
             decorate_file_row(row, &row_ctx, at, entry)
         },
     )
@@ -2684,7 +2757,7 @@ pub(crate) fn dropped_files(win_id: WindowId, dest: &Location, ev: DropEvent) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn test_device(
@@ -2914,10 +2987,12 @@ mod tests {
         let pill_a = SelPillKey {
             entries: Rc::clone(&entries),
             selection: Rc::clone(&selection),
+            density: meridian_toolkit::Density::Default,
         };
         let pill_b = SelPillKey {
             entries: Rc::clone(&entries),
             selection: Rc::clone(&selection),
+            density: meridian_toolkit::Density::Default,
         };
         assert!(pill_a == pill_b, "SelPillKey must compare by Rc::ptr_eq");
     }
@@ -3298,6 +3373,405 @@ mod tests {
             assert!(
                 tile_w <= cell_w + 0.01,
                 "zoom {zoom}: tagged+emblemed tile width ({tile_w}) must fit inside cell_w ({cell_w})"
+            );
+        }
+    }
+
+    pub(crate) use self::style_probes::{StyleMsg, StyleProbe, assert_squircle_radius};
+
+    pub(crate) mod style_probes {
+        use super::{Message, View, Widget};
+
+        #[derive(Clone)]
+        pub(crate) enum StyleMsg {
+            SetChoices(meridian_style::Choices),
+            Noop,
+        }
+
+        pub(crate) struct StyleProbe<F> {
+            pub(crate) choices: meridian_style::Choices,
+            pub(crate) build: F,
+        }
+
+        impl<F: Fn() -> View<Message>> StyleProbe<F> {
+            pub(crate) fn new(choices: meridian_style::Choices, build: F) -> Self {
+                Self { choices, build }
+            }
+        }
+
+        impl<F> meridian_toolkit::surface::Component for StyleProbe<F>
+        where
+            F: Fn() -> View<Message>,
+        {
+            type Message = StyleMsg;
+
+            fn choices(&self, session: meridian_style::Choices) -> meridian_style::Choices {
+                meridian_style::Choices {
+                    density: self.choices.density,
+                    corner_scale: self.choices.corner_scale,
+                    simple_corners: self.choices.simple_corners,
+                    ..session
+                }
+            }
+
+            fn update(&mut self, message: Self::Message) {
+                if let StyleMsg::SetChoices(choices) = message {
+                    self.choices = choices;
+                }
+            }
+
+            fn view(
+                &self,
+                _: &meridian_toolkit::Context,
+            ) -> Vec<meridian_toolkit::surface::Surface<Self::Message>> {
+                vec![meridian_toolkit::surface::window(
+                    "style-probe",
+                    meridian_toolkit::surface::WindowOptions::new(),
+                    (self.build)().map(|_| StyleMsg::Noop),
+                )]
+            }
+        }
+
+        pub(crate) fn assert_squircle_radius(
+            name: &str,
+            corner_scale: f32,
+            rect: &meridian_canvas::Rectangle,
+        ) -> f32 {
+            let half = rect.rect.width.min(rect.rect.height) / 2.0;
+            let r = rect.radii[0];
+            assert!(
+                r > 0.0 && r < half - 0.01,
+                "{name} at corner_scale={corner_scale}: radius {r} must stay below half={half} (rect={:?})",
+                rect.rect
+            );
+            r
+        }
+    }
+
+    fn approx_color(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3)
+    }
+
+    fn two_tile_grid_driver(
+        alpha: FileEntry,
+        beta: FileEntry,
+        choices: meridian_style::Choices,
+    ) -> meridian_toolkit::testing::Driver<StyleProbe<impl Fn() -> View<Message>>> {
+        let zoom = 64.0_f32;
+        let (cell_w, cell_h) = grid_cell(zoom, 0.0);
+        let entries = vec![alpha, beta];
+        let mut selection = Selection::default();
+        selection.press(0, Modifiers::default());
+        meridian_toolkit::testing::Driver::with_size(cell_w * 2.0 + 32.0, cell_h + 32.0, |_| {
+            StyleProbe {
+                choices,
+                build: move || {
+                    let tiles =
+                        test_grid_tiles(entries.clone(), zoom, selection.clone(), None, false);
+                    row![tiles.tile(0), tiles.tile(1)]
+                        .spacing(12.0)
+                        .margin(Insets::all(8.0))
+                        .into()
+                },
+            }
+        })
+    }
+
+    #[test]
+    fn grid_tile_hover_distinguishes_selected_from_unselected_and_matches_washed_item() {
+        let alpha = test_file_entry("alpha.txt");
+        let beta = test_file_entry("beta.txt");
+        let (alpha_path, beta_path) = (alpha.path.clone(), beta.path.clone());
+        let choices = meridian_style::Choices::default();
+        let style = meridian_style::Style::new(choices);
+        let mut driver = two_tile_grid_driver(alpha, beta, choices);
+
+        let selected_rest = driver
+            .drawn_background_of_key(&alpha_path)
+            .expect("selected grid tile has background fill");
+        assert!(approx_color(selected_rest.color, style.accent.soft));
+        assert!(driver.drawn_background_of_key(&beta_path).is_none());
+
+        let sel_cx = selected_rest.rect.x + selected_rest.rect.width / 2.0;
+        let sel_cy = selected_rest.rect.y + selected_rest.rect.height / 2.0;
+        let unsel_cx = selected_rest.rect.x + selected_rest.rect.width + 52.0;
+
+        driver.pointer_move(unsel_cx, sel_cy);
+        let unsel_hover = driver
+            .drawn_background_of_key(&beta_path)
+            .expect("hovered unselected grid tile has background fill");
+        assert!(approx_color(
+            unsel_hover.color,
+            meridian_style::alpha(style.accent.soft, 0.5)
+        ));
+
+        driver.pointer_move(sel_cx, sel_cy);
+        let sel_hover = driver
+            .drawn_background_of_key(&alpha_path)
+            .expect("hovered selected grid tile has background fill");
+        let expected_sel_hover = meridian_style::alpha(style.accent.soft, 1.4);
+        assert!(approx_color(sel_hover.color, expected_sel_hover));
+        assert!(!approx_color(sel_hover.color, unsel_hover.color));
+
+        driver.pointer_down(sel_cx, sel_cy);
+        let sel_pressed = driver
+            .drawn_background_of_key(&alpha_path)
+            .expect("pressed selected grid tile has background fill");
+        assert!(
+            sel_pressed.color[3] > sel_hover.color[3]
+                && (sel_pressed.color[0] - style.accent.soft[0]).abs() < 1e-3
+                && (sel_pressed.color[1] - style.accent.soft[1]).abs() < 1e-3
+                && (sel_pressed.color[2] - style.accent.soft[2]).abs() < 1e-3,
+            "pressed selected fill {:?} must deepen accent wash beyond hover {:?}",
+            sel_pressed.color,
+            sel_hover.color
+        );
+        driver.pointer_up();
+        let sel_after = driver
+            .drawn_background_of_key(&alpha_path)
+            .expect("selected hover restored after release");
+        assert!(approx_color(sel_after.color, expected_sel_hover));
+    }
+
+    #[test]
+    fn selection_pill_and_filter_pills_use_squircle_radii_across_corner_tiers() {
+        let entries = Rc::new(vec![test_file_entry("report.pdf")]);
+        let mut sel = Selection::default();
+        sel.press(0, Modifiers::default());
+        let selection = Rc::new(sel);
+        let (mut sel_radii, mut filter_radii) = (Vec::new(), Vec::new());
+
+        for corner_scale in [1.0_f32, 1.5_f32] {
+            let entries = Rc::clone(&entries);
+            let selection = Rc::clone(&selection);
+            let choices = meridian_style::Choices {
+                corner_scale,
+                simple_corners: false,
+                ..meridian_style::Choices::default()
+            };
+            let driver =
+                meridian_toolkit::testing::Driver::with_size(400.0, 200.0, |_| StyleProbe {
+                    choices,
+                    build: move || {
+                        let sel_pill = render_sel_pill(&SelPillKey {
+                            entries: Rc::clone(&entries),
+                            selection: Rc::clone(&selection),
+                            density: meridian_toolkit::density(),
+                        });
+                        let filter = filter_dropdown(
+                            "Anything".into(),
+                            false,
+                            vec![("Anything".into(), true, Message::Noop)],
+                            "filter-kind",
+                        );
+                        meridian_toolkit::column![sel_pill, filter]
+                            .spacing(8.0)
+                            .align(Align::Start, Align::Start)
+                            .into()
+                    },
+                });
+
+            let sel_rect = driver
+                .drawn_background_of_key("selection-pill-body")
+                .expect("sel_pill background drawn");
+            let filter_rect = driver
+                .drawn_background_of_key("filter-kind")
+                .expect("filter_pill background drawn");
+            sel_radii.push(assert_squircle_radius("sel_pill", corner_scale, &sel_rect));
+            filter_radii.push(assert_squircle_radius(
+                "filter_pill",
+                corner_scale,
+                &filter_rect,
+            ));
+        }
+
+        assert!(sel_radii[1] > sel_radii[0]);
+        assert!(filter_radii[1] > filter_radii[0]);
+    }
+
+    fn density_test_pane() -> PaneState {
+        let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+        pane.entries = Rc::new(vec![
+            test_file_entry("alpha.txt"),
+            test_file_entry("beta.txt"),
+        ]);
+        let mut s = Selection::default();
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        s.press(0, ctrl);
+        s.press(1, ctrl);
+        pane.selection = Rc::new(s);
+        pane.list_zoom = 20;
+        pane.grid_zoom = 64;
+        pane
+    }
+
+    fn build_density_views(
+        pane: &PaneState,
+        cut: &Rc<HashSet<String>>,
+        dragging: &Rc<HashSet<String>>,
+    ) -> View<Message> {
+        let marks = FileMarks { cut, dragging };
+        let filter = filter_dropdown(
+            "Anything".into(),
+            false,
+            vec![("Anything".into(), true, Message::Noop)],
+            "filter-kind",
+        );
+        let list = build_list(WindowId(1), 0, false, pane, marks);
+        let grid = build_grid(WindowId(1), 0, false, pane, marks);
+        let sel_pill = memo(
+            SelPillKey {
+                entries: pane.visible_entries_rc(),
+                selection: Rc::clone(&pane.selection),
+                density: meridian_toolkit::density(),
+            },
+            render_sel_pill,
+        );
+        meridian_toolkit::column![
+            filter,
+            sel_pill,
+            overlay![list].min_size(580.0, 160.0).max_height(160.0),
+            overlay![grid].min_size(580.0, 220.0).max_height(220.0),
+        ]
+        .spacing(8.0)
+        .into()
+    }
+
+    #[test]
+    fn views_follow_density_tiers_and_invalidate_memo() {
+        let pane = density_test_pane();
+        let alpha_path = pane.entries[0].path.clone();
+        let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let initial = meridian_style::Choices {
+            density: meridian_toolkit::Density::Compact,
+            ..meridian_style::Choices::default()
+        };
+        let mut driver = meridian_toolkit::testing::Driver::with_size(600.0, 560.0, |_| {
+            StyleProbe::new(initial, move || build_density_views(&pane, &cut, &dragging))
+        });
+
+        let mut grid_heights = Vec::new();
+        for density in meridian_toolkit::Density::ALL {
+            driver.send(StyleMsg::SetChoices(meridian_style::Choices {
+                density,
+                ..initial
+            }));
+            let metrics = density.metrics();
+            let filter_h = driver
+                .drawn_background_of_key("filter-kind")
+                .expect("filter pill drawn")
+                .rect
+                .height;
+            let sel_h = driver
+                .drawn_background_of_key("selection-pill-body")
+                .expect("sel pill drawn")
+                .rect
+                .height;
+            let row_h = driver
+                .drawn_background_of_key(list_row_key(WindowId(1), 0, &alpha_path))
+                .expect("list row drawn")
+                .rect
+                .height;
+            let expected_row = (20.0 + 2.0 * metrics.row_ends).max(metrics.table_row);
+            assert!((filter_h - metrics.small_button).abs() < 0.5);
+            assert!((sel_h - metrics.small_button).abs() < 0.5);
+            assert!((row_h - expected_row).abs() < 0.5);
+            grid_heights.push(
+                driver
+                    .drawn_background_of_key(&alpha_path)
+                    .expect("grid tile drawn")
+                    .rect
+                    .height,
+            );
+        }
+
+        assert!(grid_heights[0] < grid_heights[1] && grid_heights[1] < grid_heights[2]);
+        assert_eq!(grid_cell(64.0, 0.0), (108.0, 136.0));
+    }
+
+    fn build_columns_and_filters(
+        pane: &PaneState,
+        cut: &Rc<HashSet<String>>,
+        dragging: &Rc<HashSet<String>>,
+    ) -> View<Message> {
+        let marks = FileMarks { cut, dragging };
+        let one = filter_dropdown(
+            "One".into(),
+            false,
+            vec![("Anything".into(), true, Message::Noop)],
+            "filter-one",
+        );
+        let three = filter_dropdown(
+            "Three".into(),
+            false,
+            vec![
+                ("Anything".into(), true, Message::Noop),
+                ("Images".into(), false, Message::Noop),
+                ("Audio".into(), false, Message::Noop),
+            ],
+            "filter-three",
+        );
+        let col = here_column(WindowId(1), 0, false, pane, marks);
+        meridian_toolkit::column![
+            one,
+            three,
+            overlay![col].min_size(260.0, 200.0).max_height(200.0),
+        ]
+        .spacing(8.0)
+        .into()
+    }
+
+    #[test]
+    fn columns_rows_and_filter_menu_items_follow_density_tiers() {
+        let pane = density_test_pane();
+        let alpha_path = pane.entries[0].path.clone();
+        let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let initial = meridian_style::Choices {
+            density: meridian_toolkit::Density::Compact,
+            ..meridian_style::Choices::default()
+        };
+        let mut driver = meridian_toolkit::testing::Driver::with_size(400.0, 360.0, |_| {
+            StyleProbe::new(initial, move || {
+                build_columns_and_filters(&pane, &cut, &dragging)
+            })
+        });
+
+        for density in meridian_toolkit::Density::ALL {
+            driver.send(StyleMsg::SetChoices(meridian_style::Choices {
+                density,
+                ..initial
+            }));
+            let metrics = density.metrics();
+            let col_row = driver
+                .drawn_background_of_key(list_row_key(WindowId(1), 0, &alpha_path))
+                .expect("columns row drawn");
+            let expected_row = (20.0 + 2.0 * metrics.row_ends).max(metrics.table_row);
+            assert!((col_row.rect.height - expected_row).abs() < 0.5);
+
+            driver.press_key("filter-one");
+            let one_h = driver
+                .drawn_background_of_key(("filter-one", "menu"))
+                .expect("one-item filter menu opened")
+                .rect
+                .height;
+            driver.shortcut("Escape");
+
+            driver.press_key("filter-three");
+            let three_h = driver
+                .drawn_background_of_key(("filter-three", "menu"))
+                .expect("three-item filter menu opened")
+                .rect
+                .height;
+            driver.shortcut("Escape");
+
+            let item_h = (three_h - one_h) / 2.0;
+            assert!(
+                (item_h - metrics.menu_item).abs() < 0.5,
+                "{density:?}: filter menu item height {item_h} != {}",
+                metrics.menu_item
             );
         }
     }
