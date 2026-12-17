@@ -994,6 +994,31 @@ pub struct WindowState {
     pub last_size: Option<(u32, u32)>,
 }
 
+#[cfg(test)]
+impl WindowState {
+    pub(crate) fn test_window(tab: TabState, size: (f32, f32)) -> Self {
+        Self {
+            id: WindowId(1),
+            kind: WindowKind::Window,
+            details_visible: false,
+            window_size: Some(size),
+            narrow: false,
+            tabs: vec![tab],
+            active_tab: 0,
+            closed_tabs: Vec::new(),
+            sidebar_show_hidden: false,
+            context_menu: None,
+            dialog: None,
+            details_path: None,
+            details_facts: None,
+            toast: None,
+            edit_left_out: false,
+            maximized: false,
+            last_size: None,
+        }
+    }
+}
+
 /// A window of the file manager, or the desktop's icons on a layer under
 /// every window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
