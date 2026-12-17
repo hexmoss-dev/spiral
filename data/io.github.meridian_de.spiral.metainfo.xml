@@ -77,6 +77,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.24.1" date="2026-12-17">
+      <description>
+        <p>Spiral builds against Meridian 0.5.1 and paces writeback while copying or moving files onto removable drives so transfer progress reflects actual media throughput. Large files flush progressively with sliding-window writeback, and each file finishes with a data sync while the transfer indicator shows a syncing state.</p>
+        <p xml:lang="uk">Spiral збирається з Meridian 0.5.1 і регулює запис на носій під час копіювання чи переміщення файлів на змінні диски, щоб перебіг передавання відображав реальну швидкість накопичувача. Великі файли скидаються поступово ковзним вікном, а кожен файл завершується синхронізацією даних, доки індикатор передавання показує стан синхронізації.</p>
+        <p xml:lang="ru">Spiral собирается с Meridian 0.5.1 и регулирует запись на носитель при копировании или перемещении файлов на съёмные диски, чтобы ход передачи отражал реальную скорость накопителя. Крупные файлы сбрасываются постепенно скользящим окном, а каждый файл завершается синхронизацией данных, пока индикатор передачи показывает состояние синхронизации.</p>
+        <p>Unmounting, ejecting, or locking a drive checks for active transfers targeting that volume, asks for confirmation before canceling them and continuing, flushes pending writes to disk, and keeps the sidebar row in a busy state until removal completes.</p>
+        <p xml:lang="uk">Відмонтування, витягання або блокування диска перевіряє активні передавання на цей том, запитує підтвердження перед їх скасуванням і продовженням, скидає відкладені записи на диск і тримає рядок у бічній панелі у стані зайнятості до завершення від’єднання.</p>
+        <p xml:lang="ru">Размонтирование, извлечение или блокировка диска проверяет активные передачи на этот том, запрашивает подтверждение перед их отменой и продолжением, сбрасывает отложенные записи на диск и удерживает строку на боковой панели в состоянии занятости до завершения отключения.</p>
+      </description>
+    </release>
     <release version="0.24.0" date="2026-12-16">
       <description>
         <p>Spiral builds against Meridian 0.5.0 and renders text and source code quick previews in a read-only code editor with syntax highlighting, line numbers, and light or dark themes matching the active appearance. Language detection matches by filename, extension, or first-line shebang with a bundled TOML grammar, Left and Right arrow keys step between adjacent files even while the preview has focus, and previews clipped at 256 KiB show a localized truncation notice in English, Ukrainian, and Russian.</p>
