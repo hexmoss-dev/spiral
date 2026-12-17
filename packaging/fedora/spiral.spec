@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.24.1
+Version:        0.25.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Thu Dec 17 2026 sachesi <xsachesi@pm.me> - 0.25.0-1
+- Release 0.25.0 against Meridian 0.6.0
+- Scale file views, desktop icons, sidebar, folder chooser, and toolbar capsules from the active density setting
+- Use accent-tinted hover fills, control-radius rounding on selection pills and drag badges, and translucent drag cards
+
 * Thu Dec 17 2026 sachesi <xsachesi@pm.me> - 0.24.1-1
 - Release 0.24.1 against Meridian 0.5.1
 - Pace removable-drive writeback with sliding-window sync_file_range and per-file fdatasync
