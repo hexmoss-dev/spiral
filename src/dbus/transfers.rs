@@ -3,16 +3,18 @@
 //! Cancel and Open actions back to Spiral.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
+use meridian_desktop::exec::uri_of_path;
 use zbus::fdo::DBusProxy;
 use zbus::names::{BusName, MemberName, UniqueName};
 use zbus::zvariant::Value;
 use zbus::{MatchRule, MessageStream};
 
-use crate::ops::job::{JobId, JobSnapshot, JobStatus};
+use crate::ops::job::{JobId, JobSnapshot, JobStatus, MAX_REPORTED_TARGETS};
 use crate::tr;
 
 pub const BUS_NAME: &str = "io.github.meridian_de.Shell";
@@ -24,6 +26,8 @@ pub const INTERFACE: &str = "io.github.meridian_de.Transfers";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 /// Upper bound on waiting for pending transfer RPCs to flush during headless exit.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum UTF-8 byte length for one encoded target URI on the session bus.
+const MAX_TARGET_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferEvent {
@@ -80,10 +84,16 @@ pub struct TransferReport {
     pub cancellable: bool,
     pub can_open: bool,
     pub app_id: &'static str,
+    pub targets: Vec<String>,
 }
 
 impl TransferReport {
-    pub fn from_snapshot(snapshot: &JobSnapshot, can_open: bool, app_id: &'static str) -> Self {
+    pub fn from_snapshot(
+        snapshot: &JobSnapshot,
+        targets: &[PathBuf],
+        can_open: bool,
+        app_id: &'static str,
+    ) -> Self {
         let title = if snapshot.description.trim().is_empty() {
             tr!("file-operations")
         } else {
@@ -107,11 +117,12 @@ impl TransferReport {
             cancellable: !snapshot.is_finished(),
             can_open,
             app_id,
+            targets: encode_targets(targets),
         }
     }
 
     pub fn to_properties(&self) -> HashMap<&'static str, Value<'_>> {
-        let mut props = HashMap::with_capacity(8);
+        let mut props = HashMap::with_capacity(9);
         props.insert("title", Value::from(self.title.as_str()));
         props.insert("detail", Value::from(self.detail.as_str()));
         props.insert("progress", Value::from(self.progress));
@@ -120,8 +131,29 @@ impl TransferReport {
         props.insert("cancellable", Value::from(self.cancellable));
         props.insert("can-open", Value::from(self.can_open));
         props.insert("app-id", Value::from(self.app_id));
+        if !self.targets.is_empty() {
+            props.insert("targets", Value::from(self.targets.clone()));
+        }
         props
     }
+}
+
+fn encode_targets(paths: &[PathBuf]) -> Vec<String> {
+    let mut encoded = Vec::new();
+    for path in paths {
+        if !path.is_absolute() {
+            continue;
+        }
+        let uri = uri_of_path(path);
+        if uri.len() > MAX_TARGET_BYTES || encoded.iter().any(|kept| kept == &uri) {
+            continue;
+        }
+        encoded.push(uri);
+        if encoded.len() >= MAX_REPORTED_TARGETS {
+            break;
+        }
+    }
+    encoded
 }
 
 #[derive(Debug)]
@@ -140,8 +172,8 @@ pub struct TransfersClient {
 }
 
 impl TransfersClient {
-    pub fn report(&self, snapshot: &JobSnapshot) {
-        let report = TransferReport::from_snapshot(snapshot, self.can_open, self.app_id);
+    pub fn report(&self, snapshot: &JobSnapshot, targets: &[PathBuf]) {
+        let report = TransferReport::from_snapshot(snapshot, targets, self.can_open, self.app_id);
         let _ = self.tx.try_send(Command::Report(report));
     }
 
@@ -608,7 +640,7 @@ mod tests {
     #[test]
     fn report_payload_maps_progress_states_and_desktop_flags() {
         let preparing =
-            TransferReport::from_snapshot(&snapshot(1, 0.0, JobStatus::Running), true, APP_ID);
+            TransferReport::from_snapshot(&snapshot(1, 0.0, JobStatus::Running), &[], true, APP_ID);
         assert_eq!(preparing.progress, -1.0);
         assert_eq!(preparing.state, TransferState::Running);
         assert!(preparing.cancellable);
@@ -617,6 +649,7 @@ mod tests {
 
         let waiting = TransferReport::from_snapshot(
             &snapshot(2, 0.4, JobStatus::Waiting),
+            &[],
             false,
             DESKTOP_APP_ID,
         );
@@ -626,8 +659,10 @@ mod tests {
         assert_eq!(props.get("can-open"), Some(&Value::from(false)));
         assert_eq!(props.get("cancellable"), Some(&Value::from(true)));
         assert_eq!(props.get("app-id"), Some(&Value::from(DESKTOP_APP_ID)));
+        assert!(!props.contains_key("targets"));
 
-        let done = TransferReport::from_snapshot(&snapshot(3, 0.9, JobStatus::Done), true, APP_ID);
+        let done =
+            TransferReport::from_snapshot(&snapshot(3, 0.9, JobStatus::Done), &[], true, APP_ID);
         assert_eq!(done.progress, 1.0);
         assert!(!done.cancellable);
         assert_eq!(done.state.as_str(), "done");
@@ -638,13 +673,13 @@ mod tests {
         let mut tracker = ReportTracker::default();
         let t0 = Instant::now();
         let first =
-            TransferReport::from_snapshot(&snapshot(1, 0.1, JobStatus::Running), true, APP_ID);
+            TransferReport::from_snapshot(&snapshot(1, 0.1, JobStatus::Running), &[], true, APP_ID);
         assert!(tracker.record(first, t0).is_some());
         assert!(tracker.next_flush_delay(t0).is_none());
 
         let t1 = t0 + Duration::from_millis(50);
         let mid =
-            TransferReport::from_snapshot(&snapshot(1, 0.3, JobStatus::Running), true, APP_ID);
+            TransferReport::from_snapshot(&snapshot(1, 0.3, JobStatus::Running), &[], true, APP_ID);
         assert!(tracker.record(mid, t1).is_none());
         let delay = tracker
             .next_flush_delay(t1)
@@ -660,7 +695,7 @@ mod tests {
         // State transitions bypass the progress throttle immediately.
         let t3 = t2 + Duration::from_millis(20);
         let waiting =
-            TransferReport::from_snapshot(&snapshot(1, 0.3, JobStatus::Waiting), true, APP_ID);
+            TransferReport::from_snapshot(&snapshot(1, 0.3, JobStatus::Waiting), &[], true, APP_ID);
         let immediate = tracker
             .record(waiting, t3)
             .expect("state transition flushes immediately");
@@ -676,11 +711,11 @@ mod tests {
         let mut tracker = ReportTracker::default();
         let t0 = Instant::now();
         tracker.record(
-            TransferReport::from_snapshot(&snapshot(7, 0.5, JobStatus::Running), true, APP_ID),
+            TransferReport::from_snapshot(&snapshot(7, 0.5, JobStatus::Running), &[], true, APP_ID),
             t0,
         );
         tracker.record(
-            TransferReport::from_snapshot(&snapshot(8, 1.0, JobStatus::Done), true, APP_ID),
+            TransferReport::from_snapshot(&snapshot(8, 1.0, JobStatus::Done), &[], true, APP_ID),
             t0,
         );
         let republished = tracker.republish_all(t0 + Duration::from_millis(10));
@@ -714,13 +749,22 @@ mod tests {
             // While shell_owner is None, Report and Remove update tracker without any D-Bus RPCs.
             let running = TransferReport::from_snapshot(
                 &snapshot(10, 0.25, JobStatus::Running),
+                &[],
                 true,
                 APP_ID,
             );
-            let done =
-                TransferReport::from_snapshot(&snapshot(11, 1.0, JobStatus::Done), true, APP_ID);
-            let removed =
-                TransferReport::from_snapshot(&snapshot(12, 0.5, JobStatus::Running), true, APP_ID);
+            let done = TransferReport::from_snapshot(
+                &snapshot(11, 1.0, JobStatus::Done),
+                &[],
+                true,
+                APP_ID,
+            );
+            let removed = TransferReport::from_snapshot(
+                &snapshot(12, 0.5, JobStatus::Running),
+                &[],
+                true,
+                APP_ID,
+            );
             state.handle_command(Command::Report(running)).await;
             state.handle_command(Command::Report(done)).await;
             state.handle_command(Command::Report(removed)).await;
@@ -801,7 +845,7 @@ mod tests {
     fn report_encodes_paused_state_pausable_flag_and_republishes_paused_entries() {
         let mut paused_snap = snapshot(20, 0.5, JobStatus::Paused);
         paused_snap.pausable = true;
-        let report = TransferReport::from_snapshot(&paused_snap, true, APP_ID);
+        let report = TransferReport::from_snapshot(&paused_snap, &[], true, APP_ID);
         assert_eq!(report.state, TransferState::Paused);
         assert!(report.pausable);
         assert!(report.cancellable);
@@ -811,7 +855,7 @@ mod tests {
 
         let mut non_pausable = snapshot(21, 0.3, JobStatus::Running);
         non_pausable.pausable = false;
-        let non_pausable_report = TransferReport::from_snapshot(&non_pausable, true, APP_ID);
+        let non_pausable_report = TransferReport::from_snapshot(&non_pausable, &[], true, APP_ID);
         assert!(!non_pausable_report.pausable);
         assert_eq!(
             non_pausable_report.to_properties().get("pausable"),
@@ -820,7 +864,7 @@ mod tests {
 
         let mut finished = snapshot(22, 1.0, JobStatus::Done);
         finished.pausable = true;
-        let finished_report = TransferReport::from_snapshot(&finished, true, APP_ID);
+        let finished_report = TransferReport::from_snapshot(&finished, &[], true, APP_ID);
         assert!(!finished_report.pausable);
 
         let mut tracker = ReportTracker::default();
@@ -831,6 +875,41 @@ mod tests {
         assert_eq!(republished.len(), 1);
         assert_eq!(republished[0].id, JobId(20));
         assert_eq!(republished[0].state, TransferState::Paused);
+    }
+
+    #[test]
+    fn report_encodes_bounded_file_uri_targets_preserving_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw_path = PathBuf::from(OsStr::from_bytes(b"/run/media/ada/USB\xffDisk"));
+        let mut inputs = vec![
+            PathBuf::from("relative/ignored"),
+            PathBuf::from("/run/media/ada/My USB"),
+            PathBuf::from("/run/media/ada/My USB"),
+            raw_path.clone(),
+            PathBuf::from(format!("/{}", "a".repeat(MAX_TARGET_BYTES + 10))),
+        ];
+        for idx in 0..20 {
+            inputs.push(PathBuf::from(format!("/mnt/extra-{idx}")));
+        }
+        let report = TransferReport::from_snapshot(
+            &snapshot(30, 0.5, JobStatus::Running),
+            &inputs,
+            true,
+            APP_ID,
+        );
+        assert_eq!(report.targets.len(), MAX_REPORTED_TARGETS);
+        assert_eq!(report.targets[0], "file:///run/media/ada/My%20USB");
+        assert_eq!(
+            meridian_desktop::exec::path_of_uri(&report.targets[1]),
+            Some(raw_path)
+        );
+
+        let props = report.to_properties();
+        let targets_val = props.get("targets").expect("targets property present");
+        let decoded = Vec::<String>::try_from(targets_val.clone()).expect("as D-Bus array");
+        assert_eq!(decoded, report.targets);
     }
 
     #[test]

@@ -79,6 +79,16 @@ enum LaunchMode {
     Skip,
 }
 
+/// Delayed eject or lock queued until active transfers on a drive finish.
+struct PendingDeviceAction {
+    win_id: WindowId,
+    device: DiskDevice,
+    action: state::DeviceBusyAction,
+    cancel_requested: bool,
+}
+
+const SLOW_DEVICE_OP: Duration = Duration::from_secs(1);
+
 pub struct SpiralApp {
     sender: Sender<Message>,
     display: Option<Display>,
@@ -88,6 +98,11 @@ pub struct SpiralApp {
     pending_launch: Option<LaunchMode>,
     devices: Rc<Vec<DiskDevice>>,
     busy_devices: Rc<HashMap<String, disks::DeviceOp>>,
+    pending_device_actions: HashMap<String, PendingDeviceAction>,
+    device_op_tokens: HashMap<String, u64>,
+    next_device_op_token: u64,
+    device_slow_timers: HashMap<String, meridian_toolkit::Timer>,
+    device_slow_notified: HashMap<String, String>,
     trash_full: bool,
     jobs: JobManager,
     /// The questions file operations wait on, the first one on screen.
@@ -264,6 +279,12 @@ impl SpiralApp {
             devs.iter()
                 .any(|dev| dev.busy_key() == key || dev.encrypted_path.as_deref() == Some(key))
         };
+        self.pending_device_actions
+            .retain(|key, _| still_present(key));
+        self.device_op_tokens.retain(|key, _| still_present(key));
+        self.device_slow_timers.retain(|key, _| still_present(key));
+        self.device_slow_notified
+            .retain(|key, _| still_present(key));
         if self.busy_devices.keys().all(|key| still_present(key)) {
             return false;
         }
@@ -372,6 +393,11 @@ impl SpiralApp {
             pending_launch: None,
             devices,
             busy_devices: Rc::new(HashMap::new()),
+            pending_device_actions: HashMap::new(),
+            device_op_tokens: HashMap::new(),
+            next_device_op_token: 0,
+            device_slow_timers: HashMap::new(),
+            device_slow_notified: HashMap::new(),
             trash_full: false,
             jobs,
             asking: VecDeque::new(),
@@ -425,6 +451,11 @@ impl SpiralApp {
             pending_launch: None,
             devices: Rc::new(Vec::new()),
             busy_devices: Rc::new(HashMap::new()),
+            pending_device_actions: HashMap::new(),
+            device_op_tokens: HashMap::new(),
+            next_device_op_token: 0,
+            device_slow_timers: HashMap::new(),
+            device_slow_notified: HashMap::new(),
             trash_full: false,
             jobs: JobManager::new(),
             asking: VecDeque::new(),
@@ -4812,18 +4843,244 @@ impl SpiralApp {
         }
     }
 
-    fn eject_device(&mut self, wid: WindowId, dev: DiskDevice, force: bool) {
+    fn dismiss_device_dialog(&mut self, wid: WindowId) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
-            if matches!(w.dialog, Some(WindowDialog::DeviceBusy { .. })) {
+            if matches!(
+                w.dialog,
+                Some(WindowDialog::DeviceBusy { .. } | WindowDialog::DeviceTransfers { .. })
+            ) {
                 w.dialog = None;
             }
         }
+    }
+
+    fn check_active_transfers_for_device(
+        &mut self,
+        wid: WindowId,
+        dev: &DiskDevice,
+        action: state::DeviceBusyAction,
+    ) -> bool {
+        let active = self.jobs.active_jobs_on(&dev.mount_points());
+        if active.is_empty() {
+            return false;
+        }
+        let jobs = active
+            .into_iter()
+            .map(|snap| {
+                (
+                    snap.id,
+                    snap.description,
+                    snap.status == crate::ops::JobStatus::Paused,
+                )
+            })
+            .collect();
+        if let Some(w) = self.win_mut(wid) {
+            w.dialog = Some(WindowDialog::DeviceTransfers {
+                device: Box::new(dev.clone()),
+                action,
+                jobs,
+            });
+        }
+        true
+    }
+
+    fn begin_device_slow_timer(&mut self, wid: WindowId, busy_key: &str, name: String) {
+        self.next_device_op_token = self.next_device_op_token.wrapping_add(1);
+        let token = self.next_device_op_token;
+        self.device_op_tokens.insert(busy_key.to_owned(), token);
+        self.device_slow_notified.remove(busy_key);
+        let timer = self.sender.after(
+            SLOW_DEVICE_OP,
+            Message::DeviceOpSlow(wid, busy_key.to_owned(), token, name),
+        );
+        self.device_slow_timers.insert(busy_key.to_owned(), timer);
+    }
+
+    pub(super) fn finish_device_op_tracking(&mut self, busy_key: &str) -> Option<String> {
+        self.device_op_tokens.remove(busy_key);
+        self.device_slow_timers.remove(busy_key);
+        self.device_slow_notified.remove(busy_key)
+    }
+
+    fn on_device_op_slow(&mut self, wid: WindowId, busy_key: String, token: u64, name: String) {
+        if self.device_op_tokens.get(&busy_key) != Some(&token) {
+            return;
+        }
+        self.device_slow_timers.remove(&busy_key);
+        self.device_slow_notified.insert(busy_key, name.clone());
+        self.toast(wid, tr!("drive-writing-data", name = name.as_str()), None);
+    }
+
+    fn run_device_action(
+        &mut self,
+        wid: WindowId,
+        dev: DiskDevice,
+        action: state::DeviceBusyAction,
+        force: bool,
+    ) {
+        match action {
+            state::DeviceBusyAction::Eject => self.eject_device(wid, dev, force),
+            state::DeviceBusyAction::Lock => self.lock_device(wid, dev, force),
+        }
+    }
+
+    fn queue_device_action(
+        &mut self,
+        wid: WindowId,
+        dev: DiskDevice,
+        action: state::DeviceBusyAction,
+    ) {
+        self.dismiss_device_dialog(wid);
+        let mounts = dev.mount_points();
+        if self.jobs.active_jobs_on(&mounts).is_empty() {
+            self.run_device_action(wid, dev, action, false);
+            return;
+        }
         let busy_key = dev.busy_key().to_owned();
+        let name = dev.name.clone();
+        self.pending_device_actions.insert(
+            busy_key.clone(),
+            PendingDeviceAction {
+                win_id: wid,
+                device: dev,
+                action,
+                cancel_requested: false,
+            },
+        );
+        self.set_device_busy(busy_key, disks::DeviceOp::WaitingForTransfers);
+        let notice = match action {
+            state::DeviceBusyAction::Eject => tr!("drive-eject-queued", name = name.as_str()),
+            state::DeviceBusyAction::Lock => tr!("drive-lock-queued", name = name.as_str()),
+        };
+        self.toast(wid, notice, None);
+    }
+
+    fn cancel_transfers_and_device_action(
+        &mut self,
+        wid: WindowId,
+        dev: DiskDevice,
+        action: state::DeviceBusyAction,
+    ) {
+        self.dismiss_device_dialog(wid);
+        let active = self.jobs.active_jobs_on(&dev.mount_points());
+        if active.is_empty() {
+            self.run_device_action(wid, dev, action, false);
+            return;
+        }
+        for job in active {
+            self.jobs.cancel(job.id);
+        }
+        let busy_key = dev.busy_key().to_owned();
+        let op = match action {
+            state::DeviceBusyAction::Eject => disks::DeviceOp::Ejecting,
+            state::DeviceBusyAction::Lock => disks::DeviceOp::Locking,
+        };
+        self.pending_device_actions.insert(
+            busy_key.clone(),
+            PendingDeviceAction {
+                win_id: wid,
+                device: dev,
+                action,
+                cancel_requested: true,
+            },
+        );
+        self.set_device_busy(busy_key, op);
+    }
+
+    pub(super) fn advance_pending_device_actions(
+        &mut self,
+        ended: &crate::ops::Ended,
+    ) -> Vec<WindowId> {
+        if self.pending_device_actions.is_empty() {
+            return Vec::new();
+        }
+        let mut notified = Vec::new();
+        let keys: Vec<String> = self.pending_device_actions.keys().cloned().collect();
+        for key in keys {
+            if let Some(wid) = self.advance_one_pending_device_action(&key, ended) {
+                notified.push(wid);
+            }
+        }
+        notified
+    }
+
+    fn advance_one_pending_device_action(
+        &mut self,
+        key: &str,
+        ended: &crate::ops::Ended,
+    ) -> Option<WindowId> {
+        let pending = self.pending_device_actions.get(key)?;
+        let mounts = pending.device.mount_points();
+        if !ended.kind.touches_any_mount(&mounts) {
+            return None;
+        }
+        let aborted = !pending.cancel_requested && ended.status != crate::ops::JobStatus::Done;
+        if aborted {
+            let pending = self.pending_device_actions.remove(key)?;
+            return Some(self.abort_pending_device_action(key, pending, ended.failure.as_deref()));
+        }
+        if !self.jobs.active_jobs_on(&mounts).is_empty() {
+            return None;
+        }
+        let pending = self.pending_device_actions.remove(key)?;
+        self.clear_device_busy(&[key.to_owned()]);
+        let live = self
+            .devices
+            .iter()
+            .find(|d| d.busy_key() == key)
+            .cloned()
+            .unwrap_or(pending.device);
+        let wid = self.preferred_window_for(pending.win_id);
+        self.run_device_action(wid, live, pending.action, false);
+        None
+    }
+
+    fn abort_pending_device_action(
+        &mut self,
+        key: &str,
+        pending: PendingDeviceAction,
+        failure: Option<&str>,
+    ) -> WindowId {
+        self.clear_device_busy(&[key.to_owned()]);
+        let wid = self.preferred_window_for(pending.win_id);
+        let base = match pending.action {
+            state::DeviceBusyAction::Eject => tr!(
+                "drive-eject-queue-aborted",
+                name = pending.device.name.as_str()
+            ),
+            state::DeviceBusyAction::Lock => tr!(
+                "drive-lock-queue-aborted",
+                name = pending.device.name.as_str()
+            ),
+        };
+        let msg = match failure {
+            Some(err) => format!("{base}: {err}"),
+            None => base,
+        };
+        self.toast(wid, msg, None);
+        wid
+    }
+
+    fn preferred_window_for(&self, preferred: WindowId) -> WindowId {
+        if self.win(preferred).is_some() {
+            preferred
+        } else {
+            self.preferred_window().unwrap_or(preferred)
+        }
+    }
+
+    fn eject_device(&mut self, wid: WindowId, dev: DiskDevice, force: bool) {
+        self.dismiss_device_dialog(wid);
         if dev.busy_op(&self.busy_devices).is_some() {
             return;
         }
+        if self.check_active_transfers_for_device(wid, &dev, state::DeviceBusyAction::Eject) {
+            return;
+        }
+        let busy_key = dev.busy_key().to_owned();
         self.set_device_busy(busy_key.clone(), disks::DeviceOp::Ejecting);
+        self.begin_device_slow_timer(wid, &busy_key, dev.name.clone());
         let force_target = (!force)
             .then(|| {
                 dev.vfs_mount_id
@@ -4847,17 +5104,16 @@ impl SpiralApp {
     }
 
     fn lock_device(&mut self, wid: WindowId, dev: DiskDevice, force: bool) {
-        if let Some(w) = self.win_mut(wid) {
-            w.context_menu = None;
-            if matches!(w.dialog, Some(WindowDialog::DeviceBusy { .. })) {
-                w.dialog = None;
-            }
-        }
-        let busy_key = dev.busy_key().to_owned();
+        self.dismiss_device_dialog(wid);
         if dev.busy_op(&self.busy_devices).is_some() {
             return;
         }
-        self.set_device_busy(busy_key, disks::DeviceOp::Locking);
+        if self.check_active_transfers_for_device(wid, &dev, state::DeviceBusyAction::Lock) {
+            return;
+        }
+        let busy_key = dev.busy_key().to_owned();
+        self.set_device_busy(busy_key.clone(), disks::DeviceOp::Locking);
+        self.begin_device_slow_timer(wid, &busy_key, dev.name.clone());
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             let res = disks::lock_device(&dev, force).await;
@@ -6857,6 +7113,15 @@ impl SpiralApp {
             Message::ForceEjectDevice(wid, dev) => self.eject_device(wid, *dev, true),
             Message::LockDevice(wid, dev) => self.lock_device(wid, *dev, false),
             Message::ForceLockDevice(wid, dev) => self.lock_device(wid, *dev, true),
+            Message::QueueDeviceAction(wid, dev, action) => {
+                self.queue_device_action(wid, *dev, action)
+            }
+            Message::CancelTransfersAndDeviceAction(wid, dev, action) => {
+                self.cancel_transfers_and_device_action(wid, *dev, action)
+            }
+            Message::DeviceOpSlow(wid, busy_key, token, name) => {
+                self.on_device_op_slow(wid, busy_key, token, name)
+            }
             Message::DeviceMounted(wid, busy_key, res) => {
                 self.on_device_mounted(wid, busy_key, res)
             }
@@ -12266,5 +12531,311 @@ mod tests {
             crate::ops::JobStatus::Running
         );
         assert_eq!(test_rx.drain_kinds(), vec!["report"]);
+    }
+
+    fn test_usb_device(mount_dir: PathBuf) -> DiskDevice {
+        DiskDevice {
+            id: "uuid:usb-copy".into(),
+            object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".into()),
+            drive_path: Some("/org/freedesktop/UDisks2/drives/usb".into()),
+            encrypted_path: None,
+            name: "Thumb Drive".into(),
+            mount_point: Some(mount_dir),
+            device_path: Some("/dev/sdb1".into()),
+            fs_type: "vfat".into(),
+            icon_name: "drive-removable-media".into(),
+            group: crate::disks::DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: true,
+            ejectable: false,
+            can_power_off: true,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        }
+    }
+
+    fn driven_window_as(
+        dir: &Path,
+        setup: impl FnOnce(&mut SpiralApp) + 'static,
+    ) -> (meridian_toolkit::testing::AppDriver<SpiralApp>, WindowId) {
+        let root = dir.to_path_buf();
+        let mut driver = meridian_toolkit::testing::AppDriver::new(move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            setup(&mut app);
+            app
+        });
+        let wid = driver.with(|app| app.windows[0].id);
+        let generation = driver.with(|app| app.windows[0].pane().load_gen);
+        driver.send(Message::FolderLoaded {
+            win: wid,
+            tab: 0,
+            pane: 0,
+            generation,
+            entries: Vec::new(),
+            error: None,
+            finished: true,
+        });
+        (driver, wid)
+    }
+
+    fn setup_active_usb_transfer() -> (
+        tempfile::TempDir,
+        meridian_toolkit::testing::AppDriver<SpiralApp>,
+        WindowId,
+        DiskDevice,
+        JobId,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let mount_dir = dir.path().join("usb");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&mount_dir).unwrap();
+        let src = src_dir.join("video.mkv");
+        fs::write(&src, "payload").unwrap();
+        fs::write(mount_dir.join("video.mkv"), "existing").unwrap();
+
+        let dev = test_usb_device(mount_dir.clone());
+        let initial_dev = dev.clone();
+        let (mut driver, wid) = driven_window_as(dir.path(), move |app| {
+            app.devices = Rc::new(vec![initial_dev]);
+        });
+        driver.send(Message::DropAs(wid, mount_dir, vec![src], DropChoice::Copy));
+        let job_id = driver.with(|app| app.jobs.jobs()[0].id);
+        (dir, driver, wid, dev, job_id)
+    }
+
+    fn finish_job_event(
+        driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>,
+        job_id: JobId,
+        status: crate::ops::JobStatus,
+        failure: Option<String>,
+    ) {
+        let snapshot = driver.with(|app| {
+            let mut snap = app.jobs.snapshot(job_id).unwrap();
+            snap.status = status;
+            if status == crate::ops::JobStatus::Done {
+                snap.fraction = 1.0;
+            }
+            snap
+        });
+        driver.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(
+            crate::ops::JobEvent::Finished {
+                snapshot,
+                failure,
+                outcome: crate::ops::Outcome::default(),
+            },
+        )))));
+    }
+
+    #[test]
+    fn eject_while_active_transfer_targets_drive_opens_transfers_prompt_instead_of_unmounting() {
+        let (_dir, mut driver, wid, dev, job_id) = setup_active_usb_transfer();
+        assert_eq!(driver.with(|app| app.jobs.running()), 1);
+
+        driver.send(Message::EjectDevice(wid, Box::new(dev.clone())));
+        assert!(driver.with(|app| dev.busy_op(&app.busy_devices).is_none()));
+        assert!(driver.shows(&tr!("eject-when-finished")));
+        assert!(driver.shows(&tr!("cancel-transfers-and-eject")));
+        assert!(driver.shows(&tr!("keep-copying")));
+        assert!(!driver.shows(&tr!("force-eject")));
+
+        driver.send(Message::DismissDialog(wid));
+        driver.send(Message::ForceEjectDevice(wid, Box::new(dev.clone())));
+        assert!(
+            driver.with(|app| dev.busy_op(&app.busy_devices).is_none()),
+            "force eject must never bypass active-transfer protection"
+        );
+        assert!(driver.with(|app| matches!(
+            app.win(wid).unwrap().dialog,
+            Some(WindowDialog::DeviceTransfers {
+                action: state::DeviceBusyAction::Eject,
+                ..
+            })
+        )));
+
+        driver.send(Message::PauseJob(job_id));
+        driver.send(Message::LockDevice(wid, Box::new(dev.clone())));
+        assert!(driver.shows(&tr!("lock-when-finished")));
+        assert!(driver.shows(&tr!("cancel-transfers-and-lock")));
+        assert!(
+            driver
+                .texts()
+                .iter()
+                .any(|text| text.contains(&tr!("drive-transfers-paused-warning")))
+        );
+    }
+
+    #[test]
+    fn queue_device_action_auto_ejects_on_clean_finish_and_aborts_on_failure() {
+        let (_dir, mut driver, wid, dev, job_id) = setup_active_usb_transfer();
+        driver.send(Message::QueueDeviceAction(
+            wid,
+            Box::new(dev.clone()),
+            state::DeviceBusyAction::Eject,
+        ));
+        assert_eq!(
+            driver.with(|app| dev.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::WaitingForTransfers)
+        );
+        assert!(driver.shows(&tr!("drive-eject-queued", name = "Thumb Drive")));
+
+        finish_job_event(&mut driver, job_id, crate::ops::JobStatus::Done, None);
+        assert!(driver.with(|app| app.pending_device_actions.is_empty()));
+        assert_eq!(
+            driver.with(|app| dev.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::Ejecting)
+        );
+
+        let (_dir2, mut driver2, wid2, dev2, job_id2) = setup_active_usb_transfer();
+        driver2.send(Message::QueueDeviceAction(
+            wid2,
+            Box::new(dev2.clone()),
+            state::DeviceBusyAction::Lock,
+        ));
+        finish_job_event(
+            &mut driver2,
+            job_id2,
+            crate::ops::JobStatus::Failed,
+            Some("I/O error".into()),
+        );
+        assert!(driver2.with(|app| app.pending_device_actions.is_empty()));
+        assert_eq!(driver2.with(|app| dev2.busy_op(&app.busy_devices)), None);
+        assert!(driver2.texts().iter().any(|text| {
+            text.contains(&tr!("drive-lock-queue-aborted", name = "Thumb Drive"))
+                && text.contains("I/O error")
+        }));
+    }
+
+    #[test]
+    fn cancel_transfers_and_eject_cancels_active_jobs_and_proceeds_when_stopped() {
+        let (_dir, mut driver, wid, dev, job_id) = setup_active_usb_transfer();
+        driver.send(Message::CancelTransfersAndDeviceAction(
+            wid,
+            Box::new(dev.clone()),
+            state::DeviceBusyAction::Eject,
+        ));
+        assert_eq!(
+            driver.with(|app| dev.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::Ejecting)
+        );
+        assert!(driver.with(|app| app.pending_device_actions.contains_key(dev.busy_key())));
+
+        finish_job_event(&mut driver, job_id, crate::ops::JobStatus::Cancelled, None);
+        assert!(driver.with(|app| app.pending_device_actions.is_empty()));
+        assert_eq!(
+            driver.with(|app| dev.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::Ejecting)
+        );
+        assert!(driver.with(|app| app.device_op_tokens.contains_key(dev.busy_key())));
+    }
+
+    #[test]
+    fn slow_eject_shows_writing_toast_ignores_stale_token_and_confirms_safe_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = test_usb_device(dir.path().to_path_buf());
+        let key = dev.busy_key().to_owned();
+        let key_setup = key.clone();
+        let name_setup = dev.name.clone();
+        let (mut driver, wid) = driven_window_as(dir.path(), move |app| {
+            let wid = app.windows[0].id;
+            app.set_device_busy(key_setup.clone(), disks::DeviceOp::Ejecting);
+            app.begin_device_slow_timer(wid, &key_setup, name_setup);
+        });
+        let token = driver.with(|app| app.device_op_tokens[&key]);
+
+        driver.send(Message::DeviceOpSlow(
+            wid,
+            key.clone(),
+            token.wrapping_add(1),
+            dev.name.clone(),
+        ));
+        assert!(!driver.shows(&tr!("drive-writing-data", name = "Thumb Drive")));
+
+        driver.send(Message::DeviceOpSlow(
+            wid,
+            key.clone(),
+            token,
+            dev.name.clone(),
+        ));
+        assert!(driver.shows(&tr!("drive-writing-data", name = "Thumb Drive")));
+
+        driver.send(Message::DeviceUnmounted(
+            wid,
+            Some(key.clone()),
+            None,
+            None,
+            Ok(crate::disks::UnmountOutcome::Ejected),
+        ));
+        assert!(driver.shows(&tr!("drive-safe-to-remove", name = "Thumb Drive")));
+        assert!(driver.with(|app| app.busy_devices.is_empty()));
+
+        let key_fast = key.clone();
+        let name_fast = dev.name.clone();
+        let (mut fast_driver, fast_wid) = driven_window_as(dir.path(), move |app| {
+            let wid = app.windows[0].id;
+            app.set_device_busy(key_fast.clone(), disks::DeviceOp::Ejecting);
+            app.begin_device_slow_timer(wid, &key_fast, name_fast);
+        });
+        fast_driver.send(Message::DeviceUnmounted(
+            fast_wid,
+            Some(key),
+            None,
+            None,
+            Ok(crate::disks::UnmountOutcome::Ejected),
+        ));
+        assert!(fast_driver.shows(&tr!("drive-ejected")));
+    }
+
+    #[test]
+    fn eject_or_lock_while_already_busy_does_not_reopen_transfers_dialog() {
+        let (_dir, mut driver, wid, dev, _job_id) = setup_active_usb_transfer();
+        driver.send(Message::QueueDeviceAction(
+            wid,
+            Box::new(dev.clone()),
+            state::DeviceBusyAction::Eject,
+        ));
+        assert_eq!(
+            driver.with(|app| dev.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::WaitingForTransfers)
+        );
+
+        driver.send(Message::EjectDevice(wid, Box::new(dev.clone())));
+        assert!(
+            driver.with(|app| app.win(wid).unwrap().dialog.is_none()),
+            "second eject click while waiting for transfers must not reopen dialog"
+        );
+        driver.send(Message::LockDevice(wid, Box::new(dev.clone())));
+        assert!(
+            driver.with(|app| app.win(wid).unwrap().dialog.is_none()),
+            "lock click while waiting for transfers must not reopen dialog"
+        );
+        assert_eq!(
+            driver.with(|app| dev.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::WaitingForTransfers)
+        );
+
+        let (_dir2, mut driver2, wid2, dev2, _job_id2) = setup_active_usb_transfer();
+        driver2.send(Message::CancelTransfersAndDeviceAction(
+            wid2,
+            Box::new(dev2.clone()),
+            state::DeviceBusyAction::Eject,
+        ));
+        assert_eq!(
+            driver2.with(|app| dev2.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::Ejecting)
+        );
+        driver2.send(Message::EjectDevice(wid2, Box::new(dev2.clone())));
+        assert!(
+            driver2.with(|app| app.win(wid2).unwrap().dialog.is_none()),
+            "eject click while canceling transfers must not reopen dialog"
+        );
     }
 }

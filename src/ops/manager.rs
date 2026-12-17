@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::ops::job::{JobId, JobKind, JobSnapshot, JobStatus, Outcome};
+use crate::ops::job::{JobId, JobKind, JobSnapshot, JobStatus, Outcome, summarize_targets};
 use crate::ops::walk::{self, CancelToken, JobEvent};
 
 /// How long a finished job stays in the list, for it to be seen done.
@@ -20,6 +20,7 @@ enum Role {
 
 struct Entry {
     kind: JobKind,
+    targets: Vec<PathBuf>,
     snapshot: JobSnapshot,
     cancel: CancelToken,
     role: Role,
@@ -107,6 +108,7 @@ impl JobManager {
         self.jobs.push((
             id,
             Entry {
+                targets: summarize_targets(&kind.affected_paths()),
                 kind,
                 snapshot,
                 cancel,
@@ -132,6 +134,7 @@ impl JobManager {
         self.jobs.push((
             id,
             Entry {
+                targets: summarize_targets(&kind.affected_paths()),
                 kind,
                 snapshot: snapshot.clone(),
                 cancel,
@@ -306,6 +309,26 @@ impl JobManager {
             .iter()
             .find(|(job, _)| *job == id)
             .map(|(_, entry)| entry.snapshot.clone())
+    }
+
+    /// Summarized affected paths for `id`, bounded for session-bus reporting.
+    pub fn targets(&self, id: JobId) -> &[PathBuf] {
+        self.jobs
+            .iter()
+            .find(|(job, _)| *job == id)
+            .map_or(&[], |(_, entry)| entry.targets.as_slice())
+    }
+
+    /// Running, waiting, or paused jobs reading from or writing to any path in `mounts`.
+    pub fn active_jobs_on(&self, mounts: &[PathBuf]) -> Vec<JobSnapshot> {
+        if mounts.is_empty() {
+            return Vec::new();
+        }
+        self.jobs
+            .iter()
+            .filter(|(_, entry)| entry.finished.is_none() && entry.kind.touches_any_mount(mounts))
+            .map(|(_, entry)| entry.snapshot.clone())
+            .collect()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1008,10 +1031,12 @@ mod tests {
                 parent: PathBuf::from("/tmp"),
                 name: format!("d{id}"),
             };
+            let targets = super::summarize_targets(&kind.affected_paths());
             (
                 JobId(id),
                 Entry {
                     kind: kind.clone(),
+                    targets,
                     role: Role::Asked,
                     snapshot: JobSnapshot {
                         id: JobId(id),
@@ -1188,6 +1213,7 @@ mod tests {
 
     fn active_entry(id: u64, kind: JobKind, detail: &str, fraction: f64) -> (JobId, Entry) {
         let pausable = kind.is_pausable();
+        let targets = super::summarize_targets(&kind.affected_paths());
         (
             JobId(id),
             Entry {
@@ -1200,6 +1226,7 @@ mod tests {
                     pausable,
                 },
                 kind,
+                targets,
                 cancel: CancelToken::default(),
                 role: Role::Asked,
                 started: Instant::now(),

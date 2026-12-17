@@ -30,13 +30,32 @@ pub enum DeviceOp {
     Mounting,
     Locking,
     Ejecting,
+    WaitingForTransfers,
 }
 
 impl DeviceOp {
     /// Whether this operation renders an active progress spinner on drive entries.
     #[must_use]
     pub const fn shows_spinner(self) -> bool {
-        matches!(self, Self::Unlocking | Self::Mounting)
+        matches!(
+            self,
+            Self::Unlocking
+                | Self::Mounting
+                | Self::Locking
+                | Self::Ejecting
+                | Self::WaitingForTransfers
+        )
+    }
+
+    /// Short status text appended to drive tooltips and Computer subtitles while busy.
+    #[must_use]
+    pub fn status_label(self) -> Option<String> {
+        match self {
+            Self::Ejecting => Some(tr!("drive-op-ejecting")),
+            Self::Locking => Some(tr!("drive-op-locking")),
+            Self::WaitingForTransfers => Some(tr!("drive-op-waiting-transfers")),
+            Self::Unlocking | Self::Mounting => None,
+        }
     }
 }
 
@@ -184,6 +203,22 @@ impl DiskDevice {
             dev.clone()
         } else {
             self.name.clone()
+        }
+    }
+
+    /// Mount roots belonging to this device, empty when unmounted.
+    #[must_use]
+    pub fn mount_points(&self) -> Vec<PathBuf> {
+        self.mount_point.clone().into_iter().collect()
+    }
+
+    /// Tooltip string decorated with any active syncing/ejecting/waiting status.
+    #[must_use]
+    pub fn tooltip_with_op(&self, op: Option<DeviceOp>) -> String {
+        let base = self.tooltip();
+        match op.and_then(DeviceOp::status_label) {
+            Some(status) => format!("{base} · {status}"),
+            None => base,
         }
     }
 }
@@ -1856,18 +1891,31 @@ fn resolve_holder_names(pids: Vec<u32>) -> Vec<String> {
     let own = std::process::id();
     let mut names = Vec::new();
     for pid in pids {
-        if pid == own {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
-            continue;
+        let name = if pid == own {
+            "Spiral".to_owned()
+        } else {
+            let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+                continue;
+            };
+            raw.trim().to_owned()
         };
-        let name = raw.trim();
-        if !name.is_empty() && !names.iter().any(|kept| kept == name) {
-            names.push(name.to_owned());
+        if !name.is_empty() && !names.iter().any(|kept| kept == &name) {
+            names.push(name);
         }
     }
     names
+}
+
+fn sync_before_unmount(mount_point: &Path, force: bool) {
+    if !force && !meridian_drives::holders(mount_point).is_empty() {
+        return;
+    }
+    if let Err(err) = crate::ops::sync_pace::sync_path(mount_point) {
+        tracing::warn!(
+            "failed to sync {} before unmount: {err}",
+            mount_point.display()
+        );
+    }
 }
 
 fn managed_unmount_target(device: &DiskDevice) -> Option<Result<String, String>> {
@@ -1899,12 +1947,13 @@ pub async fn unmount_device(
             .map(|()| UnmountOutcome::Ejected)
             .map_err(UnmountError::Failed);
     }
-    if !force && let Some(mp) = device.mount_point.clone() {
+    if let Some(mp) = device.mount_point.clone() {
         let dev_snapshot = device.clone();
         blocking::unblock(move || {
-            if should_empty_trash_on_unmount(&dev_snapshot) {
+            if !force && should_empty_trash_on_unmount(&dev_snapshot) {
                 crate::trash::empty_drive(&mp);
             }
+            sync_before_unmount(&mp, force);
         })
         .await;
     }
@@ -1937,6 +1986,9 @@ pub async fn lock_device(device: &DiskDevice, force: bool) -> Result<(), Unmount
     let Some(volume) = device.to_volume() else {
         return Err(UnmountError::Failed(DriveError::NotEncrypted.to_string()));
     };
+    if let Some(mp) = device.mount_point.clone() {
+        blocking::unblock(move || sync_before_unmount(&mp, force)).await;
+    }
     match meridian_drives::lock(&volume, force).await {
         Ok(LockOutcome::Locked | LockOutcome::AlreadyLocked) => Ok(()),
         Err(DriveError::Busy(pids)) => {
@@ -2583,5 +2635,62 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
             dev.to_volume().unwrap().drive.as_ref().map(|p| p.as_str()),
             Some("/org/freedesktop/UDisks2/drives/nvme0")
         );
+    }
+
+    #[test]
+    fn device_op_shows_spinner_for_ejecting_and_locking_and_holders_keep_own_pid() {
+        assert!(DeviceOp::Ejecting.shows_spinner());
+        assert!(DeviceOp::Locking.shows_spinner());
+        assert!(DeviceOp::WaitingForTransfers.shows_spinner());
+        assert_eq!(
+            DeviceOp::Ejecting.status_label(),
+            Some(crate::tr!("drive-op-ejecting"))
+        );
+        assert_eq!(
+            DeviceOp::Locking.status_label(),
+            Some(crate::tr!("drive-op-locking"))
+        );
+        assert_eq!(
+            DeviceOp::WaitingForTransfers.status_label(),
+            Some(crate::tr!("drive-op-waiting-transfers"))
+        );
+        let own_holders = resolve_holder_names(vec![std::process::id()]);
+        assert!(
+            !own_holders.is_empty(),
+            "Spiral holding a non-transfer fd must appear in holder names"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let dev = DiskDevice {
+            id: "uuid:usb".into(),
+            object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".into()),
+            drive_path: None,
+            encrypted_path: None,
+            name: "USB".into(),
+            mount_point: Some(dir.path().to_path_buf()),
+            device_path: Some("/dev/sdb1".into()),
+            fs_type: "vfat".into(),
+            icon_name: "drive-removable-media".into(),
+            group: DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: true,
+            ejectable: false,
+            can_power_off: true,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: None,
+            total_bytes: None,
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+        assert!(
+            dev.tooltip_with_op(Some(DeviceOp::Ejecting))
+                .contains(&crate::tr!("drive-op-ejecting"))
+        );
+        sync_before_unmount(dir.path(), true);
     }
 }

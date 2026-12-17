@@ -505,6 +505,7 @@ pub(super) fn extract(job: &mut Run, archives: &[PathBuf], dest: &Path) -> Resul
         .map(|a| fs::metadata(a).map_or(0, |m| m.len()))
         .collect();
     job.bytes_total = sizes.iter().sum();
+    job.note_dest_dir(dest);
     job.start_clock();
     let mut before = 0u64;
     for (at, (archive, &size)) in archives.iter().zip(&sizes).enumerate() {
@@ -812,6 +813,7 @@ pub(super) fn compress(
         _ => sizes_of.values().sum(),
     };
     job.bytes_total = total;
+    job.note_dest_dir(dest);
     job.set_detail(None);
     job.start_clock();
 
