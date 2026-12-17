@@ -209,6 +209,7 @@ struct SidebarKey {
     drag: Option<SidebarDrag>,
     devices: Rc<Vec<DiskDevice>>,
     busy_devices: Rc<HashMap<String, DeviceOp>>,
+    density: meridian_toolkit::Density,
 }
 
 impl PartialEq for SidebarKey {
@@ -224,6 +225,7 @@ impl PartialEq for SidebarKey {
             && self.drag == other.drag
             && Rc::ptr_eq(&self.devices, &other.devices)
             && Rc::ptr_eq(&self.busy_devices, &other.busy_devices)
+            && self.density == other.density
     }
 }
 
@@ -247,6 +249,7 @@ pub fn build(
         drag: drag.cloned(),
         devices: Rc::clone(devices),
         busy_devices: Rc::clone(busy_devices),
+        density: meridian_toolkit::density(),
     };
     let places = memo(key, build_places).expand();
     let jobs_footer = crate::ui::jobs::jobs_button(jobs).map(|btn| {
@@ -269,6 +272,7 @@ struct SidebarCtx<'a> {
     hidden: &'a [String],
     drag: Option<&'a SidebarDrag>,
     busy_devices: &'a HashMap<String, DeviceOp>,
+    row_h: f32,
 }
 
 impl SidebarCtx<'_> {
@@ -414,7 +418,7 @@ fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Me
                 .key(("bm", spec.row_key))
         })
         .collect();
-    let row_h = 40.0;
+    let row_h = ctx.row_h;
     for (at, spec) in movable.into_iter().enumerate() {
         let row = if lifted_bm == Some(at) {
             lifted_bookmark_slot(ctx.win_id, spec.row_key, at, Rc::clone(&bookmarks), row_h)
@@ -506,7 +510,7 @@ fn devices_section(
     if sec_hidden && !ctx.show_hidden {
         return None;
     }
-    let row_h = 40.0;
+    let row_h = ctx.row_h;
     let mut items = Vec::new();
     let use_network = crate::prefs::use_network();
     for dev in devices {
@@ -688,7 +692,7 @@ fn tags_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message
         ctx.drag,
         SidebarSection::Tags,
     );
-    let row_h = 40.0;
+    let row_h = ctx.row_h;
     let items: Vec<View<Message>> = visible_tags
         .into_iter()
         .enumerate()
@@ -839,6 +843,7 @@ fn build_places(key: &SidebarKey) -> View<Message> {
         hidden: &hidden,
         drag: key.drag.as_ref(),
         busy_devices: key.busy_devices.as_ref(),
+        row_h: key.density.metrics().sidebar_row,
     };
     let mut sections: Vec<(View<Message>, Vec<View<Message>>)> = Vec::new();
     if let Some(sec) = places_section(&ctx, key.trash_full) {
@@ -866,4 +871,80 @@ fn build_places(key: &SidebarKey) -> View<Message> {
         })
         .expand()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disks::DeviceGroup;
+    use crate::ui::state::TabState;
+    use crate::ui::views::tests::{StyleMsg, StyleProbe};
+    use meridian_toolkit::Density;
+    use meridian_toolkit::testing::Driver;
+    use std::path::PathBuf;
+
+    fn sample_device() -> DiskDevice {
+        DiskDevice {
+            id: "usb-1".into(),
+            object_path: None,
+            drive_path: None,
+            encrypted_path: None,
+            name: "Backup".into(),
+            mount_point: Some(PathBuf::from("/run/media/backup")),
+            device_path: None,
+            fs_type: "ext4".into(),
+            icon_name: "drive-removable-media-symbolic".into(),
+            group: DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: false,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: Some(500_000),
+            total_bytes: Some(1_000_000),
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        }
+    }
+
+    #[test]
+    fn sidebar_custom_rows_follow_density_tiers_and_invalidate_memo() {
+        let win = WindowState::test_window(
+            TabState::new(Location::Path(PathBuf::from("/run/media/backup"))),
+            (260.0, 500.0),
+        );
+        let devices = Rc::new(vec![sample_device()]);
+        let busy = Rc::new(HashMap::new());
+        let jobs = JobManager::new();
+        let initial = meridian_style::Choices {
+            density: Density::Compact,
+            ..meridian_style::Choices::default()
+        };
+        let mut driver = Driver::with_size(260.0, 500.0, |_| {
+            StyleProbe::new(initial, move || {
+                build(&win, &devices, &busy, &jobs, false, None)
+            })
+        });
+
+        for density in Density::ALL {
+            driver.send(StyleMsg::SetChoices(meridian_style::Choices {
+                density,
+                ..meridian_style::Choices::default()
+            }));
+            let rect = driver
+                .drawn_background_of_key(("dev", "usb-1".to_owned()))
+                .expect("selected device row background drawn");
+            let expected = density.metrics().sidebar_row;
+            assert!(
+                (rect.rect.height - expected).abs() < 0.5,
+                "{density:?}: device sidebar row height {} != expected {expected}",
+                rect.rect.height
+            );
+        }
+    }
 }

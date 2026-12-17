@@ -866,6 +866,7 @@ fn folder_chooser_dialog(
             .small()
             .on_press(Message::FolderChooserOpen(win_id, p))
     });
+    let row_h = meridian_toolkit::density_metrics().table_row;
     let dir_rows: Vec<View<Message>> = entries
         .iter()
         .enumerate()
@@ -873,7 +874,7 @@ fn folder_chooser_dialog(
         .map(|(i, e)| {
             let is_sel = selected == Some(i);
             let p = e.path.clone();
-            overlay![
+            let row = overlay![
                 row![
                     themed_icon(e.icon_names(), 20.0),
                     label(e.display_name.clone()).ellipsize().expand_width(),
@@ -885,13 +886,13 @@ fn folder_chooser_dialog(
                 .spacing(8.0)
                 .margin(Insets::x(10.0))
             ]
-            .min_size(0.0, 36.0)
+            .min_size(0.0, row_h)
             .radius(8.0)
-            .hover_background(paint::LIST_ROW_HOVER)
-            .selected(is_sel)
-            .on_press(Message::FolderChooserSelect(win_id, i))
-            .key(e.path.clone())
-            .into()
+            .selected(is_sel);
+            crate::ui::views::washed_tile(row, is_sel)
+                .on_press(Message::FolderChooserSelect(win_id, i))
+                .key(e.path.clone())
+                .into()
         })
         .collect();
     let body: View<Message> = if loading {
@@ -3386,6 +3387,51 @@ mod tests {
                 validate_archive_name(dir.path(), &over, ".tar.zst"),
                 Verdict::Error(_)
             ));
+        }
+    }
+
+    #[test]
+    fn folder_chooser_rows_follow_density_tiers() {
+        use crate::ui::views::tests::StyleProbe;
+        use meridian_toolkit::Density;
+        use meridian_toolkit::testing::Driver;
+
+        let dir_path = PathBuf::from("/tmp/sub");
+        let entry = FileEntry {
+            path: dir_path.clone(),
+            name: "sub".into(),
+            display_name: "sub".into(),
+            is_dir: true,
+            ..FileEntry::default()
+        };
+
+        for density in Density::ALL {
+            let entries = vec![entry.clone()];
+            let choices = meridian_style::Choices {
+                density,
+                ..meridian_style::Choices::default()
+            };
+            let driver = Driver::with_size(520.0, 420.0, |_| {
+                StyleProbe::new(choices, move || {
+                    folder_chooser_dialog(
+                        WindowId(1),
+                        &Choosing::CopyTo,
+                        Path::new("/tmp"),
+                        &entries,
+                        Some(0),
+                        false,
+                    )
+                })
+            });
+            let expected = density.metrics().table_row;
+            let row = driver
+                .drawn_background_of_key(&dir_path)
+                .expect("selected folder chooser row drawn");
+            assert!(
+                (row.rect.height - expected).abs() < 0.5,
+                "{density:?}: folder chooser row height {} != table_row {expected}",
+                row.rect.height
+            );
         }
     }
 }
