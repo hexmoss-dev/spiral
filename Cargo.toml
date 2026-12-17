@@ -44,20 +44,20 @@ libc = "0.2"
 libseccomp = "0.4"
 md-5 = "0.10"
 mdns-sd = "0.22"
-meridian-canvas = "0.5.0"
-meridian-config = "0.5.0"
-meridian-desktop = "0.5.0"
-meridian-dirs = "0.5.0"
-meridian-drives = "0.5.0"
-meridian-files = "0.5.0"
-meridian-i18n = "0.5.0"
-meridian-icons = "0.5.0"
-meridian-loop = "0.5.0"
-meridian-motion = "0.5.0"
-meridian-picture = "0.5.0"
-meridian-style = "0.5.0"
-meridian-text = "0.5.0"
-meridian-toolkit = { version = "0.5.0", features = ["video"] }
+meridian-canvas = "0.5.1"
+meridian-config = "0.5.1"
+meridian-desktop = "0.5.1"
+meridian-dirs = "0.5.1"
+meridian-drives = "0.5.1"
+meridian-files = "0.5.1"
+meridian-i18n = "0.5.1"
+meridian-icons = "0.5.1"
+meridian-loop = "0.5.1"
+meridian-motion = "0.5.1"
+meridian-picture = "0.5.1"
+meridian-style = "0.5.1"
+meridian-text = "0.5.1"
+meridian-toolkit = { version = "0.5.1", features = ["video"] }
 miniz_oxide = "0.9"
 mtp-rs = "0.43"
 nfs-rs = "0.13"
@@ -151,7 +151,7 @@ zbus.workspace = true
 
 [dev-dependencies]
 fluent-syntax = "0.12"
-meridian-toolkit = { version = "0.5.0", features = ["testing"] }
+meridian-toolkit = { version = "0.5.1", features = ["testing"] }
 tempfile = "3.27"
 
 [profile.dev]
