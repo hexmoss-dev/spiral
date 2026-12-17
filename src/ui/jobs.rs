@@ -59,7 +59,7 @@ impl SpiralApp {
         if let Some(transfers) = &self.transfers
             && let Some(snapshot) = self.jobs.snapshot(id)
         {
-            transfers.report(&snapshot);
+            transfers.report(&snapshot, self.jobs.targets(id));
         }
     }
 
@@ -155,7 +155,7 @@ impl SpiralApp {
             } => {
                 let id = snapshot.id;
                 if let Some(transfers) = &self.transfers {
-                    transfers.report(&snapshot);
+                    transfers.report(&snapshot, self.jobs.targets(id));
                 }
                 // A question it left unanswered goes with it.
                 self.asking.retain(|asking| asking.id != id);
@@ -260,6 +260,8 @@ impl SpiralApp {
             && self.windows.is_empty()
             && self.jobs.running() == 0
             && self.pending_bg_notifies == 0
+            && self.pending_device_actions.is_empty()
+            && self.busy_devices.is_empty()
         {
             self.request_quit();
         }
@@ -319,6 +321,7 @@ impl SpiralApp {
     fn job_ended(&mut self, ended: &Ended) {
         follow_indexes(ended);
         self.reload_panes_in(&changed_folders(&ended.kind, &ended.outcome));
+        let aborted_device_windows = self.advance_pending_device_actions(ended);
         // The folder is among what changed, and Properties may be showing it.
         if let JobKind::SetPermissions { folder, .. } = &ended.kind {
             let folder = folder.clone();
@@ -349,7 +352,9 @@ impl SpiralApp {
         if ended.status == JobStatus::Failed
             && let Some(failure) = &ended.failure
         {
-            self.toast(wid, failure.clone(), None);
+            if !aborted_device_windows.contains(&wid) {
+                self.toast(wid, failure.clone(), None);
+            }
             return;
         }
         if ended.status != JobStatus::Done {

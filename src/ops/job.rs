@@ -191,6 +191,61 @@ impl JobKind {
         }
     }
 
+    /// Every source and destination path this job reads from or writes to.
+    pub fn affected_paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Transfer { pairs, .. } | Self::Restore { pairs } => pairs
+                .iter()
+                .flat_map(|(src, dest)| [src.clone(), dest.clone()])
+                .collect(),
+            Self::Trash { files } | Self::Delete { files } => files.clone(),
+            Self::Rename { renames } => renames.iter().map(|(file, _)| file.clone()).collect(),
+            Self::CreateFolder { parent, .. } | Self::SaveImage { parent, .. } => {
+                vec![parent.clone()]
+            }
+            Self::CreateFile {
+                parent, template, ..
+            } => template
+                .iter()
+                .cloned()
+                .chain(std::iter::once(parent.clone()))
+                .collect(),
+            Self::Extract { archives, dest } => archives
+                .iter()
+                .cloned()
+                .chain(std::iter::once(dest.clone()))
+                .collect(),
+            Self::NewFolderWith { parent, files, .. } => files
+                .iter()
+                .cloned()
+                .chain(std::iter::once(parent.clone()))
+                .collect(),
+            Self::Unfold { folder, pairs } => std::iter::once(folder.clone())
+                .chain(
+                    pairs
+                        .iter()
+                        .flat_map(|(item, to)| [item.clone(), to.clone()]),
+                )
+                .collect(),
+            Self::SetPermissions { folder, .. } => vec![folder.clone()],
+            Self::Link { files, dest } | Self::Compress { files, dest, .. } => files
+                .iter()
+                .cloned()
+                .chain(std::iter::once(dest.clone()))
+                .collect(),
+        }
+    }
+
+    /// Whether any path touched by this job sits under any path in `mounts`.
+    pub fn touches_any_mount(&self, mounts: &[PathBuf]) -> bool {
+        if mounts.is_empty() {
+            return false;
+        }
+        self.affected_paths()
+            .iter()
+            .any(|path| mounts.iter().any(|mount| path.starts_with(mount)))
+    }
+
     /// Whether this operation can be paused and resumed mid-run.
     pub fn is_pausable(&self) -> bool {
         matches!(self, Self::Transfer { .. })
@@ -261,6 +316,44 @@ impl JobKind {
             ),
         }
     }
+}
+
+/// Maximum target paths reported per transfer over D-Bus.
+pub const MAX_REPORTED_TARGETS: usize = 16;
+
+/// Collapses `paths` into at most [`MAX_REPORTED_TARGETS`] unique paths while
+/// keeping every affected mount prefix intact.
+pub fn summarize_targets(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut unique = dedup_paths(paths.iter().cloned());
+    while unique.len() > MAX_REPORTED_TARGETS {
+        let mut changed = false;
+        let lifted: Vec<PathBuf> = unique
+            .iter()
+            .map(|path| match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() && parent != Path::new("/") => {
+                    changed = true;
+                    parent.to_path_buf()
+                }
+                _ => path.clone(),
+            })
+            .collect();
+        if !changed {
+            unique.truncate(MAX_REPORTED_TARGETS);
+            break;
+        }
+        unique = dedup_paths(lifted);
+    }
+    unique
+}
+
+fn dedup_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    for path in paths {
+        if !unique.iter().any(|kept| kept == &path) {
+            unique.push(path);
+        }
+    }
+    unique
 }
 
 /// How long is left, rounded up to the unit it is said in.
@@ -496,5 +589,34 @@ mod tests {
             pausable: true,
         };
         assert!(!paused.is_finished());
+    }
+
+    #[test]
+    fn affected_paths_and_summarize_targets_bound_entries_and_preserve_mount_roots() {
+        let mount = PathBuf::from("/run/media/ada/USB");
+        let pairs: Vec<(PathBuf, PathBuf)> = (0..25)
+            .map(|i| (mount.join(format!("sub/file-{i}.jpg")), p("/home/ada/Pics")))
+            .collect();
+        let copy = JobKind::Transfer {
+            pairs,
+            is_move: false,
+        };
+        assert!(copy.touches_any_mount(std::slice::from_ref(&mount)));
+        assert!(!copy.touches_any_mount(&[p("/run/media/ada/USB2")]));
+
+        let targets = summarize_targets(&copy.affected_paths());
+        assert!(targets.len() <= MAX_REPORTED_TARGETS);
+        assert!(targets.iter().any(|t| t.starts_with(&mount)));
+        assert!(targets.iter().any(|t| t.starts_with("/home/ada")));
+
+        let mount_src = JobKind::Transfer {
+            pairs: vec![(mount.clone(), p("/home/ada/Backup"))],
+            is_move: false,
+        };
+        assert!(
+            summarize_targets(&mount_src.affected_paths())
+                .iter()
+                .any(|t| t == &mount)
+        );
     }
 }

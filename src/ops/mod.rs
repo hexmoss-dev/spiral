@@ -5,6 +5,7 @@ pub mod archive;
 pub mod job;
 pub mod manager;
 pub mod question;
+pub(crate) mod sync_pace;
 pub mod walk;
 
 pub use job::{JobId, JobKind, JobSnapshot, JobStatus, Outcome, Resolution};

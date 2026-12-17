@@ -138,6 +138,7 @@ fn dialog_tag(dlg: &WindowDialog) -> &'static str {
         WindowDialog::OpenWith { .. } => "open-with",
         WindowDialog::UnlockDevice { .. } => "unlock",
         WindowDialog::DeviceBusy { .. } => "device-busy",
+        WindowDialog::DeviceTransfers { .. } => "device-transfers",
         WindowDialog::VisibleColumns => "visible-columns",
         WindowDialog::Captions => "captions",
         WindowDialog::SelectPattern { .. } => "select-pattern",
@@ -170,6 +171,9 @@ fn dialog_title(dlg: &WindowDialog) -> String {
         WindowDialog::UnlockDevice { .. } => tr!("unlock-drive"),
         WindowDialog::DeviceBusy { device, .. } => {
             tr!("drive-is-in-use", name = device.name.as_str())
+        }
+        WindowDialog::DeviceTransfers { device, .. } => {
+            tr!("drive-transfers-heading", name = device.name.as_str())
         }
         WindowDialog::VisibleColumns => tr!("visible-columns"),
         WindowDialog::Captions => tr!("captions"),
@@ -510,6 +514,11 @@ fn build_dialog(
             holders,
             action,
         } => device_busy_dialog(win_id, device, holders, *action),
+        WindowDialog::DeviceTransfers {
+            device,
+            action,
+            jobs,
+        } => device_transfers_dialog(win_id, device, *action, jobs),
         WindowDialog::VisibleColumns => visible_columns_dialog(win_id),
         WindowDialog::Captions => captions_dialog(win_id),
         WindowDialog::SelectPattern { pattern } => select_pattern_dialog(win_id, pattern),
@@ -1094,6 +1103,56 @@ fn device_busy_dialog(
         .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
         .answer(tr!("retry"), Answer::Plain, retry_msg)
         .answer(force_label, Answer::Destructive, force_msg)
+        .no_scrim()
+        .into()
+}
+
+fn device_transfers_dialog(
+    win_id: WindowId,
+    device: &DiskDevice,
+    action: DeviceBusyAction,
+    jobs: &[(crate::ops::JobId, String, bool)],
+) -> View<Message> {
+    let lines: Vec<String> = jobs
+        .iter()
+        .map(|(_, desc, paused)| {
+            if *paused {
+                format!("{desc} · {}", tr!("paused"))
+            } else {
+                desc.clone()
+            }
+        })
+        .collect();
+    let any_paused = jobs.iter().any(|(_, _, paused)| *paused);
+    let mut body = format!("{}\n{}", tr!("drive-transfers-body"), lines.join("\n"));
+    if any_paused {
+        body.push_str("\n\n");
+        body.push_str(&tr!("drive-transfers-paused-warning"));
+    }
+    let (cancel_label, queue_label) = match action {
+        DeviceBusyAction::Eject => (
+            tr!("cancel-transfers-and-eject"),
+            tr!("eject-when-finished"),
+        ),
+        DeviceBusyAction::Lock => (tr!("cancel-transfers-and-lock"), tr!("lock-when-finished")),
+    };
+    alert(tr!("drive-transfers-heading", name = device.name.as_str()))
+        .body(body)
+        .answer(
+            tr!("keep-copying"),
+            Answer::Plain,
+            Message::DismissDialog(win_id),
+        )
+        .answer(
+            cancel_label,
+            Answer::Destructive,
+            Message::CancelTransfersAndDeviceAction(win_id, Box::new(device.clone()), action),
+        )
+        .answer(
+            queue_label,
+            Answer::Suggested,
+            Message::QueueDeviceAction(win_id, Box::new(device.clone()), action),
+        )
         .no_scrim()
         .into()
 }

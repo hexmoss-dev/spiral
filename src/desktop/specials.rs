@@ -135,7 +135,7 @@ pub fn from_devices_with_prefs_and_busy(
                 label: dev.name.clone(),
                 icon_name: dev.icon_name.clone(),
                 location: dev.mount_point.clone().map(Location::Path),
-                dimmed: !dev.is_mounted,
+                dimmed: !dev.is_mounted && !spinning,
                 locked: dev.is_encrypted && !dev.is_mounted,
                 removable: dev.group == DeviceGroup::Removable,
                 spinning,
@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_unlocking_and_mounting_set_spinning_while_locking_and_ejecting_do_not() {
+    fn busy_drive_operations_show_spinner_and_stay_undimmed() {
         let prefs = DesktopPrefs {
             show_home: false,
             show_trash: false,
@@ -289,46 +289,23 @@ mod tests {
         let locked = sample_dev("luks1", false, true, DeviceGroup::Removable);
         let unmounted = sample_dev("usb1", false, false, DeviceGroup::Removable);
         let mounted = sample_dev("usb2", true, false, DeviceGroup::Removable);
-        let mounted2 = sample_dev("usb3", true, false, DeviceGroup::Removable);
+        let flushing = sample_dev("usb3", false, false, DeviceGroup::Removable);
         let busy = HashMap::from([
             (locked.busy_key().to_owned(), DeviceOp::Unlocking),
             (unmounted.busy_key().to_owned(), DeviceOp::Mounting),
             (mounted.busy_key().to_owned(), DeviceOp::Locking),
-            (mounted2.busy_key().to_owned(), DeviceOp::Ejecting),
+            (flushing.busy_key().to_owned(), DeviceOp::Ejecting),
         ]);
         let items = from_devices_with_prefs_and_busy(
-            &[locked, unmounted, mounted, mounted2],
+            &[locked, unmounted, mounted, flushing],
             false,
             &prefs,
             &busy,
         );
-        assert!(
-            items
-                .iter()
-                .find(|i| i.id == "drive:luks1")
-                .unwrap()
-                .spinning
-        );
-        assert!(
-            items
-                .iter()
-                .find(|i| i.id == "drive:usb1")
-                .unwrap()
-                .spinning
-        );
-        assert!(
-            !items
-                .iter()
-                .find(|i| i.id == "drive:usb2")
-                .unwrap()
-                .spinning
-        );
-        assert!(
-            !items
-                .iter()
-                .find(|i| i.id == "drive:usb3")
-                .unwrap()
-                .spinning
-        );
+        for id in ["drive:luks1", "drive:usb1", "drive:usb2", "drive:usb3"] {
+            let item = items.iter().find(|i| i.id == id).unwrap();
+            assert!(item.spinning, "{id} should spin while busy");
+            assert!(!item.dimmed, "{id} should not dim while spinning");
+        }
     }
 }

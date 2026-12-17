@@ -210,6 +210,11 @@ pub enum WindowDialog {
         holders: Vec<String>,
         action: DeviceBusyAction,
     },
+    DeviceTransfers {
+        device: Box<DiskDevice>,
+        action: DeviceBusyAction,
+        jobs: Vec<(JobId, String, bool)>,
+    },
     /// Which columns the list shows beside the names.
     VisibleColumns,
     /// What the grid shows under the names.
@@ -1396,6 +1401,9 @@ pub enum Message {
     ForceEjectDevice(WindowId, Box<DiskDevice>),
     LockDevice(WindowId, Box<DiskDevice>),
     ForceLockDevice(WindowId, Box<DiskDevice>),
+    QueueDeviceAction(WindowId, Box<DiskDevice>, DeviceBusyAction),
+    CancelTransfersAndDeviceAction(WindowId, Box<DiskDevice>, DeviceBusyAction),
+    DeviceOpSlow(WindowId, String, u64, String),
     DeviceMounted(WindowId, String, Result<PathBuf, String>),
     DesktopDeviceMounted(WindowId, String, bool, Result<PathBuf, String>),
     DeviceLocked(

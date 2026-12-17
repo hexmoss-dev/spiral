@@ -21,6 +21,7 @@ use crate::tr;
 
 use crate::ops::job::{JobId, JobKind, JobSnapshot, JobStatus, Outcome, Resolution, name};
 use crate::ops::question::{Asked, ErrorChoice, Question, Verb};
+use crate::ops::sync_pace;
 
 /// How often progress is told at most: about fifteen times a second.
 const REPORT_EVERY: Duration = Duration::from_millis(66);
@@ -201,8 +202,78 @@ pub(super) struct Run {
     create_dest_dirs: bool,
     /// Reusable userspace scratch buffer when `copy_file_range` falls back to read/write.
     copy_buf: Vec<u8>,
+    pacing: PacingState,
     #[cfg(test)]
     on_chunk: Option<Box<dyn FnMut(u64) + Send>>,
+}
+
+struct DeferredMove {
+    src_path: PathBuf,
+    dest_path: PathBuf,
+    dest_dir: PathBuf,
+}
+
+struct PacingState {
+    dev_cache: HashMap<u64, bool>,
+    range_supported: bool,
+    touched_dirs: HashMap<u64, PathBuf>,
+    dirty_small_bytes: u64,
+    dirty_small_files: u64,
+    last_small_sync: Instant,
+    deferred_moves: Vec<DeferredMove>,
+    syncing_final: bool,
+    #[cfg(test)]
+    forced: Option<bool>,
+    #[cfg(test)]
+    force_cross_dev: bool,
+    #[cfg(test)]
+    syncfs_calls: u64,
+    #[cfg(test)]
+    range_waits: u64,
+    #[cfg(test)]
+    direct_syncs: u64,
+}
+
+impl Default for PacingState {
+    fn default() -> Self {
+        Self {
+            dev_cache: HashMap::new(),
+            range_supported: true,
+            touched_dirs: HashMap::new(),
+            dirty_small_bytes: 0,
+            dirty_small_files: 0,
+            last_small_sync: Instant::now(),
+            deferred_moves: Vec::new(),
+            syncing_final: false,
+            #[cfg(test)]
+            forced: None,
+            #[cfg(test)]
+            force_cross_dev: false,
+            #[cfg(test)]
+            syncfs_calls: 0,
+            #[cfg(test)]
+            range_waits: 0,
+            #[cfg(test)]
+            direct_syncs: 0,
+        }
+    }
+}
+
+impl PacingState {
+    fn should_checkpoint_small(&self) -> bool {
+        self.dirty_small_bytes >= sync_pace::SMALL_FILE_SYNC_BYTES
+            || self.dirty_small_files >= sync_pace::SMALL_FILE_SYNC_FILES
+            || (self.dirty_small_files > 0
+                && self.last_small_sync.elapsed() >= sync_pace::SMALL_FILE_SYNC_INTERVAL)
+    }
+
+    fn reset_small_budget(&mut self) -> u64 {
+        let flushed = self.dirty_small_bytes;
+        self.dirty_small_bytes = 0;
+        self.dirty_small_files = 0;
+        self.last_small_sync = Instant::now();
+        flushed
+    }
 }
 
 impl Run {
@@ -233,9 +304,204 @@ impl Run {
             detail: None,
             create_dest_dirs,
             copy_buf: Vec::new(),
+            pacing: PacingState::default(),
             #[cfg(test)]
             on_chunk: None,
         }
+    }
+
+    /// Marks `dir` for end-of-job syncing when it sits on a removable filesystem.
+    pub(super) fn note_dest_dir(&mut self, dir: &Path) {
+        if let Ok(fd) = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            let _ = self.is_paced_dir(fd.as_fd(), dir);
+        }
+    }
+
+    fn is_paced_dir(&mut self, fd: BorrowedFd<'_>, dir_path: &Path) -> bool {
+        #[cfg(test)]
+        if let Some(forced) = self.pacing.forced {
+            if forced && let Ok(stat) = rustix::fs::fstat(fd) {
+                self.pacing
+                    .touched_dirs
+                    .entry(stat.st_dev)
+                    .or_insert_with(|| dir_path.to_path_buf());
+            }
+            return forced;
+        }
+        let Some((dev, paced)) = sync_pace::classify_dir_fd(fd, &mut self.pacing.dev_cache) else {
+            return false;
+        };
+        if paced {
+            self.pacing
+                .touched_dirs
+                .entry(dev)
+                .or_insert_with(|| dir_path.to_path_buf());
+        }
+        paced
+    }
+
+    fn sync_fd(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        sync_pace::sync_fs_fd(fd)?;
+        #[cfg(test)]
+        {
+            self.pacing.syncfs_calls += 1;
+        }
+        Ok(())
+    }
+
+    fn sync_dir_path(&mut self, dir: &Path) -> io::Result<()> {
+        sync_pace::sync_path(dir)?;
+        #[cfg(test)]
+        {
+            self.pacing.syncfs_calls += 1;
+        }
+        Ok(())
+    }
+
+    fn wait_file_range(&mut self, out: &File, offset: u64, len: u64) -> io::Result<()> {
+        if self.pacing.range_supported {
+            match sync_pace::sync_file_range_wait(out.as_fd(), offset, len) {
+                Ok(()) => {
+                    sync_pace::drop_clean_cache(out.as_fd(), offset, len);
+                    #[cfg(test)]
+                    {
+                        self.pacing.range_waits += 1;
+                    }
+                    return Ok(());
+                }
+                Err(err) if sync_pace::is_range_unsupported(&err) => {
+                    self.pacing.range_supported = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        rustix::fs::fdatasync(out).map_err(io::Error::from)?;
+        #[cfg(test)]
+        {
+            self.pacing.range_waits += 1;
+        }
+        Ok(())
+    }
+
+    fn kick_file_range_write(&mut self, out: &File, offset: u64, len: u64) -> io::Result<()> {
+        if !self.pacing.range_supported {
+            return Ok(());
+        }
+        handle_range_write_outcome(
+            sync_pace::sync_file_range_write(out.as_fd(), offset, len),
+            &mut self.pacing.range_supported,
+        )
+    }
+
+    fn pace_chunk(
+        &mut self,
+        out: &File,
+        chunk_start: u64,
+        done: u64,
+        synced: &mut u64,
+        bytes_before: u64,
+    ) -> io::Result<()> {
+        self.kick_file_range_write(out, chunk_start, done - chunk_start)?;
+        let step = sync_pace::REMOVABLE_CHUNK as u64;
+        while done.saturating_sub(*synced) >= sync_pace::WRITEBACK_WINDOW {
+            self.wait_file_range(out, *synced, step)?;
+            *synced += step;
+            self.credit(bytes_before + *synced);
+            self.report(false);
+        }
+        Ok(())
+    }
+
+    fn checkpoint_small_copies(&mut self, dest_parent: BorrowedFd<'_>) -> io::Result<()> {
+        self.sync_fd(dest_parent)?;
+        let flushed = self.pacing.reset_small_budget();
+        if self.counted && flushed > 0 {
+            self.bytes_done = self.bytes_done.saturating_add(flushed);
+        }
+        self.report(false);
+        Ok(())
+    }
+
+    fn sync_deferred_dirs(&mut self, from: usize, dest_fd: Option<BorrowedFd<'_>>) -> Res<()> {
+        if let Some(fd) = dest_fd {
+            return self.sync_fd(fd).map_err(|e| Fail::Failed(describe(&e)));
+        }
+        let mut dirs: Vec<PathBuf> = self.pacing.deferred_moves[from..]
+            .iter()
+            .map(|item| item.dest_dir.clone())
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        for dir in dirs {
+            self.sync_dir_path(&dir)
+                .map_err(|e| Fail::Failed(describe(&e)))?;
+        }
+        Ok(())
+    }
+
+    fn flush_deferred_moves(
+        &mut self,
+        from: usize,
+        dest_fd: Option<BorrowedFd<'_>>,
+        verb: Verb,
+        merged_moves: &mut Option<Vec<(PathBuf, PathBuf)>>,
+        record_top_level: bool,
+        forget_trash: bool,
+    ) -> Res<bool> {
+        if self.pacing.deferred_moves.len() <= from {
+            return Ok(true);
+        }
+        self.sync_deferred_dirs(from, dest_fd)?;
+        let flushed = self.pacing.reset_small_budget();
+        if self.counted && flushed > 0 {
+            self.bytes_done = self.bytes_done.saturating_add(flushed);
+        }
+        let batch: Vec<DeferredMove> = self.pacing.deferred_moves.drain(from..).collect();
+        let mut all_unlinked = true;
+        for item in batch {
+            let Some((parent, file_name)) = self.parent_or_ask(verb, &item.src_path)? else {
+                all_unlinked = false;
+                continue;
+            };
+            if !self.remove_at_or_ask(verb, parent.as_fd(), &file_name, &item.src_path)? {
+                all_unlinked = false;
+                continue;
+            }
+            if forget_trash {
+                forget_trash_info(&item.src_path);
+            }
+            if let Some(moves) = merged_moves {
+                moves.push((item.src_path, item.dest_path));
+            } else if record_top_level {
+                self.outcome.moved.push((item.src_path, item.dest_path));
+            }
+        }
+        self.report(false);
+        Ok(all_unlinked)
+    }
+
+    fn finalize_removable_mounts(&mut self) -> Res<()> {
+        if self.pacing.touched_dirs.is_empty() {
+            return Ok(());
+        }
+        let dirs: Vec<PathBuf> = self.pacing.touched_dirs.values().cloned().collect();
+        self.pacing.syncing_final = true;
+        self.set_detail(Some(tr!("syncing-to-drive")));
+        for dir in dirs {
+            self.sync_dir_path(&dir)
+                .map_err(|e| Fail::Failed(describe(&e)))?;
+        }
+        let flushed = self.pacing.reset_small_budget();
+        if self.counted && flushed > 0 {
+            self.bytes_done = self.bytes_done.saturating_add(flushed);
+        }
+        self.pacing.syncing_final = false;
+        self.detail = None;
+        Ok(())
     }
 
     pub(super) fn is_cancelled(&self) -> bool {
@@ -367,12 +633,17 @@ impl Run {
         } else {
             0.0
         };
+        let fraction = if self.pacing.syncing_final && status == JobStatus::Running {
+            fraction.clamp(0.0, 0.99)
+        } else {
+            fraction.clamp(0.0, 1.0)
+        };
         let detail = self.detail_for(status, bytes_total, files_total);
         JobSnapshot {
             id: self.id,
             description: self.description.clone(),
             detail,
-            fraction: fraction.clamp(0.0, 1.0),
+            fraction,
             status,
             pausable: self.pausable,
         }
@@ -462,6 +733,7 @@ impl Run {
                 valid_entry_name(name).map_err(|e| Fail::Failed(describe(&e)))?;
                 let dir = parent.join(name);
                 fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
+                self.note_dest_dir(parent);
                 self.outcome.created.push(dir);
             }
             JobKind::NewFolderWith {
@@ -472,22 +744,35 @@ impl Run {
                 valid_entry_name(folder).map_err(|e| Fail::Failed(describe(&e)))?;
                 let dir = parent.join(folder);
                 fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
+                self.note_dest_dir(parent);
                 self.outcome.created.push(dir.clone());
                 self.count(files)?;
                 for src in files {
-                    if let Some(went) = self.transfer_one(src, &dir, &name(src), true)? {
+                    if let Some(went) = self.transfer_one(src, &dir, &name(src), true)?
+                        && !went.deferred_move
+                    {
                         self.outcome.moved.push((src.clone(), went.path));
                     }
+                    if self.pacing.should_checkpoint_small() {
+                        self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
+                    }
                 }
+                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
             }
             JobKind::Unfold { folder, pairs } => {
                 let items: Vec<PathBuf> = pairs.iter().map(|(item, _)| item.clone()).collect();
                 self.count(&items)?;
                 for (item, to) in pairs {
-                    if let Some(went) = self.transfer_one(item, to, &name(item), true)? {
+                    if let Some(went) = self.transfer_one(item, to, &name(item), true)?
+                        && !went.deferred_move
+                    {
                         self.outcome.moved.push((item.clone(), went.path));
                     }
+                    if self.pacing.should_checkpoint_small() {
+                        self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
+                    }
                 }
+                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
                 // Only an empty folder goes; one given something else since stays, with
                 // that in it.
                 let _ = fs::remove_dir(folder);
@@ -517,6 +802,7 @@ impl Run {
                 valid_entry_name(name).map_err(|e| Fail::Failed(describe(&e)))?;
                 let file = parent.join(name);
                 create_file(&file, template.as_deref()).map_err(|e| Fail::Failed(describe(&e)))?;
+                self.note_dest_dir(parent);
                 self.outcome.created.push(file);
             }
             JobKind::SaveImage {
@@ -533,6 +819,7 @@ impl Run {
                     let _ = fs::remove_file(&file);
                     return Err(Fail::Failed(describe(&e)));
                 }
+                self.note_dest_dir(parent);
                 self.outcome.created.push(file);
             }
             JobKind::Extract { archives, dest } => {
@@ -547,6 +834,7 @@ impl Run {
             } => super::archive::compress(self, files, dest, file_name, password.as_ref())?,
             JobKind::Link { files, dest } => {
                 self.files_total = files.len() as u64;
+                self.note_dest_dir(dest);
                 for file in files {
                     self.check()?;
                     let link = dest.join(unique_link_name(dest, file));
@@ -559,6 +847,7 @@ impl Run {
             }
             JobKind::Restore { pairs } => self.restore(pairs)?,
         }
+        self.finalize_removable_mounts()?;
         self.report(true);
         Ok(())
     }
@@ -599,7 +888,9 @@ impl Run {
             } else {
                 name(src)
             };
-            if let Some(went) = self.transfer_one(src, dest_dir, &dest_name, is_move)? {
+            if let Some(went) = self.transfer_one(src, dest_dir, &dest_name, is_move)?
+                && !went.deferred_move
+            {
                 if is_move {
                     if let Some(merged) = went.merged_moves {
                         self.outcome.moved.extend(merged);
@@ -613,6 +904,12 @@ impl Run {
                     self.outcome.created.push(went.path);
                 }
             }
+            if is_move && self.pacing.should_checkpoint_small() {
+                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
+            }
+        }
+        if is_move {
+            self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
         }
         Ok(())
     }
@@ -645,6 +942,9 @@ impl Run {
             loop {
                 match crate::trash::put_file(file) {
                     Ok(went) => {
+                        if let Some(parent) = file.parent() {
+                            self.note_dest_dir(parent);
+                        }
                         self.outcome.trashed.push((file.clone(), went));
                         break;
                     }
@@ -701,11 +1001,17 @@ impl Run {
             }
             // Where it lands: the original place, or beside it under another name when
             // something has taken that one since.
-            if let Some(went) = self.transfer_one(item, parent, &name(original), true)? {
+            if let Some(went) = self.transfer_one(item, parent, &name(original), true)?
+                && !went.deferred_move
+            {
                 forget_trash_info(item);
                 self.outcome.moved.push((item.clone(), went.path));
             }
+            if self.pacing.should_checkpoint_small() {
+                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, true)?;
+            }
         }
+        self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, true)?;
         Ok(())
     }
 
@@ -965,8 +1271,15 @@ impl Run {
     ) -> Res<Attempt> {
         // Avoid deleting an existing destination before confirming the move stays on one
         // filesystem; cross-device moves replace atomically after copying succeeds.
-        let cross_dev = rustix::fs::fstat(dest.parent)
-            .is_ok_and(|dest_stat| dest_stat.st_dev != src_stat.st_dev);
+        let cross_dev = {
+            #[cfg(test)]
+            let forced = self.pacing.force_cross_dev;
+            #[cfg(not(test))]
+            let forced = false;
+            forced
+                || rustix::fs::fstat(dest.parent)
+                    .is_ok_and(|dest_stat| dest_stat.st_dev != src_stat.st_dev)
+        };
         if cross_dev {
             self.count_cross_device_dir(src, is_dir, weight)?;
             return Ok(Attempt::Fallthrough);
@@ -988,11 +1301,13 @@ impl Run {
                 if let Some(parked) = parked {
                     remove_tree_best_effort_at(dest.parent, &parked);
                 }
+                let _ = self.is_paced_dir(dest.parent, dest.path.parent().unwrap_or(dest.path));
                 self.settle(before, *weight);
                 Ok(Attempt::Done(Some(Transferred {
                     path: dest.path.to_path_buf(),
                     replaced: taken,
                     merged_moves: None,
+                    deferred_move: false,
                 })))
             }
             Err(e) => {
@@ -1140,6 +1455,7 @@ impl Run {
         };
         self.files_done += 1;
         self.report(false);
+        let deferred_base = self.pacing.deferred_moves.len();
         let mut all_moved = true;
         let mut merged_moves = (ctx.is_move && ctx.taken_is_dir).then(Vec::new);
         for child in children {
@@ -1157,6 +1473,26 @@ impl Run {
                 ctx.taken_is_dir,
             )?;
             all_moved &= record_merged_child(&mut merged_moves, child_src, went);
+            if ctx.is_move && self.pacing.should_checkpoint_small() {
+                all_moved &= self.flush_deferred_moves(
+                    deferred_base,
+                    Some(dest_dir_fd.as_fd()),
+                    verb,
+                    &mut merged_moves,
+                    false,
+                    false,
+                )?;
+            }
+        }
+        if ctx.is_move {
+            all_moved &= self.flush_deferred_moves(
+                deferred_base,
+                Some(dest_dir_fd.as_fd()),
+                verb,
+                &mut merged_moves,
+                false,
+                false,
+            )?;
         }
         keep_metadata_fd(ctx.stat, dest_dir_fd.as_fd());
         self.finish_dir_transfer(src, dest, verb, ctx, all_moved, merged_moves)
@@ -1182,6 +1518,7 @@ impl Run {
                     path: dest.path.to_path_buf(),
                     replaced: true,
                     merged_moves: Some(moves),
+                    deferred_move: false,
                 })));
             }
             if !removed_src {
@@ -1192,6 +1529,7 @@ impl Run {
             path: dest.path.to_path_buf(),
             replaced: ctx.taken,
             merged_moves: None,
+            deferred_move: false,
         })))
     }
 
@@ -1207,9 +1545,11 @@ impl Run {
         } else {
             Verb::Copying
         };
+        let dest_dir_path = dest.path.parent().unwrap_or(dest.path);
+        let paced = self.is_paced_dir(dest.parent, dest_dir_path);
         let replace = ReplaceTarget::from_taken(ctx.taken, ctx.taken_is_dir);
         let copied = if file_type == FileType::Symlink {
-            copy_symlink_at(src.parent, src.name, dest.parent, dest.name, replace)
+            copy_symlink_at(src.parent, src.name, dest.parent, dest.name, replace).map(|()| 0u64)
         } else if file_type == FileType::RegularFile {
             self.copy_file_at(
                 src.parent,
@@ -1219,6 +1559,8 @@ impl Run {
                 ctx.stat,
                 replace,
                 ctx.before.1,
+                paced,
+                ctx.is_move,
             )
         } else {
             Err(io::Error::new(
@@ -1227,17 +1569,16 @@ impl Run {
             ))
         };
         match copied {
-            Ok(()) => {
-                self.settle(ctx.before, ctx.weight);
-                if ctx.is_move && !self.remove_at_or_ask(verb, src.parent, src.name, src.path)? {
-                    return Ok(Attempt::Done(None));
-                }
-                Ok(Attempt::Done(Some(Transferred {
-                    path: dest.path.to_path_buf(),
-                    replaced: ctx.taken,
-                    merged_moves: None,
-                })))
-            }
+            Ok(copied_bytes) => self.finish_non_dir_copy(
+                src,
+                dest,
+                file_type,
+                ctx,
+                verb,
+                dest_dir_path,
+                paced,
+                copied_bytes,
+            ),
             Err(_) if self.is_cancelled() => Err(Fail::Cancelled),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Attempt::Retry {
                 reset_overwrite: true,
@@ -1249,12 +1590,68 @@ impl Run {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "completes a copied or moved entry using anchored descriptors and pacing flags"
+    )]
+    fn finish_non_dir_copy(
+        &mut self,
+        src: &Anchored<'_>,
+        dest: &Anchored<'_>,
+        file_type: FileType,
+        ctx: &TransferContext<'_>,
+        verb: Verb,
+        dest_dir_path: &Path,
+        paced: bool,
+        copied_bytes: u64,
+    ) -> Res<Attempt> {
+        let small_paced = paced
+            && file_type == FileType::RegularFile
+            && copied_bytes < sync_pace::MOVE_DIRECT_SYNC_MIN;
+        if small_paced {
+            self.files_done = ctx.before.0 + ctx.weight.0;
+            self.pacing.dirty_small_bytes =
+                self.pacing.dirty_small_bytes.saturating_add(ctx.weight.1);
+            self.pacing.dirty_small_files += 1;
+            if ctx.is_move {
+                self.pacing.deferred_moves.push(DeferredMove {
+                    src_path: src.path.to_path_buf(),
+                    dest_path: dest.path.to_path_buf(),
+                    dest_dir: dest_dir_path.to_path_buf(),
+                });
+                return Ok(Attempt::Done(Some(Transferred {
+                    path: dest.path.to_path_buf(),
+                    replaced: ctx.taken,
+                    merged_moves: None,
+                    deferred_move: true,
+                })));
+            }
+            if self.pacing.should_checkpoint_small() {
+                self.checkpoint_small_copies(dest.parent)
+                    .map_err(|e| Fail::Failed(describe(&e)))?;
+            } else {
+                self.report(false);
+            }
+        } else {
+            self.settle(ctx.before, ctx.weight);
+            if ctx.is_move && !self.remove_at_or_ask(verb, src.parent, src.name, src.path)? {
+                return Ok(Attempt::Done(None));
+            }
+        }
+        Ok(Attempt::Done(Some(Transferred {
+            path: dest.path.to_path_buf(),
+            replaced: ctx.taken,
+            merged_moves: None,
+            deferred_move: false,
+        })))
+    }
+
     /// Copies the regular file `src_name` in `src_parent` to `dest_name` in `dest_parent`
     /// using `NOFOLLOW` descriptors. Replacements are staged beside the destination and
     /// swapped in once complete so a failure leaves the existing destination intact.
     #[expect(
         clippy::too_many_arguments,
-        reason = "anchored source and destination descriptors plus progress baseline"
+        reason = "anchored source and destination descriptors plus progress and pacing flags"
     )]
     fn copy_file_at(
         &mut self,
@@ -1265,7 +1662,9 @@ impl Run {
         stat: &Stat,
         replace: ReplaceTarget,
         bytes_before: u64,
-    ) -> io::Result<()> {
+        paced: bool,
+        is_move: bool,
+    ) -> io::Result<u64> {
         let input_fd = rustix::fs::openat(
             src_parent,
             src_name,
@@ -1293,14 +1692,21 @@ impl Run {
         )?;
         let mut out = File::from(out_fd);
         let written = (|| {
-            self.copy_contents(&mut input, &mut out, bytes_before)?;
+            let copied = self.copy_contents(&mut input, &mut out, bytes_before, paced)?;
             apply_copied_metadata(&input, &out, &input_stat)?;
             let _ = stat;
+            if paced && is_move && copied >= sync_pace::MOVE_DIRECT_SYNC_MIN {
+                rustix::fs::fdatasync(&out).map_err(io::Error::from)?;
+                #[cfg(test)]
+                {
+                    self.pacing.direct_syncs += 1;
+                }
+            }
             close_checked(out)?;
             if replace != ReplaceTarget::Fresh {
                 commit_temp_at(dest_parent, &target_name, dest_name, replace)?;
             }
-            Ok(())
+            Ok(copied)
         })();
         if written.is_err() {
             let _ = rustix::fs::unlinkat(dest_parent, &target_name, AtFlags::empty());
@@ -1316,22 +1722,58 @@ impl Run {
         input: &mut File,
         out: &mut File,
         bytes_before: u64,
-    ) -> io::Result<()> {
+        paced: bool,
+    ) -> io::Result<u64> {
         let mut done = 0u64;
+        let mut synced = 0u64;
         let mut in_kernel = true;
+        let chunk_size = if paced {
+            sync_pace::REMOVABLE_CHUNK
+        } else {
+            COPY_CHUNK
+        };
         loop {
             if self.check_pause_or_cancel().is_err() {
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
             }
-            let moved = if in_kernel {
-                match rustix::fs::copy_file_range(&*input, None, &*out, None, COPY_CHUNK) {
+            let moved = self.copy_chunk(input, out, &mut in_kernel, done, chunk_size)?;
+            if moved == 0 {
+                self.finish_paced_tail(out, done, synced, bytes_before, paced)?;
+                return Ok(done);
+            }
+            let chunk_start = done;
+            done += moved as u64;
+            if paced {
+                self.pace_chunk(out, chunk_start, done, &mut synced, bytes_before)?;
+            } else {
+                self.credit(bytes_before + done);
+                self.report(false);
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.on_chunk.as_mut() {
+                hook(done);
+            }
+        }
+    }
+
+    fn copy_chunk(
+        &mut self,
+        input: &mut File,
+        out: &mut File,
+        in_kernel: &mut bool,
+        done: u64,
+        chunk_size: usize,
+    ) -> io::Result<usize> {
+        loop {
+            if *in_kernel {
+                match rustix::fs::copy_file_range(&*input, None, &*out, None, chunk_size) {
                     Ok(0) if done == 0 => {
                         // Some pseudo-filesystems report 0 bytes from copy_file_range even
                         // when read() yields data; probe once through the buffer path.
-                        in_kernel = false;
+                        *in_kernel = false;
                         continue;
                     }
-                    Ok(moved) => moved,
+                    Ok(moved) => return Ok(moved),
                     Err(rustix::io::Errno::INTR) => continue,
                     // Nothing has been copied yet where these come: the filesystems
                     // cannot do it between them, and the buffer takes over.
@@ -1342,30 +1784,40 @@ impl Run {
                         | rustix::io::Errno::OPNOTSUPP
                         | rustix::io::Errno::PERM,
                     ) if done == 0 => {
-                        in_kernel = false;
+                        *in_kernel = false;
                         continue;
                     }
                     Err(e) => return Err(e.into()),
                 }
-            } else {
-                if self.copy_buf.is_empty() {
-                    self.copy_buf.resize(1024 * 1024, 0);
-                }
-                let read = input.read(&mut self.copy_buf)?;
-                out.write_all(&self.copy_buf[..read])?;
-                read
-            };
-            if moved == 0 {
-                return Ok(());
             }
-            done += moved as u64;
+            if self.copy_buf.is_empty() {
+                self.copy_buf.resize(1024 * 1024, 0);
+            }
+            let read = input.read(&mut self.copy_buf)?;
+            out.write_all(&self.copy_buf[..read])?;
+            return Ok(read);
+        }
+    }
+
+    fn finish_paced_tail(
+        &mut self,
+        out: &File,
+        done: u64,
+        synced: u64,
+        bytes_before: u64,
+        paced: bool,
+    ) -> io::Result<()> {
+        if !paced || done <= synced {
+            return Ok(());
+        }
+        if done >= sync_pace::REMOVABLE_CHUNK as u64 {
+            self.wait_file_range(out, synced, done - synced)?;
             self.credit(bytes_before + done);
             self.report(false);
-            #[cfg(test)]
-            if let Some(hook) = self.on_chunk.as_mut() {
-                hook(done);
-            }
+        } else {
+            self.kick_file_range_write(out, 0, done)?;
         }
+        Ok(())
     }
 
     fn resolve_conflict(&mut self, src: &Path, dest: &Path, merge: bool) -> Res<Step> {
@@ -1405,6 +1857,9 @@ impl Run {
         self.bytes_total = 0;
         let mut gone = Vec::new();
         for file in files {
+            if let Some(parent) = file.parent() {
+                self.note_dest_dir(parent);
+            }
             self.delete_recursive(file)?;
             // Unless something inside it was passed over and it is still there.
             if fs::symlink_metadata(file).is_err() {
@@ -1557,6 +2012,9 @@ impl Run {
                     self.check()?;
                     match rename_noreplace(&now, &target) {
                         Ok(()) => {
+                            if let Some(parent) = target.parent() {
+                                self.note_dest_dir(parent);
+                            }
                             aside.0.retain(|(temporary, _)| *temporary != now);
                             self.outcome.renamed.push((target.clone(), old.clone()));
                             break;
@@ -1699,6 +2157,7 @@ struct Transferred {
     path: PathBuf,
     replaced: bool,
     merged_moves: Option<Vec<(PathBuf, PathBuf)>>,
+    deferred_move: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1720,6 +2179,20 @@ impl ReplaceTarget {
     }
 }
 
+fn handle_range_write_outcome(
+    outcome: io::Result<()>,
+    range_supported: &mut bool,
+) -> io::Result<()> {
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(err) if sync_pace::is_range_unsupported(&err) => {
+            *range_supported = false;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn record_merged_child(
     merged_moves: &mut Option<Vec<(PathBuf, PathBuf)>>,
     child_src: PathBuf,
@@ -1728,6 +2201,9 @@ fn record_merged_child(
     let Some(child_went) = went else {
         return false;
     };
+    if child_went.deferred_move {
+        return true;
+    }
     if let Some(moves) = merged_moves {
         if let Some(nested) = child_went.merged_moves {
             moves.extend(nested);
@@ -2399,6 +2875,8 @@ mod tests {
                 &stat,
                 ReplaceTarget::Fresh,
                 0,
+                false,
+                false,
             )
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
@@ -2628,7 +3106,7 @@ mod tests {
         let first = root.path().join("first");
         let mut src1 = File::open("/proc/self/comm").unwrap();
         let mut dst1 = File::create(&first).unwrap();
-        run.copy_contents(&mut src1, &mut dst1, 0).unwrap();
+        run.copy_contents(&mut src1, &mut dst1, 0, false).unwrap();
         assert_eq!(fs::read(&first).unwrap(), expected);
         assert_eq!(run.copy_buf.len(), 1024 * 1024);
         let buf_ptr = run.copy_buf.as_ptr();
@@ -2636,7 +3114,7 @@ mod tests {
         let second = root.path().join("second");
         let mut src2 = File::open("/proc/self/comm").unwrap();
         let mut dst2 = File::create(&second).unwrap();
-        run.copy_contents(&mut src2, &mut dst2, expected.len() as u64)
+        run.copy_contents(&mut src2, &mut dst2, expected.len() as u64, false)
             .unwrap();
         assert_eq!(fs::read(&second).unwrap(), expected);
         assert_eq!(
@@ -2734,5 +3212,242 @@ mod tests {
         assert!(matches!(res, Err(Fail::Cancelled)));
         assert!(cancel_at.elapsed() < Duration::from_millis(500));
         assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn paced_large_copy_credits_after_range_waits_and_emits_syncing_phase() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("iso.bin");
+        let dest_dir = root.path().join("usb");
+        fs::create_dir(&dest_dir).unwrap();
+        let payload = vec![0x3Cu8; sync_pace::REMOVABLE_CHUNK * 3];
+        fs::write(&src, &payload).unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        let mut run = Run::new(
+            JobId(20),
+            "Copying iso.bin".into(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
+        run.pacing.forced = Some(true);
+        let mut chunk_bytes = Vec::new();
+        run.on_chunk = Some(Box::new({
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_ref = std::sync::Arc::clone(&seen);
+            chunk_bytes.push(seen);
+            move |done| seen_ref.lock().unwrap().push(done)
+        }));
+        let kind = JobKind::Transfer {
+            pairs: vec![(src, dest_dir.clone())],
+            is_move: false,
+        };
+        assert!(run.run(&kind).is_ok());
+        assert!(run.pacing.range_waits >= 2, "expected sliding-window waits");
+        assert_eq!(run.pacing.syncfs_calls, 1, "expected end-of-job syncfs");
+        assert_eq!(run.pacing.direct_syncs, 0);
+        assert_eq!(
+            chunk_bytes[0].lock().unwrap().as_slice(),
+            &[
+                sync_pace::REMOVABLE_CHUNK as u64,
+                (sync_pace::REMOVABLE_CHUNK * 2) as u64,
+                (sync_pace::REMOVABLE_CHUNK * 3) as u64,
+            ]
+        );
+        assert_eq!(fs::read(dest_dir.join("iso.bin")).unwrap(), payload);
+
+        let mut saw_syncing = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let JobEvent::Progress(snap) = ev
+                && snap.detail == tr!("syncing-to-drive")
+            {
+                saw_syncing = true;
+                assert!(snap.fraction <= 0.99, "syncing phase must not show 100%");
+            }
+        }
+        assert!(saw_syncing, "removable transfer must emit syncing phase");
+    }
+
+    #[test]
+    fn unpaced_copy_skips_range_waits_and_syncing_phase() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("local.bin");
+        let dest_dir = root.path().join("local-dest");
+        fs::create_dir(&dest_dir).unwrap();
+        fs::write(&src, vec![0x11u8; sync_pace::REMOVABLE_CHUNK * 2]).unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        let mut run = Run::new(
+            JobId(21),
+            "Copying local.bin".into(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
+        run.pacing.forced = Some(false);
+        let kind = JobKind::Transfer {
+            pairs: vec![(src, dest_dir)],
+            is_move: false,
+        };
+        assert!(run.run(&kind).is_ok());
+        assert_eq!(run.pacing.range_waits, 0);
+        assert_eq!(run.pacing.syncfs_calls, 0);
+        while let Ok(ev) = rx.try_recv() {
+            if let JobEvent::Progress(snap) = ev {
+                assert_ne!(snap.detail, tr!("syncing-to-drive"));
+            }
+        }
+    }
+
+    #[test]
+    fn paced_cross_device_move_uses_fdatasync_for_large_and_batched_syncfs_for_small_files() {
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = root.path().join("src-tree");
+        let dest_dir = root.path().join("usb");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let big_src = root.path().join("movie.bin");
+        let big_payload = vec![0x7Au8; sync_pace::MOVE_DIRECT_SYNC_MIN as usize];
+        fs::write(&big_src, &big_payload).unwrap();
+        for idx in 0..5 {
+            fs::write(
+                src_dir.join(format!("note-{idx}.txt")),
+                format!("note {idx}"),
+            )
+            .unwrap();
+        }
+
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(
+            JobId(22),
+            "Moving to USB".into(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
+        run.pacing.forced = Some(true);
+        run.pacing.force_cross_dev = true;
+        let kind = JobKind::Transfer {
+            pairs: vec![
+                (big_src.clone(), dest_dir.clone()),
+                (src_dir.clone(), dest_dir.clone()),
+            ],
+            is_move: true,
+        };
+        assert!(run.run(&kind).is_ok());
+        assert!(!big_src.exists(), "large source removed after fdatasync");
+        assert!(
+            !src_dir.exists(),
+            "small-file source folder removed after syncfs"
+        );
+        assert_eq!(fs::read(dest_dir.join("movie.bin")).unwrap(), big_payload);
+        for idx in 0..5 {
+            assert_eq!(
+                fs::read_to_string(dest_dir.join(format!("src-tree/note-{idx}.txt"))).unwrap(),
+                format!("note {idx}")
+            );
+        }
+        assert_eq!(run.pacing.direct_syncs, 1, "large move uses fdatasync");
+        assert!(
+            run.pacing.syncfs_calls >= 2,
+            "small-file dir move uses batched syncfs before unlink plus finalization"
+        );
+        assert_eq!(run.outcome.moved.len(), 2);
+    }
+
+    #[test]
+    fn paced_small_file_batch_checkpoints_on_count_and_top_level_small_move_syncs_before_unlink() {
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = root.path().join("many");
+        let dest_dir = root.path().join("usb");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+        for idx in 0..(sync_pace::SMALL_FILE_SYNC_FILES + 4) {
+            fs::write(src_dir.join(format!("f{idx:03}.txt")), "tiny").unwrap();
+        }
+
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(
+            JobId(23),
+            "Copying small files".into(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
+        run.pacing.forced = Some(true);
+        let kind = JobKind::Transfer {
+            pairs: vec![(src_dir, dest_dir.clone())],
+            is_move: false,
+        };
+        assert!(run.run(&kind).is_ok());
+        assert!(
+            run.pacing.syncfs_calls >= 2,
+            "exceeding small-file count threshold must checkpoint mid-batch plus finalize"
+        );
+
+        let top_src = root.path().join("solo.txt");
+        fs::write(&top_src, "hello").unwrap();
+        let (tx2, _rx2) = async_channel::unbounded();
+        let mut move_run = Run::new(
+            JobId(24),
+            "Moving solo.txt".into(),
+            true,
+            CancelToken::default(),
+            tx2,
+            false,
+        );
+        move_run.pacing.forced = Some(true);
+        move_run.pacing.force_cross_dev = true;
+        let move_kind = JobKind::Transfer {
+            pairs: vec![(top_src.clone(), dest_dir.clone())],
+            is_move: true,
+        };
+        assert!(move_run.run(&move_kind).is_ok());
+        assert!(!top_src.exists());
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("solo.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(move_run.outcome.moved.len(), 1);
+        assert!(move_run.pacing.syncfs_calls >= 2);
+    }
+
+    #[test]
+    fn finish_paced_tail_clears_range_supported_when_range_write_is_unsupported() {
+        let (_read_end, write_end) = rustix::pipe::pipe().unwrap();
+        let pipe_file = File::from(write_end);
+        let (tx, _rx) = async_channel::unbounded();
+        let mut run = Run::new(
+            JobId(25),
+            "Copying small.txt".into(),
+            true,
+            CancelToken::default(),
+            tx,
+            false,
+        );
+        assert!(run.pacing.range_supported);
+        run.finish_paced_tail(&pipe_file, 4096, 0, 0, true).unwrap();
+        assert!(
+            !run.pacing.range_supported,
+            "ESPIPE from sync_file_range_write on small tail must disable range_supported"
+        );
+
+        let mut supported = true;
+        let err = handle_range_write_outcome(
+            Err(io::Error::from_raw_os_error(libc::EIO)),
+            &mut supported,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(
+            supported,
+            "real I/O errors must propagate without clearing support flag"
+        );
     }
 }

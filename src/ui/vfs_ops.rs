@@ -429,16 +429,28 @@ impl SpiralApp {
         device: Option<Box<crate::disks::DiskDevice>>,
         res: Result<crate::disks::UnmountOutcome, crate::disks::UnmountError>,
     ) {
+        let slow_name = busy_key
+            .as_deref()
+            .and_then(|key| self.finish_device_op_tracking(key));
         if let Some(key) = busy_key {
             self.clear_device_busy(&[key]);
         }
         self.refresh_devices_async();
+        self.finish_if_idle();
         match res {
             Ok(crate::disks::UnmountOutcome::Ejected) => {
-                self.toast(win_id, tr!("drive-ejected"), None);
+                let message = match slow_name {
+                    Some(name) => tr!("drive-safe-to-remove", name = name.as_str()),
+                    None => tr!("drive-ejected"),
+                };
+                self.toast(win_id, message, None);
             }
             Ok(crate::disks::UnmountOutcome::Unmounted) => {
-                self.toast(win_id, tr!("drive-unmounted"), None);
+                let message = match slow_name {
+                    Some(name) => tr!("drive-safe-to-remove", name = name.as_str()),
+                    None => tr!("drive-unmounted"),
+                };
+                self.toast(win_id, message, None);
             }
             Ok(crate::disks::UnmountOutcome::UnmountedSiblingsRemain) => {
                 self.toast(win_id, tr!("drive-unmounted-siblings-remain"), None);
@@ -471,8 +483,10 @@ impl SpiralApp {
         forced: bool,
         res: Result<(), crate::disks::UnmountError>,
     ) {
+        self.finish_device_op_tracking(device.busy_key());
         self.clear_device_busy(&[device.busy_key().to_owned()]);
         self.refresh_devices_async();
+        self.finish_if_idle();
         match res {
             Ok(()) => self.toast(
                 win_id,

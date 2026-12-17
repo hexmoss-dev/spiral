@@ -2472,7 +2472,10 @@ fn device_tile<M: Clone + 'static>(
     } else {
         &dev.icon_name
     };
-    let usage = if let (true, Some(frac), Some(free), Some(total)) = (
+    let busy_op = dev.busy_op(&actions.busy_devices);
+    let usage = if let Some(status) = busy_op.and_then(DeviceOp::status_label) {
+        Some((None, status))
+    } else if let (true, Some(frac), Some(free), Some(total)) = (
         dev.is_mounted,
         dev.used_fraction(),
         dev.free_bytes,
@@ -2494,9 +2497,7 @@ fn device_tile<M: Clone + 'static>(
         dev.subtitle.as_ref().map(|sub| (None, sub.clone()))
     };
 
-    let spinning = dev
-        .busy_op(&actions.busy_devices)
-        .is_some_and(DeviceOp::shows_spinner);
+    let spinning = busy_op.is_some_and(DeviceOp::shows_spinner);
     let eject_label = if dev.group == DeviceGroup::Network {
         tr!("disconnect")
     } else {
