@@ -35,10 +35,14 @@ const HOVER_SCALE: f32 = 0.94;
 /// Tightening factor applied to backing-card spread and tilt while hovering a target.
 const HOVER_TIGHTEN: f32 = 0.65;
 
+const COUNT_PILL_SIDE: f32 = 22.0;
 const COUNT_OVERHANG_X: f32 = 10.0;
 const COUNT_OVERHANG_Y: f32 = 8.0;
 const ACTION_BADGE_SIDE: f32 = 20.0;
 const ACTION_INSET: f32 = 12.0;
+const LEAD_CARD_ALPHA: f32 = 0.72;
+const BACKING_CARD_ALPHA: f32 = 0.58;
+const BADGE_BORDER_WIDTH: f32 = 1.5;
 
 /// Resting `(x, y, turn_deg)` offsets for backing cards beneath the lead card.
 const BACKING_POSES: [(f32, f32, f32); MAX_BACKING] =
@@ -226,9 +230,14 @@ fn placed(view: View<Message>, (x, y): (f32, f32)) -> View<Message> {
     .align(Align::Start, Align::Start)
 }
 
-/// Elevated thumbnail-only card using opaque/tinted fills rather than live glass
-/// so rotated backing cards render without axis-aligned backdrop artifacts.
+/// Elevated thumbnail-only card using translucent card fills rather than live glass
+/// so rotated backing cards blend with wallpapers without axis-aligned backdrop artifacts.
 fn card_view(icon: View<Message>, is_lead: bool) -> View<Message> {
+    let alpha = if is_lead {
+        LEAD_CARD_ALPHA
+    } else {
+        BACKING_CARD_ALPHA
+    };
     overlay![
         icon.align(Align::Center, Align::Center)
             .margin(Insets::all(CARD_PADDING))
@@ -237,7 +246,7 @@ fn card_view(icon: View<Message>, is_lead: bool) -> View<Message> {
     .max_width(CARD_SIDE)
     .max_height(CARD_SIDE)
     .radius(CARD_RADIUS)
-    .background(paint::CARD)
+    .background(paint::CARD.opacity(alpha))
     .foreground(paint::ON_CARD)
     .border(1.0, paint::CARD_RIM)
     .box_shadow(if is_lead { LEAD_SHADOW } else { BACKING_SHADOW })
@@ -251,11 +260,11 @@ fn count_pill(gathered: usize, origin: (f32, f32), state: DragState) -> View<Mes
             .align(Align::Center, Align::Center)
             .margin(Insets::x(6.0))
     ]
-    .min_size(22.0, 22.0)
-    .radius(11.0)
+    .min_size(COUNT_PILL_SIDE, COUNT_PILL_SIDE)
+    .radius(meridian_style::control_radius(COUNT_PILL_SIDE))
     .background(paint::ACCENT)
     .foreground(paint::ON_ACCENT)
-    .border(2.0, paint::CARD)
+    .border(BADGE_BORDER_WIDTH, paint::CARD.opacity(LEAD_CARD_ALPHA))
     .box_shadow(BADGE_SHADOW)
     .align(Align::End, Align::Start);
     let corner: View<Message> = overlay![pill]
@@ -285,10 +294,10 @@ fn action_badge(origin: (f32, f32), state: DragState) -> Option<View<Message>> {
     .min_size(ACTION_BADGE_SIDE, ACTION_BADGE_SIDE)
     .max_width(ACTION_BADGE_SIDE)
     .max_height(ACTION_BADGE_SIDE)
-    .radius(ACTION_BADGE_SIDE / 2.0)
+    .radius(meridian_style::control_radius(ACTION_BADGE_SIDE))
     .background(bg)
     .foreground(fg)
-    .border(2.0, paint::CARD)
+    .border(BADGE_BORDER_WIDTH, paint::CARD.opacity(LEAD_CARD_ALPHA))
     .box_shadow(BADGE_SHADOW)
     .into();
     Some(
@@ -794,5 +803,105 @@ mod tests {
         assert_eq!(built, MAX_BACKING);
         let keys: Vec<usize> = fellows.iter().map(|f| f.key).collect();
         assert_eq!(keys, vec![39, 38, 37]);
+    }
+
+    fn rgb_close(a: [f32; 4], b: [f32; 4]) -> bool {
+        (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3 && (a[2] - b[2]).abs() < 1e-3
+    }
+
+    fn pile_backgrounds(
+        choices: meridian_style::Choices,
+        has_backing: bool,
+        gathered: usize,
+    ) -> Vec<meridian_canvas::Rectangle> {
+        let driver = meridian_toolkit::testing::Driver::with_size(240.0, 240.0, |_| {
+            crate::ui::views::tests::StyleProbe::new(choices, move || {
+                let fellows = if has_backing {
+                    vec![PileFellow {
+                        icon: empty(),
+                        offset: (24.0, 24.0),
+                        key: 1,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                build_pile_for(
+                    empty(),
+                    fellows,
+                    DragState {
+                        taken: false,
+                        action: Some(DropAction::Copy),
+                        settled: true,
+                        by_touch: false,
+                    },
+                    gathered,
+                )
+            })
+        });
+        driver.drawn_backgrounds()
+    }
+
+    #[test]
+    fn drag_badges_use_squircle_radii_across_corner_tiers() {
+        let (mut count_radii, mut action_radii) = (Vec::new(), Vec::new());
+
+        for corner_scale in [1.0_f32, 1.5_f32] {
+            let choices = meridian_style::Choices {
+                corner_scale,
+                simple_corners: false,
+                ..meridian_style::Choices::default()
+            };
+            let style = meridian_style::Style::new(choices);
+            let bgs = pile_backgrounds(choices, false, 5);
+            let count_rect = bgs
+                .iter()
+                .find(|r| rgb_close(r.color, style.accent.background))
+                .expect("count pill background drawn");
+            let action_rect = bgs
+                .iter()
+                .find(|r| rgb_close(r.color, style.success.background))
+                .expect("action badge background drawn");
+
+            for (name, rect, out) in [
+                ("count_pill", count_rect, &mut count_radii),
+                ("action_badge", action_rect, &mut action_radii),
+            ] {
+                out.push(crate::ui::views::tests::assert_squircle_radius(
+                    name,
+                    corner_scale,
+                    rect,
+                ));
+            }
+        }
+
+        assert!(count_radii[1] > count_radii[0]);
+        assert!(action_radii[1] > action_radii[0]);
+    }
+
+    #[test]
+    fn drag_cards_and_badge_borders_use_translucent_card_fill() {
+        let choices = meridian_style::Choices::default();
+        let style = meridian_style::Style::new(choices);
+        let bgs = pile_backgrounds(choices, true, 3);
+        let cards: Vec<_> = bgs
+            .iter()
+            .filter(|r| {
+                (r.rect.width - CARD_SIDE).abs() < 0.5 && (r.rect.height - CARD_SIDE).abs() < 0.5
+            })
+            .collect();
+        assert_eq!(cards.len(), 2, "expected 1 backing card + 1 lead card");
+        let (backing, lead) = (cards[0], cards[1]);
+        assert!(backing.color[3] > 0.0 && backing.color[3] < 1.0);
+        assert!(lead.color[3] > 0.0 && lead.color[3] < 1.0);
+        assert!(backing.color[3] < lead.color[3]);
+
+        for color in [style.accent.background, style.success.background] {
+            let badge = bgs
+                .iter()
+                .find(|r| rgb_close(r.color, color))
+                .expect("badge drawn");
+            let border = badge.border.expect("badge must have a separating border");
+            assert!((border.color[3] - lead.color[3]).abs() < 1e-3);
+        }
     }
 }
