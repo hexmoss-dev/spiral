@@ -991,8 +991,7 @@ fn zoom_controls(
     let zooming = vec![
         View::from(
             icon_button("zoom-out-symbolic", tr!("zoom-out"))
-                .flat()
-                .small()
+                .on_toolbar()
                 .enabled(zoomed)
                 .on_press_maybe(zoom.map(|_| Message::PreviewZoom(win_id, 1.0 / ZOOM_STEP))),
         ),
@@ -1002,14 +1001,12 @@ fn zoom_controls(
             .align(Align::Center, Align::Center)
             .into(),
         icon_button("zoom-fit-best-symbolic", tr!("fit-to-window"))
-            .flat()
-            .small()
+            .on_toolbar()
             .enabled(zoomed)
             .on_press_maybe(zoom.map(|_| Message::PreviewZoom(win_id, 0.0)))
             .into(),
         icon_button("zoom-in-symbolic", tr!("zoom-in"))
-            .flat()
-            .small()
+            .on_toolbar()
             .on_press(Message::PreviewZoom(win_id, ZOOM_STEP))
             .into(),
     ];
@@ -1020,8 +1017,7 @@ fn zoom_controls(
         capsules.push(capsule([
             View::from(
                 icon_button("go-previous-symbolic", tr!("previous-page"))
-                    .flat()
-                    .small()
+                    .on_toolbar()
                     .enabled(has_prev)
                     .on_press_maybe(has_prev.then_some(Message::PreviewPage(win_id, -1))),
             ),
@@ -1031,8 +1027,7 @@ fn zoom_controls(
                 .align(Align::Center, Align::Center)
                 .into(),
             icon_button("go-next-symbolic", tr!("next-page"))
-                .flat()
-                .small()
+                .on_toolbar()
                 .enabled(has_next)
                 .on_press_maybe(has_next.then_some(Message::PreviewPage(win_id, 1)))
                 .into(),

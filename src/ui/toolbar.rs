@@ -3,9 +3,9 @@
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Button, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring, TabItem, View,
-    Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule,
-    entry, first_fitting, icon, icon_button, path_bar_with, pill, row, tab_bar_items,
+    Align, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring, TabItem, View, Widget,
+    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule, entry,
+    first_fitting, icon, icon_button, path_bar_with, pill, row, tab_bar_items,
 };
 
 use crate::enums::{SortKey, ViewMode};
@@ -26,23 +26,6 @@ pub(crate) fn location_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
 /// How wide a typed location's field is on wide and medium toolbars.
 pub(crate) const LOCATION_ROOMY: f32 = 400.0;
 pub(crate) const LOCATION_WIDE: f32 = 240.0;
-
-pub(crate) const CAPSULE_HEIGHT: f32 = 34.0;
-const CAPSULE_BUTTON: f32 = 28.0;
-const CAPSULE_RADIUS: f32 = 9.0;
-const CAPSULE_ROOM: f32 = 3.0;
-
-/// Icon button fixed to the inner slot of a 34 px toolbar capsule so touch
-/// density does not enlarge it past the capsule's clipped height.
-pub(crate) fn capsule_icon_button<M>(
-    icon_name: impl Into<String>,
-    called: impl Into<String>,
-) -> Button<M> {
-    icon_button(icon_name, called)
-        .small()
-        .min_size(CAPSULE_BUTTON, CAPSULE_BUTTON)
-        .radius_within(CAPSULE_RADIUS, CAPSULE_ROOM)
-}
 
 fn selection_mode_actions(win_id: WindowId, pane: &PaneState) -> Vec<PillAction<Message>> {
     let has_sel = !pane.selection.is_empty();
@@ -143,8 +126,7 @@ pub fn decorate(
     let middle: View<Message> = if pane.search_open {
         let clear = (!pane.search.text.is_empty()).then(|| {
             icon_button("edit-clear-symbolic", tr!("cancel"))
-                .flat()
-                .small()
+                .on_toolbar()
                 .on_press(Message::SearchInput(win_id, String::new()))
                 .fade_transition(Spring::QUICK)
                 .key("clear")
@@ -179,7 +161,7 @@ pub fn decorate(
             },
         )
         .max_width(420.0)
-        .min_size(200.0, 34.0)
+        .min_width(200.0)
         .focus_within()
         .shortcut(
             "Escape",
@@ -195,6 +177,7 @@ pub fn decorate(
         // The location typed on a pill in place of the path's, the edit
         // button lit on its own pill beside it, putting the path back.
         // As wide as the path's most where there is room, narrower where not.
+        let min_capsule = meridian_toolkit::density_metrics().capsule_height;
         let field = |least: f32| {
             let typed = entry(&pane.location_input)
                 .placeholder(tr!("enter-location"))
@@ -212,11 +195,11 @@ pub fn decorate(
                     ..Insets::all(3.0)
                 },
             )
-            .min_width(least.max(CAPSULE_HEIGHT))
+            .min_width(least.max(min_capsule))
             .expand_width()
             .focus_within()
         };
-        let done = capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
+        let done = icon_button("document-edit-symbolic", tr!("edit-location"))
             .suggested()
             .toggled(true)
             .on_press(Message::CancelEditLocation(win_id));
@@ -243,8 +226,7 @@ pub fn decorate(
                 }
             })
             .collect();
-        let edit_btn = capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
-            .flat()
+        let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
             .toggled(false)
             .on_press(Message::StartEditLocation(win_id));
         let menu_targets = targets.clone();
@@ -519,7 +501,8 @@ mod tests {
     }
 
     struct ProbeView {
-        flat: bool,
+        density: meridian_toolkit::Density,
+        suggested: bool,
         capsule: Option<Placed>,
         button: Option<Placed>,
         field: Option<Placed>,
@@ -527,6 +510,13 @@ mod tests {
 
     impl Component for ProbeView {
         type Message = Probe;
+
+        fn choices(&self, session: meridian_style::Choices) -> meridian_style::Choices {
+            meridian_style::Choices {
+                density: self.density,
+                ..session
+            }
+        }
 
         fn update(&mut self, message: Probe) {
             match message {
@@ -537,13 +527,10 @@ mod tests {
         }
 
         fn view(&self, _: &Context) -> Vec<Surface<Probe>> {
-            let btn = capsule_icon_button("document-edit-symbolic", tr!("edit-location"));
-            let btn = if self.flat {
-                btn.flat()
-            } else {
-                btn.suggested()
-            };
-            let btn = btn.on_placed(Probe::Button);
+            let btn = icon_button("document-edit-symbolic", tr!("edit-location"));
+            let btn = if self.suggested { btn.suggested() } else { btn };
+            let btn = btn.on_placed(Probe::Button).key("edit-btn");
+            let min_capsule = meridian_toolkit::density_metrics().capsule_height;
             let field = pill(
                 entry("/tmp").align(Align::Fill, Align::Center),
                 Insets {
@@ -551,11 +538,14 @@ mod tests {
                     ..Insets::all(3.0)
                 },
             )
-            .min_width(LOCATION_WIDE.max(CAPSULE_HEIGHT))
+            .min_width(LOCATION_WIDE.max(min_capsule))
             .on_placed(Probe::Field);
-            let content = row![field, capsule([btn]).on_placed(Probe::Capsule)]
-                .spacing(8.0)
-                .align(Align::Center, Align::Center);
+            let content = row![
+                field,
+                capsule([btn]).on_placed(Probe::Capsule).key("edit-cap")
+            ]
+            .spacing(8.0)
+            .align(Align::Center, Align::Center);
             vec![window(
                 "probe",
                 WindowOptions::new().size(480, 120),
@@ -564,40 +554,136 @@ mod tests {
         }
     }
 
+    fn assert_capsule_alignment(
+        density: meridian_toolkit::Density,
+        suggested: bool,
+        driver: &Driver<ProbeView>,
+    ) {
+        let metrics = density.metrics();
+        driver.with(|state| {
+            let cap = state.capsule.expect("capsule placed");
+            let btn = state.button.expect("button placed");
+            let field = state.field.expect("field placed");
+
+            assert!(
+                (cap.width - metrics.capsule_height).abs() < 0.01
+                    && (cap.height - metrics.capsule_height).abs() < 0.01,
+                "{density:?}: cap={cap:?}"
+            );
+            assert!(
+                (btn.width - metrics.small_button).abs() < 0.01
+                    && (btn.height - metrics.small_button).abs() < 0.01,
+                "{density:?}: btn={btn:?}"
+            );
+            let dx = (btn.x + btn.width / 2.0) - (cap.x + cap.width / 2.0);
+            let dy = (btn.y + btn.height / 2.0) - (cap.y + cap.height / 2.0);
+            assert!(
+                dx.abs() < 0.01 && dy.abs() < 0.01,
+                "{density:?} suggested={suggested}: button not centered in capsule (dx={dx}, dy={dy})"
+            );
+            assert!(
+                (field.height - metrics.capsule_height).abs() < 0.01
+                    && ((field.y + field.height / 2.0) - (cap.y + cap.height / 2.0)).abs() < 0.01,
+                "{density:?}: location pill must match capsule height and vertical center: {field:?}"
+            );
+        });
+        if suggested {
+            let cap_bg = driver
+                .drawn_background_of_key("edit-cap")
+                .expect("capsule drawn");
+            let btn_bg = driver
+                .drawn_background_of_key("edit-btn")
+                .expect("suggested button drawn");
+            assert!(
+                btn_bg.radii[0] > 0.0 && btn_bg.radii[0] < cap_bg.radii[0],
+                "{density:?}: inner button radius {} must stay concentric inside capsule radius {}",
+                btn_bg.radii[0],
+                cap_bg.radii[0]
+            );
+        }
+    }
+
     #[test]
     fn capsule_edit_button_and_location_pill_center_symmetrically() {
-        for flat in [true, false] {
-            let driver = Driver::new(move |_| ProbeView {
-                flat,
-                capsule: None,
-                button: None,
-                field: None,
-            });
-            driver.with(|state| {
-                let cap = state.capsule.expect("capsule placed");
-                let btn = state.button.expect("button placed");
-                let field = state.field.expect("field placed");
+        for density in meridian_toolkit::Density::ALL {
+            for suggested in [false, true] {
+                let driver = Driver::new(move |_| ProbeView {
+                    density,
+                    suggested,
+                    capsule: None,
+                    button: None,
+                    field: None,
+                });
+                assert_capsule_alignment(density, suggested, &driver);
+            }
+        }
+    }
 
-                assert!((cap.width - CAPSULE_HEIGHT).abs() < 0.01, "cap={cap:?}");
-                assert!((cap.height - CAPSULE_HEIGHT).abs() < 0.01, "cap={cap:?}");
-                assert!((btn.width - CAPSULE_BUTTON).abs() < 0.01, "btn={btn:?}");
-                assert!((btn.height - CAPSULE_BUTTON).abs() < 0.01, "btn={btn:?}");
+    struct ToolbarApp {
+        density: meridian_toolkit::Density,
+        search_open: bool,
+        location_editing: bool,
+    }
 
-                let dx = (btn.x + btn.width / 2.0) - (cap.x + cap.width / 2.0);
-                let dy = (btn.y + btn.height / 2.0) - (cap.y + cap.height / 2.0);
-                assert!(
-                    dx.abs() < 0.01 && dy.abs() < 0.01,
-                    "flat={flat}: button not centered in capsule (dx={dx}, dy={dy})"
-                );
-                assert!(
-                    (field.height - CAPSULE_HEIGHT).abs() < 0.01,
-                    "location pill height must match capsule: {field:?}"
-                );
-                assert!(
-                    ((field.y + field.height / 2.0) - (cap.y + cap.height / 2.0)).abs() < 0.01,
-                    "location pill and capsule must share vertical center"
-                );
+    impl meridian_toolkit::App for ToolbarApp {
+        type Message = Message;
+
+        fn choices(&self, session: meridian_style::Choices) -> meridian_style::Choices {
+            meridian_style::Choices {
+                density: self.density,
+                ..session
+            }
+        }
+
+        fn update(&mut self, _message: Message) {}
+
+        fn body(&self, _: &Context) -> meridian_toolkit::Body<Message> {
+            use crate::ui::state::TabState;
+            let mut tab = TabState::new(Location::Path(std::path::PathBuf::from("/tmp")));
+            tab.pane_mut().search_open = self.search_open;
+            tab.pane_mut().location_editing = self.location_editing;
+            let win = WindowState::test_window(tab, (800.0, 200.0));
+            let jobs = JobManager::new();
+            let page = decorate(Page::new(meridian_toolkit::empty()), &win, &jobs, false);
+            meridian_toolkit::Body::page(page)
+        }
+    }
+
+    #[test]
+    fn toolbar_search_pill_and_edit_capsule_follow_density_tiers() {
+        for density in meridian_toolkit::Density::ALL {
+            let metrics = density.metrics();
+            let search_driver =
+                meridian_toolkit::testing::AppDriver::with_size(800.0, 200.0, |_| ToolbarApp {
+                    density,
+                    search_open: true,
+                    location_editing: false,
+                });
+            let search_rect = search_driver
+                .drawn_background_of_key(search_bar_key(WindowId(1)))
+                .expect("search pill background drawn");
+            assert!(
+                (search_rect.rect.height - metrics.capsule_height).abs() < 0.5,
+                "{density:?}: search pill height {} != capsule_height {}",
+                search_rect.rect.height,
+                metrics.capsule_height
+            );
+
+            let edit_driver =
+                meridian_toolkit::testing::AppDriver::with_size(800.0, 200.0, |_| ToolbarApp {
+                    density,
+                    search_open: false,
+                    location_editing: true,
+                });
+            let cap_rect = edit_driver.drawn_backgrounds().into_iter().find(|r| {
+                (r.rect.width - metrics.small_button).abs() < 0.5
+                    && (r.rect.height - metrics.small_button).abs() < 0.5
             });
+            assert!(
+                cap_rect.is_some(),
+                "{density:?}: expected suggested edit button sized to small_button ({})",
+                metrics.small_button
+            );
         }
     }
 }

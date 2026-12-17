@@ -2090,13 +2090,14 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         })
         .autofocus()
         .max_width(360.0)
-        .min_size(200.0, 34.0)
+        .min_width(200.0)
         .shortcut("Escape", Message::ToggleSearch(id))
         .key(("search-bar", id))
         .into()
     } else if let Some(typed) = &s.location_input {
         // The location typed on a pill in place of the path's, the edit
         // button lit on its own pill beside it.
+        let min_capsule = meridian_toolkit::density_metrics().capsule_height;
         let field = |least: f32| {
             let field = entry(typed)
                 .placeholder(tr!("enter-location"))
@@ -2113,15 +2114,14 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     ..Insets::all(3.0)
                 },
             )
-            .min_width(least.max(crate::ui::toolbar::CAPSULE_HEIGHT))
+            .min_width(least.max(min_capsule))
             .expand_width()
             .focus_within()
         };
-        let done =
-            crate::ui::toolbar::capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
-                .suggested()
-                .toggled(true)
-                .on_press(Message::CancelEditLocation(id));
+        let done = icon_button("document-edit-symbolic", tr!("edit-location"))
+            .suggested()
+            .toggled(true)
+            .on_press(Message::CancelEditLocation(id));
         row![
             first_fitting([
                 field(crate::ui::toolbar::LOCATION_ROOMY),
@@ -2137,11 +2137,9 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .key("location-edit-row")
         .into()
     } else {
-        let edit =
-            crate::ui::toolbar::capsule_icon_button("document-edit-symbolic", tr!("edit-location"))
-                .flat()
-                .toggled(false)
-                .on_press(Message::StartEditLocation(id));
+        let edit = icon_button("document-edit-symbolic", tr!("edit-location"))
+            .toggled(false)
+            .on_press(Message::StartEditLocation(id));
         row![path_bar(crumbs), capsule([edit])]
             .spacing(8.0)
             .max_width(460.0)
@@ -2278,6 +2276,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
     };
     // A tag lists files from anywhere: something to open, nowhere to save.
     let opening = matches!(s.mode, Mode::Open { .. });
+    let sidebar_row = meridian_toolkit::density_metrics().sidebar_row;
     let tagged: Vec<View<Message>> =
         if opening && crate::prefs::views().use_tags && !is_hidden("section:tags") {
             crate::tags::all()
@@ -2292,7 +2291,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     } else {
                         content
                     }]
-                    .min_size(0.0, 40.0)
+                    .min_size(0.0, sidebar_row)
                     .radius(8.0)
                     .hover_background(paint::LIST_ROW_HOVER)
                     .pressed_background(paint::LIST_ROW_PRESSED)
@@ -2360,6 +2359,9 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         #[expect(clippy::cast_precision_loss, reason = "an icon size")]
         let zoom = s.grid_zoom as f32;
         let cell = crate::ui::views::grid_cell(zoom, 0.0);
+        let tile_pad = crate::ui::views::grid_tile_padding() + 2.0;
+        let grid_gap = crate::ui::views::grid_tile_padding();
+        let grid_margin = tile_pad + 2.0;
         let grid = lazy_grid(4, visible.len(), cell, move |idx| {
             let e = &visible[idx];
             let chosen = sel.is_chosen(idx);
@@ -2384,23 +2386,25 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     .align(Align::End, Align::Start)
                     .margin(Insets::all(6.0))
             });
-            let tile = overlay![
-                column![
-                    icon_box.align(Align::Center, Align::Start),
-                    label(e.display_name.clone())
-                        .ellipsize_in_middle()
-                        .max_lines(2)
-                        .centered()
-                        .max_text_width(cell.0 - 16.0)
-                        .align(Align::Center, Align::Start),
+            let tile = crate::ui::views::washed_tile(
+                overlay![
+                    column![
+                        icon_box.align(Align::Center, Align::Start),
+                        label(e.display_name.clone())
+                            .ellipsize_in_middle()
+                            .max_lines(2)
+                            .centered()
+                            .max_text_width(cell.0 - 2.0 * tile_pad)
+                            .align(Align::Center, Align::Start),
+                    ]
+                    .spacing(6.0)
+                    .margin(Insets::all(tile_pad)),
+                    ..check_badge,
                 ]
-                .spacing(6.0)
-                .margin(Insets::all(8.0)),
-                ..check_badge,
-            ]
-            .radius(10.0)
-            .selected(chosen)
-            .washed_item(chosen)
+                .radius(10.0)
+                .selected(chosen),
+                chosen,
+            )
             .on_press_with(move |keys| Message::ItemClick(id, idx, keys));
             let tile = if multiple {
                 tile.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
@@ -2409,7 +2413,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             };
             tile.key(e.path.clone())
         })
-        .spacing(6.0)
+        .spacing(grid_gap)
         .fit_columns(2, 8)
         .on_band(move |band| Message::BandSelect(id, band.into()))
         .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
@@ -2419,7 +2423,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             Some(at) => grid.scroll_into_view(at, at, s.stepped),
             None => grid,
         };
-        scroll(Axis::Down, grid.margin(Insets::all(10.0)))
+        scroll(Axis::Down, grid.margin(Insets::all(grid_margin)))
             .expand()
             .into()
     } else {
@@ -2534,8 +2538,8 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                 row
             }
         })
-        .row_height(icon_size + 12.0)
-        .row_spacing(8.0)
+        .row_height(crate::ui::views::list_row_height(icon_size))
+        .row_spacing(crate::ui::views::list_row_spacing())
         .washed()
         .on_band(move |band| Message::BandSelect(id, band.into()))
         .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
@@ -2694,7 +2698,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
 
 fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message> {
     let id = s.id;
-    let height = 34.0;
+    let height = meridian_toolkit::density_metrics().regular_button;
     let save_input = matches!(s.mode, Mode::Save).then(|| {
         overlay![
             entry(&s.save_name)
@@ -2709,6 +2713,7 @@ fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message
         .background(Paint::Foreground(0.08))
         .align(Align::Fill, Align::Center)
         .expand_width()
+        .key("chooser-save-name")
     });
     let filter_picker = (!s.filters.is_empty()).then(|| {
         let names: Vec<String> = s.filters.iter().map(|f| f.label().to_owned()).collect();
@@ -3573,5 +3578,113 @@ mod tests {
             height <= 36.0,
             "chooser footer controls must stay at regular 34 px height (got {height} px)"
         );
+    }
+
+    struct DensityChooserApp {
+        density: meridian_toolkit::Density,
+        inner: PortalApp,
+    }
+
+    impl meridian_toolkit::App for DensityChooserApp {
+        type Message = Message;
+
+        fn choices(&self, session: meridian_style::Choices) -> meridian_style::Choices {
+            meridian_style::Choices {
+                density: self.density,
+                ..session
+            }
+        }
+
+        fn update(&mut self, message: Message) {
+            self.inner.update(message);
+        }
+
+        fn body(&self, cx: &Context) -> Body<Message> {
+            self.inner.body(cx)
+        }
+
+        fn windows(&self) -> Vec<meridian_toolkit::ExtraWindow<Message>> {
+            self.inner.windows()
+        }
+    }
+
+    fn density_chooser_driver(
+        density: meridian_toolkit::Density,
+        dir: &Path,
+        kind: Kind,
+    ) -> meridian_toolkit::testing::AppDriver<DensityChooserApp> {
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind,
+            title: "Chooser".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut session = build_session(1, req);
+        session.search_open = true;
+        session.view_mode = ViewMode::List;
+        session.list_zoom = 20;
+        let entry =
+            crate::file_utils::inspect_path(&dir.join("alpha.txt"), false).expect("inspect alpha");
+        session.entries = vec![entry];
+        session
+            .selection
+            .press(0, meridian_toolkit::Modifiers::default());
+        meridian_toolkit::testing::AppDriver::with_size(900.0, 600.0, |sender| {
+            let mut inner = PortalApp::headless(sender, None);
+            inner.sessions.push(session);
+            DensityChooserApp { density, inner }
+        })
+    }
+
+    #[test]
+    fn chooser_search_pill_and_rows_follow_density_tiers() {
+        use ashpd::desktop::file_chooser::{OpenFileOptions, SaveFileOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"hello").unwrap();
+
+        for density in meridian_toolkit::Density::ALL {
+            let metrics = density.metrics();
+            let open_driver = density_chooser_driver(
+                density,
+                dir.path(),
+                Kind::Open(
+                    OpenFileOptions::default()
+                        .set_current_folder(crate::portal::file_path(dir.path())),
+                ),
+            );
+            let search_rect = open_driver
+                .drawn_background_of_key(("search-bar", 1_u64))
+                .expect("chooser search bar drawn");
+            assert!((search_rect.rect.height - metrics.capsule_height).abs() < 0.5);
+            let expected_row = (20.0 + 2.0 * metrics.row_ends).max(metrics.table_row);
+            assert!(
+                open_driver
+                    .drawn_backgrounds()
+                    .into_iter()
+                    .any(|r| (r.rect.height - expected_row).abs() < 0.5 && r.rect.width > 300.0),
+                "{density:?}: expected chooser list row height {expected_row}"
+            );
+
+            let save_driver = density_chooser_driver(
+                density,
+                dir.path(),
+                Kind::Save(
+                    SaveFileOptions::default()
+                        .set_current_folder(crate::portal::file_path(dir.path()))
+                        .set_current_name("draft.txt"),
+                ),
+            );
+            let save_rect = save_driver
+                .drawn_background_of_key("chooser-save-name")
+                .expect("chooser save filename input drawn");
+            assert!(
+                (save_rect.rect.height - metrics.regular_button).abs() < 0.5,
+                "{density:?}: save input height {} != regular_button {}",
+                save_rect.rect.height,
+                metrics.regular_button
+            );
+        }
     }
 }
