@@ -77,6 +77,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.25.1" date="2026-12-18">
+      <description>
+        <p>Unmounted internal data partitions appear in the sidebar and computer view while mounted paths under /mnt stay hidden unless marked with x-gvfs-show, and internal drives stay off the desktop even after mounting. Active edit-location and search toggles in the toolbar and file chooser use soft accent styling, and file timestamps follow the session 12-hour or 24-hour clock format on meridian-drives and meridian-toolkit 0.6.1.</p>
+        <p xml:lang="uk">Непримонтовані внутрішні розділи даних знову показуються на бічній панелі та в огляді комп'ютера, монтування в /mnt залишаються прихованими без x-gvfs-show, а внутрішні диски не з'являються на стільниці навіть після монтування. Активні перемикачі редагування шляху й пошуку на панелі інструментів і в діалозі вибору файлів використовують м'яке акцентне підсвічування, а мітки часу враховують 12- або 24-годинний формат годинника сеансу на базі meridian-drives і meridian-toolkit 0.6.1.</p>
+        <p xml:lang="ru">Непримонтированные внутренние разделы данных снова отображаются на боковой панели и в обзоре компьютера, монтирования в /mnt остаются скрытыми без x-gvfs-show, а внутренние диски не появляются на рабочем столе даже после монтирования. Активные переключатели редактирования пути и поиска на панели инструментов и в диалоге выбора файлов используют мягкую акцентную подсветку, а метки времени следуют 12- или 24-часовому формату часов сеанса на базе meridian-drives и meridian-toolkit 0.6.1.</p>
+      </description>
+    </release>
     <release version="0.25.0" date="2026-12-17">
       <description>
         <p>Spiral builds against Meridian 0.6.0 and scales file grid padding, list and column rows, sidebar items, desktop icon cells, folder chooser rows, and toolbar capsules from the active desktop density setting. Browser toolbar groups, quick preview zoom controls, and portal file chooser buttons sit inside matched capsules, and the chooser filename field matches the active button height.</p>

@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.25.0
+Version:        0.25.1
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Fri Dec 18 2026 sachesi <xsachesi@pm.me> - 0.25.1-1
+- Release 0.25.1 against meridian-drives and meridian-toolkit 0.6.1 crates
+- Restore internal data partitions in sidebar and computer view while keeping internal drives off the desktop
+- Follow session clock format in timestamps and use active styling on toolbar and chooser toggle buttons
+
 * Thu Dec 17 2026 sachesi <xsachesi@pm.me> - 0.25.0-1
 - Release 0.25.0 against Meridian 0.6.0
 - Scale file views, desktop icons, sidebar, folder chooser, and toolbar capsules from the active density setting
