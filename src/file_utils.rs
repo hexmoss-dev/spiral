@@ -247,7 +247,7 @@ impl FileEntry {
         groupname(self.gid).unwrap_or_else(|| self.gid.to_string())
     }
 
-    pub fn caption(&self, kind: &str) -> Option<String> {
+    pub fn caption(&self, kind: &str, clock_24h: bool) -> Option<String> {
         match kind {
             "none" | "" => None,
             "size" => {
@@ -257,7 +257,10 @@ impl FileEntry {
                     Some(crate::prefs::size(self.size))
                 }
             }
-            "date_modified" => self.modified.as_ref().map(crate::prefs::date),
+            "date_modified" => self
+                .modified
+                .as_ref()
+                .map(|ts| crate::prefs::date(ts, clock_24h)),
             "permissions" => Some(self.permissions_string()),
             "type" => Some(self.type_description()),
             "mime_type" => Some(self.mime_type.clone()),
@@ -585,12 +588,17 @@ pub fn format_item_count(count: usize) -> String {
     tr!("count-item", count = count)
 }
 
-pub fn full_date(ts: &Timestamp) -> String {
+pub fn full_date(ts: &Timestamp, clock_24h: bool) -> String {
     let zoned = ts.to_zoned_datetime(TimeZone::system());
-    zoned.strftime("%Y-%m-%d, %H:%M").to_string()
+    let fmt = if clock_24h {
+        "%Y-%m-%d, %H:%M"
+    } else {
+        "%Y-%m-%d, %-I:%M %p"
+    };
+    zoned.strftime(fmt).to_string()
 }
 
-pub fn relative_date(ts: &Timestamp) -> String {
+pub fn relative_date(ts: &Timestamp, clock_24h: bool) -> String {
     use std::cell::RefCell;
 
     struct TodayCache {
@@ -628,7 +636,8 @@ pub fn relative_date(ts: &Timestamp) -> String {
     let then = ts.to_zoned_datetime(tz);
     let date = then.date();
     if date == today {
-        return then.strftime("%H:%M").to_string();
+        let fmt = if clock_24h { "%H:%M" } else { "%-I:%M %p" };
+        return then.strftime(fmt).to_string();
     }
     if yesterday == Some(date) {
         return tr!("yesterday");
@@ -1135,5 +1144,21 @@ mod tests {
             with_access_level(0o700, 6, 99, true),
             with_access_level(0o700, 6, DIR_LEVELS.len() - 1, true)
         );
+    }
+
+    #[test]
+    fn full_and_relative_dates_follow_clock_format() {
+        let tz = TimeZone::system();
+        let today = Timestamp::now().to_zoned_datetime(tz.clone()).date();
+        let afternoon = tz
+            .to_ambiguous_zoned_datetime(today.at(14, 35, 0, 0))
+            .compatible()
+            .expect("local afternoon timestamp")
+            .timestamp();
+
+        assert!(full_date(&afternoon, true).ends_with(", 14:35"));
+        assert!(full_date(&afternoon, false).ends_with(", 2:35 PM"));
+        assert_eq!(relative_date(&afternoon, true), "14:35");
+        assert_eq!(relative_date(&afternoon, false), "2:35 PM");
     }
 }

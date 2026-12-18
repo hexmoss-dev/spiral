@@ -169,6 +169,7 @@ pub enum Message {
         width: f32,
         height: f32,
     },
+    ClockFormatChanged(bool),
     GoUp(u64),
     StartEditLocation(u64),
     EditLocationInput(u64, String),
@@ -239,6 +240,7 @@ pub struct PortalApp {
     sessions: Vec<ChooserSession>,
     /// The disks the sidebar lists, as last read.
     devices: Vec<DiskDevice>,
+    clock_24h: bool,
     _rx_task: Option<meridian_loop::Task>,
     _theme_watch: Option<meridian_loop::Source>,
     _vfs_watch: Option<meridian_loop::Task>,
@@ -294,6 +296,7 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
                 next_id: 1,
                 sessions: Vec::new(),
                 devices: Vec::new(),
+                clock_24h: true,
                 _rx_task: Some(rx_task),
                 _theme_watch: theme_watch,
                 _vfs_watch: Some(vfs_watch),
@@ -325,6 +328,7 @@ impl PortalApp {
             next_id: 1,
             sessions: Vec::new(),
             devices: Vec::new(),
+            clock_24h: true,
             _rx_task: rx_task,
             _theme_watch: None,
             _vfs_watch: None,
@@ -1155,6 +1159,7 @@ impl PortalApp {
     fn update_session(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::Incoming(slot) => self.accept_incoming(slot),
+            Message::ClockFormatChanged(clock_24h) => self.clock_24h = clock_24h,
             Message::Devices(devices) => self.devices = devices,
             Message::Redraw => {}
             Message::ThumbnailsReady(batch) => self.apply_thumbnails_ready(batch),
@@ -1678,6 +1683,11 @@ impl App for PortalApp {
     }
 
     fn update_changed(&mut self, message: Message) -> bool {
+        if let Message::ClockFormatChanged(clock_24h) = message {
+            let changed = self.clock_24h != clock_24h;
+            self.clock_24h = clock_24h;
+            return changed;
+        }
         if let Message::WindowChanged { id, width, height } = message {
             if let Some(s) = self.session_mut(id) {
                 let prev_narrow = s.narrow;
@@ -1709,16 +1719,23 @@ impl App for PortalApp {
                 if let Some(parent) = &s.parent {
                     opts = opts.parent(parent);
                 }
-                let body = chooser_body(s, &self.devices)
+                let body = chooser_body(s, &self.devices, self.clock_24h)
                     .on_close(Message::Cancel(id))
                     .on_window_change(move |geom| Message::WindowChanged {
                         id,
                         width: geom.width,
                         height: geom.height,
                     });
-                ExtraWindow::new(("portal-chooser", id), s.title.clone(), move |_cx| body)
-                    .independent()
-                    .options(opts)
+                let clock_24h = self.clock_24h;
+                let sender = self.sender.clone();
+                ExtraWindow::new(("portal-chooser", id), s.title.clone(), move |cx| {
+                    if cx.clock_24h() != clock_24h {
+                        sender.send(Message::ClockFormatChanged(cx.clock_24h()));
+                    }
+                    body
+                })
+                .independent()
+                .options(opts)
             })
             .collect()
     }
@@ -2069,7 +2086,7 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
     }
 }
 
-fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
+fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> Body<Message> {
     let id = s.id;
     let crumbs: Vec<Crumb<Message>> = s
         .location
@@ -2512,7 +2529,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
                     Shown::Modified => label(
                         e.modified
                             .as_ref()
-                            .map(crate::prefs::date)
+                            .map(|ts| crate::prefs::date(ts, clock_24h))
                             .unwrap_or_default(),
                     )
                     .font(Font::SMALL)
@@ -2609,6 +2626,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
     ];
 
     let mut page = Page::new(content)
+        .key("chooser")
         .leading(back)
         .leading(forward)
         .up(up)
@@ -2988,6 +3006,7 @@ mod tests {
             next_id: 1,
             sessions: Vec::new(),
             devices: Vec::new(),
+            clock_24h: true,
             _rx_task: None,
             _theme_watch: None,
             _vfs_watch: None,
@@ -3748,5 +3767,44 @@ mod tests {
             searching.check_state(&tr!("search")),
             Some(CheckState::Checked)
         );
+    }
+
+    #[test]
+    fn chooser_modified_column_follows_session_clock_format() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+        use jiff::tz::TimeZone;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let tz = TimeZone::system();
+        let today = jiff::Timestamp::now().to_zoned_datetime(tz.clone()).date();
+        let afternoon = tz
+            .to_ambiguous_zoned_datetime(today.at(14, 35, 0, 0))
+            .compatible()
+            .unwrap()
+            .timestamp();
+        let mut entry = crate::file_utils::inspect_path(&file, false).unwrap();
+        entry.modified = Some(afternoon);
+
+        let mut driver = chooser_driver(
+            meridian_toolkit::Density::Default,
+            Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            |session| {
+                session.view_mode = ViewMode::List;
+                session.entries = vec![entry];
+            },
+        );
+        assert!(driver.shows(&crate::prefs::date(&afternoon, true)));
+
+        driver.set_clock_24h(false);
+        assert!(driver.shows(&crate::prefs::date(&afternoon, false)));
+        assert!(!driver.shows(&crate::prefs::date(&afternoon, true)));
+
+        driver.set_clock_24h(true);
+        assert!(driver.shows(&crate::prefs::date(&afternoon, true)));
     }
 }

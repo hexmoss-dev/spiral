@@ -106,8 +106,12 @@ pub struct PlaceFacts {
 }
 
 impl PlaceFacts {
-    fn caption(&self, kind: &str) -> Option<String> {
-        let of_entry = || self.entry.as_ref().and_then(|entry| entry.caption(kind));
+    fn caption(&self, kind: &str, clock_24h: bool) -> Option<String> {
+        let of_entry = || {
+            self.entry
+                .as_ref()
+                .and_then(|entry| entry.caption(kind, clock_24h))
+        };
         match kind {
             "size" => self.size.clone().or_else(of_entry),
             _ => of_entry(),
@@ -383,6 +387,7 @@ impl Desktop {
             dragging: Rc::clone(marks.dragging),
             on_wallpaper: true,
             wallpaper_light: false,
+            clock_24h: marks.clock_24h,
             alone: alone_file,
             thumbnails: crate::prefs::thumbnails_for(&pane.location),
             is_network_page: false,
@@ -469,6 +474,7 @@ impl Desktop {
                         zoom,
                         cell,
                         (&captions, self.facts.get(&special.id)),
+                        marks.clock_24h,
                         desktop_pile.as_ref(),
                     ),
                 };
@@ -1132,6 +1138,7 @@ fn special_tile(
     zoom: f32,
     (width, height): (f32, f32),
     (captions, facts): (&[String], Option<&PlaceFacts>),
+    clock_24h: bool,
     pile: Option<&Rc<DesktopPile>>,
 ) -> View<Message> {
     let (wp_ink, wp_shadow) = wallpaper_ink(wallpaper_light);
@@ -1142,7 +1149,7 @@ fn special_tile(
     let caption_views: Vec<View<Message>> = facts
         .map(|facts| {
             (captions.iter())
-                .filter_map(|kind| facts.caption(kind))
+                .filter_map(|kind| facts.caption(kind, clock_24h))
                 .map(|text| {
                     let caption = label(text)
                         .font(Font::SMALL)
@@ -1522,16 +1529,16 @@ mod tests {
         };
         let facts = place_facts(&[place("home", None), place("drive", Some("sdb1".to_owned()))]);
         assert_eq!(
-            facts["home"].caption("size"),
+            facts["home"].caption("size", true),
             Some(crate::file_utils::format_item_count(2)),
             "hidden files left out"
         );
-        let free = facts["drive"].caption("size").unwrap();
+        let free = facts["drive"].caption("size", true).unwrap();
         let room = rustix::fs::statvfs(folder.path()).unwrap();
         let expected = crate::prefs::size(room.f_bavail * room.f_frsize);
         assert!(free.contains(&expected), "{free} tells {expected}");
         assert!(
-            facts["home"].caption("type").is_some(),
+            facts["home"].caption("type", true).is_some(),
             "the folder's own captions"
         );
     }
@@ -1606,6 +1613,7 @@ mod tests {
             let marks = FileMarks {
                 cut: &self.cut,
                 dragging: &self.dragging,
+                clock_24h: true,
             };
             self.desktop.surfaces(&self.win, Vec::new(), marks)
         }
