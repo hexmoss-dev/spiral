@@ -1125,6 +1125,7 @@ pub enum Message {
         maximized: bool,
         active: bool,
     },
+    ClockFormatChanged(bool),
     ToggleDetails(WindowId),
     CloseWindow(WindowId),
     Quit,

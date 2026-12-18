@@ -534,12 +534,12 @@ pub fn question_title(asking: &Asking) -> String {
 }
 
 /// The question on screen, as an alert over the window.
-pub fn question_view(asking: &Asking) -> View<Message> {
+pub fn question_view(asking: &Asking, clock_24h: bool) -> View<Message> {
     let reply = |reply: Reply| Message::Answer(reply);
     match &asking.question {
         Question::Conflict {
             destination, merge, ..
-        } => conflict_view(asking, destination, *merge),
+        } => conflict_view(asking, destination, *merge, clock_24h),
         Question::Error {
             verb,
             file,
@@ -629,7 +629,12 @@ pub fn question_view(asking: &Asking) -> View<Message> {
     }
 }
 
-fn conflict_view(asking: &Asking, destination: &Path, merge: bool) -> View<Message> {
+fn conflict_view(
+    asking: &Asking,
+    destination: &Path,
+    merge: bool,
+    clock_24h: bool,
+) -> View<Message> {
     let dest_name = name(destination);
     let dest_dir = destination.parent().map(name).unwrap_or_default();
     let (heading, body) = if merge {
@@ -650,8 +655,8 @@ fn conflict_view(asking: &Asking, destination: &Path, merge: bool) -> View<Messa
         } else {
             (tr!("original-file"), tr!("replace-with"))
         };
-        parts.push(file_row(original, first));
-        parts.push(file_row(incoming, second));
+        parts.push(file_row(original, first, clock_24h));
+        parts.push(file_row(incoming, second, clock_24h));
     }
     let renaming = asking
         .rename
@@ -730,7 +735,7 @@ fn conflict_view(asking: &Asking, destination: &Path, merge: bool) -> View<Messa
 
 /// A file as the collision question shows it: its icon, `heading`, its size and when it
 /// was last changed.
-fn file_row(file: &FileEntry, heading: String) -> View<Message> {
+fn file_row(file: &FileEntry, heading: String, clock_24h: bool) -> View<Message> {
     let mut lines: Vec<View<Message>> = vec![
         label(heading)
             .font(Font::BODY.bold())
@@ -749,7 +754,7 @@ fn file_row(file: &FileEntry, heading: String) -> View<Message> {
         lines.push(
             label(tr!(
                 "last-modified-date",
-                date = crate::prefs::date(modified)
+                date = crate::prefs::date(modified, clock_24h)
             ))
             .opacity(DIM)
             .align(Align::Start, Align::Center)

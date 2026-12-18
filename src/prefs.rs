@@ -456,10 +456,10 @@ pub fn size(bytes: u64) -> String {
 }
 
 /// A timestamp formatted in the user's preferred style.
-pub fn date(timestamp: &jiff::Timestamp) -> String {
+pub fn date(timestamp: &jiff::Timestamp, clock_24h: bool) -> String {
     match with_general(|g| g.date_format) {
-        DateFormat::Full => crate::file_utils::full_date(timestamp),
-        DateFormat::Relative => crate::file_utils::relative_date(timestamp),
+        DateFormat::Full => crate::file_utils::full_date(timestamp, clock_24h),
+        DateFormat::Relative => crate::file_utils::relative_date(timestamp, clock_24h),
     }
 }
 

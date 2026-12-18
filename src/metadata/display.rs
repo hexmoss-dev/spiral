@@ -4,7 +4,7 @@ use super::*;
 
 impl Facts {
     /// The facts worth a row, in the order they are shown: title and value.
-    pub fn rows(&self) -> Vec<(String, String)> {
+    pub fn rows(&self, clock_24h: bool) -> Vec<(String, String)> {
         let mut rows = Vec::new();
         let mut add = |title: String, value: Option<String>| {
             if let Some(value) = value.filter(|v| !v.is_empty()) {
@@ -42,7 +42,12 @@ impl Facts {
                 .map(|(w, h)| format!("{w} × {h}")),
         );
         add(tr!("duration"), self.duration.map(duration_text));
-        add(tr!("taken"), self.taken.as_deref().and_then(taken_text));
+        add(
+            tr!("taken"),
+            self.taken
+                .as_deref()
+                .and_then(|iso| taken_text(iso, clock_24h)),
+        );
         add(tr!("camera"), self.camera.clone());
         add(tr!("lens"), self.lens.clone());
         add(tr!("exposure"), self.exposure_text());
@@ -161,10 +166,15 @@ pub(super) fn duration_text(ms: u64) -> String {
     }
 }
 
-pub(super) fn taken_text(iso: &str) -> Option<String> {
+pub(super) fn taken_text(iso: &str, clock_24h: bool) -> Option<String> {
     if let Ok(ts) = iso.parse::<jiff::Timestamp>() {
-        return Some(crate::file_utils::full_date(&ts));
+        return Some(crate::file_utils::full_date(&ts, clock_24h));
     }
     let dt = iso.parse::<jiff::civil::DateTime>().ok()?;
-    Some(dt.strftime("%Y-%m-%d, %H:%M").to_string())
+    let fmt = if clock_24h {
+        "%Y-%m-%d, %H:%M"
+    } else {
+        "%Y-%m-%d, %-I:%M %p"
+    };
+    Some(dt.strftime(fmt).to_string())
 }

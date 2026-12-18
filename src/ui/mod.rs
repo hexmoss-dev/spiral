@@ -120,6 +120,7 @@ pub struct SpiralApp {
     transfers_shown: bool,
     quit_flushing: bool,
     quit_requested: bool,
+    clock_24h: bool,
     /// The URIs of the files cut to the clipboard, until they leave it.
     cut: Rc<HashSet<String>>,
     /// The URIs of source files currently carried by an in-flight drag.
@@ -412,6 +413,7 @@ impl SpiralApp {
             transfers_shown: false,
             quit_flushing: false,
             quit_requested: false,
+            clock_24h: true,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
             dragging_win: None,
@@ -470,6 +472,7 @@ impl SpiralApp {
             transfers_shown: false,
             quit_flushing: false,
             quit_requested: false,
+            clock_24h: true,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
             dragging_win: None,
@@ -2682,18 +2685,25 @@ impl SpiralApp {
         }
     }
 
-    fn desktop_window_surfaces(&self, win: &WindowState) -> Vec<Surface<Message>> {
+    fn desktop_window_surfaces(&self, win: &WindowState, clock_24h: bool) -> Vec<Surface<Message>> {
         let wid = win.id;
         let asking = self
             .asking
             .front()
             .filter(|_| self.asking_window() == Some(wid));
         let preview_size = self.desktop.as_ref().and_then(|d| d.preview_size);
-        let (over, toast, cards) =
-            dialogs::desktop_parts(win, asking, &self.devices, self.trash_full, preview_size);
+        let (over, toast, cards) = dialogs::desktop_parts(
+            win,
+            asking,
+            &self.devices,
+            self.trash_full,
+            preview_size,
+            clock_24h,
+        );
         let marks = views::FileMarks {
             cut: &self.cut,
             dragging: &self.dragging,
+            clock_24h,
         };
         let mut surfaces = self
             .desktop
@@ -2746,6 +2756,7 @@ impl SpiralApp {
         let marks = views::FileMarks {
             cut: &self.cut,
             dragging: &self.dragging,
+            clock_24h: self.clock_24h,
         };
         let content = views::build_content(
             win,
@@ -2756,12 +2767,13 @@ impl SpiralApp {
             taking_tab,
             dragged_tab,
         );
-        let page = toolbar::decorate(Page::new(content), win, &self.jobs, narrow);
+        let page = toolbar::decorate(Page::new(content).key("files"), win, &self.jobs, narrow);
         let asking = self
             .asking
             .front()
             .filter(|_| self.asking_window() == Some(wid));
-        let overlays = dialogs::overlays(win, asking, &self.devices, self.trash_full);
+        let overlays =
+            dialogs::overlays(win, asking, &self.devices, self.trash_full, self.clock_24h);
         let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
         let sidebar_view = sidebar::build(
             win,
@@ -2773,7 +2785,7 @@ impl SpiralApp {
         );
         window_shortcuts(
             Body::sidebar(sidebar_view, page)
-                .info(details::build(win))
+                .info(details::build(win, self.clock_24h))
                 .info_open(win.details_visible, Message::ToggleDetails(wid))
                 .menu(self.window_app_menu(win))
                 .on_close(Message::CloseWindow(wid))
@@ -2799,9 +2811,16 @@ impl SpiralApp {
             .size(wp.0, wp.1)
             .min_size(360, 348)
             .maximized(wp.2);
-        ExtraWindow::new(("spiral-win", wid.0), title, move |_cx| body)
-            .independent()
-            .options(options)
+        let clock_24h = self.clock_24h;
+        let sender = self.sender.clone();
+        ExtraWindow::new(("spiral-win", wid.0), title, move |cx| {
+            if cx.clock_24h() != clock_24h {
+                sender.send(Message::ClockFormatChanged(cx.clock_24h()));
+            }
+            body
+        })
+        .independent()
+        .options(options)
     }
 
     fn on_window_changed(
@@ -6719,6 +6738,9 @@ impl SpiralApp {
             } => {
                 let _ = self.on_window_changed(win, width, height, maximized, active);
             }
+            Message::ClockFormatChanged(clock_24h) => {
+                self.clock_24h = clock_24h;
+            }
             Message::ToggleDetails(wid) => self.on_toggle_details(wid),
             Message::CloseWindow(wid) => self.close_window(wid),
             Message::Quit => self.on_quit(),
@@ -7708,6 +7730,11 @@ impl App for SpiralApp {
                 maximized,
                 active,
             } => self.on_window_changed(win, width, height, maximized, active),
+            Message::ClockFormatChanged(clock_24h) => {
+                let changed = self.clock_24h != clock_24h;
+                self.clock_24h = clock_24h;
+                changed
+            }
             Message::DevicesChanged => {
                 self.refresh_devices_async();
                 false
@@ -7794,11 +7821,12 @@ impl Component for SpiralApp {
         self.build_subscriptions()
     }
 
-    fn view(&self, _cx: &Context) -> Vec<Surface<Message>> {
+    fn view(&self, cx: &Context) -> Vec<Surface<Message>> {
+        let clock_24h = cx.clock_24h();
         self.windows
             .iter()
             .filter(|win| win.kind == WindowKind::Desktop)
-            .flat_map(|win| self.desktop_window_surfaces(win))
+            .flat_map(|win| self.desktop_window_surfaces(win, clock_24h))
             .collect()
     }
 }
@@ -10428,7 +10456,7 @@ mod tests {
         driver.with(|app| {
             let win = &app.windows[0];
             let (over, toast, cards) =
-                dialogs::desktop_parts(win, None, &app.devices, app.trash_full, None);
+                dialogs::desktop_parts(win, None, &app.devices, app.trash_full, None, true);
             assert!(over.is_empty());
             assert!(toast.is_some());
             assert_eq!(cards.len(), 1);
@@ -10441,9 +10469,16 @@ mod tests {
         driver.send(Message::OpenPreview(wid));
         driver.run_until("preview card shown", |d| {
             d.with(|app| {
-                !dialogs::desktop_parts(&app.windows[0], None, &app.devices, app.trash_full, None)
-                    .2
-                    .is_empty()
+                !dialogs::desktop_parts(
+                    &app.windows[0],
+                    None,
+                    &app.devices,
+                    app.trash_full,
+                    None,
+                    true,
+                )
+                .2
+                .is_empty()
             })
         });
         driver.send(Message::DesktopPreviewSized(wid, (900.0, 680.0)));
@@ -10456,6 +10491,7 @@ mod tests {
                 &app.devices,
                 app.trash_full,
                 Some((900.0, 680.0)),
+                true,
             );
             assert_eq!(cards.len(), 1);
             assert_eq!(cards[0].tag, "preview");
@@ -11242,8 +11278,14 @@ mod tests {
         ));
         assert!(driver.shows(&tr!("drive-locked", name = "Vault")));
         driver.with(|app| {
-            let (_, toast, _) =
-                dialogs::desktop_parts(&app.windows[0], None, &app.devices, app.trash_full, None);
+            let (_, toast, _) = dialogs::desktop_parts(
+                &app.windows[0],
+                None,
+                &app.devices,
+                app.trash_full,
+                None,
+                true,
+            );
             assert!(toast.is_some());
             assert!(
                 app.desktop

@@ -39,6 +39,7 @@ const HIDDEN: f32 = 0.55;
 pub struct FileMarks<'a> {
     pub cut: &'a Rc<HashSet<String>>,
     pub dragging: &'a Rc<HashSet<String>>,
+    pub clock_24h: bool,
 }
 
 /// Opacity override for a file entry that is cut, currently dragged, or hidden.
@@ -882,6 +883,7 @@ pub(crate) struct GridTiles {
     pub(crate) on_wallpaper: bool,
     /// Whether the wallpaper behind the desktop is light (uses dark ink).
     pub(crate) wallpaper_light: bool,
+    pub(crate) clock_24h: bool,
     /// The tile chosen alone, which shows its whole name, drawn over the
     /// tiles under it.
     pub(crate) alone: Option<usize>,
@@ -974,7 +976,7 @@ impl GridTiles {
         let cap_views: Vec<View<Message>> = self
             .captions
             .iter()
-            .filter_map(|cap| entry.caption(cap))
+            .filter_map(|cap| entry.caption(cap, self.clock_24h))
             .map(|text| {
                 let caption = label(text)
                     .font(Font::SMALL)
@@ -1142,6 +1144,7 @@ struct GridKey {
     prefs_gen: u64,
     icon_gen: u64,
     density: meridian_toolkit::Density,
+    clock_24h: bool,
 }
 
 impl PartialEq for GridKey {
@@ -1163,6 +1166,7 @@ impl PartialEq for GridKey {
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
             && self.density == other.density
+            && self.clock_24h == other.clock_24h
     }
 }
 
@@ -1191,6 +1195,7 @@ fn build_grid(
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
         density: meridian_toolkit::density(),
+        clock_24h: marks.clock_24h,
     };
     memo(key, render_grid).expand()
 }
@@ -1231,6 +1236,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
         dragging: Rc::clone(&key.dragging),
         on_wallpaper: false,
         wallpaper_light: false,
+        clock_24h: key.clock_24h,
         alone: (key.selection.chosen().next()).filter(|_| key.selection.len() == 1),
         thumbnails: crate::prefs::thumbnails_for(&key.location),
         is_network_page: key.location == Location::Network,
@@ -1294,6 +1300,7 @@ struct ListKey {
     prefs_gen: u64,
     icon_gen: u64,
     density: meridian_toolkit::Density,
+    clock_24h: bool,
 }
 
 impl PartialEq for ListKey {
@@ -1331,6 +1338,7 @@ impl PartialEq for ListKey {
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
             && self.density == other.density
+            && self.clock_24h == other.clock_24h
     }
 }
 
@@ -1373,6 +1381,7 @@ fn build_list(
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
         density: meridian_toolkit::density(),
+        clock_24h: marks.clock_24h,
     };
     memo(key, render_list).expand()
 }
@@ -1522,6 +1531,7 @@ struct ListCellCtx {
     expander_w: f32,
     col_ids: Rc<[&'static str]>,
     is_network_page: bool,
+    clock_24h: bool,
 }
 
 impl ListCellCtx {
@@ -1630,7 +1640,7 @@ impl ListCellCtx {
                 .unwrap_or_default())
             .ellipsize_in_middle()
             .into(),
-            "trashed-on" => dim(date(entry.trash_deleted.as_ref())).into(),
+            "trashed-on" => dim(date(entry.trash_deleted.as_ref(), self.clock_24h)).into(),
             "size" if entry.is_dir => match entry.item_count {
                 Some(n) => dim(crate::file_utils::format_item_count(n)).into(),
                 None => dim("—".into()).into(),
@@ -1639,9 +1649,9 @@ impl ListCellCtx {
             "type" => dim(entry.short_type())
                 .tooltip(entry.type_description())
                 .into(),
-            "modified" => dim(date(entry.modified.as_ref())).into(),
-            "accessed" => dim(date(entry.accessed.as_ref())).into(),
-            "created" => dim(date(entry.created.as_ref())).into(),
+            "modified" => dim(date(entry.modified.as_ref(), self.clock_24h)).into(),
+            "accessed" => dim(date(entry.accessed.as_ref(), self.clock_24h)).into(),
+            "created" => dim(date(entry.created.as_ref(), self.clock_24h)).into(),
             "owner" => dim(entry.owner_name()).into(),
             "group" => dim(entry.group_name()).into(),
             "permissions" => dim(entry.permissions_string()).into(),
@@ -1837,6 +1847,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         expander_w: key.density.metrics().small_button,
         col_ids: Rc::clone(&cols.ids),
         is_network_page: key.location == Location::Network,
+        clock_24h: key.clock_24h,
     };
     let row_ctx = RowInteractionCtx {
         win_id,
@@ -1864,8 +1875,9 @@ fn dim(text: String) -> meridian_toolkit::Label<Message> {
     label(text).opacity(DIM).ellipsize()
 }
 
-fn date(at: Option<&jiff::Timestamp>) -> String {
-    at.map(crate::prefs::date).unwrap_or_default()
+fn date(at: Option<&jiff::Timestamp>, clock_24h: bool) -> String {
+    at.map(|ts| crate::prefs::date(ts, clock_24h))
+        .unwrap_or_default()
 }
 
 /// The key of a pane's file list or grid, focused when search closes or results take focus.
@@ -2961,6 +2973,7 @@ pub(crate) mod tests {
             dragging: Rc::new(HashSet::new()),
             on_wallpaper: false,
             wallpaper_light: false,
+            clock_24h: true,
             alone: None,
             thumbnails: false,
             is_network_page: false,
@@ -3167,6 +3180,7 @@ pub(crate) mod tests {
             dragging: Rc::new(HashSet::new()),
             on_wallpaper,
             wallpaper_light: false,
+            clock_24h: true,
             alone,
             thumbnails: false,
             is_network_page: false,
@@ -3613,7 +3627,11 @@ pub(crate) mod tests {
         cut: &Rc<HashSet<String>>,
         dragging: &Rc<HashSet<String>>,
     ) -> View<Message> {
-        let marks = FileMarks { cut, dragging };
+        let marks = FileMarks {
+            cut,
+            dragging,
+            clock_24h: true,
+        };
         let filter = filter_dropdown(
             "Anything".into(),
             false,
@@ -3697,7 +3715,11 @@ pub(crate) mod tests {
         cut: &Rc<HashSet<String>>,
         dragging: &Rc<HashSet<String>>,
     ) -> View<Message> {
-        let marks = FileMarks { cut, dragging };
+        let marks = FileMarks {
+            cut,
+            dragging,
+            clock_24h: true,
+        };
         let one = filter_dropdown(
             "One".into(),
             false,

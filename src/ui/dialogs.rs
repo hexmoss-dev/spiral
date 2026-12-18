@@ -65,6 +65,7 @@ pub fn overlays(
     asking: Option<&Asking>,
     devices: &[DiskDevice],
     trash_full: bool,
+    clock_24h: bool,
 ) -> Vec<View<Message>> {
     let mut out = Vec::new();
     let win_id = win.id;
@@ -86,7 +87,7 @@ pub fn overlays(
         if !bundles_scrim {
             out.push(scrim(Some(Message::DismissDialog(win_id))).key("dlg-scrim"));
         }
-        out.push(build_dialog(win, dlg, win.window_size).key("dlg-sheet"));
+        out.push(build_dialog(win, dlg, win.window_size, clock_24h).key("dlg-sheet"));
         if let WindowDialog::Properties {
             entry,
             enclosed: Some(picked),
@@ -100,7 +101,7 @@ pub fn overlays(
 
     if let Some(asking) = asking {
         out.push(scrim(None).key("question-scrim"));
-        out.push(jobs::question_view(asking).key(("question", asking.id.0)));
+        out.push(jobs::question_view(asking, clock_24h).key(("question", asking.id.0)));
     }
 
     if let Some(notice) = &win.toast {
@@ -198,6 +199,7 @@ pub fn desktop_parts(
     devices: &[DiskDevice],
     trash_full: bool,
     preview_size: Option<(f32, f32)>,
+    clock_24h: bool,
 ) -> (Vec<View<Message>>, Option<View<Message>>, Vec<DesktopCard>) {
     let win_id = win.id;
     let mut over = Vec::new();
@@ -224,7 +226,7 @@ pub fn desktop_parts(
             cards.push(DesktopCard {
                 tag,
                 title,
-                view: build_dialog(win, dlg, None).key("dlg-sheet"),
+                view: build_dialog(win, dlg, None, clock_24h).key("dlg-sheet"),
                 size: (0, 0),
                 min_size: (0, 0),
             });
@@ -248,7 +250,7 @@ pub fn desktop_parts(
         cards.push(DesktopCard {
             tag: "question",
             title: jobs::question_title(asking),
-            view: jobs::question_view(asking).key(("question", asking.id.0)),
+            view: jobs::question_view(asking, clock_24h).key(("question", asking.id.0)),
             size: (0, 0),
             min_size: (0, 0),
         });
@@ -369,6 +371,7 @@ fn build_dialog(
     win: &WindowState,
     dlg: &WindowDialog,
     window: Option<(f32, f32)>,
+    clock_24h: bool,
 ) -> View<Message> {
     let win_id = win.id;
     match dlg {
@@ -395,6 +398,7 @@ fn build_dialog(
             *mode,
             *dir_summary,
             disk.as_ref(),
+            clock_24h,
         ),
         WindowDialog::MultiProperties {
             entries, summary, ..
@@ -1742,6 +1746,10 @@ fn build_preferences(
         .into()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "properties dialog presentation inputs"
+)]
 fn build_properties(
     win_id: WindowId,
     entry: &crate::file_utils::FileEntry,
@@ -1750,6 +1758,7 @@ fn build_properties(
     mode: u32,
     dir_summary: Option<(u64, usize)>,
     disk: Option<&DiskPage>,
+    clock_24h: bool,
 ) -> View<Message> {
     let mut tabs = vec![tr!("general")];
     if disk.is_some() {
@@ -1823,19 +1832,23 @@ fn build_properties(
             ));
         }
         if let Some(deleted) = &entry.trash_deleted {
-            facts_shown.push((tr!("trashed-on"), crate::prefs::date(deleted), None));
+            facts_shown.push((
+                tr!("trashed-on"),
+                crate::prefs::date(deleted, clock_24h),
+                None,
+            ));
         }
         if let Some(m) = &entry.modified {
-            facts_shown.push((tr!("modified"), crate::prefs::date(m), None));
+            facts_shown.push((tr!("modified"), crate::prefs::date(m, clock_24h), None));
         }
         if let Some(a) = &entry.accessed {
-            facts_shown.push((tr!("accessed"), crate::prefs::date(a), None));
+            facts_shown.push((tr!("accessed"), crate::prefs::date(a, clock_24h), None));
         }
         if let Some(c) = &entry.created {
-            facts_shown.push((tr!("created"), crate::prefs::date(c), None));
+            facts_shown.push((tr!("created"), crate::prefs::date(c, clock_24h), None));
         }
         if let Some(f) = facts {
-            facts_shown.extend(f.rows().into_iter().map(|(k, v)| (k, v, None)));
+            facts_shown.extend(f.rows(clock_24h).into_iter().map(|(k, v)| (k, v, None)));
         }
         let icon: View<Message> = crate::ui::views::file_icon(entry, 96.0, 8.0);
         // A folder's icon is pressed to change it, as a picture.

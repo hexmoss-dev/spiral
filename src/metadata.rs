@@ -236,7 +236,19 @@ mod tests {
         assert_eq!(facts.height, Some(3000));
         assert_eq!(facts.camera.as_deref(), Some("Fujifilm X-T5"));
         assert_eq!(facts.aperture, Some(2.8));
-        assert_ne!(facts.rows(), Vec::new());
+        assert_ne!(facts.rows(true), Vec::new());
+        let rows_24 = Facts {
+            taken: Some("2026-05-10T14:35:00".into()),
+            ..Facts::default()
+        }
+        .rows(true);
+        let rows_12 = Facts {
+            taken: Some("2026-05-10T14:35:00".into()),
+            ..Facts::default()
+        }
+        .rows(false);
+        assert!(rows_24.iter().any(|(_, v)| v == "2026-05-10, 14:35"));
+        assert!(rows_12.iter().any(|(_, v)| v == "2026-05-10, 2:35 PM"));
     }
 
     #[test]

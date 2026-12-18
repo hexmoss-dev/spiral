@@ -16,14 +16,14 @@ use crate::ui::state::{Message, WindowId, WindowState};
 /// several files is half that.
 const ICON: f32 = 128.0;
 
-pub fn build(win: &WindowState) -> View<Message> {
+pub fn build(win: &WindowState, clock_24h: bool) -> View<Message> {
     let win_id = win.id;
     let pane = win.pane();
     let selected = pane.selected_entries();
 
     let content: View<Message> = match selected.as_slice() {
         [] => folder_summary(pane),
-        [entry] => single_entry(win_id, entry, win.details_facts.as_deref()),
+        [entry] => single_entry(win_id, entry, win.details_facts.as_deref(), clock_24h),
         many => multi_summary(many),
     };
 
@@ -121,6 +121,7 @@ fn single_entry(
     win_id: WindowId,
     entry: &FileEntry,
     facts: Option<&crate::metadata::Facts>,
+    clock_24h: bool,
 ) -> View<Message> {
     let preview: View<Message> = if entry.is_dir && entry.thumbnail.is_some() {
         crate::ui::views::file_icon(entry, ICON, 12.0).align(Align::Center, Align::Start)
@@ -169,10 +170,16 @@ fn single_entry(
         ),
     ];
     if let Some(modified) = &entry.modified {
-        rows.push(detail_row(tr!("modified"), crate::prefs::date(modified)));
+        rows.push(detail_row(
+            tr!("modified"),
+            crate::prefs::date(modified, clock_24h),
+        ));
     }
     if let Some(created) = &entry.created {
-        rows.push(detail_row(tr!("created"), crate::prefs::date(created)));
+        rows.push(detail_row(
+            tr!("created"),
+            crate::prefs::date(created, clock_24h),
+        ));
     }
     if let Some(target) = &entry.symlink_target {
         rows.push(detail_row(tr!("link-target"), target.display().to_string()));
@@ -187,7 +194,7 @@ fn single_entry(
 
     let meta_rows: Vec<View<Message>> = facts
         .map(|f| {
-            f.rows()
+            f.rows(clock_24h)
                 .into_iter()
                 .map(|(k, v)| detail_row(k, v))
                 .collect()
