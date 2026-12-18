@@ -200,8 +200,7 @@ pub fn decorate(
             .focus_within()
         };
         let done = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .suggested()
-            .toggled(true)
+            .active(true)
             .on_press(Message::CancelEditLocation(win_id));
         row![
             first_fitting([field(LOCATION_ROOMY), field(LOCATION_WIDE), field(0.0)])
@@ -227,7 +226,7 @@ pub fn decorate(
             })
             .collect();
         let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .toggled(false)
+            .active(false)
             .on_press(Message::StartEditLocation(win_id));
         let menu_targets = targets.clone();
         // A folder's step takes files dropped on it, and opens under a drag
@@ -263,12 +262,8 @@ pub fn decorate(
 
     if pane.location != Location::Computer {
         let search_btn = icon_button("system-search-symbolic", tr!("search"))
+            .active(pane.search_open)
             .on_press(Message::ToggleSearch(win_id));
-        let search_btn = if pane.search_open {
-            search_btn.suggested()
-        } else {
-            search_btn
-        };
         page = page.action(search_btn);
     }
 
@@ -502,7 +497,7 @@ mod tests {
 
     struct ProbeView {
         density: meridian_toolkit::Density,
-        suggested: bool,
+        active: bool,
         capsule: Option<Placed>,
         button: Option<Placed>,
         field: Option<Placed>,
@@ -527,9 +522,10 @@ mod tests {
         }
 
         fn view(&self, _: &Context) -> Vec<Surface<Probe>> {
-            let btn = icon_button("document-edit-symbolic", tr!("edit-location"));
-            let btn = if self.suggested { btn.suggested() } else { btn };
-            let btn = btn.on_placed(Probe::Button).key("edit-btn");
+            let btn = icon_button("document-edit-symbolic", tr!("edit-location"))
+                .active(self.active)
+                .on_placed(Probe::Button)
+                .key("edit-btn");
             let min_capsule = meridian_toolkit::density_metrics().capsule_height;
             let field = pill(
                 entry("/tmp").align(Align::Fill, Align::Center),
@@ -556,7 +552,7 @@ mod tests {
 
     fn assert_capsule_alignment(
         density: meridian_toolkit::Density,
-        suggested: bool,
+        active: bool,
         driver: &Driver<ProbeView>,
     ) {
         let metrics = density.metrics();
@@ -579,7 +575,7 @@ mod tests {
             let dy = (btn.y + btn.height / 2.0) - (cap.y + cap.height / 2.0);
             assert!(
                 dx.abs() < 0.01 && dy.abs() < 0.01,
-                "{density:?} suggested={suggested}: button not centered in capsule (dx={dx}, dy={dy})"
+                "{density:?} active={active}: button not centered in capsule (dx={dx}, dy={dy})"
             );
             assert!(
                 (field.height - metrics.capsule_height).abs() < 0.01
@@ -587,13 +583,13 @@ mod tests {
                 "{density:?}: location pill must match capsule height and vertical center: {field:?}"
             );
         });
-        if suggested {
+        if active {
             let cap_bg = driver
                 .drawn_background_of_key("edit-cap")
                 .expect("capsule drawn");
             let btn_bg = driver
                 .drawn_background_of_key("edit-btn")
-                .expect("suggested button drawn");
+                .expect("active button drawn");
             assert!(
                 btn_bg.radii[0] > 0.0 && btn_bg.radii[0] < cap_bg.radii[0],
                 "{density:?}: inner button radius {} must stay concentric inside capsule radius {}",
@@ -606,15 +602,15 @@ mod tests {
     #[test]
     fn capsule_edit_button_and_location_pill_center_symmetrically() {
         for density in meridian_toolkit::Density::ALL {
-            for suggested in [false, true] {
+            for active in [false, true] {
                 let driver = Driver::new(move |_| ProbeView {
                     density,
-                    suggested,
+                    active,
                     capsule: None,
                     button: None,
                     field: None,
                 });
-                assert_capsule_alignment(density, suggested, &driver);
+                assert_capsule_alignment(density, active, &driver);
             }
         }
     }
@@ -681,9 +677,52 @@ mod tests {
             });
             assert!(
                 cap_rect.is_some(),
-                "{density:?}: expected suggested edit button sized to small_button ({})",
+                "{density:?}: expected active edit button sized to small_button ({})",
                 metrics.small_button
             );
         }
+    }
+
+    #[test]
+    fn toolbar_toggle_buttons_report_active_state() {
+        use meridian_toolkit::{CheckState, Density, testing::AppDriver};
+
+        let browse = AppDriver::with_size(800.0, 200.0, |_| ToolbarApp {
+            density: Density::Default,
+            search_open: false,
+            location_editing: false,
+        });
+        assert_eq!(
+            browse.check_state(&tr!("edit-location")),
+            Some(CheckState::Unchecked)
+        );
+        assert_eq!(
+            browse.check_state(&tr!("search")),
+            Some(CheckState::Unchecked)
+        );
+
+        let editing = AppDriver::with_size(800.0, 200.0, |_| ToolbarApp {
+            density: Density::Default,
+            search_open: false,
+            location_editing: true,
+        });
+        assert_eq!(
+            editing.check_state(&tr!("edit-location")),
+            Some(CheckState::Checked)
+        );
+        assert_eq!(
+            editing.check_state(&tr!("search")),
+            Some(CheckState::Unchecked)
+        );
+
+        let searching = AppDriver::with_size(800.0, 200.0, |_| ToolbarApp {
+            density: Density::Default,
+            search_open: true,
+            location_editing: false,
+        });
+        assert_eq!(
+            searching.check_state(&tr!("search")),
+            Some(CheckState::Checked)
+        );
     }
 }

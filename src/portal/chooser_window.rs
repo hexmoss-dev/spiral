@@ -2119,8 +2119,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
             .focus_within()
         };
         let done = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .suggested()
-            .toggled(true)
+            .active(true)
             .on_press(Message::CancelEditLocation(id));
         row![
             first_fitting([
@@ -2138,7 +2137,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
         .into()
     } else {
         let edit = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .toggled(false)
+            .active(false)
             .on_press(Message::StartEditLocation(id));
         row![path_bar(crumbs), capsule([edit])]
             .spacing(8.0)
@@ -2164,6 +2163,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice]) -> Body<Message> {
     // choose, nothing to pick or save in.
     let computer = s.location == Location::Computer;
     let search = icon_button("system-search-symbolic", tr!("search"))
+        .active(s.search_open)
         .enabled(!computer)
         .on_press_maybe((!computer).then_some(Message::ToggleSearch(id)));
     let other_view = match s.view_mode {
@@ -3608,10 +3608,10 @@ mod tests {
         }
     }
 
-    fn density_chooser_driver(
+    fn chooser_driver(
         density: meridian_toolkit::Density,
-        dir: &Path,
         kind: Kind,
+        configure: impl FnOnce(&mut ChooserSession),
     ) -> meridian_toolkit::testing::AppDriver<DensityChooserApp> {
         let (reply_tx, _reply_rx) = oneshot::channel();
         let req = Request {
@@ -3621,19 +3621,29 @@ mod tests {
             reply: reply_tx,
         };
         let mut session = build_session(1, req);
-        session.search_open = true;
-        session.view_mode = ViewMode::List;
-        session.list_zoom = 20;
-        let entry =
-            crate::file_utils::inspect_path(&dir.join("alpha.txt"), false).expect("inspect alpha");
-        session.entries = vec![entry];
-        session
-            .selection
-            .press(0, meridian_toolkit::Modifiers::default());
+        configure(&mut session);
         meridian_toolkit::testing::AppDriver::with_size(900.0, 600.0, |sender| {
             let mut inner = PortalApp::headless(sender, None);
             inner.sessions.push(session);
             DensityChooserApp { density, inner }
+        })
+    }
+
+    fn density_chooser_driver(
+        density: meridian_toolkit::Density,
+        dir: &Path,
+        kind: Kind,
+    ) -> meridian_toolkit::testing::AppDriver<DensityChooserApp> {
+        chooser_driver(density, kind, |session| {
+            session.search_open = true;
+            session.view_mode = ViewMode::List;
+            session.list_zoom = 20;
+            let entry = crate::file_utils::inspect_path(&dir.join("alpha.txt"), false)
+                .expect("inspect alpha");
+            session.entries = vec![entry];
+            session
+                .selection
+                .press(0, meridian_toolkit::Modifiers::default());
         })
     }
 
@@ -3686,5 +3696,57 @@ mod tests {
                 metrics.regular_button
             );
         }
+    }
+
+    fn chooser_toggle_driver(
+        dir: &Path,
+        search_open: bool,
+        editing: bool,
+    ) -> meridian_toolkit::testing::AppDriver<DensityChooserApp> {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        chooser_driver(
+            meridian_toolkit::Density::Default,
+            Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir)),
+            ),
+            |session| {
+                session.search_open = search_open;
+                session.location_input = editing.then(|| dir.display().to_string());
+            },
+        )
+    }
+
+    #[test]
+    fn chooser_toggle_buttons_report_active_state() {
+        use meridian_toolkit::CheckState;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let browse = chooser_toggle_driver(dir.path(), false, false);
+        assert_eq!(
+            browse.check_state(&tr!("edit-location")),
+            Some(CheckState::Unchecked)
+        );
+        assert_eq!(
+            browse.check_state(&tr!("search")),
+            Some(CheckState::Unchecked)
+        );
+
+        let editing = chooser_toggle_driver(dir.path(), false, true);
+        assert_eq!(
+            editing.check_state(&tr!("edit-location")),
+            Some(CheckState::Checked)
+        );
+        assert_eq!(
+            editing.check_state(&tr!("search")),
+            Some(CheckState::Unchecked)
+        );
+
+        let searching = chooser_toggle_driver(dir.path(), true, false);
+        assert_eq!(
+            searching.check_state(&tr!("search")),
+            Some(CheckState::Checked)
+        );
     }
 }
