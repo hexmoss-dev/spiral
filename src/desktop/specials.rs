@@ -126,7 +126,9 @@ pub fn from_devices_with_prefs_and_busy(
             if dev.is_system || dev.is_saved_server {
                 continue;
             }
-            if !(dev.is_external() || (dev.is_mounted && dev.can_eject)) {
+            if !(dev.is_external()
+                || (dev.group != DeviceGroup::Local && dev.is_mounted && dev.can_eject))
+            {
                 continue;
             }
             let spinning = dev.busy_op(busy).is_some_and(DeviceOp::shows_spinner);
@@ -203,8 +205,25 @@ mod tests {
         system.is_system = true;
         system.can_power_off = false;
         system.can_eject = false;
+        let mut internal_unmounted = sample_dev("win", false, false, DeviceGroup::Local);
+        internal_unmounted.can_power_off = false;
+        internal_unmounted.can_eject = false;
+        let mut internal_mounted = sample_dev("data", true, false, DeviceGroup::Local);
+        internal_mounted.can_power_off = false;
+        internal_mounted.can_eject = true;
 
-        let items = from_devices_with_prefs(&[system, mounted, unmounted, locked], true, &prefs);
+        let items = from_devices_with_prefs(
+            &[
+                system,
+                internal_unmounted,
+                internal_mounted,
+                mounted,
+                unmounted,
+                locked,
+            ],
+            true,
+            &prefs,
+        );
         assert_eq!(items.len(), 5);
         assert_eq!(items[1].icon_name, "user-trash-full");
 
@@ -227,6 +246,47 @@ mod tests {
         let after_eject = from_devices_with_prefs(&[], false, &prefs);
         assert_eq!(after_eject.len(), 2);
         assert_eq!(after_eject[1].icon_name, "user-trash");
+    }
+
+    #[test]
+    fn desktop_shows_mounted_network_shares_and_excludes_local_disks() {
+        let prefs = DesktopPrefs {
+            show_home: false,
+            show_trash: false,
+            show_drives: true,
+            ..DesktopPrefs::default()
+        };
+        let mut network_mounted = sample_dev("smb1", true, false, DeviceGroup::Network);
+        network_mounted.can_power_off = false;
+        network_mounted.can_eject = true;
+        let mut network_unmounted = sample_dev("smb2", false, false, DeviceGroup::Network);
+        network_unmounted.can_power_off = false;
+        network_unmounted.can_eject = true;
+        let mut local_mounted = sample_dev("data", true, false, DeviceGroup::Local);
+        local_mounted.can_power_off = false;
+        local_mounted.can_eject = true;
+        let mut local_locked = sample_dev("vault", false, true, DeviceGroup::Local);
+        local_locked.can_power_off = false;
+        local_locked.can_eject = false;
+        let mut local_unmounted = sample_dev("win", false, false, DeviceGroup::Local);
+        local_unmounted.can_power_off = false;
+        local_unmounted.can_eject = false;
+
+        let items = from_devices_with_prefs(
+            &[
+                network_mounted,
+                network_unmounted,
+                local_mounted,
+                local_locked,
+                local_unmounted,
+            ],
+            false,
+            &prefs,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "drive:smb1");
+        assert!(!items[0].removable);
+        assert!(!items[0].dimmed);
     }
 
     #[test]
