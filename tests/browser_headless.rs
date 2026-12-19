@@ -1208,6 +1208,80 @@ fn search_ignores_stale_batches_and_sorts_duplicate_names_stably() {
 }
 
 #[test]
+fn search_ranks_current_folder_exact_and_prefix_hits_ahead_of_deeper_paths() {
+    let ws = TestWorkspace::new();
+    let deep_dir = ws.create_dir("a_deep/b_deeper/00_note_folder");
+    let deep_exact = ws.write_file("a_deep/b_deeper/note.txt", b"x");
+    let sub_exact = ws.write_file("sub/note.txt", b"x");
+    let sub_prefix = ws.write_file("sub/notes_draft.txt", b"x");
+    let sub_substring = ws.write_file("sub/keynote.txt", b"x");
+    let root_exact_dir = ws.create_dir("note");
+    let root_exact_stem = ws.write_file("note.txt", b"x");
+    let root_prefix_small = ws.write_file("notes_2026.txt", b"12");
+    let root_prefix_big = ws.write_file("notes_archive.txt", b"12345678");
+    let root_word = ws.write_file("my_note.txt", b"x");
+    let root_substring = ws.write_file("keynote.txt", b"x");
+    let root_content = ws.write_file("readme.txt", b"contains note inside");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchMatchChanged(wid, SearchMatch::Both));
+    driver.send(Message::SearchInput(wid, "note".into()));
+    wait_search_done(&mut driver);
+
+    let ranked_paths = |d: &AppDriver<SpiralApp>| -> Vec<PathBuf> {
+        d.with(|app| {
+            app.windows()[0]
+                .pane()
+                .visible_entries()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect()
+        })
+    };
+
+    assert_eq!(
+        ranked_paths(&driver),
+        vec![
+            root_exact_dir.clone(),
+            root_exact_stem.clone(),
+            root_prefix_small.clone(),
+            root_prefix_big.clone(),
+            root_word.clone(),
+            root_substring.clone(),
+            root_content.clone(),
+            sub_exact.clone(),
+            sub_prefix.clone(),
+            sub_substring.clone(),
+            deep_exact.clone(),
+            deep_dir.clone(),
+        ],
+        "current-directory exact and prefix matches must outrank shallower and deeper recursive hits"
+    );
+
+    // Re-sorting by Size descending reorders ties within the same depth/relevance bucket
+    // while preserving shallow and prefix priority over deep entries.
+    driver.send(Message::SetSort(wid, SortKey::Size, true));
+    assert_eq!(
+        ranked_paths(&driver),
+        vec![
+            root_exact_dir,
+            root_exact_stem,
+            root_prefix_big,
+            root_prefix_small,
+            root_word,
+            root_substring,
+            root_content,
+            sub_exact,
+            sub_prefix,
+            sub_substring,
+            deep_exact,
+            deep_dir,
+        ]
+    );
+}
+
+#[test]
 fn search_filters_adapt_to_location_and_stay_accessible_when_narrow() {
     let ws = TestWorkspace::new();
     ws.write_file("report.txt", b"hello");

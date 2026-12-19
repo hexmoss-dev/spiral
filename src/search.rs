@@ -1,5 +1,6 @@
 //! Recursive filename and text-content search with kind and date filters.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
@@ -10,7 +11,46 @@ use std::time::{Duration, Instant};
 
 use jiff::{Span, Timestamp, tz::TimeZone};
 
+use crate::enums::SortKey;
 use crate::file_utils::{self, FileEntry};
+
+#[derive(Debug)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Cancellation handle that sets its worker flag when explicitly canceled
+/// or when every UI holder is dropped.
+#[derive(Debug, Clone)]
+pub struct CancelGuard(Arc<CancelOnDrop>);
+
+impl Default for CancelGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelGuard {
+    pub fn new() -> Self {
+        Self(Arc::new(CancelOnDrop(Arc::new(AtomicBool::new(false)))))
+    }
+
+    pub fn cancel(&self) {
+        self.0.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.0.0.load(Ordering::Relaxed)
+    }
+
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchKind {
@@ -88,20 +128,148 @@ impl SearchQuery {
     pub fn matches_name(&self, entry: &FileEntry) -> bool {
         let needle = self.text.trim().to_lowercase();
         matches_kind(entry, self.kind)
-            && self
-                .date
-                .since()
-                .is_none_or(|since| entry.modified.is_some_and(|m| m >= since))
+            && matches_since(entry.modified, self.date.since())
             && (needle.is_empty() || name_matches(entry, &needle))
     }
 }
 
+/// Ranks search results by directory depth relative to `root` first, then
+/// filename match quality (`exact`, `stem`, `prefix`, `word-prefix`,
+/// `substring`, `content-only`), breaking ties with the active view sort.
+pub fn sort_results(
+    entries: &mut [FileEntry],
+    root: Option<&Path>,
+    query: &SearchQuery,
+    sort_key: SortKey,
+    sort_reversed: bool,
+    folders_first: bool,
+) {
+    let needle = query.text.trim().to_lowercase();
+    let rank_names = !needle.is_empty() && query.match_mode != SearchMatch::Content;
+    entries.sort_unstable_by(|a, b| {
+        let depth_ord = entry_depth(&a.path, root).cmp(&entry_depth(&b.path, root));
+        if depth_ord != CmpOrdering::Equal {
+            return depth_ord;
+        }
+        if rank_names {
+            let rank_ord = entry_match_rank(a, &needle).cmp(&entry_match_rank(b, &needle));
+            if rank_ord != CmpOrdering::Equal {
+                return rank_ord;
+            }
+        }
+        file_utils::cmp_entries(a, b, sort_key, sort_reversed, folders_first)
+    });
+}
+
+fn entry_depth(path: &Path, root: Option<&Path>) -> usize {
+    let Some(root) = root else {
+        return 0;
+    };
+    match path.strip_prefix(root) {
+        Ok(rel) => rel.components().count().saturating_sub(1),
+        Err(_) => usize::MAX,
+    }
+}
+
+fn entry_match_rank(entry: &FileEntry, needle_lower: &str) -> u8 {
+    let rank = name_match_rank(&entry.display_name, needle_lower);
+    if entry.name == entry.display_name {
+        rank
+    } else {
+        rank.min(name_match_rank(&entry.name, needle_lower))
+    }
+}
+
+fn name_match_rank(name: &str, needle_lower: &str) -> u8 {
+    if name.is_ascii() && needle_lower.is_ascii() {
+        ascii_name_rank(name, needle_lower)
+    } else {
+        unicode_name_rank(name, needle_lower)
+    }
+}
+
+fn ascii_name_rank(name: &str, needle_lower: &str) -> u8 {
+    if name.eq_ignore_ascii_case(needle_lower) {
+        return 0;
+    }
+    if stem_of(name).is_some_and(|s| s.eq_ignore_ascii_case(needle_lower)) {
+        return 1;
+    }
+    let (nb, qb) = (name.as_bytes(), needle_lower.as_bytes());
+    if nb.len() < qb.len() {
+        return 5;
+    }
+    if nb[..qb.len()].eq_ignore_ascii_case(qb) {
+        return 2;
+    }
+    let Some(&first) = qb.first() else {
+        return 0;
+    };
+    let upper = first.to_ascii_uppercase();
+    let end = nb.len() - qb.len();
+    let mut best = 5;
+    for i in 1..=end {
+        let b = nb[i];
+        if (b == first || b == upper) && nb[i + 1..i + qb.len()].eq_ignore_ascii_case(&qb[1..]) {
+            if !nb[i - 1].is_ascii_alphanumeric() {
+                return 3;
+            }
+            best = 4;
+        }
+    }
+    best
+}
+
+fn unicode_name_rank(name: &str, needle_lower: &str) -> u8 {
+    let folded = name.to_lowercase();
+    if folded == needle_lower {
+        return 0;
+    }
+    if stem_of(&folded).is_some_and(|s| s == needle_lower) {
+        return 1;
+    }
+    if folded.starts_with(needle_lower) {
+        return 2;
+    }
+    let mut best = 5;
+    for (idx, _) in folded.match_indices(needle_lower) {
+        if folded[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_alphanumeric())
+        {
+            return 3;
+        }
+        best = 4;
+    }
+    best
+}
+
+fn stem_of(name: &str) -> Option<&str> {
+    let body = name.strip_prefix('.').unwrap_or(name);
+    let (stem, _) = body.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    let stem = stem
+        .strip_suffix(".tar")
+        .or_else(|| stem.strip_suffix(".TAR"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stem);
+    let prefix_len = name.len() - body.len();
+    Some(&name[..prefix_len + stem.len()])
+}
+
 /// How long typing has to pause before a search starts, so it does not
 /// start a walk per key.
-pub(crate) const SEARCH_WAIT: Duration = Duration::from_millis(150);
+pub(crate) const SEARCH_WAIT: Duration = Duration::from_millis(50);
 /// How long a search holds what it finds before handing it over, after the
 /// first, so a walk finding thousands is not a redraw for each folder.
-const SEARCH_HANDOVER: Duration = Duration::from_millis(100);
+const SEARCH_HANDOVER: Duration = Duration::from_millis(50);
+/// Maximum buffered batches between the walker thread and the main loop.
+const CHANNEL_CAPACITY: usize = 8;
+/// Maximum hits buffered before forcing an incremental flush.
+const MAX_BATCH_HITS: usize = 256;
 
 /// Searches `root` for `query` off the main thread once typing has paused,
 /// telling `found` on the main loop what it finds in batches, and with
@@ -117,14 +285,16 @@ pub(crate) fn start(
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let (hits, arrived) = async_channel::bounded::<Vec<FileEntry>>(4);
+        let (hits, arrived) = async_channel::bounded::<Vec<FileEntry>>(CHANNEL_CAPACITY);
         let walk_cancel = Arc::clone(&cancel);
         let walk = blocking::unblock(move || {
             let mut held = Vec::new();
             let mut handed: Option<Instant> = None;
             run(&root, &query, &walk_cancel, |batch| {
                 held.extend(batch);
-                if handed.is_none_or(|at| at.elapsed() >= SEARCH_HANDOVER) {
+                if handed.is_none_or(|at| at.elapsed() >= SEARCH_HANDOVER)
+                    || held.len() >= MAX_BATCH_HITS
+                {
                     let _ = hits.send_blocking(std::mem::take(&mut held));
                     handed = Some(Instant::now());
                 }
@@ -149,9 +319,22 @@ pub(crate) fn start(
 
 /// Files bigger than this are not read for content matches.
 const CONTENT_LIMIT: u64 = 10 << 20;
-/// How many directory entries are looked at between hands-over of what
-/// they matched.
+/// How many directory entries are matched between flushes below the root folder.
 const BATCH: usize = 64;
+/// Chunk size for incremental content reads with cancellation checks.
+const READ_CHUNK: usize = 64 * 1024;
+/// Retained capacity ceiling on the reusable content buffer across files.
+const SCRATCH_CAP_LIMIT: usize = 1 << 20;
+
+struct WalkContext<'a> {
+    query: &'a SearchQuery,
+    needle: String,
+    since: Option<Timestamp>,
+    read_tags: bool,
+    cancel: &'a AtomicBool,
+    queue: VecDeque<(PathBuf, usize)>,
+    scratch: Vec<u8>,
+}
 
 /// Walks `root` breadth-first and hands what matches to `found` in
 /// batches, until the walk ends or `cancel` is set. Folders linked to are
@@ -162,87 +345,173 @@ pub fn run(
     cancel: &AtomicBool,
     mut found: impl FnMut(Vec<FileEntry>),
 ) {
-    let needle = query.text.trim().to_lowercase();
-    let since = query.date.since();
-    let read_tags = crate::prefs::use_tags();
-    let mut queue = VecDeque::from([root.to_path_buf()]);
-    while let Some(dir) = queue.pop_front() {
-        let Ok(read) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut read = read.flatten().peekable();
-        while read.peek().is_some() {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut hits = Vec::new();
-            for item in read.by_ref().take(BATCH) {
-                if cancel.load(Ordering::Relaxed) {
+    let mut ctx = WalkContext {
+        query,
+        needle: query.text.trim().to_lowercase(),
+        since: query.date.since(),
+        read_tags: crate::prefs::use_tags(),
+        cancel,
+        queue: VecDeque::from([(root.to_path_buf(), 0usize)]),
+        scratch: Vec::new(),
+    };
+    while let Some((dir, depth)) = ctx.queue.pop_front() {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        scan_dir(&dir, depth, &mut ctx, &mut found);
+    }
+}
+
+fn scan_dir(
+    dir: &Path,
+    depth: usize,
+    ctx: &mut WalkContext<'_>,
+    found: &mut impl FnMut(Vec<FileEntry>),
+) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut dir_access: Option<(bool, bool)> = None;
+    let mut hits = Vec::new();
+    let flush_limit = if depth == 0 { MAX_BATCH_HITS } else { BATCH };
+    for item in read.flatten() {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(entry) = inspect_hit(dir, depth, &item, &mut dir_access, ctx) {
+            hits.push(entry);
+            if hits.len() >= flush_limit {
+                if ctx.cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(entry) =
-                    inspect_hit(&item, query, &needle, since, read_tags, &mut queue)
-                {
-                    hits.push(entry);
-                }
-            }
-            if !hits.is_empty() && !cancel.load(Ordering::Relaxed) {
-                found(hits);
+                found(std::mem::take(&mut hits));
             }
         }
+    }
+    if !hits.is_empty() && !ctx.cancel.load(Ordering::Relaxed) {
+        found(hits);
     }
 }
 
 fn inspect_hit(
+    dir: &Path,
+    depth: usize,
     item: &fs::DirEntry,
-    query: &SearchQuery,
-    needle: &str,
-    since: Option<Timestamp>,
-    read_tags: bool,
-    queue: &mut VecDeque<PathBuf>,
+    dir_access: &mut Option<(bool, bool)>,
+    ctx: &mut WalkContext<'_>,
 ) -> Option<FileEntry> {
-    let name = item.file_name().to_string_lossy().into_owned();
-    if crate::ops::archive::is_work_folder_name(&name)
-        || (!query.show_hidden && name.starts_with('.'))
+    let raw_name = item.file_name();
+    let name = raw_name.to_string_lossy();
+    if (!ctx.query.show_hidden && name.starts_with('.'))
+        || crate::ops::archive::is_work_folder_name(&name)
     {
+        return None;
+    }
+    let file_type = item.file_type().ok()?;
+    let is_real_dir = file_type.is_dir();
+    if ctx.query.recursive && is_real_dir {
+        ctx.queue.push_back((item.path(), depth + 1));
+    }
+    if ctx.query.kind == SearchKind::Folders && !is_real_dir && !file_type.is_symlink() {
+        return None;
+    }
+    let by_name = ctx.needle.is_empty()
+        || (ctx.query.match_mode != SearchMatch::Content && contains_folded(&name, &ctx.needle));
+    if ctx.query.match_mode == SearchMatch::Name && !by_name {
         return None;
     }
     let path = item.path();
-    if query.recursive && item.file_type().is_ok_and(|t| t.is_dir()) {
-        queue.push_back(path.clone());
-    }
-    if query.match_mode == SearchMatch::Name
-        && !needle.is_empty()
-        && !name.to_lowercase().contains(needle)
-    {
+    if !by_name && !matches_content_candidate(&path, is_real_dir, ctx) {
         return None;
     }
-    let entry = file_utils::inspect_path(&path, read_tags)?;
-    if !matches_kind(&entry, query.kind)
-        || since.is_some_and(|since| entry.modified.is_none_or(|m| m < since))
-    {
+    let &mut (parent_writable, dir_tags) = dir_access.get_or_insert_with(|| {
+        let writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
+        let tags = ctx.read_tags && crate::disks::supports_xattrs(dir);
+        (writable, tags)
+    });
+    let entry = file_utils::inspect_dir_entry(&path, parent_writable, dir_tags)?;
+    if !matches_kind(&entry, ctx.query.kind) || !matches_since(entry.modified, ctx.since) {
         return None;
     }
-    let by_name = query.match_mode != SearchMatch::Content && name_matches(&entry, needle);
-    let hit = needle.is_empty()
-        || by_name
-        || (query.match_mode != SearchMatch::Name
-            && readable(&entry)
-            && content_contains(&path, needle));
-    hit.then_some(entry)
+    Some(entry)
+}
+
+fn matches_content_candidate(path: &Path, is_real_dir: bool, ctx: &mut WalkContext<'_>) -> bool {
+    if is_real_dir {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > CONTENT_LIMIT {
+        return false;
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| Timestamp::try_from(t).ok());
+    if !matches_since(modified, ctx.since) {
+        return false;
+    }
+    let mime = file_utils::mime_db().guess_file(path);
+    if !matches_mime_kind(&mime, false, ctx.query.kind)
+        || !file_utils::mime_db().is_a(&mime, "text/plain")
+    {
+        return false;
+    }
+    content_contains_buf(path, &ctx.needle, ctx.cancel, &mut ctx.scratch)
+}
+
+fn matches_since(modified: Option<Timestamp>, since: Option<Timestamp>) -> bool {
+    since.is_none_or(|cutoff| modified.is_some_and(|m| m >= cutoff))
 }
 
 fn name_matches(entry: &FileEntry, needle_lower: &str) -> bool {
-    entry.display_name.to_lowercase().contains(needle_lower)
-        || entry.name.to_lowercase().contains(needle_lower)
+    contains_folded(&entry.display_name, needle_lower)
+        || (entry.name != entry.display_name && contains_folded(&entry.name, needle_lower))
+}
+
+fn contains_folded(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        ascii_contains_folded(haystack.as_bytes(), needle_lower.as_bytes())
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn ascii_contains_folded(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some(&first) = needle_lower.first() else {
+        return true;
+    };
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let upper = first.to_ascii_uppercase();
+    let end = haystack.len() - needle_lower.len();
+    for i in 0..=end {
+        let b = haystack[i];
+        if (b == first || b == upper)
+            && haystack[i + 1..i + needle_lower.len()].eq_ignore_ascii_case(&needle_lower[1..])
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn matches_kind(entry: &FileEntry, kind: SearchKind) -> bool {
+    matches_mime_kind(&entry.mime_type, entry.is_dir, kind)
+}
+
+fn matches_mime_kind(mime_type: &str, is_dir: bool, kind: SearchKind) -> bool {
     let db = file_utils::mime_db();
-    let is = |of: &str| db.is_a(&entry.mime_type, of);
+    let is = |of: &str| db.is_a(mime_type, of);
     match kind {
         SearchKind::Any => true,
-        SearchKind::Folders => entry.is_dir,
+        SearchKind::Folders => is_dir,
         SearchKind::Images => is("image/*"),
         SearchKind::Audio => is("audio/*"),
         SearchKind::Videos => is("video/*"),
@@ -276,14 +545,12 @@ fn matches_kind(entry: &FileEntry, kind: SearchKind) -> bool {
     }
 }
 
-/// Text files of a sane size are worth reading for a content match.
-fn readable(entry: &FileEntry) -> bool {
-    !entry.is_dir
-        && entry.size <= CONTENT_LIMIT
-        && file_utils::mime_db().is_a(&entry.mime_type, "text/plain")
-}
-
-fn content_contains(path: &Path, needle_lower: &str) -> bool {
+fn content_contains_buf(
+    path: &Path,
+    needle_lower: &str,
+    cancel: &AtomicBool,
+    buf: &mut Vec<u8>,
+) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
 
     let Ok(file) = fs::OpenOptions::new()
@@ -296,13 +563,43 @@ fn content_contains(path: &Path, needle_lower: &str) -> bool {
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
     }
-    let mut buf = Vec::new();
-    if file.take(CONTENT_LIMIT).read_to_end(&mut buf).is_err() || buf.contains(&0) {
-        return false;
+    buf.clear();
+    let mut limited = file.take(CONTENT_LIMIT);
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if chunk[..n].contains(&0) {
+                    return false;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
     }
-    String::from_utf8_lossy(&buf)
-        .to_lowercase()
-        .contains(needle_lower)
+    let matched = if buf.is_ascii() && needle_lower.is_ascii() {
+        ascii_contains_folded(buf, needle_lower.as_bytes())
+    } else {
+        String::from_utf8_lossy(buf)
+            .to_lowercase()
+            .contains(needle_lower)
+    };
+    if buf.capacity() > SCRATCH_CAP_LIMIT {
+        buf.clear();
+        buf.shrink_to(SCRATCH_CAP_LIMIT);
+    }
+    matched
+}
+
+#[cfg(test)]
+fn content_contains(path: &Path, needle_lower: &str) -> bool {
+    let mut buf = Vec::new();
+    content_contains_buf(path, needle_lower, &AtomicBool::new(false), &mut buf)
 }
 
 #[cfg(test)]
@@ -561,5 +858,88 @@ mod tests {
             search(false, "RÉSUMÉ", SearchMatch::Content),
             ["Café_Notes.txt"]
         );
+    }
+
+    #[test]
+    fn sort_results_ranks_depth_then_match_quality_across_ascii_and_unicode() {
+        let root = Path::new("/work");
+        let entry = |rel: &str, display: &str, is_dir: bool| FileEntry {
+            path: root.join(rel),
+            name: Path::new(rel)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            display_name: display.to_owned(),
+            is_dir,
+            ..FileEntry::default()
+        };
+
+        let mut list = vec![
+            entry("a/b/00_café_dir", "00_café_dir", true),
+            entry("a/café.txt", "café.txt", false),
+            entry("my_café.txt", "my_café.txt", false),
+            entry("decafé.txt", "decafé.txt", false),
+            entry("readme.txt", "readme.txt", false),
+            entry("café_notes.txt", "café_notes.txt", false),
+            entry("café.tar.gz", "café.tar.gz", false),
+            entry("Café", "Café", false),
+        ];
+        let query = SearchQuery {
+            text: "CAFÉ".into(),
+            match_mode: SearchMatch::Both,
+            recursive: true,
+            ..SearchQuery::default()
+        };
+        sort_results(&mut list, Some(root), &query, SortKey::Name, false, true);
+        let paths: Vec<_> = list
+            .iter()
+            .map(|e| e.path.strip_prefix(root).unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "Café",
+                "café.tar.gz",
+                "café_notes.txt",
+                "my_café.txt",
+                "decafé.txt",
+                "readme.txt",
+                "a/café.txt",
+                "a/b/00_café_dir",
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_guard_cancels_worker_flag_when_last_handle_drops_and_aborts_content_read() {
+        let guard = CancelGuard::new();
+        let clone = guard.clone();
+        let worker_flag = guard.flag();
+        assert!(!worker_flag.load(Ordering::Relaxed));
+
+        drop(guard);
+        assert!(
+            !worker_flag.load(Ordering::Relaxed),
+            "flag stays active while another UI handle clone exists"
+        );
+        drop(clone);
+        assert!(
+            worker_flag.load(Ordering::Relaxed),
+            "dropping the last UI handle cancels the worker flag immediately"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let large = dir.path().join("big.txt");
+        let mut content = vec![b'a'; READ_CHUNK * 4];
+        content.extend_from_slice(b"needle");
+        fs::write(&large, content).unwrap();
+        let mut scratch = Vec::new();
+        assert!(!content_contains_buf(
+            &large,
+            "needle",
+            &worker_flag,
+            &mut scratch
+        ));
     }
 }

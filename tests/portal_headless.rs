@@ -542,3 +542,126 @@ fn portal_toolbar_location_and_search_input_flows() {
         Err(PortalError::Cancelled(_))
     ));
 }
+
+#[test]
+fn portal_search_matches_browser_depth_and_prefix_ranking() {
+    use spiral_core::enums::SortKey;
+    use spiral_core::ui::SpiralApp;
+    use spiral_core::ui::state::Message as BrowserMessage;
+
+    let ws = TestWorkspace::new();
+    let deep_dir = ws.create_dir("a_deep/b_deeper/00_note_folder");
+    let deep_exact = ws.write_file("a_deep/b_deeper/note.txt", b"x");
+    let sub_exact = ws.write_file("sub/note.txt", b"x");
+    let sub_prefix = ws.write_file("sub/notes_draft.txt", b"x");
+    let root_exact_dir = ws.create_dir("note");
+    let root_exact_stem = ws.write_file("note.txt", b"x");
+    let root_prefix_small = ws.write_file("notes_2026.txt", b"12");
+    let root_prefix_big = ws.write_file("notes_archive.txt", b"12345678");
+    let root_word = ws.write_file("my_note.txt", b"x");
+    let root_substring = ws.write_file("keynote.txt", b"x");
+    let folder = ws.root().to_path_buf();
+
+    let expected = vec![
+        root_exact_dir.clone(),
+        root_exact_stem.clone(),
+        root_prefix_small.clone(),
+        root_prefix_big.clone(),
+        root_word.clone(),
+        root_substring.clone(),
+        sub_exact.clone(),
+        sub_prefix.clone(),
+        deep_exact.clone(),
+        deep_dir.clone(),
+    ];
+
+    let start = folder.clone();
+    let mut browser =
+        AppDriver::new(move |sender| SpiralApp::headless(sender, Location::Path(start)));
+    let wid = browser.with(|app| app.windows()[0].id);
+    browser.run_until("browser loaded", |d| {
+        d.with(|app| !app.windows()[0].pane().loading)
+    });
+    browser.send(BrowserMessage::ToggleSearch(wid));
+    browser.send(BrowserMessage::SearchInput(wid, "note".into()));
+    browser.run_until("browser search finished", |d| {
+        d.with(|app| {
+            !app.windows()[0].pane().searching && app.windows()[0].pane().search_results.is_some()
+        })
+    });
+    let browser_paths: Vec<_> = browser.with(|app| {
+        app.windows()[0]
+            .pane()
+            .visible_entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect()
+    });
+    assert_eq!(browser_paths, expected);
+
+    let mut harness = PortalHarness::new();
+    let req = harness.dispatch(8, move |c| async move {
+        let opts = OpenFileOptions::default().set_current_folder(file_path(&folder));
+        c.open_file(HandleToken::default(), None, None, "Search Parity", opts)
+            .await
+    });
+    harness.driver.send(Message::ToggleSearch(req.id));
+    harness
+        .driver
+        .send(Message::SearchInput(req.id, "note".into()));
+    harness
+        .driver
+        .run_until("chooser search gathered all hits", |d| {
+            d.with(|app| {
+                app.session_snapshot(req.id)
+                    .is_some_and(|s| s.visible_entries.len() == expected.len())
+            })
+        });
+    let chooser_paths: Vec<_> = harness
+        .snapshot(req.id)
+        .visible_entries
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(chooser_paths, browser_paths);
+
+    // Changing sort key in both keeps identical ordering.
+    browser.send(BrowserMessage::SetSort(wid, SortKey::Size, true));
+    harness
+        .driver
+        .send(Message::SetSort(req.id, SortKey::Size, true));
+    let browser_sorted: Vec<_> = browser.with(|app| {
+        app.windows()[0]
+            .pane()
+            .visible_entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect()
+    });
+    let chooser_sorted: Vec<_> = harness
+        .snapshot(req.id)
+        .visible_entries
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(chooser_sorted, browser_sorted);
+
+    // Query change immediately replaces prior results cleanly before closing.
+    harness
+        .driver
+        .send(Message::SearchInput(req.id, "notes_archive".into()));
+    harness
+        .driver
+        .run_until("chooser search updated to narrower query", |d| {
+            d.with(|app| {
+                app.session_snapshot(req.id).is_some_and(|s| {
+                    s.visible_entries.len() == 1 && s.visible_entries[0].path == root_prefix_big
+                })
+            })
+        });
+    harness.driver.send(Message::Cancel(req.id));
+    assert!(matches!(
+        harness.await_outcome(req),
+        Err(PortalError::Cancelled(_))
+    ));
+}

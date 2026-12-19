@@ -876,37 +876,45 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, folders_first: bool) {
-    entries.sort_unstable_by(|a, b| {
-        if folders_first && a.is_dir != b.is_dir {
-            return if a.is_dir {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
-        }
-        let ord = match key {
-            SortKey::Name => natural_cmp(&a.display_name, &b.display_name),
-            SortKey::Size => a
-                .size
-                .cmp(&b.size)
-                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
-            SortKey::Type => a
-                .type_description()
-                .cmp(&b.type_description())
-                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
-            SortKey::Modified => a
-                .modified
-                .cmp(&b.modified)
-                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
-            SortKey::Trashed => a
-                .trash_deleted
-                .cmp(&b.trash_deleted)
-                .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+pub fn cmp_entries(
+    a: &FileEntry,
+    b: &FileEntry,
+    key: SortKey,
+    reversed: bool,
+    folders_first: bool,
+) -> Ordering {
+    if folders_first && a.is_dir != b.is_dir {
+        return if a.is_dir {
+            Ordering::Less
+        } else {
+            Ordering::Greater
         };
-        let ord = if reversed { ord.reverse() } else { ord };
-        ord.then_with(|| a.path.cmp(&b.path))
-    });
+    }
+    let ord = match key {
+        SortKey::Name => natural_cmp(&a.display_name, &b.display_name),
+        SortKey::Size => a
+            .size
+            .cmp(&b.size)
+            .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+        SortKey::Type => a
+            .type_description()
+            .cmp(&b.type_description())
+            .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+        SortKey::Modified => a
+            .modified
+            .cmp(&b.modified)
+            .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+        SortKey::Trashed => a
+            .trash_deleted
+            .cmp(&b.trash_deleted)
+            .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+    };
+    let ord = if reversed { ord.reverse() } else { ord };
+    ord.then_with(|| a.path.cmp(&b.path))
+}
+
+pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, folders_first: bool) {
+    entries.sort_unstable_by(|a, b| cmp_entries(a, b, key, reversed, folders_first));
 }
 
 /// Find an executable in `PATH`.
