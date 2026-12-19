@@ -2399,7 +2399,15 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
             connect_server: Some(Message::OpenConnectServer(id)),
             busy_devices: Rc::default(),
         };
-        crate::ui::views::computer_page(devices, s.view_mode == ViewMode::List, actions)
+        let content_width = s
+            .window_size
+            .map(|(w, _)| if s.narrow { w } else { (w - 220.0).max(0.0) });
+        crate::ui::views::computer_page(
+            devices,
+            s.view_mode == ViewMode::List,
+            content_width,
+            actions,
+        )
     } else if visible.is_empty() && s.searched() && s.searching {
         overlay![spinner().align(Align::Center, Align::Center)]
             .expand()
@@ -2560,7 +2568,8 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
                     )
                     .font(Font::SMALL)
                     .opacity(DIM)
-                    .ellipsize()
+                    .ellipsize_in_middle()
+                    .align(Align::Start, Align::Center)
                     .into(),
                     Shown::Size => label(if e.is_dir {
                         "—".into()

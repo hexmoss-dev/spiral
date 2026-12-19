@@ -2340,3 +2340,111 @@ fn selection_mode_preserves_multi_selection_on_context_menu_arrows_and_shift() {
     driver.send(Message::ItemClick(wid, 0, d, shift()));
     assert_eq!(selected_indices(&driver), vec![a, b, c, d]);
 }
+
+#[test]
+fn split_pane_computer_fits_within_window_across_narrow_split_widths() {
+    use spiral_core::disks::{DeviceGroup, DiskDevice};
+
+    let ws = TestWorkspace::new();
+    let left = ws.create_dir("left");
+    ws.write_file("left/doc.txt", b"doc");
+
+    let make_dev = |id: &str, name: &str, mp: PathBuf, sys: bool| DiskDevice {
+        id: id.to_owned(),
+        object_path: None,
+        drive_path: None,
+        encrypted_path: None,
+        name: name.to_owned(),
+        mount_point: Some(mp),
+        device_path: Some(format!("/dev/{id}")),
+        fs_type: "btrfs".to_owned(),
+        icon_name: "drive-harddisk".to_owned(),
+        group: DeviceGroup::Local,
+        is_system: sys,
+        is_mounted: true,
+        is_encrypted: false,
+        can_eject: false,
+        ejectable: false,
+        can_power_off: false,
+        has_active_siblings: false,
+        protocol_tag: None,
+        free_bytes: Some(114 << 30),
+        total_bytes: Some(252 << 30),
+        vfs_mount_id: None,
+        remote_uri: None,
+        is_saved_server: false,
+        subtitle: None,
+    };
+
+    let (mut driver, wid) = spawn_browser(&left);
+    let dev_gen = driver.with(SpiralApp::devices_generation);
+    driver.send(Message::DevicesRefreshed(
+        dev_gen,
+        vec![
+            make_dev("sys-vol", "System", ws.create_dir("sys"), true),
+            make_dev("data-1", "projects", ws.create_dir("projects"), false),
+            make_dev("data-2", "TEMP", ws.create_dir("temp"), false),
+        ],
+    ));
+    driver.send(Message::ToggleSplitPane(wid));
+    driver.send(Message::Navigate(wid, 1, Location::Computer));
+
+    for width in [600.0_f32, 680.0, 760.0, 820.0, 890.0, 960.0, 1100.0] {
+        driver.resize(width, 720.0);
+        driver.run_until("split pane resized", |d| {
+            d.with(|app| app.windows()[0].window_size == Some((width, 720.0)))
+        });
+        let pane_rect = driver
+            .drawn_background_of_key(("pane", 1_usize))
+            .expect("active Computer split pane border drawn")
+            .rect;
+        assert!(
+            pane_rect.x >= 0.0 && pane_rect.x + pane_rect.width <= width + 0.5,
+            "width={width}: right split pane overflowed window ({pane_rect:?})"
+        );
+        let summary_rect = driver
+            .drawn_background_of_key("computer-summary")
+            .expect("computer summary drawn in split pane")
+            .rect;
+        assert!(
+            summary_rect.x >= pane_rect.x - 0.5
+                && summary_rect.x + summary_rect.width <= pane_rect.x + pane_rect.width + 0.5,
+            "width={width}: summary card overflowed split pane (summary={summary_rect:?}, pane={pane_rect:?})"
+        );
+        let disk_rect = driver
+            .drawn_background_of_key(("disk", "data-1".to_owned()))
+            .expect("device tile drawn in split pane")
+            .rect;
+        assert!(
+            disk_rect.x >= pane_rect.x - 0.5
+                && disk_rect.x + disk_rect.width <= pane_rect.x + pane_rect.width + 0.5,
+            "width={width}: device card overflowed split pane (disk={disk_rect:?}, pane={pane_rect:?})"
+        );
+    }
+
+    // Putting Computer in Pane 0 also stays bounded inside the left split pane.
+    driver.send(Message::Navigate(wid, 1, Location::Path(left)));
+    driver.send(Message::Navigate(wid, 0, Location::Computer));
+    driver.send(Message::FocusPane(wid, 0));
+    driver.resize(760.0, 720.0);
+    driver.run_until("left Computer split pane resized", |d| {
+        d.with(|app| app.windows()[0].window_size == Some((760.0, 720.0)))
+    });
+    let left_pane = driver
+        .drawn_background_of_key(("pane", 0_usize))
+        .expect("active left Computer split pane border drawn")
+        .rect;
+    let left_disk = driver
+        .drawn_background_of_key(("disk", "data-1".to_owned()))
+        .expect("left pane device card drawn")
+        .rect;
+    assert!(
+        left_pane.x >= 0.0 && left_pane.x + left_pane.width <= 760.0 + 0.5,
+        "left Computer split pane overflowed window ({left_pane:?})"
+    );
+    assert!(
+        left_disk.x >= left_pane.x - 0.5
+            && left_disk.x + left_disk.width <= left_pane.x + left_pane.width + 0.5,
+        "left pane device card overflowed split pane (disk={left_disk:?}, pane={left_pane:?})"
+    );
+}
