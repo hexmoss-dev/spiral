@@ -962,12 +962,52 @@ fn list_devices_from(
     devices
 }
 
+/// Disambiguates sibling UI keys when multiple entries share `id`.
+pub(crate) fn unique_device_key<'a>(id: &'a str, seen: &mut HashMap<&'a str, usize>) -> String {
+    let count = seen.entry(id).or_insert(0);
+    let key = if *count == 0 {
+        id.to_owned()
+    } else {
+        format!("{id}#{count}")
+    };
+    *count += 1;
+    key
+}
+
+fn proc_mount_id(
+    m: &ProcMount,
+    is_system: bool,
+    source_counts: &HashMap<String, usize>,
+    seen_ids: &mut HashSet<String>,
+) -> String {
+    let shared_dev = source_counts.get(m.source.as_str()).copied().unwrap_or(0) > 1;
+    let preferred = if m.source.starts_with("/dev/") && (is_system || !shared_dev) {
+        format!("device:{}", m.source)
+    } else {
+        meridian_desktop::exec::uri_of_path(&m.mount_point)
+    };
+    if seen_ids.insert(preferred.clone()) {
+        preferred
+    } else {
+        let fallback = meridian_desktop::exec::uri_of_path(&m.mount_point);
+        seen_ids.insert(fallback.clone());
+        fallback
+    }
+}
+
 fn append_proc_mounts(
     devices: &mut Vec<DiskDevice>,
     seen_mounts: &mut HashSet<PathBuf>,
     proc_mounts: &[ProcMount],
     places: &Places,
 ) {
+    let mut visible = Vec::new();
+    let mut source_counts: HashMap<String, usize> = HashMap::new();
+    for dev in devices.iter() {
+        if let Some(source) = dev.device_path.as_deref() {
+            *source_counts.entry(source.to_owned()).or_insert(0) += 1;
+        }
+    }
     for m in proc_mounts {
         if seen_mounts.contains(&m.mount_point) {
             continue;
@@ -976,6 +1016,15 @@ fn append_proc_mounts(
         {
             continue;
         }
+        if seen_mounts.insert(m.mount_point.clone()) {
+            if m.source.starts_with("/dev/") {
+                *source_counts.entry(m.source.clone()).or_insert(0) += 1;
+            }
+            visible.push(m);
+        }
+    }
+    let mut seen_ids: HashSet<String> = devices.iter().map(|d| d.id.clone()).collect();
+    for m in visible {
         let is_system = m.mount_point == Path::new("/");
         let (group, protocol_tag) = classify_mount(m);
         let can_eject = can_user_unmount(m);
@@ -999,12 +1048,7 @@ fn append_proc_mounts(
         let (free_bytes, total_bytes) = space(&m.mount_point)
             .map(|(f, t)| (Some(f), Some(t)))
             .unwrap_or((None, None));
-        let id = if m.source.starts_with("/dev/") {
-            format!("device:{}", m.source)
-        } else {
-            meridian_desktop::exec::uri_of_path(&m.mount_point)
-        };
-        seen_mounts.insert(m.mount_point.clone());
+        let id = proc_mount_id(m, is_system, &source_counts, &mut seen_ids);
         devices.push(DiskDevice {
             id,
             object_path: None,
@@ -2922,5 +2966,62 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
         let unnamed = device_from_volume(sample_volume(None, "", 0), DeviceGroup::Local, false);
         assert!(!unnamed.can_eject);
         assert_eq!(unnamed.name, tr!("volume"));
+    }
+
+    #[test]
+    fn bind_mounts_sharing_block_device_receive_unique_ids() {
+        let dir = tempfile::Builder::new()
+            .prefix("spiral-bind-mounts-")
+            .tempdir()
+            .unwrap();
+        let home_dir = dir.path().join("home");
+        let temp_mp = home_dir.join("TEMP");
+        let pics_mp = home_dir.join("Pictures");
+        let solo_mp = home_dir.join("Solo");
+        for path in [&temp_mp, &pics_mp, &solo_mp] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let proc_mounts = vec![
+            proc_mount("/dev/mapper/cryptroot", "/", "btrfs", "rw,subvol=/@"),
+            proc_mount(
+                "/dev/mapper/cryptroot",
+                &temp_mp,
+                "btrfs",
+                "rw,subvol=/@home",
+            ),
+            proc_mount(
+                "/dev/mapper/cryptroot",
+                &pics_mp,
+                "btrfs",
+                "rw,subvol=/@home",
+            ),
+            proc_mount("/dev/sdb1", &solo_mp, "ext4", "rw"),
+        ];
+        let places = Places {
+            home: home_dir,
+            user: Some("ada".to_owned()),
+            fstab: String::new(),
+        };
+        let devices = list_devices_from(
+            Err(zbus::Error::Failure("no udisks".into())),
+            &proc_mounts,
+            &places,
+            &Mutex::new(None),
+        );
+        assert_eq!(
+            devices.len(),
+            4,
+            "expected root + 2 binds + solo: {devices:?}"
+        );
+        let unique_ids: HashSet<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            devices.len(),
+            "bind mounts sharing a backing device must have distinct ids: {devices:?}"
+        );
+        let root = devices.iter().find(|d| d.is_system).expect("root");
+        assert_eq!(root.id, "device:/dev/mapper/cryptroot");
+        let solo = devices.iter().find(|d| d.name == "Solo").expect("solo");
+        assert_eq!(solo.id, "device:/dev/sdb1");
     }
 }
