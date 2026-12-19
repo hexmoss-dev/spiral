@@ -620,12 +620,36 @@ impl SpiralApp {
     }
 
     fn open_window(&mut self, start: Location) -> WindowId {
-        self.open_window_as(start, WindowKind::Window)
+        self.open_window_with_select(start, Vec::new())
+    }
+
+    fn open_window_with_select(&mut self, start: Location, mut select: Vec<PathBuf>) -> WindowId {
+        let (start, single) = split_file_target(start);
+        if let Some(path) = single {
+            select.push(path);
+        }
+        self.open_window_as_with_select(start, WindowKind::Window, select)
     }
 
     fn open_window_as(&mut self, start: Location, kind: WindowKind) -> WindowId {
+        self.open_window_as_with_select(start, kind, Vec::new())
+    }
+
+    fn open_window_as_with_select(
+        &mut self,
+        start: Location,
+        kind: WindowKind,
+        select: Vec<PathBuf>,
+    ) -> WindowId {
         let wp = crate::prefs::window();
         let mut tab = TabState::new(start);
+        if !select.is_empty() && kind == WindowKind::Window {
+            let needs_hidden = select.iter().any(|p| is_hidden_path(p));
+            if needs_hidden {
+                tab.panes[0].show_hidden = true;
+            }
+            tab.panes[0].show_once_read(select);
+        }
         let split = wp.split_view && kind == WindowKind::Window;
         if split {
             tab.panes
@@ -1433,15 +1457,26 @@ impl SpiralApp {
 
         if location == Location::Computer {
             self.refresh_devices_async();
-            if let Some(win) = self.win_mut(win_id)
-                && let Some(pane) = win
+            let mut should_focus = false;
+            if let Some(win) = self.win_mut(win_id) {
+                let active = win.active_tab == tab_idx && win.tab().active_pane == pane_idx;
+                let can_focus = win.kind == WindowKind::Window
+                    && win.dialog.is_none()
+                    && win.context_menu.is_none();
+                if let Some(pane) = win
                     .tabs
                     .get_mut(tab_idx)
                     .and_then(|t| t.panes.get_mut(pane_idx))
-            {
-                pane.loading = false;
-                Rc::make_mut(&mut pane.entries).clear();
-                pane.listed_at = Some(Location::Computer);
+                {
+                    let was_navigating = std::mem::take(&mut pane.navigating);
+                    pane.loading = false;
+                    Rc::make_mut(&mut pane.entries).clear();
+                    pane.listed_at = Some(Location::Computer);
+                    should_focus = active && can_focus && was_navigating;
+                }
+            }
+            if should_focus {
+                self.focus_pane_files(win_id, pane_idx);
             }
             return;
         }
@@ -1613,6 +1648,13 @@ impl SpiralApp {
                 wanted.extend(p.pending_select.iter().cloned());
                 wanted
             } else {
+                let same_folder = p.listed_at.as_ref() == Some(&p.location);
+                p.reload_anchor = same_folder
+                    .then(|| {
+                        let anchor = p.cursor.as_ref().or_else(|| p.pending_select.first());
+                        anchor.and_then(|path| p.entries.iter().position(|e| &e.path == path))
+                    })
+                    .flatten();
                 p.listed = true;
                 p.listed_at = Some(p.location.clone());
                 if p.pending_select.is_empty() {
@@ -1644,7 +1686,7 @@ impl SpiralApp {
             if !finished {
                 p.relist_tree();
                 p.select_read(&wanted);
-                return Some((false, false));
+                return Some((false, false, false));
             }
             p.loading = false;
             p.error = error;
@@ -1658,13 +1700,39 @@ impl SpiralApp {
             p.relist_tree();
             let revealed = p.select_read(&wanted);
             p.reveal = false;
+            if let Some(old_idx) = p.reload_anchor.take()
+                && p.search_results.is_none()
+                && p.cursor
+                    .as_ref()
+                    .is_none_or(|c| !p.visible_entries().iter().any(|e| &e.path == c))
+            {
+                let visible = p.visible_entries();
+                p.cursor = if visible.is_empty() {
+                    None
+                } else {
+                    Some(visible[old_idx.min(visible.len() - 1)].path.clone())
+                };
+            }
+            let was_navigating = std::mem::take(&mut p.navigating);
             let again = std::mem::take(&mut p.search_again);
             let search_open = p.search_open;
-            let active = w.active_tab == tab && w.tab().active_pane == pane;
-            Some((again && active, revealed && active && !search_open))
+            let location_editing = p.location_editing;
+            let is_columns = p.view_mode == ViewMode::Columns;
+            let in_active_tab = w.active_tab == tab;
+            let active = in_active_tab && w.tab().active_pane == pane;
+            let focus_files = active
+                && w.kind == WindowKind::Window
+                && w.dialog.is_none()
+                && w.context_menu.is_none()
+                && !location_editing
+                && (revealed || (was_navigating && !search_open));
+            Some((again && active, focus_files, in_active_tab && is_columns))
         });
-        if let Some((again, focus_files)) = listed {
+        if let Some((again, focus_files, reveal_strip)) = listed {
             self.refresh_details_metadata(win);
+            if reveal_strip {
+                self.sender.reveal(views::strip_end(win, pane));
+            }
             if focus_files {
                 self.focus_pane_files(win, pane);
             }
@@ -1987,6 +2055,10 @@ impl SpiralApp {
         let Some(pane) = self.win(win_id).and_then(|w| w.tab().panes.get(pane_idx)) else {
             return;
         };
+        if pane.location == Location::Computer || pane.visible_entries().is_empty() {
+            self.sender.focus(views::pane_focus_key(win_id, pane_idx));
+            return;
+        }
         match pane.view_mode {
             ViewMode::Grid | ViewMode::Columns => {
                 self.sender.focus(views::pane_focus_key(win_id, pane_idx));
@@ -1996,11 +2068,16 @@ impl SpiralApp {
                     .cursor
                     .as_ref()
                     .filter(|c| pane.visible_entries().iter().any(|e| &e.path == *c))
-                    .cloned()
-                    .or_else(|| pane.visible_entries().first().map(|e| e.path.clone()));
+                    .cloned();
                 if let Some(path) = target {
                     self.sender
                         .focus(views::list_row_key(win_id, pane_idx, &path));
+                } else {
+                    self.sender.focus(views::list_table_key(
+                        pane.id,
+                        pane.listed_at.clone(),
+                        pane.search_results.is_some(),
+                    ));
                 }
             }
         }
@@ -2065,6 +2142,7 @@ impl SpiralApp {
                 return (ti, false);
             };
             let needs_load = if pane.location == loc {
+                pane.record_search_step();
                 pane.reveal_here(files, needs_hidden)
             } else {
                 pane.push_location(loc);
@@ -2957,14 +3035,6 @@ impl SpiralApp {
     }
 
     fn open_location_in_window(&mut self, loc: Location) -> WindowId {
-        if let Location::Path(p) = &loc
-            && p.is_file()
-            && let Some(parent) = p.parent()
-        {
-            let wid = self.open_window(Location::Path(parent.to_path_buf()));
-            self.reveal_in_pane(wid, 0, parent.to_path_buf(), vec![p.clone()]);
-            return wid;
-        }
         self.open_window(loc)
     }
 
@@ -2975,15 +3045,7 @@ impl SpiralApp {
         };
         let wid = self.open_location_in_window(first);
         for loc in iter {
-            if let Location::Path(p) = &loc
-                && p.is_file()
-                && let Some(parent) = p.parent()
-            {
-                self.on_new_tab(wid, Some(Location::Path(parent.to_path_buf())));
-                self.reveal_in_pane(wid, 0, parent.to_path_buf(), vec![p.clone()]);
-            } else {
-                self.on_new_tab(wid, Some(loc));
-            }
+            self.on_new_tab(wid, Some(loc));
         }
     }
 
@@ -3016,8 +3078,7 @@ impl SpiralApp {
             }
         }
         for (parent, items) in groups {
-            let wid = self.open_window(Location::Path(parent.clone()));
-            self.reveal_in_pane(wid, 0, parent, items);
+            self.open_window_with_select(Location::Path(parent), items);
         }
     }
 
@@ -3027,15 +3088,28 @@ impl SpiralApp {
                 .map(|w| w.pane().location.clone())
                 .unwrap_or_else(Self::default_start_location)
         });
+        let (target, select) = split_file_target(target);
+        self.new_tab_with_select(wid, target, select.into_iter().collect());
+    }
+
+    fn new_tab_with_select(&mut self, wid: WindowId, target: Location, select: Vec<PathBuf>) {
         if self.win(wid).is_some_and(|w| w.kind == WindowKind::Desktop) {
             desktop::open_in_files(&target);
             return;
         }
+        let needs_hidden = select.iter().any(|p| is_hidden_path(p));
         let Some(tab_idx) = self.win_mut(wid).map(|w| {
             if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
                 w.dialog = None;
             }
-            w.tabs.push(TabState::new(target));
+            let mut tab = TabState::new(target);
+            if needs_hidden {
+                tab.pane_mut().show_hidden = true;
+            }
+            if !select.is_empty() {
+                tab.pane_mut().show_once_read(select);
+            }
+            w.tabs.push(tab);
             w.active_tab = w.tabs.len() - 1;
             w.active_tab
         }) else {
@@ -3052,16 +3126,34 @@ impl SpiralApp {
     }
 
     fn on_select_tab(&mut self, wid: WindowId, idx: usize) {
-        if let Some(w) = self.win_mut(wid)
-            && idx < w.tabs.len()
-        {
+        let focus_target = self.win_mut(wid).and_then(|w| {
+            if idx >= w.tabs.len() {
+                return None;
+            }
             w.active_tab = idx;
             w.context_menu = None;
             if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
                 w.dialog = None;
             }
-        }
+            if w.kind != WindowKind::Window || w.dialog.is_some() {
+                return None;
+            }
+            let pi = w.tab().active_pane;
+            let pane = w.pane();
+            if pane.location_editing {
+                None
+            } else if pane.search_open && pane.visible_entries().is_empty() {
+                Some(Err(toolbar::search_bar_key(wid)))
+            } else {
+                Some(Ok(pi))
+            }
+        });
         self.refresh_details_metadata(wid);
+        match focus_target {
+            Some(Ok(pi)) => self.focus_pane_files(wid, pi),
+            Some(Err(search_key)) => self.sender.focus(search_key),
+            None => {}
+        }
     }
 
     fn on_close_tab(&mut self, wid: WindowId, idx: usize) {
@@ -3273,45 +3365,67 @@ impl SpiralApp {
     }
 
     fn on_go_back(&mut self, wid: WindowId) {
-        let load = self.win_mut(wid).and_then(|w| {
-            let ti = w.active_tab;
-            let pi = w.tab().active_pane;
-            let pane = w.pane_mut();
-            if pane.can_go_back() {
-                pane.leave();
-                pane.history_pos -= 1;
-                let target = pane.history[pane.history_pos].clone();
-                pane.switch_to(target);
-                pane.come_back();
-                Some((ti, pi))
-            } else {
-                None
-            }
-        });
-        if let Some((ti, pi)) = load {
-            self.load_pane(wid, ti, pi);
-            self.prune_search(wid, ti, pi);
-        }
+        self.step_pane_history(wid, false);
     }
 
     fn on_go_forward(&mut self, wid: WindowId) {
-        let load = self.win_mut(wid).and_then(|w| {
+        self.step_pane_history(wid, true);
+    }
+
+    fn step_pane_history(&mut self, wid: WindowId, forward: bool) {
+        let outcome = self.win_mut(wid).and_then(|w| {
             let ti = w.active_tab;
             let pi = w.tab().active_pane;
             let pane = w.pane_mut();
-            if pane.can_go_forward() {
-                pane.leave();
-                pane.history_pos += 1;
-                let target = pane.history[pane.history_pos].clone();
-                pane.switch_to(target);
-                pane.come_back();
-                Some((ti, pi))
+            let can_step = if forward {
+                pane.can_go_forward()
             } else {
-                None
+                pane.can_go_back()
+            };
+            if !can_step {
+                return None;
             }
+            let prev = pane.location.clone();
+            pane.leave();
+            if forward {
+                pane.history_pos += 1;
+            } else {
+                pane.history_pos -= 1;
+            }
+            let target = pane.history[pane.history_pos].clone();
+            let came_from = (!forward).then_some(&prev);
+            if pane.location == target && pane.listed && !pane.loading {
+                pane.stop_search();
+                pane.clear_selection();
+                pane.selection_mode = false;
+                pane.search_open = false;
+                pane.search_results = None;
+                pane.search = crate::search::SearchQuery::default();
+                pane.cursor = None;
+                pane.cancel_location_edit();
+                pane.come_back_from(came_from);
+                let wanted = std::mem::take(&mut pane.pending_select);
+                pane.select_read(&wanted);
+                pane.reveal = false;
+                let again = std::mem::take(&mut pane.search_again);
+                return Some((ti, pi, false, again, true));
+            }
+            pane.switch_to(target);
+            pane.come_back_from(came_from);
+            Some((ti, pi, true, false, pane.search_results.is_some()))
         });
-        if let Some((ti, pi)) = load {
-            self.load_pane(wid, ti, pi);
+        if let Some((ti, pi, needs_load, search_again, focus_now)) = outcome {
+            if needs_load {
+                self.load_pane(wid, ti, pi);
+            } else {
+                self.refresh_details_metadata(wid);
+            }
+            if focus_now {
+                self.focus_pane_files(wid, pi);
+            }
+            if search_again {
+                self.trigger_search(wid, true);
+            }
             self.prune_search(wid, ti, pi);
         }
     }
@@ -3329,11 +3443,20 @@ impl SpiralApp {
     }
 
     fn on_go_up(&mut self, wid: WindowId) {
-        let parent = self
-            .win(wid)
-            .and_then(|w| w.pane().location.parent().map(|p| (w.tab().active_pane, p)));
-        if let Some((pi, p)) = parent {
-            self.navigate_pane(wid, pi, p);
+        let step = self.win(wid).and_then(|w| {
+            let pane = w.pane();
+            Some((
+                w.tab().active_pane,
+                pane.location.clone(),
+                pane.location.parent()?,
+            ))
+        });
+        match step {
+            Some((pi, Location::Path(here), Location::Path(parent_dir))) => {
+                self.reveal_in_pane(wid, pi, parent_dir, vec![here]);
+            }
+            Some((pi, _, parent)) => self.navigate_pane(wid, pi, parent),
+            None => {}
         }
     }
 
@@ -3687,6 +3810,7 @@ impl SpiralApp {
                         pane.sort_reversed,
                     );
                 }
+                crate::prefs::change_views(|v| v.view_mode = mode);
             }
         }
     }
@@ -4355,6 +4479,9 @@ impl SpiralApp {
     fn on_open_item_location(&mut self, wid: WindowId, new_tab: bool) {
         let Some(file) = self.win_mut(wid).and_then(|w| {
             w.context_menu = None;
+            if w.pane().location == Location::Trash {
+                return None;
+            }
             match w.pane().selected_paths().as_slice() {
                 [file] => Some(file.clone()),
                 _ => None,
@@ -4366,20 +4493,7 @@ impl SpiralApp {
             return;
         };
         if new_tab {
-            let needs_hidden = is_hidden_path(&file);
-            let Some(tab_idx) = self.win_mut(wid).map(|w| {
-                let mut tab = TabState::new(Location::Path(folder));
-                if needs_hidden {
-                    tab.pane_mut().show_hidden = true;
-                }
-                tab.pane_mut().show_once_read(vec![file]);
-                w.tabs.push(tab);
-                w.active_tab = w.tabs.len() - 1;
-                w.active_tab
-            }) else {
-                return;
-            };
-            self.load_pane(wid, tab_idx, 0);
+            self.new_tab_with_select(wid, Location::Path(folder), vec![file]);
         } else {
             let pane_idx = self.win(wid).map_or(0, |w| w.tab().active_pane);
             self.reveal_in_pane(wid, pane_idx, folder, vec![file]);
@@ -7905,6 +8019,19 @@ fn location_of_target(target: OpenTarget) -> Option<Location> {
         OpenTarget::Path(path) => Some(Location::Path(path)),
         OpenTarget::Uri(uri) => Location::from_uri(&uri),
     }
+}
+
+/// Splits a non-directory file or broken-symlink location into its parent
+/// folder and target path so opening it in a tab or window reveals the item.
+fn split_file_target(loc: Location) -> (Location, Option<PathBuf>) {
+    if let Location::Path(ref path) = loc
+        && fs::symlink_metadata(path).is_ok()
+        && !path.is_dir()
+        && let Some(parent) = path.parent()
+    {
+        return (Location::Path(parent.to_path_buf()), Some(path.clone()));
+    }
+    (loc, None)
 }
 
 /// The keys of a file manager window, on its `body`. Kept out of the view so
@@ -11843,6 +11970,26 @@ mod tests {
         assert!(driver.with(|app| {
             let pane = app.windows[1].pane();
             pane.show_hidden && pane.selected_paths() == [hidden.clone()]
+        }));
+
+        // ShowFolders given a file path opens its parent folder and selects the file.
+        let visible = dir.path().join("visible.txt");
+        driver.send(Message::FileManager1(FileManager1Request::Folders(vec![
+            Location::Path(visible.clone()),
+        ])));
+        driver.run_until("third window loaded parent of file target", |d| {
+            d.with(|app| {
+                app.windows.len() == 3 && {
+                    let pane = app.windows[2].pane();
+                    pane.listed && !pane.loading
+                }
+            })
+        });
+        assert!(driver.with(|app| {
+            let pane = app.windows[2].pane();
+            pane.location == Location::Path(dir.path().to_path_buf())
+                && pane.selected_paths() == [visible.clone()]
+                && pane.cursor.as_ref() == Some(&visible)
         }));
     }
 

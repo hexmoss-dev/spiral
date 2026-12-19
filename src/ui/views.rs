@@ -279,6 +279,7 @@ pub fn build_content(
             busy_devices,
             marks,
         )
+        .key(("pane", tab.active_pane))
     };
     column![..tabs_strip, body.expand()].expand().into()
 }
@@ -341,7 +342,9 @@ fn pane_files(
             connect_server: Some(Message::OpenConnectServer(win_id)),
             busy_devices: Rc::clone(busy_devices),
         };
-        return computer_page(devices, pane.computer_list_mode, actions);
+        return computer_page(devices, pane.computer_list_mode, actions)
+            .focusable(true)
+            .key(pane_focus_key(win_id, pane_idx));
     }
 
     let network_banner = (pane.location == Location::Network).then(|| {
@@ -455,10 +458,17 @@ fn pane_files(
             }
         };
         let state = empty_state(ic, title).description(desc);
-        overlay![state]
+        let empty_view = overlay![state]
             .expand()
-            .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-            .into()
+            .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)));
+        let empty_view = if pane.search_open {
+            empty_view
+        } else {
+            empty_view
+                .focusable(true)
+                .on_key(move |keystroke| files_key(win_id, keystroke))
+        };
+        empty_view.key(pane_focus_key(win_id, pane_idx)).into()
     } else {
         match pane.view_mode {
             ViewMode::Grid => build_grid(win_id, pane_idx, is_active, pane, marks),
@@ -1129,6 +1139,7 @@ fn attach_draggable_files<V: WidgetInput<Message = Message>>(
 struct GridKey {
     win_id: WindowId,
     pane_idx: usize,
+    pane_id: u64,
     is_active: bool,
     location: Location,
     listed_at: Option<Location>,
@@ -1151,6 +1162,7 @@ impl PartialEq for GridKey {
     fn eq(&self, other: &Self) -> bool {
         self.win_id == other.win_id
             && self.pane_idx == other.pane_idx
+            && self.pane_id == other.pane_id
             && self.is_active == other.is_active
             && self.location == other.location
             && self.listed_at == other.listed_at
@@ -1180,6 +1192,7 @@ fn build_grid(
     let key = GridKey {
         win_id,
         pane_idx,
+        pane_id: pane.id,
         is_active,
         location: pane.location.clone(),
         listed_at: pane.listed_at.clone(),
@@ -1271,13 +1284,19 @@ fn render_grid(key: &GridKey) -> View<Message> {
     .scroll_insets(0.0, 0.0)
     .expand()
     .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-    .key(("grid-scroll", key.listed_at.clone(), key.has_search_results))
+    .key((
+        "grid-scroll",
+        key.pane_id,
+        key.listed_at.clone(),
+        key.has_search_results,
+    ))
     .into()
 }
 
 struct ListKey {
     win_id: WindowId,
     pane_idx: usize,
+    pane_id: u64,
     is_active: bool,
     location: Location,
     listed_at: Option<Location>,
@@ -1307,6 +1326,7 @@ impl PartialEq for ListKey {
     fn eq(&self, other: &Self) -> bool {
         self.win_id == other.win_id
             && self.pane_idx == other.pane_idx
+            && self.pane_id == other.pane_id
             && self.is_active == other.is_active
             && self.location == other.location
             && self.listed_at == other.listed_at
@@ -1355,6 +1375,7 @@ fn build_list(
     let key = ListKey {
         win_id,
         pane_idx,
+        pane_id: pane.id,
         is_active,
         location: pane.location.clone(),
         listed_at: pane.listed_at.clone(),
@@ -1818,7 +1839,11 @@ fn build_list_table(
         Some(at) => tbl.scroll_into_view(at, at, key.stepped).into(),
         None => tbl.into(),
     };
-    tbl.key(("list-table", key.listed_at.clone(), key.has_search_results))
+    tbl.focus_within().key(list_table_key(
+        key.pane_id,
+        key.listed_at.clone(),
+        key.has_search_results,
+    ))
 }
 
 fn render_list(key: &ListKey) -> View<Message> {
@@ -1883,6 +1908,14 @@ fn date(at: Option<&jiff::Timestamp>, clock_24h: bool) -> String {
 /// The key of a pane's file list or grid, focused when search closes or results take focus.
 pub(crate) fn pane_focus_key(win_id: WindowId, pane_idx: usize) -> (&'static str, WindowId, usize) {
     ("pane-files", win_id, pane_idx)
+}
+
+pub(crate) fn list_table_key(
+    pane_id: u64,
+    listed_at: Option<Location>,
+    has_search_results: bool,
+) -> (&'static str, u64, Option<Location>, bool) {
+    ("list-table", pane_id, listed_at, has_search_results)
 }
 
 /// The key of a list view row, scoped to its window and pane so focus requests hit the right pane.
@@ -1962,6 +1995,7 @@ fn build_strip(
             )
         })
         .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+        .key(("strip-scroll", pane.id))
         .into()
 }
 
@@ -2320,6 +2354,7 @@ fn here_column(
         .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
         .key((
             "strip-here",
+            pane.id,
             pane.listed_at.clone(),
             pane.search_results.is_some(),
         ))

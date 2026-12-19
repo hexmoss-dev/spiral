@@ -263,8 +263,11 @@ pub enum NamedPlace {
     Bookmark(Location),
 }
 
+static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone)]
 pub struct PaneState {
+    pub id: u64,
     pub location: Location,
     pub history: Vec<Location>,
     pub history_pos: usize,
@@ -317,6 +320,10 @@ pub struct PaneState {
     pub cursor: Option<PathBuf>,
     /// Bumped each time the keys move, to bring the cursor into sight.
     pub stepped: u64,
+    /// Whether the current folder read started from opening or switching folders.
+    pub navigating: bool,
+    /// Former cursor row index saved across an in-place reload when items move or vanish.
+    pub reload_anchor: Option<usize>,
     pub load_gen: u64,
     /// Whether the folder being read has handed over any of it yet: until
     /// then what it showed before stays.
@@ -378,6 +385,7 @@ impl PaneState {
                 (vm, sk, sr, v.show_hidden, v.grid_zoom, v.list_zoom)
             });
         Self {
+            id: NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed),
             history: vec![location.clone()],
             history_pos: 0,
             location,
@@ -416,6 +424,8 @@ impl PaneState {
             resized_from: None,
             cursor: None,
             stepped: 0,
+            navigating: true,
+            reload_anchor: None,
             load_gen: 0,
             listed: false,
             listed_at: None,
@@ -690,6 +700,20 @@ impl PaneState {
         self.switch_to(next);
     }
 
+    /// Records the active search as a history step before revealing an item
+    /// inside the same folder so Back and Backspace return to the search.
+    pub fn record_search_step(&mut self) {
+        if !self.search_open {
+            return;
+        }
+        self.leave();
+        self.history.truncate(self.history_pos + 1);
+        let kept = self.history.len();
+        self.left.retain(|&at, _| at < kept);
+        self.history.push(self.location.clone());
+        self.history_pos = self.history.len() - 1;
+    }
+
     /// Keeps what it shows under its place in the history, as it leaves it.
     pub fn leave(&mut self) {
         let search = self.search_open.then(|| LeftSearch {
@@ -702,32 +726,53 @@ impl PaneState {
             .insert(self.history_pos, Left { search, selected });
     }
 
-    /// Brings back what it showed at its place in the history as it left.
+    /// Brings back what it showed at its place in the history as it left,
+    /// falling back to the immediate child folder passed through on `came_from`.
     pub fn come_back(&mut self) {
-        let Some(left) = self.left.get(&self.history_pos).cloned() else {
-            return;
-        };
+        self.come_back_from(None);
+    }
+
+    pub fn come_back_from(&mut self, came_from: Option<&Location>) {
+        let left = self.left.get(&self.history_pos).cloned();
+        let mut selected = left
+            .as_ref()
+            .map(|l| l.selected.clone())
+            .unwrap_or_default();
         if let Some(LeftSearch {
             query,
             results,
             finished,
-        }) = left.search
+        }) = left.and_then(|l| l.search)
         {
             self.search_open = true;
             self.search_again = !finished && !query.is_empty();
             self.search = query;
             self.search_results = results;
+        } else if selected.is_empty()
+            && let (Some(anc), Some(from)) = (
+                self.location.as_path(),
+                came_from.and_then(Location::as_path),
+            )
+            && let Some(first) = from
+                .strip_prefix(anc)
+                .ok()
+                .and_then(|rel| rel.components().next())
+        {
+            selected.push(anc.join(first));
         }
-        if self.search_results.is_some() && !left.selected.is_empty() {
-            self.select_paths(&left.selected);
+        if self.search_results.is_some() && !selected.is_empty() {
+            self.select_paths(&selected);
             self.cursor = self
                 .visible_entries()
                 .iter()
-                .find(|e| left.selected.contains(&e.path))
+                .find(|e| selected.contains(&e.path))
                 .map(|e| e.path.clone());
+            if self.cursor.is_some() {
+                self.stepped += 1;
+            }
         }
-        self.reveal = !left.selected.is_empty();
-        self.pending_select = left.selected;
+        self.reveal = !selected.is_empty();
+        self.pending_select = selected;
     }
 
     /// Whether going back leads to the search this place was opened from.
@@ -822,6 +867,8 @@ impl PaneState {
         self.tree_rows = Rc::new(Vec::new());
         self.tree_depths = Rc::new(Vec::new());
         self.strip_next = None;
+        self.navigating = true;
+        self.reload_anchor = None;
         self.loading = true;
         self.error = None;
         if crate::prefs::remember_view()

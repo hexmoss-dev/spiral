@@ -320,6 +320,35 @@ impl SpiralApp {
 
     fn job_ended(&mut self, ended: &Ended) {
         follow_indexes(ended);
+        let wid = self.job_window(ended.id);
+        let landed = if ended.status == JobStatus::Done {
+            ended.outcome.landed()
+        } else {
+            Vec::new()
+        };
+        // Mark arrived files for selection and reveal in every matching pane of the
+        // window before kicking off folder reloads.
+        if !landed.is_empty()
+            && !matches!(ended.kind, JobKind::Trash { .. } | JobKind::Delete { .. })
+            && let Some(wid) = wid
+            && let Some(w) = self.win_mut(wid)
+        {
+            for tab in &mut w.tabs {
+                for pane in &mut tab.panes {
+                    let Some(dir) = pane.location.as_path() else {
+                        continue;
+                    };
+                    let here: Vec<PathBuf> = landed
+                        .iter()
+                        .filter(|p| p.parent() == Some(dir))
+                        .cloned()
+                        .collect();
+                    if !here.is_empty() {
+                        pane.show_once_read(here);
+                    }
+                }
+            }
+        }
         self.reload_panes_in(&changed_folders(&ended.kind, &ended.outcome));
         let aborted_device_windows = self.advance_pending_device_actions(ended);
         // The folder is among what changed, and Properties may be showing it.
@@ -340,7 +369,6 @@ impl SpiralApp {
             })
             .detach();
         }
-        let wid = self.job_window(ended.id);
         self.job_windows.remove(&ended.id);
         if self.desktop.is_none() && self.windows.is_empty() {
             self.on_background_job_ended(ended);
@@ -357,34 +385,11 @@ impl SpiralApp {
             }
             return;
         }
-        if ended.status != JobStatus::Done {
-            return;
-        }
-        // What an undo brought back, a paste put in a folder or a rename named, selected
-        // in the folder on screen, with nothing else.
-        let landed = ended.outcome.landed();
-        let shown = self
-            .win(wid)
-            .and_then(|w| w.pane().location.as_path().map(Path::to_path_buf));
-        if let Some(shown) = &shown
-            && !matches!(ended.kind, JobKind::Trash { .. } | JobKind::Delete { .. })
-        {
-            let here: Vec<PathBuf> = landed
-                .iter()
-                .filter(|p| p.parent() == Some(shown.as_path()))
-                .cloned()
-                .collect();
-            if !here.is_empty()
-                && let Some(w) = self.win_mut(wid)
-            {
-                w.pane_mut().show_once_read(here);
-            }
-        }
-        if ended.was_undo {
+        if ended.status != JobStatus::Done || ended.was_undo {
             return;
         }
         // Trashing gets a toast, so Undo is one click away, and so does what lands in a
-        // folder other than the one on screen, with the way there; or in that one, when it
+        // folder other than one on screen, with the way there; or on screen, when it
         // took long enough to have been forgotten.
         if matches!(ended.kind, JobKind::Trash { .. }) {
             let out = &ended.outcome;
@@ -404,7 +409,17 @@ impl SpiralApp {
             let action = ended.undoable.then_some(ToastAction::Undo);
             self.toast(wid, message, action);
         } else if let Some(folder) = ended.kind.destination() {
-            let elsewhere = shown.as_deref() != Some(folder);
+            let shown_on_screen = self.win(wid).is_some_and(|w| {
+                let tab = w.tab();
+                if w.narrow {
+                    tab.pane().location.as_path() == Some(folder)
+                } else {
+                    tab.panes
+                        .iter()
+                        .any(|p| p.location.as_path() == Some(folder))
+                }
+            });
+            let elsewhere = !shown_on_screen;
             if elsewhere || ended.took >= SLOW {
                 let action = elsewhere.then(|| ToastAction::Show(folder.to_owned(), landed));
                 self.toast(wid, ended.kind.done_message(), action);
