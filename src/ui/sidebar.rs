@@ -512,6 +512,7 @@ fn devices_section(
     }
     let row_h = ctx.row_h;
     let mut items = Vec::new();
+    let mut seen_keys = HashMap::new();
     let use_network = crate::prefs::use_network();
     for dev in devices {
         if dev.is_system
@@ -524,7 +525,8 @@ fn devices_section(
         if row_hidden && !ctx.show_hidden {
             continue;
         }
-        items.push(device_row(ctx, dev, row_hidden, row_h));
+        let row_key = crate::disks::unique_device_key(&dev.id, &mut seen_keys);
+        items.push(device_row(ctx, dev, row_hidden, row_h, &row_key));
     }
     (!items.is_empty()).then(|| (sidebar_title(tr!("devices")).key("sec-devices"), items))
 }
@@ -543,13 +545,18 @@ fn device_symbol(dev: &DiskDevice) -> &'static str {
     }
 }
 
-fn device_trailing(win_id: WindowId, dev: &DiskDevice, spinning: bool) -> Option<View<Message>> {
+fn device_trailing(
+    win_id: WindowId,
+    dev: &DiskDevice,
+    spinning: bool,
+    row_key: &str,
+) -> Option<View<Message>> {
     if spinning {
         return Some(
             spinner()
                 .min_size(16.0, 16.0)
                 .align(Align::Center, Align::Center)
-                .key(("dev-spinner", dev.id.clone())),
+                .key(("dev-spinner", row_key.to_owned())),
         );
     }
     if !(dev.is_mounted && dev.can_eject) {
@@ -575,8 +582,9 @@ fn device_row_content(
     chosen: bool,
     spinning: bool,
     dim_label: bool,
+    row_key: &str,
 ) -> View<Message> {
-    let trailing = device_trailing(win_id, dev, spinning);
+    let trailing = device_trailing(win_id, dev, spinning, row_key);
     let leading: View<Message> = row![
         icon(device_symbol(dev), 16.0).align(Align::Center, Align::Center),
         label(dev.name.clone())
@@ -607,6 +615,7 @@ fn device_row(
     dev: &DiskDevice,
     row_hidden: bool,
     row_h: f32,
+    row_key: &str,
 ) -> View<Message> {
     let win_id = ctx.win_id;
     let loc = dev.mount_point.clone().map(Location::Path);
@@ -615,31 +624,33 @@ fn device_row(
     let spinning = busy_op.is_some_and(DeviceOp::shows_spinner);
     let dim_row = row_hidden || (!dev.is_mounted && !spinning);
     let dim_label = !dim_row && !dev.is_mounted;
-    let mut item = overlay![device_row_content(win_id, dev, chosen, spinning, dim_label)]
-        .min_size(0.0, row_h)
-        .radius(8.0)
-        .hover_background(paint::LIST_ROW_HOVER)
-        .pressed_background(paint::LIST_ROW_PRESSED)
-        .color_transition(Spring::QUICK)
-        .on_press(Message::ActivateDevice(win_id, Box::new(dev.clone())))
-        .on_secondary_press({
-            let id = dev.id.clone();
-            let loc = loc.clone();
-            move |x, y| {
-                Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
-                    win: win_id,
-                    at: (x, y),
-                    key: id.clone(),
-                    location: loc.clone(),
-                    section: "devices",
-                    is_bookmark: false,
-                    device_id: Some(id.clone()),
-                    is_hidden: row_hidden,
-                }))
-            }
-        })
-        .tooltip(dev.tooltip_with_op(busy_op))
-        .accessible_name(dev.name.clone());
+    let mut item = overlay![device_row_content(
+        win_id, dev, chosen, spinning, dim_label, row_key
+    )]
+    .min_size(0.0, row_h)
+    .radius(8.0)
+    .hover_background(paint::LIST_ROW_HOVER)
+    .pressed_background(paint::LIST_ROW_PRESSED)
+    .color_transition(Spring::QUICK)
+    .on_press(Message::ActivateDevice(win_id, Box::new(dev.clone())))
+    .on_secondary_press({
+        let id = dev.id.clone();
+        let loc = loc.clone();
+        move |x, y| {
+            Message::OpenSidebarPlaceMenu(Box::new(SidebarMenuTarget {
+                win: win_id,
+                at: (x, y),
+                key: id.clone(),
+                location: loc.clone(),
+                section: "devices",
+                is_bookmark: false,
+                device_id: Some(id.clone()),
+                is_hidden: row_hidden,
+            }))
+        }
+    })
+    .tooltip(dev.tooltip_with_op(busy_op))
+    .accessible_name(dev.name.clone());
     if dev.is_mounted
         && let Some(dest) = loc
     {
@@ -653,7 +664,7 @@ fn device_row(
     if dim_row {
         item = item.opacity(DISABLED);
     }
-    item.key(("dev", dev.id.clone())).into()
+    item.key(("dev", row_key.to_owned())).into()
 }
 
 struct TagRowSpec {
@@ -947,5 +958,61 @@ mod tests {
                 rect.rect.height
             );
         }
+    }
+
+    #[test]
+    fn duplicate_device_ids_emit_no_duplicate_sibling_key_warnings() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+
+        struct DupCounter(Arc<AtomicUsize>);
+        struct MsgCheck<'a>(&'a AtomicUsize);
+        impl Visit for MsgCheck<'_> {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message"
+                    && format!("{value:?}").contains("duplicate sibling key")
+                {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        impl<S: tracing::Subscriber> Layer<S> for DupCounter {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                event.record(&mut MsgCheck(&self.0));
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(DupCounter(Arc::clone(&count)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let win = WindowState::test_window(
+            TabState::new(Location::Path(PathBuf::from("/tmp"))),
+            (260.0, 500.0),
+        );
+        let mut first = sample_device();
+        first.id = "device:/dev/mapper/cryptroot".into();
+        first.name = "TEMP".into();
+        first.mount_point = Some(PathBuf::from("/home/ada/TEMP"));
+        let mut second = first.clone();
+        second.name = "Pictures".into();
+        second.mount_point = Some(PathBuf::from("/home/ada/Pictures"));
+
+        let devices = Rc::new(vec![first, second]);
+        let busy = Rc::new(HashMap::new());
+        let jobs = JobManager::new();
+        let _driver = Driver::with_size(260.0, 500.0, |_| {
+            StyleProbe::new(meridian_style::Choices::default(), move || {
+                build(&win, &devices, &busy, &jobs, false, None)
+            })
+        });
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "sidebar devices with duplicate dev.id must not emit duplicate sibling key warnings"
+        );
     }
 }
