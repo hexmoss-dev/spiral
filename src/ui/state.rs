@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use meridian_desktop::DesktopEntry;
@@ -23,7 +23,7 @@ use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::metadata::Facts;
 use crate::ops::{ErrorChoice, JobEvent, JobId, Resolution};
-use crate::search::{SearchDate, SearchKind, SearchMatch, SearchQuery};
+use crate::search::{CancelGuard, SearchDate, SearchKind, SearchMatch, SearchQuery};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);
@@ -324,7 +324,7 @@ pub struct PaneState {
     /// The place what `entries` holds was read from.
     pub listed_at: Option<Location>,
     /// Set to stop reading the folder.
-    pub load_cancel: Arc<AtomicBool>,
+    pub load_cancel: CancelGuard,
     /// Its reading was stopped: what it shows is what had been read, and
     /// changes in the folder leave it be until it is read again.
     pub stopped: bool,
@@ -336,7 +336,7 @@ pub struct PaneState {
     pub searching: bool,
     pub search_gen: u64,
     /// Set to stop the search running for it.
-    pub search_cancel: Arc<AtomicBool>,
+    pub search_cancel: CancelGuard,
     /// What it showed as it left each place in its history, for Back and
     /// Forward to bring back.
     pub left: HashMap<usize, Left>,
@@ -420,11 +420,11 @@ impl PaneState {
             listed: false,
             listed_at: None,
             stopped: false,
-            load_cancel: Arc::new(AtomicBool::new(false)),
+            load_cancel: CancelGuard::new(),
             carried: HashMap::new(),
             searching: false,
             search_gen: 0,
-            search_cancel: Arc::new(AtomicBool::new(false)),
+            search_cancel: CancelGuard::new(),
         }
     }
 
@@ -783,7 +783,7 @@ impl PaneState {
     /// Stops reading the folder, keeping what has come.
     pub fn stop_listing(&mut self) {
         self.stopped = true;
-        self.load_cancel.store(true, Ordering::Relaxed);
+        self.load_cancel.cancel();
         self.load_gen += 1;
         self.loading = false;
         self.carried.clear();
@@ -802,7 +802,7 @@ impl PaneState {
 
     /// Stops the search running, keeping what it found.
     pub fn stop_search(&mut self) {
-        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_cancel.cancel();
         self.searching = false;
         self.search_gen += 1;
     }

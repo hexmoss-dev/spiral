@@ -6,7 +6,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Instant;
@@ -102,7 +101,7 @@ struct ChooserSession {
     /// What a search from the folder shown found so far, while one is typed.
     search_results: Option<Vec<FileEntry>>,
     searching: bool,
-    search_cancel: Arc<AtomicBool>,
+    search_cancel: crate::search::CancelGuard,
     search_gen: u64,
     save_name: String,
     error: Option<String>,
@@ -477,31 +476,39 @@ impl PortalApp {
         let Some(s) = self.session_mut(id) else {
             return;
         };
-        s.search_cancel.store(true, Ordering::Relaxed);
-        s.search_cancel = Arc::new(AtomicBool::new(false));
+        s.search_cancel.cancel();
+        s.search_cancel = crate::search::CancelGuard::new();
         s.search_gen += 1;
         s.selection.clear();
-        let query = crate::search::SearchQuery {
-            text: s.search_text.clone(),
-            show_hidden: s.show_hidden,
-            recursive: crate::prefs::recursive_search_for(&s.location),
-            ..crate::search::SearchQuery::default()
-        };
+        let query = s.search_query();
         if query.is_empty() {
             s.search_results = None;
             s.searching = false;
             return;
         }
         let Some(root) = s.location.as_path().map(Path::to_path_buf) else {
-            let hits = s.entries.iter().filter(|e| query.matches_name(e));
-            s.search_results = Some(hits.cloned().collect());
+            let mut hits: Vec<FileEntry> = s
+                .entries
+                .iter()
+                .filter(|e| query.matches_name(e))
+                .cloned()
+                .collect();
+            crate::search::sort_results(
+                &mut hits,
+                None,
+                &query,
+                s.sort_key,
+                s.sort_reversed,
+                crate::prefs::folders_first(),
+            );
+            s.search_results = Some(hits);
             s.searching = false;
             return;
         };
         s.search_results = Some(Vec::new());
         s.searching = true;
         let generation = s.search_gen;
-        let cancel = Arc::clone(&s.search_cancel);
+        let cancel = s.search_cancel.flag();
         crate::search::start(root, query, cancel, move |entries, finished| {
             sender.send(Message::SearchLoaded(id, generation, entries, finished));
         });
@@ -520,7 +527,7 @@ impl PortalApp {
     fn finish_session(&mut self, id: u64, res: ashpd::backend::Result<SelectedFiles>) {
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
             let mut sess = self.sessions.remove(pos);
-            sess.search_cancel.store(true, Ordering::Relaxed);
+            sess.search_cancel.cancel();
             if let Some(prompt) = sess.vfs_prompt.take() {
                 prompt.cancel();
             }
@@ -561,7 +568,11 @@ impl PortalApp {
 
     fn apply_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) {
         for (path, modified, thumb) in batch {
-            let files = self.sessions.iter_mut().flat_map(|s| &mut s.entries);
+            let files = self.sessions.iter_mut().flat_map(|s| {
+                s.entries
+                    .iter_mut()
+                    .chain(s.search_results.iter_mut().flatten())
+            });
             for e in files.filter(|e| {
                 e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
             }) {
@@ -766,12 +777,21 @@ impl PortalApp {
         });
         if let Some(s) = self.session_mut(id) {
             let kept = s.selected_paths();
+            let query = s.search_query();
+            let root = s.location.as_path().map(Path::to_path_buf);
             s.sort_key = key;
             s.sort_reversed = rev;
             let folders_first = crate::prefs::folders_first();
             crate::file_utils::sort_entries(&mut s.entries, key, rev, folders_first);
             if let Some(results) = &mut s.search_results {
-                crate::file_utils::sort_entries(results, key, rev, folders_first);
+                crate::search::sort_results(
+                    results,
+                    root.as_deref(),
+                    &query,
+                    key,
+                    rev,
+                    folders_first,
+                );
             }
             s.select_paths(&kept);
         }
@@ -803,12 +823,19 @@ impl PortalApp {
             && s.search_gen == generation
         {
             let kept = s.selected_paths();
+            let query = s.search_query();
+            let root = s.location.as_path().map(Path::to_path_buf);
+            let (sort_key, sort_reversed) = (s.sort_key, s.sort_reversed);
             let results = s.search_results.get_or_insert_with(Vec::new);
-            results.extend(entries);
-            crate::file_utils::sort_entries(
+            let mut held: std::collections::HashSet<PathBuf> =
+                results.iter().map(|e| e.path.clone()).collect();
+            results.extend(entries.into_iter().filter(|e| held.insert(e.path.clone())));
+            crate::search::sort_results(
                 results,
-                s.sort_key,
-                s.sort_reversed,
+                root.as_deref(),
+                &query,
+                sort_key,
+                sort_reversed,
                 crate::prefs::folders_first(),
             );
             s.select_paths(&kept);
@@ -941,10 +968,14 @@ impl PortalApp {
                 s.show_hidden,
                 s.sort_key,
                 s.sort_reversed,
+                s.searched() && s.location.as_path().is_some(),
             )
         });
-        if let Some((loc, h, k, r)) = params {
+        if let Some((loc, h, k, r, searched)) = params {
             self.load_session(id, loc, h, k, r);
+            if searched {
+                self.search(id);
+            }
         }
     }
 
@@ -1032,19 +1063,22 @@ impl PortalApp {
             s.entries = entries;
             if s.searched() && s.location.as_path().is_none() {
                 let kept = s.selected_paths();
-                let query = crate::search::SearchQuery {
-                    text: s.search_text.clone(),
-                    show_hidden: s.show_hidden,
-                    recursive: crate::prefs::recursive_search_for(&s.location),
-                    ..crate::search::SearchQuery::default()
-                };
-                s.search_results = Some(
-                    s.entries
-                        .iter()
-                        .filter(|e| query.matches_name(e))
-                        .cloned()
-                        .collect(),
+                let query = s.search_query();
+                let mut hits: Vec<FileEntry> = s
+                    .entries
+                    .iter()
+                    .filter(|e| query.matches_name(e))
+                    .cloned()
+                    .collect();
+                crate::search::sort_results(
+                    &mut hits,
+                    None,
+                    &query,
+                    s.sort_key,
+                    s.sort_reversed,
+                    crate::prefs::folders_first(),
                 );
+                s.search_results = Some(hits);
                 s.select_paths(&kept);
             }
             if let Some(made) = s.select_after.take()
@@ -1753,12 +1787,21 @@ impl ChooserSession {
 
     /// Ends the search it shows, going back to the folder's files.
     fn end_search(&mut self) {
-        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_cancel.cancel();
         self.search_gen += 1;
         self.searching = false;
         self.search_results = None;
         self.search_open = false;
         self.search_text.clear();
+    }
+
+    fn search_query(&self) -> crate::search::SearchQuery {
+        crate::search::SearchQuery {
+            text: self.search_text.clone(),
+            show_hidden: self.show_hidden,
+            recursive: crate::prefs::recursive_search_for(&self.location),
+            ..crate::search::SearchQuery::default()
+        }
     }
 
     /// Whether a search is typed and the files it finds are shown.
@@ -2060,7 +2103,7 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
         search_text: String::new(),
         search_results: None,
         searching: false,
-        search_cancel: Arc::new(AtomicBool::new(false)),
+        search_cancel: crate::search::CancelGuard::new(),
         search_gen: 0,
         save_name,
         error: None,
@@ -3806,5 +3849,48 @@ mod tests {
 
         driver.set_clock_24h(true);
         assert!(driver.shows(&crate::prefs::date(&afternoon, true)));
+    }
+
+    #[test]
+    fn chooser_search_cancels_on_query_change_escape_and_session_close() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+
+        driver.send(Message::ToggleSearch(id));
+        driver.send(Message::SearchInput(id, "alp".into()));
+        let flag1 = driver.with(|app| app.sessions[0].search_cancel.flag());
+        assert!(!flag1.load(Ordering::Relaxed));
+
+        driver.send(Message::SearchInput(id, "alpha".into()));
+        assert!(flag1.load(Ordering::Relaxed));
+        let flag2 = driver.with(|app| app.sessions[0].search_cancel.flag());
+        assert!(!flag2.load(Ordering::Relaxed));
+
+        driver.send(Message::EscapePressed(id));
+        assert!(flag2.load(Ordering::Relaxed));
+
+        driver.send(Message::ToggleSearch(id));
+        driver.send(Message::SearchInput(id, "alpha".into()));
+        let flag3 = driver.with(|app| app.sessions[0].search_cancel.flag());
+        assert!(!flag3.load(Ordering::Relaxed));
+        driver.send(Message::Cancel(id));
+        assert!(flag3.load(Ordering::Relaxed));
     }
 }

@@ -20,7 +20,6 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1413,8 +1412,8 @@ impl SpiralApp {
             let Some(pane) = tab.panes.get_mut(pane_idx) else {
                 return;
             };
-            pane.load_cancel.store(true, Ordering::Relaxed);
-            pane.load_cancel = Arc::new(AtomicBool::new(false));
+            pane.load_cancel.cancel();
+            pane.load_cancel = crate::search::CancelGuard::new();
             pane.load_gen = read;
             pane.loading = true;
             pane.listed = false;
@@ -1426,7 +1425,7 @@ impl SpiralApp {
                 pane.sort_key,
                 pane.sort_reversed,
                 pane.load_gen,
-                Arc::clone(&pane.load_cancel),
+                pane.load_cancel.flag(),
                 // The folder shown read again stays as it is until it is in.
                 pane.listed_at.as_ref() != Some(&pane.location),
             )
@@ -1700,7 +1699,14 @@ impl SpiralApp {
             let mut held: HashSet<PathBuf> = results.iter().map(|e| e.path.clone()).collect();
             results.extend(entries.into_iter().filter(|e| held.insert(e.path.clone())));
             let folders_first = crate::prefs::folders_first();
-            file_utils::sort_entries(results, p.sort_key, p.sort_reversed, folders_first);
+            crate::search::sort_results(
+                results,
+                p.location.as_path(),
+                &p.search,
+                p.sort_key,
+                p.sort_reversed,
+                folders_first,
+            );
             if finished {
                 p.searching = false;
             }
@@ -1765,7 +1771,7 @@ impl SpiralApp {
             return;
         }
         pane.stop_search();
-        pane.search_cancel = Arc::new(AtomicBool::new(false));
+        pane.search_cancel = crate::search::CancelGuard::new();
         if !keep {
             pane.search_results = Some(Rc::new(Vec::new()));
         }
@@ -1781,7 +1787,7 @@ impl SpiralApp {
             return;
         };
         pane.searching = true;
-        let cancel = Arc::clone(&pane.search_cancel);
+        let cancel = pane.search_cancel.flag();
         let sender = self.sender.clone();
         crate::search::start(root, query, cancel, move |entries, finished| {
             sender.send(Message::SearchLoaded {
@@ -2138,8 +2144,10 @@ impl SpiralApp {
                 folders_first,
             );
             if let Some(res) = &mut pane.search_results {
-                file_utils::sort_entries(
+                crate::search::sort_results(
                     Rc::make_mut(res).as_mut_slice(),
+                    pane.location.as_path(),
+                    &pane.search,
                     pane.sort_key,
                     pane.sort_reversed,
                     folders_first,
@@ -11771,7 +11779,7 @@ mod tests {
             let mut app = SpiralApp::headless(sender, sub_loc.clone());
             let pane = app.windows[0].pane_mut();
             pane.view_mode = ViewMode::List;
-            pane.load_cancel.store(true, Ordering::Relaxed);
+            pane.load_cancel.cancel();
             pane.load_gen = generation;
             pane.loading = true;
             pane.listed = false;
@@ -12879,5 +12887,58 @@ mod tests {
             driver2.with(|app| app.win(wid2).unwrap().dialog.is_none()),
             "eject click while canceling transfers must not reopen dialog"
         );
+    }
+
+    #[test]
+    fn search_and_folder_reads_cancel_on_query_change_tab_close_split_close_or_window_close() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven(dir.path(), &["alpha.txt", "beta.txt"]);
+
+        // Query change immediately cancels the prior worker flag.
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::SearchInput(wid, "alp".into()));
+        let first_flag = driver.with(|app| app.win(wid).unwrap().pane().search_cancel.flag());
+        assert!(!first_flag.load(Ordering::Relaxed));
+        driver.send(Message::SearchInput(wid, "alpha".into()));
+        assert!(first_flag.load(Ordering::Relaxed));
+
+        // Closing a split pane cancels its active search and load worker flags.
+        driver.send(Message::ToggleSplitPane(wid));
+        driver.send(Message::FocusPane(wid, 1));
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::SearchInput(wid, "bet".into()));
+        let (split_search, split_load) = driver.with(|app| {
+            let p = &app.win(wid).unwrap().tab().panes[1];
+            (p.search_cancel.flag(), p.load_cancel.flag())
+        });
+        assert!(!split_search.load(Ordering::Relaxed));
+        driver.send(Message::ToggleSplitPane(wid));
+        assert!(split_search.load(Ordering::Relaxed));
+        assert!(split_load.load(Ordering::Relaxed));
+
+        // Closing a tab cancels its active search and load worker flags.
+        driver.send(Message::NewTab(wid, None));
+        driver.send(Message::ToggleSearch(wid));
+        driver.send(Message::SearchInput(wid, "alpha".into()));
+        let (tab_search, tab_load) = driver.with(|app| {
+            let p = app.win(wid).unwrap().pane();
+            (p.search_cancel.flag(), p.load_cancel.flag())
+        });
+        assert!(!tab_search.load(Ordering::Relaxed));
+        driver.send(Message::CloseTab(wid, 1));
+        assert!(tab_search.load(Ordering::Relaxed));
+        assert!(tab_load.load(Ordering::Relaxed));
+
+        // Closing the window cancels remaining active search and load worker flags.
+        driver.send(Message::SearchInput(wid, "beta".into()));
+        let (win_search, win_load) = driver.with(|app| {
+            let p = app.win(wid).unwrap().pane();
+            (p.search_cancel.flag(), p.load_cancel.flag())
+        });
+        assert!(!win_search.load(Ordering::Relaxed));
+        driver.send(Message::CloseWindow(wid));
+        assert!(win_search.load(Ordering::Relaxed));
+        assert!(win_load.load(Ordering::Relaxed));
     }
 }
