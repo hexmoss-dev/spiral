@@ -502,6 +502,7 @@ card-view = У вигляді карток
 operations-percent = Операції ({ $percent }%)
 view = Перегляд
 split-view = Двопанельний режим
+switch-pane = Перемкнути панель
 grid = Сітка
 list = Список
 columns = Стовпчики

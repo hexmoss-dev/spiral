@@ -2335,7 +2335,7 @@ fn item_open_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
 
 fn push_other_pane_transfer_items(ctx: &ItemMenuCtx<'_>, transfer: &mut Vec<MenuItem<Message>>) {
     let tab = ctx.win.tab();
-    let other_pane = (tab.panes.len() > 1)
+    let other_pane = (tab.panes.len() > 1 && !ctx.win.narrow)
         .then(|| tab.panes.get(1 - tab.active_pane.min(1)))
         .flatten()
         .and_then(|p| p.location.as_path())
@@ -3090,6 +3090,19 @@ pub(super) fn computer_tile_menu(
         },
         Message::ActivateDevice(win_id, Box::new(device.clone())),
     )];
+    if device.is_mounted
+        && let Some(mp) = &device.mount_point
+    {
+        let loc = Location::Path(mp.clone());
+        primary.push(MenuItem::new(
+            tr!("open-in-new-tab"),
+            Message::NewTab(win_id, Some(loc.clone())),
+        ));
+        primary.push(MenuItem::new(
+            tr!("open-in-new-window"),
+            Message::NewWindow(Some(loc)),
+        ));
+    }
     push_lock_device_item(&mut primary, win_id, device);
     if device.is_mounted && device.can_eject {
         primary.push(MenuItem::new(

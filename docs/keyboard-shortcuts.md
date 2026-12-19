@@ -28,12 +28,15 @@ Ctrl+? shows this list inside the application.
 | Ctrl++, Ctrl+- | Zoom |
 | Ctrl+0 | Normal size |
 | Ctrl+H | Hidden files |
+| F3 | Split the window into two panes |
+| F6 | Switch to the other pane |
 | F8 | Details panel |
 | F9 | Sidebar |
 | Ctrl+A | Select all |
 | Ctrl+S | Select the items matching a pattern |
 | Ctrl+Shift+I | Invert the selection |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
+| Ctrl+Shift+C, Ctrl+Shift+X | Copy, move to the other pane |
 | F2 | Rename; with more than one file selected, rename them all by one rule |
 | Ctrl+Shift+N | New folder |
 | Delete | Move to trash; inside Trash, delete permanently |

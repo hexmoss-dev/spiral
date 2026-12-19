@@ -1583,6 +1583,271 @@ fn returning_to_deep_search_result_and_going_up_keep_scroll_selection_and_focus(
 }
 
 #[test]
+fn split_pane_shortcuts_f6_transfer_and_window_wide_tab_inheritance() {
+    let ws = TestWorkspace::new();
+    let left = ws.create_dir("left");
+    let right = ws.create_dir("right");
+    let other = ws.create_dir("other");
+    ws.write_file("left/alpha.txt", b"alpha");
+    ws.write_file("left/beta.txt", b"beta");
+    ws.write_file("right/existing.txt", b"right");
+
+    let (mut driver, wid) = spawn_browser(&left);
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.send(Message::NewTab(wid, Some(Location::Path(other.clone()))));
+    wait_loaded(&mut driver, &Location::Path(other));
+    driver.send(Message::SelectTab(wid, 0));
+
+    // F3 splits every tab in the window, and subsequent new tabs inherit split view.
+    driver.shortcut("F3");
+    assert!(driver.with(|app| { app.windows()[0].tabs.iter().all(|t| t.panes.len() == 2) }));
+    driver.shortcut("<Control>t");
+    assert_eq!(driver.with(|app| app.windows()[0].tab().panes.len()), 2);
+    driver.send(Message::CloseTab(wid, 2));
+    driver.send(Message::SelectTab(wid, 0));
+
+    // Navigate Pane 1 to /right while Pane 0 remains at /left.
+    driver.send(Message::Navigate(wid, 1, Location::Path(right.clone())));
+    driver.run_until("right pane loaded", |d| {
+        d.with(|app| {
+            let p1 = &app.windows()[0].tab().panes[1];
+            p1.location == Location::Path(right.clone()) && p1.listed && !p1.loading
+        })
+    });
+    assert_eq!(driver.with(|app| app.windows()[0].tab().active_pane), 1);
+
+    // F6 switches active pane focus to Pane 0 and transfers keyboard focus to Pane 0's files.
+    driver.shortcut("F6");
+    assert_eq!(driver.with(|app| app.windows()[0].tab().active_pane), 0);
+    driver.shortcut("Down");
+    assert_eq!(
+        driver.with(|app| app.windows()[0].tab().active_pane),
+        0,
+        "Down after F6 must step Pane 0 instead of snapping back to Pane 1"
+    );
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![left.join("alpha.txt")]
+    );
+
+    // Ctrl+Shift+C copies selection to the other pane; Ctrl+Shift+X moves selection there.
+    driver.shortcut("<Control><Shift>c");
+    wait_jobs_idle(&mut driver);
+    assert!(right.join("alpha.txt").exists());
+    assert!(left.join("alpha.txt").exists());
+
+    let beta_idx = index_of(&driver, "beta.txt");
+    driver.send(Message::ItemClick(wid, 0, beta_idx, Modifiers::default()));
+    driver.shortcut("<Control><Shift>x");
+    wait_jobs_idle(&mut driver);
+    assert!(right.join("beta.txt").exists());
+    assert!(!left.join("beta.txt").exists());
+
+    // Narrowing below 600 px while Pane 1 is active collapses cleanly to Pane 0,
+    // and widening back restores Pane 1 at /right.
+    driver.shortcut("F6");
+    assert_eq!(driver.with(|app| app.windows()[0].tab().active_pane), 1);
+    driver.resize(480.0, 640.0);
+    assert_eq!(
+        driver.with(|app| (
+            app.windows()[0].tab().active_pane,
+            app.windows()[0].pane().location.clone()
+        )),
+        (0, Location::Path(left))
+    );
+    driver.resize(960.0, 640.0);
+    assert_eq!(
+        driver.with(|app| (
+            app.windows()[0].tab().active_pane,
+            app.windows()[0].pane().location.clone()
+        )),
+        (1, Location::Path(right))
+    );
+}
+
+#[test]
+fn split_pane_computer_and_inactive_pane_controls_target_clicked_pane() {
+    use spiral_core::disks::{DeviceGroup, DiskDevice};
+
+    let ws = TestWorkspace::new();
+    let left = ws.create_dir("left");
+    let usb = ws.create_dir("usb_mount");
+    ws.write_file("left/doc.txt", b"doc");
+    ws.write_file("usb_mount/on_usb.txt", b"usb");
+
+    let make_dev = |id: &str, name: &str, mp: PathBuf| DiskDevice {
+        id: id.to_owned(),
+        object_path: None,
+        drive_path: None,
+        encrypted_path: None,
+        name: name.to_owned(),
+        mount_point: Some(mp),
+        device_path: Some(format!("/dev/{id}")),
+        fs_type: "ext4".to_owned(),
+        icon_name: "drive-removable-media".to_owned(),
+        group: DeviceGroup::Removable,
+        is_system: false,
+        is_mounted: true,
+        is_encrypted: false,
+        can_eject: true,
+        ejectable: false,
+        can_power_off: false,
+        has_active_siblings: false,
+        protocol_tag: None,
+        free_bytes: Some(4 << 30),
+        total_bytes: Some(8 << 30),
+        vfs_mount_id: None,
+        remote_uri: None,
+        is_saved_server: false,
+        subtitle: None,
+    };
+
+    let (mut driver, wid) = spawn_browser(&left);
+    spiral_core::prefs::set_hidden_on_computer("hidden-usb", true);
+
+    // Put Pane 1 in Columns view, visit Computer, toggle Computer list mode, and verify
+    // Columns view survives on Pane 1 when opening a folder from Computer.
+    driver.send(Message::ToggleSplitPane(wid));
+    driver.send(Message::SetViewMode(wid, ViewMode::Columns));
+    driver.send(Message::Navigate(wid, 1, Location::Computer));
+    let dev_gen = driver.with(SpiralApp::devices_generation);
+    let mut sys_vol = make_dev("sys-vol", "System Workspace", ws.create_dir("sys_vol"));
+    sys_vol.group = DeviceGroup::Local;
+    sys_vol.is_system = true;
+    let sys_vol_mp = sys_vol.mount_point.clone().unwrap();
+    driver.send(Message::DevicesRefreshed(
+        dev_gen,
+        vec![
+            sys_vol,
+            make_dev("thumb-usb", "Thumb Drive", usb.clone()),
+            make_dev("hidden-usb", "Hidden Vault", ws.create_dir("hidden_mp")),
+        ],
+    ));
+    driver.send(Message::CycleViewMode(wid));
+    assert!(driver.with(|app| app.windows()[0].pane().computer_list_mode));
+
+    // Focus Pane 0 (/left), then click "Show 1 Hidden Drive" and "Thumb Drive" in inactive Pane 1!
+    driver.send(Message::FocusPane(wid, 0));
+    assert_eq!(driver.with(|app| app.windows()[0].tab().active_pane), 0);
+
+    let show_hidden_label = tr!("show-count-hidden-drive", count = 1);
+    driver.press(&show_hidden_label);
+    assert!(driver.with(|app| {
+        let tab = app.windows()[0].tab();
+        tab.active_pane == 1
+            && tab.panes[1].computer_show_hidden
+            && !tab.panes[0].computer_show_hidden
+    }));
+
+    // Re-focus Pane 0, then click "Thumb Drive" tile on Computer in inactive Pane 1:
+    // Pane 1 must navigate to /usb_mount while Pane 0 stays at /left!
+    driver.send(Message::FocusPane(wid, 0));
+    driver.press_nth("Thumb Drive", 0);
+    driver.run_until("Pane 1 navigated from Computer to Thumb Drive", |d| {
+        d.with(|app| {
+            let tab = app.windows()[0].tab();
+            tab.active_pane == 1
+                && tab.panes[1].location == Location::Path(usb.clone())
+                && !tab.panes[1].loading
+        })
+    });
+    assert_eq!(
+        driver.with(|app| (
+            app.windows()[0].tab().panes[0].location.clone(),
+            app.windows()[0].tab().panes[1].view_mode,
+        )),
+        (Location::Path(left.clone()), ViewMode::Columns),
+        "Pane 0 must remain at /left and Pane 1 must keep Columns view after visiting Computer"
+    );
+
+    // Going Back in Pane 1 returns Pane 1 to Computer with remembered list mode intact.
+    driver.send(Message::GoBack(wid));
+    assert!(driver.with(|app| {
+        let p1 = app.windows()[0].pane();
+        p1.location == Location::Computer && p1.computer_list_mode
+    }));
+
+    // Computer tile context menu offers Open in New Tab and Open in New Window for mounted drives,
+    // and dropping a file from Pane 0 onto a mounted drive tile on Computer transfers it there.
+    let thumb_dev = make_dev("thumb-usb", "Thumb Drive", usb.clone());
+    driver.send(Message::OpenComputerTileMenu(
+        wid,
+        Box::new(thumb_dev),
+        false,
+        (200.0, 200.0),
+    ));
+    assert!(
+        driver.shows(&tr!("open-in-new-tab")) && driver.shows(&tr!("open-in-new-window")),
+        "mounted drive menu on Computer must offer Open in New Tab and Open in New Window"
+    );
+    driver.send(Message::DismissMenu(wid));
+
+    driver.drop_files("System Workspace", &[&uri_of_path(&left.join("doc.txt"))]);
+    driver.run_until("drop menu shown on Computer drive tile", |d| {
+        d.shows(&tr!("copy-here"))
+    });
+    driver.press(&tr!("copy-here"));
+    wait_jobs_idle(&mut driver);
+    assert!(
+        sys_vol_mp.join("doc.txt").exists(),
+        "dropping onto a mounted Computer drive tile in split pane must transfer the file"
+    );
+
+    // Drag-and-drop onto a folder in Pane 1, list column header sort in inactive Pane 1,
+    // and search filter pill clicked inside inactive Pane 1 all target Pane 1 without touching Pane 0.
+    let drop_sub = ws.create_dir("usb_mount/inbox");
+    driver.send(Message::Navigate(wid, 1, Location::Path(usb)));
+    driver.run_until("Pane 1 loaded usb_mount", |d| {
+        d.with(|app| !app.windows()[0].tab().panes[1].loading)
+    });
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.send(Message::FocusPane(wid, 0));
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.drop_files("inbox", &[&uri_of_path(&left.join("doc.txt"))]);
+    driver.run_until("drop menu shown on split-pane folder", |d| {
+        d.shows(&tr!("copy-here"))
+    });
+    driver.press(&tr!("copy-here"));
+    wait_jobs_idle(&mut driver);
+    assert!(drop_sub.join("doc.txt").exists());
+
+    assert!(!driver.with(|app| app.windows()[0].tab().panes[0].sort_reversed));
+    assert!(!driver.with(|app| app.windows()[0].tab().panes[1].sort_reversed));
+    driver.press_nth(&tr!("name"), 1);
+    assert_eq!(
+        driver.with(|app| {
+            let tab = app.windows()[0].tab();
+            (
+                tab.active_pane,
+                tab.panes[0].sort_reversed,
+                tab.panes[1].sort_reversed,
+            )
+        }),
+        (1, false, true),
+        "clicking a list sort header in inactive Pane 1 must activate and sort Pane 1 only"
+    );
+
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::FocusPane(wid, 0));
+    driver.press_key("filter-kind");
+    driver.press(&tr!("folders"));
+    assert_eq!(
+        driver.with(|app| {
+            let tab = app.windows()[0].tab();
+            (
+                tab.active_pane,
+                tab.panes[0].search.kind,
+                tab.panes[1].search.kind,
+            )
+        }),
+        (1, SearchKind::Any, SearchKind::Folders),
+        "clicking a search filter in inactive Pane 1 must activate and filter Pane 1 only"
+    );
+
+    spiral_core::prefs::set_hidden_on_computer("hidden-usb", false);
+}
+
+#[test]
 fn search_filters_adapt_to_location_and_stay_accessible_when_narrow() {
     let ws = TestWorkspace::new();
     ws.write_file("report.txt", b"hello");
