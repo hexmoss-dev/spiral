@@ -483,6 +483,7 @@ card-view = Card View
 operations-percent = Operations ({ $percent }%)
 view = View
 split-view = Split View
+switch-pane = Switch Pane
 grid = Grid
 list = List
 columns = Columns

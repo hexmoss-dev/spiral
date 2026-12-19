@@ -2388,6 +2388,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
             activate: Rc::new(move |dev: &DiskDevice| {
                 Message::ActivateDevice(id, Box::new(dev.clone()))
             }),
+            open_new_tab: None,
             eject: Some(Rc::new(move |dev: &DiskDevice| {
                 Message::EjectDevice(id, Box::new(dev.clone()))
             })),

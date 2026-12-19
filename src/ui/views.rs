@@ -11,9 +11,9 @@ use meridian_toolkit::{
     Align, Axis, Cursor, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font,
     Insets, IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
-    button, check, column, empty, empty_state, fitted_picture, icon, icon_button, label, lazy_grid,
-    level_bar, memo, overlay, paint, popover_card, row, scroll, spinner, table, themed_icon,
-    wrap_box,
+    button, check, column, empty, empty_state, first_fitting, fitted_picture, icon, icon_button,
+    label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row, scroll, spinner, table,
+    themed_icon, wrap_box,
 };
 
 use crate::disks::{DeviceGroup, DeviceOp, DiskDevice};
@@ -310,6 +310,10 @@ fn build_pane(
     .on_zoom(zoomed)
 }
 
+fn in_pane(win_id: WindowId, pane_idx: usize, msg: Message) -> Message {
+    Message::InPane(win_id, pane_idx, Box::new(msg))
+}
+
 fn pane_files(
     win_id: WindowId,
     pane_idx: usize,
@@ -322,34 +326,56 @@ fn pane_files(
     if pane.location == Location::Computer {
         let actions = ComputerActions {
             activate: Rc::new(move |dev: &DiskDevice| {
-                Message::ActivateDevice(win_id, Box::new(dev.clone()))
+                in_pane(
+                    win_id,
+                    pane_idx,
+                    Message::ActivateDevice(win_id, Box::new(dev.clone())),
+                )
             }),
+            open_new_tab: Some(Rc::new(move |dev: &DiskDevice| {
+                dev.mount_point
+                    .as_ref()
+                    .map(|mp| Message::NewTab(win_id, Some(Location::Path(mp.clone()))))
+            })),
             eject: Some(Rc::new(move |dev: &DiskDevice| {
                 Message::EjectDevice(win_id, Box::new(dev.clone()))
             })),
             menu: Some(Rc::new(move |dev: &DiskDevice, hidden, at| {
-                Message::OpenComputerTileMenu(win_id, Box::new(dev.clone()), hidden, at)
+                in_pane(
+                    win_id,
+                    pane_idx,
+                    Message::OpenComputerTileMenu(win_id, Box::new(dev.clone()), hidden, at),
+                )
             })),
             show_hidden: Some((
                 pane.computer_show_hidden,
-                Message::ToggleComputerShowHidden(win_id),
+                in_pane(win_id, pane_idx, Message::ToggleComputerShowHidden(win_id)),
             )),
             on_drop: Some(Rc::new(move |dev: &DiskDevice, ev: DropEvent| {
                 let mp = dev.mount_point.as_ref()?;
                 dropped_files(win_id, &Location::Path(mp.clone()), ev)
             })),
             ask_drop: crate::prefs::ask_on_drop(),
-            connect_server: Some(Message::OpenConnectServer(win_id)),
+            connect_server: Some(in_pane(
+                win_id,
+                pane_idx,
+                Message::OpenConnectServer(win_id),
+            )),
             busy_devices: Rc::clone(busy_devices),
         };
         return computer_page(devices, pane.computer_list_mode, actions)
             .focusable(true)
+            .focus_within()
             .key(pane_focus_key(win_id, pane_idx));
     }
 
     let network_banner = (pane.location == Location::Network).then(|| {
         let connect_btn = button(tr!("connect-to-server-ellipsis"))
-            .on_press(Message::OpenConnectServer(win_id))
+            .on_press(in_pane(
+                win_id,
+                pane_idx,
+                Message::OpenConnectServer(win_id),
+            ))
             .key("connect-to-server");
         row![empty().expand_width(), connect_btn]
             .margin(Insets {
@@ -365,12 +391,12 @@ fn pane_files(
         let has_sel = !pane.selection.is_empty();
         let restore = has_sel.then(|| {
             button(tr!("restore"))
-                .on_press(Message::RestoreSelected(win_id))
+                .on_press(in_pane(win_id, pane_idx, Message::RestoreSelected(win_id)))
                 .key("restore")
         });
         let empty_btn = button(tr!("empty-trash"))
             .destructive()
-            .on_press(Message::AskEmptyTrash(win_id))
+            .on_press(in_pane(win_id, pane_idx, Message::AskEmptyTrash(win_id)))
             .key("empty-trash");
         overlay![
             row![
@@ -406,7 +432,7 @@ fn pane_files(
 
     let search_filters = pane
         .search_open
-        .then(|| build_search_filters(win_id, pane))
+        .then(|| build_search_filters(win_id, pane_idx, pane))
         .flatten();
 
     let main_area: View<Message> = if let Some(err) = &pane.error {
@@ -571,7 +597,7 @@ fn filter_dropdown(
     let menu = column(choices.into_iter().map(|(text, chosen, msg)| {
         let item = overlay![
             row![
-                label(text)
+                label(text.clone())
                     .align(Align::Start, Align::Center)
                     .expand_width(),
                 icon("object-select-symbolic", 16.0)
@@ -588,6 +614,7 @@ fn filter_dropdown(
         .pressed_background(paint::LIST_ROW_PRESSED)
         .on_press(msg)
         .role(Role::MenuItemRadio)
+        .accessible_name(text)
         .toggled(chosen);
         if chosen { item.autofocus() } else { item }
     }))
@@ -597,7 +624,7 @@ fn filter_dropdown(
     let pill_h = metrics.small_button;
     overlay![
         row![
-            label(current)
+            label(current.clone())
                 .font(Font::SMALL.bold())
                 .align(Align::Start, Align::Center),
             icon("pan-down-symbolic", 14.0).align(Align::Center, Align::Center),
@@ -622,6 +649,7 @@ fn filter_dropdown(
     .pressed_background(Paint::Foreground(0.18))
     .color_transition(Spring::QUICK)
     .role(Role::ComboBox)
+    .accessible_name(current)
     .popover_on_press(Side::Bottom, popover_card(menu).key((key, "menu")), None)
     .align(Align::Start, Align::Center)
     .key(key)
@@ -647,7 +675,11 @@ fn filter_pill<T: Copy + PartialEq>(
     filter_dropdown(current_label, current != default, items, key)
 }
 
-fn build_search_filters(win_id: WindowId, pane: &PaneState) -> Option<View<Message>> {
+fn build_search_filters(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+) -> Option<View<Message>> {
     if matches!(pane.location, Location::Network | Location::RemoteHost(_)) {
         return None;
     }
@@ -677,14 +709,14 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> Option<View<Messa
             &kinds,
             pane.search.kind,
             SearchKind::Any,
-            |k| Message::SearchKindChanged(win_id, k),
+            |k| in_pane(win_id, pane_idx, Message::SearchKindChanged(win_id, k)),
             "filter-kind",
         ),
         filter_pill(
             &dates,
             pane.search.date,
             SearchDate::Any,
-            |d| Message::SearchDateChanged(win_id, d),
+            |d| in_pane(win_id, pane_idx, Message::SearchDateChanged(win_id, d)),
             "filter-date",
         ),
     ];
@@ -699,7 +731,7 @@ fn build_search_filters(win_id: WindowId, pane: &PaneState) -> Option<View<Messa
             &matches,
             pane.search.match_mode,
             SearchMatch::Name,
-            |m| Message::SearchMatchChanged(win_id, m),
+            |m| in_pane(win_id, pane_idx, Message::SearchMatchChanged(win_id, m)),
             "filter-match",
         ));
     }
@@ -1805,7 +1837,11 @@ fn build_list_table(
             .get(s.column)
             .and_then(|k| *k)
             .map_or(Message::Noop, |sort| {
-                Message::SetSort(win_id, sort, !s.ascending)
+                in_pane(
+                    win_id,
+                    pane_idx,
+                    Message::SetSort(win_id, sort, !s.ascending),
+                )
             })
     })
     .on_press(move |at, keys| Message::ItemClick(win_id, pane_idx, at, keys))
@@ -1831,6 +1867,7 @@ fn build_list_table(
         )
     })
     .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
+    .on_scrolled_bounds(move |bounds| Message::ListScrolled(win_id, pane_idx, bounds.offset))
     .on_step(cursor, move |to, keys| {
         Message::Step(win_id, pane_idx, to, keys)
     });
@@ -1839,7 +1876,7 @@ fn build_list_table(
         Some(at) => tbl.scroll_into_view(at, at, key.stepped).into(),
         None => tbl.into(),
     };
-    tbl.focus_within().key(list_table_key(
+    tbl.key(list_table_key(
         key.pane_id,
         key.listed_at.clone(),
         key.has_search_results,
@@ -2362,6 +2399,8 @@ fn here_column(
 
 /// What a press on a drive tells.
 pub(crate) type DevicePress<M> = Rc<dyn Fn(&DiskDevice) -> M>;
+/// What a middle-click on a drive tells when it can open in a tab.
+pub(crate) type DeviceTab<M> = Rc<dyn Fn(&DiskDevice) -> Option<M>>;
 /// What asking for a drive's menu tells, given whether the drive is hidden
 /// and where it was asked for.
 pub(crate) type DeviceMenu<M> = Rc<dyn Fn(&DiskDevice, bool, (f32, f32)) -> M>;
@@ -2372,6 +2411,7 @@ pub(crate) type DeviceDrop<M> = Rc<dyn Fn(&DiskDevice, DropEvent) -> Option<M>>;
 /// What the controls of a Computer page tell.
 pub(crate) struct ComputerActions<M> {
     pub activate: DevicePress<M>,
+    pub open_new_tab: Option<DeviceTab<M>>,
     pub eject: Option<DevicePress<M>>,
     pub menu: Option<DeviceMenu<M>>,
     /// Whether drives hidden from the page show, and what turns that over;
@@ -2390,6 +2430,7 @@ where
     fn clone(&self) -> Self {
         Self {
             activate: Rc::clone(&self.activate),
+            open_new_tab: self.open_new_tab.clone(),
             eject: self.eject.clone(),
             menu: self.menu.clone(),
             show_hidden: self.show_hidden.clone(),
@@ -2399,6 +2440,89 @@ where
             busy_devices: Rc::clone(&self.busy_devices),
         }
     }
+}
+
+fn computer_identity_row<M: 'static>(
+    info: &crate::disks::OsSummary,
+    min_text_w: f32,
+) -> meridian_toolkit::Row<M> {
+    row![
+        themed_icon([info.logo.clone()], 40.0).align(Align::Center, Align::Center),
+        column![
+            label(info.hostname.clone())
+                .font(Font::TITLE)
+                .ellipsize()
+                .align(Align::Start, Align::Center),
+            label(info.pretty_os.clone())
+                .font(Font::SMALL)
+                .opacity(DIM)
+                .ellipsize()
+                .align(Align::Start, Align::Center),
+        ]
+        .spacing(2.0)
+        .min_size(min_text_w, 0.0)
+        .expand_width(),
+    ]
+    .spacing(14.0)
+}
+
+fn computer_storage_meter<M: 'static>(used_frac: f32, text: String, wide: bool) -> View<M> {
+    let bar = level_bar(used_frac, 1.0)
+        .danger_at(0.9)
+        .key("computer-storage-bar");
+    let (bar, align) = if wide {
+        (bar.min_width(140.0).max_width(220.0), Align::End)
+    } else {
+        (bar, Align::Start)
+    };
+    column![
+        bar,
+        label(text)
+            .font(Font::SMALL)
+            .opacity(DIM)
+            .ellipsize()
+            .align(align, Align::Center),
+    ]
+    .spacing(4.0)
+    .align(align, Align::Center)
+    .into()
+}
+
+fn computer_summary_card<M: Clone + 'static>(devices: &[DiskDevice]) -> View<M> {
+    let info = crate::disks::os_summary();
+    let (total_free, total_size) = total_local_storage(devices);
+    let header: View<M> = if total_size > 0 {
+        #[expect(clippy::cast_precision_loss, reason = "share of storage")]
+        let used_frac = (total_size.saturating_sub(total_free)) as f32 / total_size.max(1) as f32;
+        let text = tr!(
+            "free-free-of-total",
+            free = crate::prefs::size(total_free),
+            total = crate::prefs::size(total_size)
+        );
+        let wide = row![
+            computer_identity_row(&info, 120.0).expand_width(),
+            computer_storage_meter(used_frac, text.clone(), true),
+        ]
+        .spacing(14.0)
+        .margin(Insets::all(16.0));
+        let compact = column![
+            computer_identity_row(&info, 0.0),
+            computer_storage_meter(used_frac, text, false),
+        ]
+        .spacing(10.0)
+        .margin(Insets::all(16.0));
+        first_fitting([View::from(wide), View::from(compact)]).expand_width()
+    } else {
+        computer_identity_row(&info, 0.0)
+            .margin(Insets::all(16.0))
+            .into()
+    };
+    overlay![header]
+        .radius(14.0)
+        .background(paint::CARD)
+        .border(1.0, Paint::Foreground(meridian_style::LINE))
+        .key("computer-summary")
+        .into()
 }
 
 /// The drives of the computer by kind, as cards or a list.
@@ -2417,55 +2541,7 @@ pub(crate) fn computer_page<M: Clone + 'static>(
     let mut sections_views: Vec<View<M>> = Vec::new();
 
     if crate::prefs::with_views(|v| v.show_computer_summary) {
-        let info = crate::disks::os_summary();
-        let (total_free, total_size) = total_local_storage(devices);
-        let storage_summary: Option<View<M>> = (total_size > 0).then(|| {
-            #[expect(clippy::cast_precision_loss, reason = "share of storage")]
-            let used_frac =
-                (total_size.saturating_sub(total_free)) as f32 / total_size.max(1) as f32;
-            let text = tr!(
-                "free-free-of-total",
-                free = crate::prefs::size(total_free),
-                total = crate::prefs::size(total_size)
-            );
-            column![
-                level_bar(used_frac, 1.0)
-                    .danger_at(0.9)
-                    .min_width(140.0)
-                    .max_width(220.0),
-                label(text)
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .align(Align::End, Align::Center),
-            ]
-            .spacing(4.0)
-            .align(Align::End, Align::Center)
-            .into()
-        });
-        let header = row![
-            themed_icon([info.logo], 40.0).align(Align::Center, Align::Center),
-            column![
-                label(info.hostname)
-                    .font(Font::TITLE)
-                    .align(Align::Start, Align::Center),
-                label(info.pretty_os)
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .align(Align::Start, Align::Center),
-            ]
-            .spacing(2.0)
-            .expand_width(),
-            ..storage_summary,
-        ]
-        .spacing(14.0)
-        .margin(Insets::all(16.0));
-        sections_views.push(
-            overlay![header]
-                .radius(14.0)
-                .background(paint::CARD)
-                .border(1.0, Paint::Foreground(meridian_style::LINE))
-                .into(),
-        );
+        sections_views.push(computer_summary_card(devices));
     }
 
     let groups = [
@@ -2682,7 +2758,11 @@ fn device_tile<M: Clone + 'static>(
         .hover_background(paint::LIST_ROW_HOVER)
         .pressed_background(paint::LIST_ROW_PRESSED)
         .tooltip(dev.tooltip())
+        .accessible_name(dev.name.clone())
         .on_press((actions.activate)(dev));
+    if let Some(msg) = actions.open_new_tab.as_ref().and_then(|f| f(dev)) {
+        card = card.on_middle_press(msg);
+    }
     if let Some(menu) = actions.menu.clone() {
         let dev = dev.clone();
         card = card.on_secondary_press(move |x, y| menu(&dev, is_hidden, (x, y)));
@@ -3157,7 +3237,7 @@ pub(crate) mod tests {
         };
         let wide = probe_sizes(600.0, 200.0, move || {
             let pane = build_pane();
-            let filters = build_search_filters(WindowId(1), &pane)
+            let filters = build_search_filters(WindowId(1), 0, &pane)
                 .expect("path folder renders search filters")
                 .on_sized(|w, h| size_msg(0, w, h));
             meridian_toolkit::column![filters, empty().expand()]
@@ -3166,7 +3246,7 @@ pub(crate) mod tests {
         });
         let narrow = probe_sizes(220.0, 200.0, move || {
             let pane = build_pane();
-            let filters = build_search_filters(WindowId(1), &pane)
+            let filters = build_search_filters(WindowId(1), 0, &pane)
                 .expect("path folder renders search filters")
                 .on_sized(|w, h| size_msg(0, w, h));
             meridian_toolkit::column![filters, empty().expand()]
@@ -3831,5 +3911,109 @@ pub(crate) mod tests {
                 metrics.menu_item
             );
         }
+    }
+
+    #[test]
+    fn computer_page_fits_narrow_split_pane_without_clipping_and_keeps_fixed_grid_when_wide() {
+        let make_dev = |id: &str, name: &str| DiskDevice {
+            id: id.to_owned(),
+            object_path: None,
+            drive_path: None,
+            encrypted_path: None,
+            name: name.to_owned(),
+            mount_point: Some(PathBuf::from(format!("/mnt/{id}"))),
+            device_path: Some(format!("/dev/{id}")),
+            fs_type: "ext4".to_owned(),
+            icon_name: "drive-harddisk".to_owned(),
+            group: DeviceGroup::Local,
+            is_system: id == "sys",
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: id != "sys",
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: Some(120 << 30),
+            total_bytes: Some(512 << 30),
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+        let devices = vec![
+            make_dev("sys", "System Partition With Very Long Name"),
+            make_dev("data1", "Workspace NVMe Storage"),
+            make_dev("data2", "Backup Archive Volume"),
+        ];
+        let build_for = |devs: Vec<DiskDevice>| {
+            let actions = ComputerActions {
+                activate: Rc::new(|_| Message::Noop),
+                open_new_tab: None,
+                eject: Some(Rc::new(|_| Message::Noop)),
+                menu: None,
+                show_hidden: None,
+                on_drop: None,
+                ask_drop: false,
+                connect_server: None,
+                busy_devices: Rc::default(),
+            };
+            computer_page(&devs, false, actions)
+        };
+
+        for split_w in [240.0_f32, 440.0_f32] {
+            let devs = devices.clone();
+            let driver = meridian_toolkit::testing::Driver::with_size(split_w, 600.0, |_| {
+                StyleProbe::new(meridian_style::Choices::default(), move || {
+                    build_for(devs.clone())
+                })
+            });
+            let summary_rect = driver
+                .drawn_background_of_key("computer-summary")
+                .expect("summary card drawn in split pane")
+                .rect;
+            assert!(
+                summary_rect.x >= 0.0 && summary_rect.x + summary_rect.width <= split_w + 0.5,
+                "split_w={split_w}: summary card overflowed split pane ({summary_rect:?})"
+            );
+            let bar_rect = driver
+                .drawn_background_of_key("computer-storage-bar")
+                .expect("storage bar drawn in split pane")
+                .rect;
+            assert!(
+                bar_rect.x >= summary_rect.x
+                    && bar_rect.x + bar_rect.width <= summary_rect.x + summary_rect.width + 0.5,
+                "split_w={split_w}: storage bar overflowed summary card (bar={bar_rect:?}, summary={summary_rect:?})"
+            );
+            let rect = driver
+                .drawn_background_of_key(("disk", "data1".to_owned()))
+                .expect("disk tile drawn in split pane")
+                .rect;
+            assert!(
+                rect.x >= 0.0 && rect.x + rect.width <= split_w + 0.5,
+                "split_w={split_w}: device card clipped past split pane border ({rect:?})"
+            );
+            assert!(
+                rect.width >= split_w - 44.0,
+                "split_w={split_w}: single-column device card should fill available line width ({rect:?})"
+            );
+        }
+
+        let wide_devs = devices;
+        let wide_driver = meridian_toolkit::testing::Driver::with_size(1040.0, 600.0, |_| {
+            StyleProbe::new(meridian_style::Choices::default(), move || {
+                build_for(wide_devs.clone())
+            })
+        });
+        let wide_rect = wide_driver
+            .drawn_background_of_key(("disk", "data1".to_owned()))
+            .expect("disk tile drawn in wide window")
+            .rect;
+        assert!(
+            (wide_rect.width - DEVICE_TILE.0).abs() < 1.0,
+            "wide multi-column card must keep fixed {} px width (got {})",
+            DEVICE_TILE.0,
+            wide_rect.width
+        );
     }
 }

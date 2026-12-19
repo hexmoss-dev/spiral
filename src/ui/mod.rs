@@ -98,6 +98,7 @@ pub struct SpiralApp {
     devices: Rc<Vec<DiskDevice>>,
     busy_devices: Rc<HashMap<String, disks::DeviceOp>>,
     pending_device_actions: HashMap<String, PendingDeviceAction>,
+    device_mount_targets: HashMap<String, (WindowId, usize, usize)>,
     device_op_tokens: HashMap<String, u64>,
     next_device_op_token: u64,
     device_slow_timers: HashMap<String, meridian_toolkit::Timer>,
@@ -281,6 +282,8 @@ impl SpiralApp {
         };
         self.pending_device_actions
             .retain(|key, _| still_present(key));
+        self.device_mount_targets
+            .retain(|key, _| still_present(key));
         self.device_op_tokens.retain(|key, _| still_present(key));
         self.device_slow_timers.retain(|key, _| still_present(key));
         self.device_slow_notified
@@ -394,6 +397,7 @@ impl SpiralApp {
             devices,
             busy_devices: Rc::new(HashMap::new()),
             pending_device_actions: HashMap::new(),
+            device_mount_targets: HashMap::new(),
             device_op_tokens: HashMap::new(),
             next_device_op_token: 0,
             device_slow_timers: HashMap::new(),
@@ -453,6 +457,7 @@ impl SpiralApp {
             devices: Rc::new(Vec::new()),
             busy_devices: Rc::new(HashMap::new()),
             pending_device_actions: HashMap::new(),
+            device_mount_targets: HashMap::new(),
             device_op_tokens: HashMap::new(),
             next_device_op_token: 0,
             device_slow_timers: HashMap::new(),
@@ -533,6 +538,11 @@ impl SpiralApp {
         self.asking.front().map(|a| &a.question)
     }
 
+    #[doc(hidden)]
+    pub fn devices_generation(&self) -> u64 {
+        self.devices_generation
+    }
+
     fn default_start_location() -> Location {
         if crate::prefs::start_at_computer() {
             Location::Computer
@@ -583,6 +593,7 @@ impl SpiralApp {
                     (tr!("previous-tab"), vec!["<Control>Page_Up".into()]),
                     (tr!("reopen-closed-tab"), vec!["<Control><Shift>t".into()]),
                     (tr!("split-view"), vec!["F3".into()]),
+                    (tr!("switch-pane"), vec!["F6".into()]),
                     (tr!("grid-view"), vec!["<Control>1".into()]),
                     (tr!("list-view"), vec!["<Control>2".into()]),
                     (tr!("column-view"), vec!["<Control>3".into()]),
@@ -607,6 +618,8 @@ impl SpiralApp {
                     (tr!("copy-2"), vec!["<Control>c".into()]),
                     (tr!("cut"), vec!["<Control>x".into()]),
                     (tr!("paste"), vec!["<Control>v".into()]),
+                    (tr!("copy-to-other-pane"), vec!["<Control><Shift>c".into()]),
+                    (tr!("move-to-other-pane"), vec!["<Control><Shift>x".into()]),
                     (tr!("move-to-trash"), vec!["Delete".into()]),
                     (tr!("delete-permanently"), vec!["<Shift>Delete".into()]),
                     (tr!("undo"), vec!["<Control>z".into()]),
@@ -1565,6 +1578,9 @@ impl SpiralApp {
 
     pub(super) fn refresh_devices_async(&mut self) {
         self.devices_generation = self.devices_generation.wrapping_add(1);
+        if self.display.is_none() {
+            return;
+        }
         let generation = self.devices_generation;
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
@@ -2064,11 +2080,20 @@ impl SpiralApp {
                 self.sender.focus(views::pane_focus_key(win_id, pane_idx));
             }
             ViewMode::List => {
+                let entries = pane.visible_entries();
                 let target = pane
                     .cursor
                     .as_ref()
-                    .filter(|c| pane.visible_entries().iter().any(|e| &e.path == *c))
-                    .cloned();
+                    .filter(|c| entries.iter().any(|e| &e.path == *c))
+                    .cloned()
+                    .or_else(|| {
+                        #[expect(clippy::cast_precision_loss, reason = "clamped icon size")]
+                        let icon_size = pane.list_zoom.clamp(16, 64) as f32;
+                        let pitch = views::list_row_height(icon_size) + views::list_row_spacing();
+                        let first_visible = ((pane.list_scroll_y / pitch).ceil().max(0.0) as usize)
+                            .min(entries.len().saturating_sub(1));
+                        entries.get(first_visible).map(|e| e.path.clone())
+                    });
                 if let Some(path) = target {
                     self.sender
                         .focus(views::list_row_key(win_id, pane_idx, &path));
@@ -2909,6 +2934,32 @@ impl SpiralApp {
         .options(options)
     }
 
+    fn sync_narrow_split_tabs(tabs: &mut [TabState], was_narrow: bool, narrow: bool) -> bool {
+        let mut switched = false;
+        if !was_narrow && narrow {
+            for tab in tabs.iter_mut().filter(|t| t.panes.len() > 1) {
+                tab.narrow_restore_pane = Some(tab.active_pane);
+                if tab.active_pane != 0 {
+                    tab.pane_mut().cancel_location_edit();
+                    tab.active_pane = 0;
+                    switched = true;
+                }
+            }
+        } else if was_narrow && !narrow {
+            for tab in tabs {
+                if let Some(prev) = tab.narrow_restore_pane.take()
+                    && prev < tab.panes.len()
+                    && tab.active_pane != prev
+                {
+                    tab.pane_mut().cancel_location_edit();
+                    tab.active_pane = prev;
+                    switched = true;
+                }
+            }
+        }
+        switched
+    }
+
     fn on_window_changed(
         &mut self,
         wid: WindowId,
@@ -2920,10 +2971,12 @@ impl SpiralApp {
         let mut save_maximized = None;
         let mut needs_redraw = false;
         let mut mark_active = false;
+        let mut pane_switched = false;
         if let Some(w) = self.win_mut(wid) {
             let prev_narrow = w.narrow;
             w.window_size = Some((width, height));
             w.narrow = width < 600.0;
+            pane_switched = Self::sync_narrow_split_tabs(&mut w.tabs, prev_narrow, w.narrow);
             needs_redraw = w.narrow != prev_narrow || w.dialog.is_some();
             if w.kind == WindowKind::Window {
                 mark_active = active;
@@ -2939,6 +2992,9 @@ impl SpiralApp {
                     }
                 }
             }
+        }
+        if pane_switched {
+            self.refresh_details_metadata(wid);
         }
         if mark_active {
             self.active_window = Some(wid);
@@ -3098,24 +3154,31 @@ impl SpiralApp {
             return;
         }
         let needs_hidden = select.iter().any(|p| is_hidden_path(p));
-        let Some(tab_idx) = self.win_mut(wid).map(|w| {
+        let Some((tab_idx, is_split)) = self.win_mut(wid).map(|w| {
             if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
                 w.dialog = None;
             }
-            let mut tab = TabState::new(target);
+            let is_split = w.tabs.first().is_some_and(|t| t.panes.len() > 1);
+            let mut tab = TabState::new(target.clone());
             if needs_hidden {
                 tab.pane_mut().show_hidden = true;
             }
             if !select.is_empty() {
                 tab.pane_mut().show_once_read(select);
             }
+            if is_split {
+                tab.panes.push(PaneState::new(target));
+            }
             w.tabs.push(tab);
             w.active_tab = w.tabs.len() - 1;
-            w.active_tab
+            (w.active_tab, is_split)
         }) else {
             return;
         };
         self.load_pane(wid, tab_idx, 0);
+        if is_split {
+            self.load_pane(wid, tab_idx, 1);
+        }
     }
 
     fn on_open_tab_overview(&mut self, wid: WindowId) {
@@ -3305,38 +3368,73 @@ impl SpiralApp {
     }
 
     fn on_toggle_split_pane(&mut self, wid: WindowId) {
-        let load = self.win_mut(wid).and_then(|w| {
-            let ti = w.active_tab;
+        let (loads, focus_pane) = self
+            .win_mut(wid)
+            .map(|w| {
+                let active_ti = w.active_tab;
+                let was_split = w.tab().panes.len() > 1;
+                let mut loads = Vec::new();
+                if was_split {
+                    for tab in &mut w.tabs {
+                        tab.panes.truncate(1);
+                        tab.active_pane = 0;
+                        tab.narrow_restore_pane = None;
+                    }
+                    crate::prefs::change_window(|wp| wp.split_view = false);
+                    (loads, Some(0))
+                } else {
+                    for (ti, tab) in w.tabs.iter_mut().enumerate() {
+                        if tab.panes.len() < 2 {
+                            let loc = tab.panes[0].location.clone();
+                            tab.panes.push(PaneState::new(loc));
+                            loads.push((ti, 1));
+                        }
+                        if ti == active_ti && !w.narrow {
+                            tab.active_pane = 1;
+                        }
+                    }
+                    crate::prefs::change_window(|wp| wp.split_view = true);
+                    (loads, (!w.narrow).then_some(1))
+                }
+            })
+            .unwrap_or_default();
+        for (ti, pi) in loads {
+            self.load_pane(wid, ti, pi);
+        }
+        self.refresh_details_metadata(wid);
+        if let Some(pi) = focus_pane
+            && self
+                .win(wid)
+                .is_some_and(|w| w.kind == WindowKind::Window && w.dialog.is_none())
+        {
+            self.focus_pane_files(wid, pi);
+        }
+    }
+
+    fn activate_pane(&mut self, wid: WindowId, pane_idx: usize) {
+        let changed = self.win_mut(wid).is_some_and(|w| {
             let tab = w.tab_mut();
-            if tab.panes.len() > 1 {
-                tab.panes.truncate(1);
-                tab.active_pane = 0;
-                crate::prefs::change_window(|wp| wp.split_view = false);
-                None
+            if pane_idx < tab.panes.len() && tab.active_pane != pane_idx {
+                tab.pane_mut().cancel_location_edit();
+                tab.active_pane = pane_idx;
+                true
             } else {
-                let loc = tab.panes[0].location.clone();
-                tab.panes.push(PaneState::new(loc));
-                tab.active_pane = 1;
-                crate::prefs::change_window(|wp| wp.split_view = true);
-                Some((ti, 1))
+                false
             }
         });
-        if let Some((ti, pi)) = load {
-            self.load_pane(wid, ti, pi);
+        if changed {
+            self.refresh_details_metadata(wid);
         }
     }
 
     fn on_focus_pane(&mut self, wid: WindowId, pane_idx: usize) {
-        if let Some(w) = self.win_mut(wid) {
-            let tab = w.tab_mut();
-            if pane_idx < tab.panes.len() {
-                if tab.active_pane != pane_idx {
-                    tab.pane_mut().cancel_location_edit();
-                }
-                tab.active_pane = pane_idx;
-            }
+        self.activate_pane(wid, pane_idx);
+        let should_focus = self.win(wid).is_some_and(|w| {
+            w.kind == WindowKind::Window && w.dialog.is_none() && pane_idx < w.tab().panes.len()
+        });
+        if should_focus {
+            self.focus_pane_files(wid, pane_idx);
         }
-        self.refresh_details_metadata(wid);
     }
 
     fn on_drag_split(&mut self, wid: WindowId, drag: DragStep) {
@@ -3774,6 +3872,18 @@ impl SpiralApp {
             let pane = w.pane_mut();
             if pane.location == Location::Computer {
                 pane.computer_list_mode = !pane.computer_list_mode;
+                if crate::prefs::remember_view() {
+                    crate::prefs::set_remembered_view(
+                        &pane.location.to_uri(),
+                        if pane.computer_list_mode {
+                            ViewMode::List
+                        } else {
+                            ViewMode::Grid
+                        },
+                        pane.sort_key,
+                        pane.sort_reversed,
+                    );
+                }
             } else {
                 pane.view_mode = pane.view_mode.next();
                 pane.unfold();
@@ -3797,7 +3907,19 @@ impl SpiralApp {
                 match mode {
                     ViewMode::Grid => pane.computer_list_mode = false,
                     ViewMode::List => pane.computer_list_mode = true,
-                    ViewMode::Columns => {}
+                    ViewMode::Columns => return,
+                }
+                if crate::prefs::remember_view() {
+                    crate::prefs::set_remembered_view(
+                        &pane.location.to_uri(),
+                        if pane.computer_list_mode {
+                            ViewMode::List
+                        } else {
+                            ViewMode::Grid
+                        },
+                        pane.sort_key,
+                        pane.sort_reversed,
+                    );
                 }
             } else {
                 pane.view_mode = mode;
@@ -4463,14 +4585,20 @@ impl SpiralApp {
         let Some((dest, sources)) = self.win_mut(wid).and_then(|w| {
             w.context_menu = None;
             let tab = w.tab();
+            if w.narrow || tab.panes.len() < 2 || w.pane().location == Location::Trash {
+                return None;
+            }
             let other = tab.panes.get(1 - tab.active_pane.min(1))?;
             let dest = other.location.as_path()?.to_path_buf();
             Some((dest, w.pane().selected_paths()))
         }) else {
             return;
         };
-        let pairs: Vec<(PathBuf, PathBuf)> =
-            sources.into_iter().map(|s| (s, dest.clone())).collect();
+        let pairs: Vec<(PathBuf, PathBuf)> = sources
+            .into_iter()
+            .filter(|s| !is_move || (s != &dest && s.parent() != Some(dest.as_path())))
+            .map(|s| (s, dest.clone()))
+            .collect();
         if !pairs.is_empty() {
             self.start_job(wid, JobKind::Transfer { pairs, is_move });
         }
@@ -4962,13 +5090,19 @@ impl SpiralApp {
             if let Some(obj) = dev.object_path
                 && let Some(w) = self.win_mut(wid)
             {
+                let (ti, pi) = (w.active_tab, w.tab().active_pane);
                 w.dialog = Some(WindowDialog::UnlockDevice {
-                    object_path: obj,
+                    object_path: obj.clone(),
                     name: dev.name,
                     passphrase: meridian_toolkit::Secret::default(),
                 });
+                self.device_mount_targets.insert(obj, (wid, ti, pi));
             }
         } else if let Some(obj) = dev.object_path {
+            if let Some(w) = self.win(wid) {
+                self.device_mount_targets
+                    .insert(obj.clone(), (wid, w.active_tab, w.tab().active_pane));
+            }
             self.set_device_busy(obj.clone(), disks::DeviceOp::Mounting);
             let sender = self.sender.clone();
             meridian_loop::Task::start(async move {
@@ -5264,12 +5398,27 @@ impl SpiralApp {
     }
 
     fn on_device_mounted(&mut self, wid: WindowId, busy_key: String, res: Result<PathBuf, String>) {
+        let target = self.device_mount_targets.remove(&busy_key);
         self.clear_device_busy(&[busy_key]);
         self.refresh_devices_async();
         match res {
             Ok(mp) => {
                 if self.desktop.is_some() {
                     desktop::open_in_files(&Location::Path(mp));
+                } else if let Some((target_wid, ti, pi)) = target
+                    && target_wid == wid
+                    && let Some(w) = self.win(wid)
+                    && ti < w.tabs.len()
+                    && pi < w.tabs[ti].panes.len()
+                {
+                    if ti == w.active_tab {
+                        self.navigate_pane(wid, pi, Location::Path(mp));
+                    } else {
+                        if let Some(w) = self.win_mut(wid) {
+                            w.tabs[ti].panes[pi].push_location(Location::Path(mp));
+                        }
+                        self.load_pane(wid, ti, pi);
+                    }
                 } else {
                     let pi = self.win(wid).map_or(0, |w| w.tab().active_pane);
                     self.navigate_pane(wid, pi, Location::Path(mp));
@@ -7031,6 +7180,14 @@ impl SpiralApp {
             }
             Message::ZoomPane(wid, pane_idx, steps) => self.on_zoom_pane(wid, pane_idx, steps),
             Message::ZoomReset(wid) => self.on_zoom_reset(wid),
+            Message::ListScrolled(wid, pane_idx, offset) => {
+                if let Some(pane) = self
+                    .win_mut(wid)
+                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+                {
+                    pane.list_scroll_y = offset;
+                }
+            }
             other => return Some(other),
         }
         None
@@ -7776,6 +7933,11 @@ impl SpiralApp {
     }
 
     fn handle(&mut self, message: Message) {
+        if let Message::InPane(wid, pane_idx, inner) = message {
+            self.activate_pane(wid, pane_idx);
+            self.handle(*inner);
+            return;
+        }
         let Some(message) = self.route_workspace_messages(message) else {
             return;
         };
@@ -7856,6 +8018,15 @@ impl App for SpiralApp {
                 let changed = self.clock_24h != clock_24h;
                 self.clock_24h = clock_24h;
                 changed
+            }
+            Message::ListScrolled(wid, pane_idx, offset) => {
+                if let Some(pane) = self
+                    .win_mut(wid)
+                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+                {
+                    pane.list_scroll_y = offset;
+                }
+                false
             }
             Message::DevicesChanged => {
                 self.refresh_devices_async();
@@ -8055,6 +8226,11 @@ fn window_shortcuts(mut body: Body<Message>, win: &WindowState) -> Body<Message>
         ("<Control>c", Message::CopySelected(wid)),
         ("<Control>x", Message::CutSelected(wid)),
         ("<Control>v", Message::Paste(wid)),
+        (
+            "<Control><Shift>c",
+            Message::TransferToOtherPane(wid, false),
+        ),
+        ("<Control><Shift>x", Message::TransferToOtherPane(wid, true)),
         ("<Control>a", Message::SelectAll(wid)),
         ("<Control>space", Message::ToggleCursor(wid)),
         ("<Control>z", Message::Undo(wid)),
@@ -8111,6 +8287,10 @@ fn window_shortcuts(mut body: Body<Message>, win: &WindowState) -> Body<Message>
         );
     for tab in 0..tabs.min(9) {
         body = body.shortcut(&format!("<Alt>{}", tab + 1), Message::SelectTab(wid, tab));
+    }
+    if win.tab().panes.len() > 1 && !win.narrow {
+        let other = 1 - win.tab().active_pane.min(1);
+        body = body.shortcut("F6", Message::FocusPane(wid, other));
     }
     if pane.searching || pane.loading {
         body = body.shortcut("Escape", Message::Stop(wid));

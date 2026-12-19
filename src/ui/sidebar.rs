@@ -643,6 +643,7 @@ fn device_row(
     if dev.is_mounted
         && let Some(dest) = loc
     {
+        item = item.on_middle_press(Message::NewTab(win_id, Some(dest.clone())));
         let opens = Message::Navigate(win_id, ctx.active_pane, dest.clone());
         item = drop_highlight(takes_files(item, win_id, dest, Some(opens)));
     }

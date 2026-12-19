@@ -320,6 +320,7 @@ pub struct PaneState {
     pub cursor: Option<PathBuf>,
     /// Bumped each time the keys move, to bring the cursor into sight.
     pub stepped: u64,
+    pub list_scroll_y: f32,
     /// Whether the current folder read started from opening or switching folders.
     pub navigating: bool,
     /// Former cursor row index saved across an in-place reload when items move or vanish.
@@ -371,19 +372,36 @@ pub struct LeftSearch {
 
 impl PaneState {
     pub fn new(location: Location) -> Self {
-        let (view_mode, sort_key, sort_reversed, show_hidden, grid_zoom, list_zoom) =
-            crate::prefs::with_views(|v| {
-                let (vm, sk, sr) = if v.remember_view {
-                    crate::prefs::remembered_view(&location.to_uri()).unwrap_or((
-                        v.view_mode,
-                        v.sort_key,
-                        v.sort_reversed,
-                    ))
-                } else {
-                    (v.view_mode, v.sort_key, v.sort_reversed)
-                };
-                (vm, sk, sr, v.show_hidden, v.grid_zoom, v.list_zoom)
-            });
+        let is_computer = location == Location::Computer;
+        let (
+            view_mode,
+            computer_list_mode,
+            sort_key,
+            sort_reversed,
+            show_hidden,
+            grid_zoom,
+            list_zoom,
+        ) = crate::prefs::with_views(|v| {
+            let remembered = v
+                .remember_view
+                .then(|| crate::prefs::remembered_view(&location.to_uri()))
+                .flatten();
+            let computer_list =
+                is_computer && remembered.is_some_and(|(m, _, _)| m == ViewMode::List);
+            let (vm, sk, sr) = match remembered {
+                Some((m, sk, sr)) if !is_computer => (m, sk, sr),
+                _ => (v.view_mode, v.sort_key, v.sort_reversed),
+            };
+            (
+                vm,
+                computer_list,
+                sk,
+                sr,
+                v.show_hidden,
+                v.grid_zoom,
+                v.list_zoom,
+            )
+        });
         Self {
             id: NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed),
             history: vec![location.clone()],
@@ -412,7 +430,7 @@ impl PaneState {
             tree_depths: Rc::new(Vec::new()),
             grid_zoom,
             list_zoom,
-            computer_list_mode: false,
+            computer_list_mode,
             computer_show_hidden: false,
             last_click: None,
             pending_select: Vec::new(),
@@ -424,6 +442,7 @@ impl PaneState {
             resized_from: None,
             cursor: None,
             stepped: 0,
+            list_scroll_y: 0.0,
             navigating: true,
             reload_anchor: None,
             load_gen: 0,
@@ -861,6 +880,7 @@ impl PaneState {
         self.search_results = None;
         self.search = SearchQuery::default();
         self.cursor = None;
+        self.list_scroll_y = 0.0;
         self.cancel_location_edit();
         self.expanded_dirs.clear();
         self.expanded_children.clear();
@@ -874,9 +894,13 @@ impl PaneState {
         if crate::prefs::remember_view()
             && let Some((mode, sort, rev)) = crate::prefs::remembered_view(&self.location.to_uri())
         {
-            self.view_mode = mode;
-            self.sort_key = sort;
-            self.sort_reversed = rev;
+            if self.location == Location::Computer {
+                self.computer_list_mode = mode == ViewMode::List;
+            } else {
+                self.view_mode = mode;
+                self.sort_key = sort;
+                self.sort_reversed = rev;
+            }
         }
     }
 }
@@ -899,6 +923,7 @@ pub struct TabState {
     pub split_ratio: f32,
     pub split_width: f32,
     pub split_drag_from: Option<f32>,
+    pub narrow_restore_pane: Option<usize>,
 }
 
 impl TabState {
@@ -910,6 +935,7 @@ impl TabState {
             split_ratio: 0.5,
             split_width: 0.0,
             split_drag_from: None,
+            narrow_restore_pane: None,
         }
     }
 
@@ -1203,6 +1229,8 @@ pub enum Message {
     RestoreClosedTab(WindowId),
     ToggleSplitPane(WindowId),
     FocusPane(WindowId, usize),
+    InPane(WindowId, usize, Box<Message>),
+    ListScrolled(WindowId, usize, f32),
     SplitSized(WindowId, f32),
     DragSplit(WindowId, DragStep),
 
