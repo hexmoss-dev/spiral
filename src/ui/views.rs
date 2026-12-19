@@ -213,9 +213,14 @@ fn split_panes(
     let tab = win.tab();
     let divider_w = split_divider_width();
     let available = (tab.split_width - divider_w).max(0.0);
-    let left_w = (available > 0.0).then(|| {
-        let max_left = (available - 160.0).max(160.0);
-        (available * tab.split_ratio).round().clamp(160.0, max_left)
+    let widths = (available > 0.0).then(|| {
+        let min_pane = (available * 0.5).min(160.0);
+        let max_left = (available - min_pane).max(min_pane);
+        let left = (available * tab.split_ratio)
+            .round()
+            .clamp(min_pane, max_left);
+        let right = (available - left).max(0.0);
+        (left, right)
     });
     let mut children: Vec<View<Message>> = Vec::new();
     for (idx, pane) in tab.panes.iter().enumerate() {
@@ -223,14 +228,24 @@ fn split_panes(
             children.push(split_divider(win.id, divider_w));
         }
         let active = idx == tab.active_pane;
-        let mut pane_view =
-            build_pane(win.id, idx, active, pane, devices, busy_devices, marks).radius(12.0);
+        let pane_w = widths.map(|(left, right)| if idx == 0 { left } else { right });
+        let mut pane_view = build_pane(
+            win.id,
+            idx,
+            active,
+            pane,
+            pane_w,
+            devices,
+            busy_devices,
+            marks,
+        )
+        .radius(12.0);
         if active {
             pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
         }
-        let pane_view = match (idx, left_w) {
-            (0, Some(width)) => pane_view.fixed_width(width).expand_height(),
-            _ => pane_view.expand(),
+        let pane_view = match pane_w {
+            Some(width) => pane_view.fixed_width(width).expand_height(),
+            None => pane_view.expand(),
         };
         children.push(
             pane_view
@@ -275,6 +290,7 @@ pub fn build_content(
             tab.active_pane,
             true,
             tab.pane(),
+            None,
             devices,
             busy_devices,
             marks,
@@ -284,11 +300,16 @@ pub fn build_content(
     column![..tabs_strip, body.expand()].expand().into()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pane renderer carries split geometry and shared file state"
+)]
 fn build_pane(
     win_id: WindowId,
     pane_idx: usize,
     is_active: bool,
     pane: &PaneState,
+    pane_width: Option<f32>,
     devices: &[DiskDevice],
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
@@ -303,6 +324,7 @@ fn build_pane(
         pane_idx,
         is_active,
         pane,
+        pane_width,
         devices,
         busy_devices,
         marks,
@@ -314,11 +336,16 @@ fn in_pane(win_id: WindowId, pane_idx: usize, msg: Message) -> Message {
     Message::InPane(win_id, pane_idx, Box::new(msg))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pane content builder carries split geometry and shared file state"
+)]
 fn pane_files(
     win_id: WindowId,
     pane_idx: usize,
     is_active: bool,
     pane: &PaneState,
+    pane_width: Option<f32>,
     devices: &[DiskDevice],
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
@@ -363,7 +390,7 @@ fn pane_files(
             )),
             busy_devices: Rc::clone(busy_devices),
         };
-        return computer_page(devices, pane.computer_list_mode, actions)
+        return computer_page(devices, pane.computer_list_mode, pane_width, actions)
             .focusable(true)
             .focus_within()
             .key(pane_focus_key(win_id, pane_idx));
@@ -2525,10 +2552,14 @@ fn computer_summary_card<M: Clone + 'static>(devices: &[DiskDevice]) -> View<M> 
         .into()
 }
 
+/// Minimum pane width where `lazy_grid` with `DEVICE_TILE` and page margins fits cleanly.
+const COMPUTER_GRID_MIN_WIDTH: f32 = DEVICE_TILE.0 + 40.0;
+
 /// The drives of the computer by kind, as cards or a list.
 pub(crate) fn computer_page<M: Clone + 'static>(
     devices: &[DiskDevice],
     list_mode: bool,
+    pane_width: Option<f32>,
     actions: ComputerActions<M>,
 ) -> View<M> {
     let hidden = crate::prefs::hidden_on_computer();
@@ -2537,6 +2568,8 @@ pub(crate) fn computer_page<M: Clone + 'static>(
         .as_ref()
         .is_some_and(|(shown, _)| *shown);
     let is_hidden = |id: &str| hidden.iter().any(|h| h == id);
+    let compact_pane = pane_width.is_some_and(|w| w < COMPUTER_GRID_MIN_WIDTH);
+    let page_margin = if compact_pane { 14.0 } else { 20.0 };
 
     let mut sections_views: Vec<View<M>> = Vec::new();
 
@@ -2572,18 +2605,32 @@ pub(crate) fn computer_page<M: Clone + 'static>(
             continue;
         }
         let heading_view: View<M> = if let Some(btn) = connect_btn {
-            row![
-                label(heading)
-                    .font(Font::HEADING)
-                    .align(Align::Start, Align::Center)
-                    .expand_width(),
-                btn,
-            ]
-            .spacing(8.0)
-            .into()
+            if compact_pane {
+                column![
+                    label(heading)
+                        .font(Font::HEADING)
+                        .ellipsize()
+                        .align(Align::Start, Align::Center),
+                    btn.align(Align::Start, Align::Center),
+                ]
+                .spacing(6.0)
+                .into()
+            } else {
+                row![
+                    label(heading)
+                        .font(Font::HEADING)
+                        .ellipsize()
+                        .align(Align::Start, Align::Center)
+                        .expand_width(),
+                    btn,
+                ]
+                .spacing(8.0)
+                .into()
+            }
         } else {
             label(heading)
                 .font(Font::HEADING)
+                .ellipsize()
                 .align(Align::Start, Align::Center)
                 .into()
         };
@@ -2593,25 +2640,27 @@ pub(crate) fn computer_page<M: Clone + 'static>(
             continue;
         }
 
-        let tiles: Vec<(DiskDevice, bool)> = group_devs
+        let mut seen_keys = HashMap::new();
+        let tiles: Vec<(DiskDevice, bool, String)> = group_devs
             .into_iter()
-            .map(|dev| (dev.clone(), is_hidden(&dev.id)))
+            .map(|dev| {
+                let key = crate::disks::unique_device_key(&dev.id, &mut seen_keys);
+                (dev.clone(), is_hidden(&dev.id), key)
+            })
             .collect();
 
-        let body: View<M> = if list_mode {
-            column(
-                tiles
-                    .iter()
-                    .map(|(dev, hidden)| device_tile(&actions, dev, *hidden, true)),
-            )
-            .spacing(6.0)
+        let body: View<M> = if list_mode || compact_pane {
+            column(tiles.iter().map(|(dev, hidden, key)| {
+                device_tile(&actions, dev, *hidden, list_mode, true, key)
+            }))
+            .spacing(if list_mode { 6.0 } else { 12.0 })
             .into()
         } else {
             let count = tiles.len();
             let actions = actions.clone();
             lazy_grid(1, count, DEVICE_TILE, move |at| {
-                let (dev, hidden) = &tiles[at];
-                device_tile(&actions, dev, *hidden, false)
+                let (dev, hidden, key) = &tiles[at];
+                device_tile(&actions, dev, *hidden, false, false, key)
             })
             .spacing(12.0)
             .fit_columns(1, 4)
@@ -2647,7 +2696,7 @@ pub(crate) fn computer_page<M: Clone + 'static>(
         Axis::Down,
         column(sections_views)
             .spacing(20.0)
-            .margin(Insets::all(20.0)),
+            .margin(Insets::all(page_margin)),
     )
     .expand()
     .into()
@@ -2662,6 +2711,8 @@ fn device_tile<M: Clone + 'static>(
     dev: &DiskDevice,
     is_hidden: bool,
     list_mode: bool,
+    fill_width: bool,
+    tile_key: &str,
 ) -> View<M> {
     let icon_name = if dev.is_encrypted && !dev.is_mounted {
         "changes-prevent-symbolic"
@@ -2704,7 +2755,7 @@ fn device_tile<M: Clone + 'static>(
             spinner()
                 .min_size(16.0, 16.0)
                 .align(Align::Center, Align::Center)
-                .key(("computer-spinner", dev.id.clone())),
+                .key(("computer-spinner", tile_key.to_owned())),
         )
     } else {
         (actions.eject.as_ref())
@@ -2781,13 +2832,13 @@ fn device_tile<M: Clone + 'static>(
         );
     }
 
-    if list_mode {
+    if fill_width {
         card = card.expand_width();
     }
     if is_hidden || !dev.is_mounted {
         card = card.opacity(DISABLED);
     }
-    card.key(("disk", dev.id.clone())).into()
+    card.key(("disk", tile_key.to_owned())).into()
 }
 
 /// Combined `(free, total)` bytes across mounted local filesystems, deduplicated by backing device.
@@ -3946,7 +3997,7 @@ pub(crate) mod tests {
             make_dev("data1", "Workspace NVMe Storage"),
             make_dev("data2", "Backup Archive Volume"),
         ];
-        let build_for = |devs: Vec<DiskDevice>| {
+        let build_for = |devs: Vec<DiskDevice>, pane_width: Option<f32>| {
             let actions = ComputerActions {
                 activate: Rc::new(|_| Message::Noop),
                 open_new_tab: None,
@@ -3958,14 +4009,14 @@ pub(crate) mod tests {
                 connect_server: None,
                 busy_devices: Rc::default(),
             };
-            computer_page(&devs, false, actions)
+            computer_page(&devs, false, pane_width, actions)
         };
 
         for split_w in [240.0_f32, 440.0_f32] {
             let devs = devices.clone();
             let driver = meridian_toolkit::testing::Driver::with_size(split_w, 600.0, |_| {
                 StyleProbe::new(meridian_style::Choices::default(), move || {
-                    build_for(devs.clone())
+                    build_for(devs.clone(), Some(split_w))
                 })
             });
             let summary_rect = driver
@@ -4002,7 +4053,7 @@ pub(crate) mod tests {
         let wide_devs = devices;
         let wide_driver = meridian_toolkit::testing::Driver::with_size(1040.0, 600.0, |_| {
             StyleProbe::new(meridian_style::Choices::default(), move || {
-                build_for(wide_devs.clone())
+                build_for(wide_devs.clone(), Some(1040.0))
             })
         });
         let wide_rect = wide_driver
