@@ -1282,6 +1282,307 @@ fn search_ranks_current_folder_exact_and_prefix_hits_ahead_of_deeper_paths() {
 }
 
 #[test]
+fn open_item_location_from_same_folder_search_returns_to_search_on_back_and_guards_trash() {
+    use meridian_toolkit::OpenTarget;
+
+    let ws = TestWorkspace::new();
+    populate_large_dir(&ws, "", 80);
+    let target = ws.path("item_075.txt");
+    let next_target = ws.path("item_076.txt");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "item_0".into()));
+    wait_search_done(&mut driver);
+
+    let idx = index_of(&driver, "item_075.txt");
+    driver.send(Message::ItemClick(wid, 0, idx, Modifiers::default()));
+    driver.send(Message::OpenItemLocation(wid, false));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        !pane.search_open
+            && pane.selected_paths() == [target.clone()]
+            && pane.cursor.as_ref() == Some(&target)
+    }));
+    assert!(driver.shows("item_075.txt"));
+
+    // Returning via Backspace restores the search results at row 75 with focus on results.
+    driver.send(Message::BackOrUp(wid));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.search_open
+            && pane.search.text == "item_0"
+            && pane.selected_paths() == [target.clone()]
+            && pane.cursor.as_ref() == Some(&target)
+    }));
+    assert!(
+        driver.shows("item_075.txt"),
+        "returning to search must keep deep result row scrolled into sight"
+    );
+    driver.shortcut("Down");
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![next_target],
+        "focus must return to search results rather than the search input"
+    );
+
+    // CLI positional file target without --select opens parent folder and selects the file.
+    driver.send(Message::OpenArguments(vec![target.display().to_string()]));
+    driver.send(Message::OpenTargets(vec![OpenTarget::Path(target.clone())]));
+    driver.run_until("second window revealed file target", |d| {
+        d.with(|app| app.windows().len() == 2 && !app.windows()[1].pane().loading)
+    });
+    assert!(driver.with(|app| {
+        let pane = app.windows()[1].pane();
+        pane.location == Location::Path(ws.root().to_path_buf())
+            && pane.selected_paths() == [target.clone()]
+            && pane.cursor.as_ref() == Some(&target)
+    }));
+    let wid2 = driver.with(|app| app.windows()[1].id);
+    driver.send(Message::CloseWindow(wid2));
+
+    // OpenItemLocation inside Trash must not navigate into raw trash storage directories.
+    let mut trashed_entry = file_utils::inspect_path(&target, false).unwrap();
+    trashed_entry.trash_original = Some(ws.path("restored.txt"));
+    let next_gen = driver.with(|app| app.windows()[0].pane().load_gen) + 1;
+    let sender = driver.sender();
+    sender.send(Message::Navigate(wid, 0, Location::Trash));
+    sender.send(Message::FolderLoaded {
+        win: wid,
+        tab: 0,
+        pane: 0,
+        generation: next_gen,
+        entries: vec![trashed_entry],
+        error: None,
+        finished: true,
+    });
+    driver.settle();
+    driver.send(Message::ItemClick(wid, 0, 0, Modifiers::default()));
+    driver.send(Message::OpenItemLocation(wid, false));
+    driver.send(Message::OpenItemLocation(wid, true));
+    assert_eq!(
+        driver.with(|app| (
+            app.windows()[0].tabs.len(),
+            app.windows()[0].pane().location.clone()
+        )),
+        (1, Location::Trash)
+    );
+}
+
+#[test]
+fn new_tab_and_new_window_isolate_scroll_reveal_file_targets_and_focus_files() {
+    let ws = TestWorkspace::new();
+    populate_large_dir(&ws, "", 80);
+    let sub = ws.create_dir("sub");
+    populate_large_dir(&ws, "sub/", 80);
+    let target_file = sub.join("item_075.txt");
+    let broken_link = sub.join("zzz_broken_link");
+    std::os::unix::fs::symlink(sub.join("missing_target"), &broken_link).unwrap();
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+
+    // Scroll Tab 0 to bottom and select item_079.txt, then open Tab 1 at the same folder.
+    driver.scroll(4000.0);
+    assert!(driver.shows("item_079.txt"));
+    assert!(!driver.shows("item_000.txt"));
+    let bottom_idx = index_of(&driver, "item_079.txt");
+    driver.send(Message::ItemClick(wid, 0, bottom_idx, Modifiers::default()));
+
+    driver.send(Message::NewTab(wid, None));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    assert!(
+        driver.shows("item_000.txt") && !driver.shows("item_079.txt"),
+        "newly opened tab at the same folder must start scrolled at the top"
+    );
+
+    // Switching back to Tab 0 restores Tab 0's cursor position at the bottom.
+    driver.send(Message::SelectTab(wid, 0));
+    assert!(
+        driver.shows("item_079.txt"),
+        "switching back to first tab must restore its independent position"
+    );
+
+    // NewTab with a file path opens parent folder and selects, scrolls, and focuses the file.
+    driver.send(Message::NewTab(
+        wid,
+        Some(Location::Path(target_file.clone())),
+    ));
+    wait_loaded(&mut driver, &Location::Path(sub.clone()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.location == Location::Path(sub.clone())
+            && pane.selected_paths() == [target_file.clone()]
+            && pane.cursor.as_ref() == Some(&target_file)
+    }));
+    assert!(driver.shows("item_075.txt"));
+    driver.shortcut("Down");
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![sub.join("item_076.txt")]
+    );
+
+    // NewWindow with a broken symlink path opens parent folder and selects the link.
+    driver.send(Message::NewWindow(Some(Location::Path(
+        broken_link.clone(),
+    ))));
+    driver.run_until("second window loaded parent for broken symlink", |d| {
+        d.with(|app| app.windows().len() == 2 && !app.windows()[1].pane().loading)
+    });
+    assert!(driver.with(|app| {
+        let pane = app.windows()[1].pane();
+        pane.location == Location::Path(sub.clone())
+            && pane.selected_paths() == [broken_link.clone()]
+            && pane.cursor.as_ref() == Some(&broken_link)
+    }));
+    let wid2 = driver.with(|app| app.windows()[1].id);
+    driver.send(Message::CloseWindow(wid2));
+
+    // Navigating to a folder while focus was on toolbar/sidebar moves focus to the pane's files.
+    driver.focus(&tr!("search"));
+    assert_eq!(driver.focused().as_deref(), Some(tr!("search").as_str()));
+    driver.send(Message::Navigate(
+        wid,
+        0,
+        Location::Path(ws.root().to_path_buf()),
+    ));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    assert_ne!(
+        driver.focused().as_deref(),
+        Some(tr!("search").as_str()),
+        "opening a folder must move keyboard focus out of toolbar/sidebar to the pane"
+    );
+}
+
+#[test]
+fn copy_and_move_select_and_scroll_arrived_files_in_target_pane_and_keep_source_cursor() {
+    let ws = TestWorkspace::new();
+    let src = ws.create_dir("src");
+    let dst = ws.create_dir("dst");
+    populate_large_dir(&ws, "src/", 80);
+    for i in 0..80 {
+        ws.write_file(&format!("dst/dest_{i:03}.txt"), b"d");
+    }
+    let copied_src = ws.write_file("src/zzz_copied.txt", b"copy");
+
+    let (mut driver, wid) = spawn_browser(&src);
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.send(Message::ToggleSplitPane(wid));
+    driver.send(Message::Navigate(wid, 1, Location::Path(dst.clone())));
+    driver.run_until("right split pane loaded dst", |d| {
+        d.with(|app| {
+            let p1 = &app.windows()[0].tab().panes[1];
+            p1.location == Location::Path(dst.clone()) && p1.listed && !p1.loading
+        })
+    });
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+
+    // Focus Pane 0 and copy zzz_copied.txt to Pane 1: Pane 1 must select and scroll it into view.
+    driver.send(Message::FocusPane(wid, 0));
+    let copy_idx = index_of(&driver, "zzz_copied.txt");
+    driver.send(Message::ItemClick(wid, 0, copy_idx, Modifiers::default()));
+    driver.send(Message::TransferToOtherPane(wid, false));
+    wait_jobs_idle(&mut driver);
+    let landed_copy = dst.join("zzz_copied.txt");
+    driver.run_until("right pane reloaded with copied item selected", |d| {
+        d.with(|app| {
+            let p1 = &app.windows()[0].tab().panes[1];
+            !p1.loading && p1.selected_paths() == [landed_copy.clone()]
+        })
+    });
+    assert!(
+        driver.shows("zzz_copied.txt"),
+        "destination split pane must scroll arrived copied file into sight"
+    );
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![copied_src]
+    );
+
+    // Move item_040.txt from Pane 0 to Pane 1: Pane 0's cursor stays at neighbor item_041.txt.
+    let move_idx = index_of(&driver, "item_040.txt");
+    driver.send(Message::ItemClick(wid, 0, move_idx, Modifiers::default()));
+    driver.send(Message::TransferToOtherPane(wid, true));
+    wait_jobs_idle(&mut driver);
+    let landed_move = dst.join("item_040.txt");
+    driver.run_until("both panes reloaded after move", |d| {
+        d.with(|app| {
+            let tab = app.windows()[0].tab();
+            !tab.panes[0].loading
+                && !tab.panes[1].loading
+                && tab.panes[1].selected_paths() == [landed_move.clone()]
+        })
+    });
+    assert_eq!(
+        driver.with(|app| app.windows()[0].tab().panes[0].cursor.clone()),
+        Some(src.join("item_041.txt")),
+        "moving an item out of source pane must advance cursor to its neighbor instead of losing position"
+    );
+}
+
+#[test]
+fn returning_to_deep_search_result_and_going_up_keep_scroll_selection_and_focus() {
+    let ws = TestWorkspace::new();
+    for i in 0..80 {
+        ws.create_dir(&format!("dir_{i:03}"));
+        ws.write_file(&format!("dir_{i:03}/match_{i:03}.txt"), b"hit");
+    }
+    let deep_dir = ws.path("dir_075");
+    let deep_hit = ws.path("dir_075/match_075.txt");
+    let next_hit = ws.path("dir_076/match_076.txt");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::SearchInput(wid, "match_".into()));
+    wait_search_done(&mut driver);
+
+    let hit_idx = index_of(&driver, "match_075.txt");
+    driver.send(Message::ItemClick(wid, 0, hit_idx, Modifiers::default()));
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![deep_hit.clone()]
+    );
+    driver.send(Message::OpenItemLocation(wid, false));
+    wait_loaded(&mut driver, &Location::Path(deep_dir.clone()));
+
+    // Alt+Left back to search must scroll row 75 into sight and focus the results list.
+    driver.send(Message::GoBack(wid));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![deep_hit]
+    );
+    assert!(
+        driver.shows("match_075.txt"),
+        "returning to search must scroll row 75 into sight"
+    );
+    driver.shortcut("Down");
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().selected_paths()),
+        vec![next_hit],
+        "Down after returning to search must step results instead of being stolen by search entry"
+    );
+
+    // Clear search, enter dir_075, then GoUp (Alt+Up) must select and scroll dir_075 into sight.
+    driver.send(Message::ClearSearch(wid));
+    driver.send(Message::Navigate(wid, 0, Location::Path(deep_dir.clone())));
+    wait_loaded(&mut driver, &Location::Path(deep_dir.clone()));
+    driver.send(Message::GoUp(wid));
+    wait_loaded(&mut driver, &Location::Path(ws.root().to_path_buf()));
+    assert!(driver.with(|app| {
+        let pane = app.windows()[0].pane();
+        pane.selected_paths() == [deep_dir.clone()] && pane.cursor.as_ref() == Some(&deep_dir)
+    }));
+    assert!(
+        driver.shows("dir_075"),
+        "going up to parent folder must scroll the child folder we came from into sight"
+    );
+}
+
+#[test]
 fn search_filters_adapt_to_location_and_stay_accessible_when_narrow() {
     let ws = TestWorkspace::new();
     ws.write_file("report.txt", b"hello");
