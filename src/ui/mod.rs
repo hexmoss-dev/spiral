@@ -13693,11 +13693,20 @@ mod tests {
         select_first_two(&mut driver, wid, 1);
 
         let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
-        let split_pane_rect = driver
-            .drawn_background_of_key(("pane", 1_usize))
-            .expect("active split pane border drawn")
+        let split_divider = driver
+            .drawn_background_of_key("split-divider-line")
+            .expect("split divider line drawn")
             .rect;
-        assert!(split_pane_rect.y.abs() < 0.5);
+        assert!(
+            split_divider.y >= toolbar_h - 0.5,
+            "split divider y={} must clear toolbar ({toolbar_h})",
+            split_divider.y
+        );
+        let active_indicator = driver
+            .drawn_background_of_key("active-pane-indicator")
+            .expect("active split pane indicator drawn")
+            .rect;
+        assert!(active_indicator.y > toolbar_h);
 
         let split_filter = driver
             .drawn_background_of_key("filter-kind")

@@ -2394,31 +2394,36 @@ fn split_pane_computer_fits_within_window_across_narrow_split_widths() {
         driver.run_until("split pane resized", |d| {
             d.with(|app| app.windows()[0].window_size == Some((width, 720.0)))
         });
-        let pane_rect = driver
-            .drawn_background_of_key(("pane", 1_usize))
-            .expect("active Computer split pane border drawn")
+        let indicator = driver
+            .drawn_background_of_key("active-pane-indicator")
+            .expect("active Computer split pane indicator drawn")
             .rect;
+        let divider = driver
+            .drawn_background_of_key("split-divider-line")
+            .expect("split divider line drawn")
+            .rect;
+        let pane_left = indicator.x - 16.0;
+        let pane_right = indicator.x + indicator.width + 16.0;
         assert!(
-            pane_rect.x >= 0.0 && pane_rect.x + pane_rect.width <= width + 0.5,
-            "width={width}: right split pane overflowed window ({pane_rect:?})"
+            pane_left >= divider.x - 0.5 && pane_right <= width + 0.5,
+            "width={width}: right split pane overflowed window ([{pane_left}, {pane_right}], divider={divider:?})"
         );
         let summary_rect = driver
             .drawn_background_of_key("computer-summary")
             .expect("computer summary drawn in split pane")
             .rect;
         assert!(
-            summary_rect.x >= pane_rect.x - 0.5
-                && summary_rect.x + summary_rect.width <= pane_rect.x + pane_rect.width + 0.5,
-            "width={width}: summary card overflowed split pane (summary={summary_rect:?}, pane={pane_rect:?})"
+            summary_rect.x >= pane_left - 0.5
+                && summary_rect.x + summary_rect.width <= pane_right + 0.5,
+            "width={width}: summary card overflowed split pane (summary={summary_rect:?}, pane=[{pane_left}, {pane_right}])"
         );
         let disk_rect = driver
             .drawn_background_of_key(("disk", "data-1".to_owned()))
             .expect("device tile drawn in split pane")
             .rect;
         assert!(
-            disk_rect.x >= pane_rect.x - 0.5
-                && disk_rect.x + disk_rect.width <= pane_rect.x + pane_rect.width + 0.5,
-            "width={width}: device card overflowed split pane (disk={disk_rect:?}, pane={pane_rect:?})"
+            disk_rect.x >= pane_left - 0.5 && disk_rect.x + disk_rect.width <= pane_right + 0.5,
+            "width={width}: device card overflowed split pane (disk={disk_rect:?}, pane=[{pane_left}, {pane_right}])"
         );
     }
 
@@ -2430,21 +2435,27 @@ fn split_pane_computer_fits_within_window_across_narrow_split_widths() {
     driver.run_until("left Computer split pane resized", |d| {
         d.with(|app| app.windows()[0].window_size == Some((760.0, 720.0)))
     });
-    let left_pane = driver
-        .drawn_background_of_key(("pane", 0_usize))
-        .expect("active left Computer split pane border drawn")
+    let left_indicator = driver
+        .drawn_background_of_key("active-pane-indicator")
+        .expect("active left Computer split pane indicator drawn")
         .rect;
+    let divider = driver
+        .drawn_background_of_key("split-divider-line")
+        .expect("split divider line drawn")
+        .rect;
+    let left_pane_left = left_indicator.x - 16.0;
+    let left_pane_right = left_indicator.x + left_indicator.width + 16.0;
     let left_disk = driver
         .drawn_background_of_key(("disk", "data-1".to_owned()))
         .expect("left pane device card drawn")
         .rect;
     assert!(
-        left_pane.x >= 0.0 && left_pane.x + left_pane.width <= 760.0 + 0.5,
-        "left Computer split pane overflowed window ({left_pane:?})"
+        left_pane_left >= 0.0 && left_pane_right <= divider.x + 0.5,
+        "left Computer split pane overflowed window ([{left_pane_left}, {left_pane_right}], divider={divider:?})"
     );
     assert!(
-        left_disk.x >= left_pane.x - 0.5
-            && left_disk.x + left_disk.width <= left_pane.x + left_pane.width + 0.5,
-        "left pane device card overflowed split pane (disk={left_disk:?}, pane={left_pane:?})"
+        left_disk.x >= left_pane_left - 0.5
+            && left_disk.x + left_disk.width <= left_pane_right + 0.5,
+        "left pane device card overflowed split pane (disk={left_disk:?}, pane=[{left_pane_left}, {left_pane_right}])"
     );
 }
