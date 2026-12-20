@@ -3677,6 +3677,7 @@ impl SpiralApp {
                 Some((true, pane_idx, false))
             } else {
                 pane.end_search();
+                pane.search_filters_height = None;
                 pane.search = crate::search::SearchQuery::default();
                 Some((false, pane_idx, false))
             }
@@ -3736,6 +3737,7 @@ impl SpiralApp {
             let pane = w.pane_mut();
             pane.end_search();
             pane.search_open = false;
+            pane.search_filters_height = None;
             pane.search = crate::search::SearchQuery::default();
             pane_idx
         });
@@ -7105,6 +7107,18 @@ impl SpiralApp {
             Message::SearchKindChanged(wid, kind) => self.on_search_kind_changed(wid, kind),
             Message::SearchDateChanged(wid, date) => self.on_search_date_changed(wid, date),
             Message::SearchMatchChanged(wid, mode) => self.on_search_match_changed(wid, mode),
+            Message::SearchFiltersSized(wid, pane_idx, height) => {
+                if let Some(pane) = self
+                    .win_mut(wid)
+                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+                    && height > 0.0
+                    && pane
+                        .search_filters_height
+                        .is_none_or(|prev| (prev - height).abs() > 0.5)
+                {
+                    pane.search_filters_height = Some(height);
+                }
+            }
             Message::ClearSearch(wid) => self.on_clear_search(wid),
             Message::FocusSearchResults(wid) => self.on_focus_search_results(wid),
             other => return Some(other),
