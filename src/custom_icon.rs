@@ -207,12 +207,22 @@ static KEPT: LazyLock<Kept> = LazyLock::new(|| {
 
 /// The picture set as `folder`'s icon, while it is there.
 pub fn of(folder: &Path) -> Option<PathBuf> {
-    of_in(&KEPT, folder)
+    of_in_with_xattrs(&KEPT, folder, None)
 }
 
+pub(crate) fn of_with_xattrs(folder: &Path, supports_xattrs: bool) -> Option<PathBuf> {
+    of_in_with_xattrs(&KEPT, folder, Some(supports_xattrs))
+}
+
+#[cfg(test)]
 fn of_in(kept: &Kept, folder: &Path) -> Option<PathBuf> {
+    of_in_with_xattrs(kept, folder, None)
+}
+
+fn of_in_with_xattrs(kept: &Kept, folder: &Path, supports_xattrs: Option<bool>) -> Option<PathBuf> {
     let mut value = [0u8; 4096];
-    let picture = if crate::disks::supports_xattrs(folder) {
+    let has_xattrs = supports_xattrs.unwrap_or_else(|| crate::disks::supports_xattrs(folder));
+    let picture = if has_xattrs {
         match rustix::fs::getxattr(folder, ATTRIBUTE, &mut value) {
             Ok(read) => PathBuf::from(OsStr::from_bytes(&value[..read])),
             Err(_) => kept.of(folder)?,

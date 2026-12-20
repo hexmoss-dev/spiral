@@ -1,7 +1,7 @@
 //! Recursive filename and text-content search with kind and date filters.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jiff::{Span, Timestamp, tz::TimeZone};
+use meridian_desktop::mime::Database as MimeDb;
 
 use crate::enums::SortKey;
 use crate::file_utils::{self, FileEntry};
@@ -133,6 +134,102 @@ impl SearchQuery {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RankOptions {
+    sort_key: SortKey,
+    sort_reversed: bool,
+    folders_first: bool,
+}
+
+struct EntryRankKey {
+    depth: usize,
+    match_rank: u8,
+    type_desc: Option<String>,
+}
+
+fn build_rank_keys(
+    entries: &[FileEntry],
+    root: Option<&Path>,
+    needle: &str,
+    rank_names: bool,
+    sort_key: SortKey,
+) -> Vec<EntryRankKey> {
+    let type_descs =
+        (sort_key == SortKey::Type).then(|| file_utils::precompute_type_descriptions(entries));
+    entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| EntryRankKey {
+            depth: entry_depth(&entry.path, root),
+            match_rank: if rank_names {
+                entry_match_rank(entry, needle)
+            } else {
+                0
+            },
+            type_desc: type_descs.as_ref().map(|descs| descs[idx].clone()),
+        })
+        .collect()
+}
+
+fn cmp_with_keys(
+    a: &FileEntry,
+    ka: &EntryRankKey,
+    b: &FileEntry,
+    kb: &EntryRankKey,
+    opts: RankOptions,
+) -> CmpOrdering {
+    let depth_ord = ka.depth.cmp(&kb.depth);
+    if depth_ord != CmpOrdering::Equal {
+        return depth_ord;
+    }
+    let rank_ord = ka.match_rank.cmp(&kb.match_rank);
+    if rank_ord != CmpOrdering::Equal {
+        return rank_ord;
+    }
+    if opts.sort_key == SortKey::Type {
+        if opts.folders_first && a.is_dir != b.is_dir {
+            return if a.is_dir {
+                CmpOrdering::Less
+            } else {
+                CmpOrdering::Greater
+            };
+        }
+        let ord = ka
+            .type_desc
+            .as_deref()
+            .cmp(&kb.type_desc.as_deref())
+            .then_with(|| file_utils::natural_cmp(&a.display_name, &b.display_name));
+        let ord = if opts.sort_reversed {
+            ord.reverse()
+        } else {
+            ord
+        };
+        return ord.then_with(|| a.path.cmp(&b.path));
+    }
+    file_utils::cmp_entries(a, b, opts.sort_key, opts.sort_reversed, opts.folders_first)
+}
+
+fn cmp_entry_direct(
+    a: &FileEntry,
+    b: &FileEntry,
+    root: Option<&Path>,
+    needle: &str,
+    rank_names: bool,
+    opts: RankOptions,
+) -> CmpOrdering {
+    let depth_ord = entry_depth(&a.path, root).cmp(&entry_depth(&b.path, root));
+    if depth_ord != CmpOrdering::Equal {
+        return depth_ord;
+    }
+    if rank_names {
+        let rank_ord = entry_match_rank(a, needle).cmp(&entry_match_rank(b, needle));
+        if rank_ord != CmpOrdering::Equal {
+            return rank_ord;
+        }
+    }
+    file_utils::cmp_entries(a, b, opts.sort_key, opts.sort_reversed, opts.folders_first)
+}
+
 /// Ranks search results by directory depth relative to `root` first, then
 /// filename match quality (`exact`, `stem`, `prefix`, `word-prefix`,
 /// `substring`, `content-only`), breaking ties with the active view sort.
@@ -144,21 +241,120 @@ pub fn sort_results(
     sort_reversed: bool,
     folders_first: bool,
 ) {
+    if entries.len() < 2 {
+        return;
+    }
     let needle = query.text.trim().to_lowercase();
     let rank_names = !needle.is_empty() && query.match_mode != SearchMatch::Content;
-    entries.sort_unstable_by(|a, b| {
-        let depth_ord = entry_depth(&a.path, root).cmp(&entry_depth(&b.path, root));
-        if depth_ord != CmpOrdering::Equal {
-            return depth_ord;
-        }
-        if rank_names {
-            let rank_ord = entry_match_rank(a, &needle).cmp(&entry_match_rank(b, &needle));
-            if rank_ord != CmpOrdering::Equal {
-                return rank_ord;
-            }
-        }
-        file_utils::cmp_entries(a, b, sort_key, sort_reversed, folders_first)
+    let opts = RankOptions {
+        sort_key,
+        sort_reversed,
+        folders_first,
+    };
+    let keys = build_rank_keys(entries, root, &needle, rank_names, sort_key);
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&ia, &ib| {
+        cmp_with_keys(&entries[ia], &keys[ia], &entries[ib], &keys[ib], opts)
     });
+    file_utils::apply_permutation(entries, &order);
+}
+
+/// Deduplicates `incoming` against `results`, ranks `incoming`, and merges it
+/// into already-ranked `results` without re-sorting shallower depths.
+pub fn merge_results(
+    results: &mut Vec<FileEntry>,
+    incoming: Vec<FileEntry>,
+    root: Option<&Path>,
+    query: &SearchQuery,
+    sort_key: SortKey,
+    sort_reversed: bool,
+    folders_first: bool,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    let mut fresh = if results.is_empty() {
+        incoming
+    } else {
+        let existing: HashSet<&Path> = results.iter().map(|e| e.path.as_path()).collect();
+        incoming
+            .into_iter()
+            .filter(|e| !existing.contains(e.path.as_path()))
+            .collect()
+    };
+    if fresh.is_empty() {
+        return;
+    }
+    sort_results(
+        &mut fresh,
+        root,
+        query,
+        sort_key,
+        sort_reversed,
+        folders_first,
+    );
+    fresh.dedup_by(|a, b| a.path == b.path);
+    if results.is_empty() {
+        *results = fresh;
+        return;
+    }
+    let needle = query.text.trim().to_lowercase();
+    let rank_names = !needle.is_empty() && query.match_mode != SearchMatch::Content;
+    let opts = RankOptions {
+        sort_key,
+        sort_reversed,
+        folders_first,
+    };
+    if let Some(last) = results.last()
+        && cmp_entry_direct(last, &fresh[0], root, &needle, rank_names, opts)
+            != CmpOrdering::Greater
+    {
+        results.extend(fresh);
+        return;
+    }
+    let split = results.partition_point(|e| {
+        cmp_entry_direct(e, &fresh[0], root, &needle, rank_names, opts) != CmpOrdering::Greater
+    });
+    let suffix: Vec<FileEntry> = results.drain(split..).collect();
+    merge_sorted_into(results, suffix, fresh, root, &needle, rank_names, opts);
+}
+
+fn merge_sorted_into(
+    results: &mut Vec<FileEntry>,
+    suffix: Vec<FileEntry>,
+    fresh: Vec<FileEntry>,
+    root: Option<&Path>,
+    needle: &str,
+    rank_names: bool,
+    opts: RankOptions,
+) {
+    let suffix_keys = build_rank_keys(&suffix, root, needle, rank_names, opts.sort_key);
+    let fresh_keys = build_rank_keys(&fresh, root, needle, rank_names, opts.sort_key);
+    results.reserve(suffix.len() + fresh.len());
+    let (mut si, mut fi) = (0usize, 0usize);
+    let mut suffix_iter = suffix.into_iter();
+    let mut fresh_iter = fresh.into_iter();
+    let mut next_s = suffix_iter.next();
+    let mut next_f = fresh_iter.next();
+    while let (Some(se), Some(fe)) = (next_s.as_ref(), next_f.as_ref()) {
+        if cmp_with_keys(se, &suffix_keys[si], fe, &fresh_keys[fi], opts) != CmpOrdering::Greater {
+            results.push(next_s.take().expect("checked Some"));
+            si += 1;
+            next_s = suffix_iter.next();
+        } else {
+            results.push(next_f.take().expect("checked Some"));
+            fi += 1;
+            next_f = fresh_iter.next();
+        }
+    }
+    if let Some(se) = next_s {
+        results.push(se);
+        results.extend(suffix_iter);
+    }
+    if let Some(fe) = next_f {
+        results.push(fe);
+        results.extend(fresh_iter);
+    }
 }
 
 fn entry_depth(path: &Path, root: Option<&Path>) -> usize {
@@ -181,8 +377,12 @@ fn entry_match_rank(entry: &FileEntry, needle_lower: &str) -> u8 {
 }
 
 fn name_match_rank(name: &str, needle_lower: &str) -> u8 {
-    if name.is_ascii() && needle_lower.is_ascii() {
-        ascii_name_rank(name, needle_lower)
+    if name.is_ascii() {
+        if needle_lower.is_ascii() {
+            ascii_name_rank(name, needle_lower)
+        } else {
+            5
+        }
     } else {
         unicode_name_rank(name, needle_lower)
     }
@@ -331,8 +531,11 @@ struct WalkContext<'a> {
     needle: String,
     since: Option<Timestamp>,
     read_tags: bool,
+    mime_db: Arc<MimeDb>,
+    xattrs: crate::disks::XattrScope,
     cancel: &'a AtomicBool,
     queue: VecDeque<(PathBuf, usize)>,
+    fold_buf: String,
     scratch: Vec<u8>,
 }
 
@@ -350,8 +553,11 @@ pub fn run(
         needle: query.text.trim().to_lowercase(),
         since: query.date.since(),
         read_tags: crate::prefs::use_tags(),
+        mime_db: file_utils::mime_db(),
+        xattrs: crate::disks::XattrScope::new(),
         cancel,
         queue: VecDeque::from([(root.to_path_buf(), 0usize)]),
+        fold_buf: String::new(),
         scratch: Vec::new(),
     };
     while let Some((dir, depth)) = ctx.queue.pop_front() {
@@ -412,36 +618,127 @@ fn inspect_hit(
     if ctx.query.recursive && is_real_dir {
         ctx.queue.push_back((item.path(), depth + 1));
     }
-    if ctx.query.kind == SearchKind::Folders && !is_real_dir && !file_type.is_symlink() {
+    if !passes_early_dir_kind(ctx.query.kind, is_real_dir, file_type.is_symlink()) {
         return None;
     }
     let by_name = ctx.needle.is_empty()
-        || (ctx.query.match_mode != SearchMatch::Content && contains_folded(&name, &ctx.needle));
+        || (ctx.query.match_mode != SearchMatch::Content
+            && contains_folded_buf(&name, &ctx.needle, &mut ctx.fold_buf));
     if ctx.query.match_mode == SearchMatch::Name && !by_name {
         return None;
     }
+    let mut known_mime = None;
+    if file_type.is_file() && (ctx.query.kind != SearchKind::Any || !by_name) {
+        let mut by_ext = ctx.mime_db.by_name(&name);
+        if by_ext.len() == 1 {
+            let mime = by_ext.pop().expect("length checked");
+            if !matches_mime_kind(&mime, false, ctx.query.kind, &ctx.mime_db) {
+                return None;
+            }
+            if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
+                return None;
+            }
+            known_mime = Some(mime);
+        }
+    }
     let path = item.path();
-    if !by_name && !matches_content_candidate(&path, is_real_dir, ctx) {
+    let mut resolved = None;
+    if ctx.since.is_some() {
+        let pre = file_utils::resolve_path_meta(&path)?;
+        let modified = pre
+            .meta
+            .modified()
+            .ok()
+            .and_then(|t| Timestamp::try_from(t).ok());
+        if !matches_since(modified, ctx.since) {
+            return None;
+        }
+        resolved = Some(pre);
+    }
+    if ctx.query.kind != SearchKind::Any && known_mime.is_none() && !is_real_dir {
+        let mime = ctx.mime_db.guess_file(&path);
+        let is_dir_target = mime == meridian_desktop::mime::FOLDER;
+        if !matches_mime_kind(&mime, is_dir_target, ctx.query.kind, &ctx.mime_db) {
+            return None;
+        }
+        if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
+            return None;
+        }
+        known_mime = Some(mime);
+    }
+    if !by_name
+        && !matches_content_candidate(
+            &path,
+            is_real_dir,
+            resolved.as_ref(),
+            known_mime.as_deref(),
+            ctx,
+        )
+    {
         return None;
     }
-    let &mut (parent_writable, dir_tags) = dir_access.get_or_insert_with(|| {
+    let &mut (parent_writable, dir_xattrs) = dir_access.get_or_insert_with(|| {
         let writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
-        let tags = ctx.read_tags && crate::disks::supports_xattrs(dir);
-        (writable, tags)
+        let xattrs = ctx.xattrs.supports_xattrs(dir);
+        (writable, xattrs)
     });
-    let entry = file_utils::inspect_dir_entry(&path, parent_writable, dir_tags)?;
-    if !matches_kind(&entry, ctx.query.kind) || !matches_since(entry.modified, ctx.since) {
+    let entry_dir_xattrs = if is_real_dir {
+        use std::os::unix::fs::MetadataExt;
+        let dev = resolved.as_ref().map(|pre| pre.meta.dev());
+        Some(match dev {
+            Some(dev_id) => ctx.xattrs.supports_xattrs_with_dev(&path, Some(dev_id)),
+            None => ctx.xattrs.supports_xattrs(&path),
+        })
+    } else {
+        Some(dir_xattrs)
+    };
+    let entry = file_utils::inspect_dir_entry_prechecked(
+        &path,
+        parent_writable,
+        ctx.read_tags && dir_xattrs,
+        entry_dir_xattrs,
+        &ctx.mime_db,
+        resolved,
+        known_mime,
+    )?;
+    if !matches_kind_with(&entry, ctx.query.kind, &ctx.mime_db)
+        || !matches_since(entry.modified, ctx.since)
+    {
         return None;
     }
     Some(entry)
 }
 
-fn matches_content_candidate(path: &Path, is_real_dir: bool, ctx: &mut WalkContext<'_>) -> bool {
+fn passes_early_dir_kind(kind: SearchKind, is_real_dir: bool, is_symlink: bool) -> bool {
+    match kind {
+        SearchKind::Any => true,
+        SearchKind::Folders => is_real_dir || is_symlink,
+        _ => !is_real_dir,
+    }
+}
+
+fn matches_content_candidate(
+    path: &Path,
+    is_real_dir: bool,
+    resolved: Option<&file_utils::ResolvedMeta>,
+    known_mime: Option<&str>,
+    ctx: &mut WalkContext<'_>,
+) -> bool {
     if is_real_dir {
         return false;
     }
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
+    let owned_meta;
+    let meta = if let Some(pre) = resolved {
+        if pre.is_broken_symlink {
+            return false;
+        }
+        &pre.meta
+    } else {
+        let Ok(m) = fs::metadata(path) else {
+            return false;
+        };
+        owned_meta = m;
+        &owned_meta
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > CONTENT_LIMIT {
         return false;
@@ -453,9 +750,16 @@ fn matches_content_candidate(path: &Path, is_real_dir: bool, ctx: &mut WalkConte
     if !matches_since(modified, ctx.since) {
         return false;
     }
-    let mime = file_utils::mime_db().guess_file(path);
-    if !matches_mime_kind(&mime, false, ctx.query.kind)
-        || !file_utils::mime_db().is_a(&mime, "text/plain")
+    let guessed;
+    let mime = match known_mime {
+        Some(mime) => mime,
+        None => {
+            guessed = ctx.mime_db.guess_file(path);
+            &guessed
+        }
+    };
+    if !matches_mime_kind(mime, false, ctx.query.kind, &ctx.mime_db)
+        || !ctx.mime_db.is_a(mime, "text/plain")
     {
         return false;
     }
@@ -475,11 +779,33 @@ fn contains_folded(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
-    if haystack.is_ascii() && needle_lower.is_ascii() {
-        ascii_contains_folded(haystack.as_bytes(), needle_lower.as_bytes())
+    if haystack.is_ascii() {
+        needle_lower.is_ascii()
+            && ascii_contains_folded(haystack.as_bytes(), needle_lower.as_bytes())
     } else {
         haystack.to_lowercase().contains(needle_lower)
     }
+}
+
+fn contains_folded_buf(haystack: &str, needle_lower: &str, fold_buf: &mut String) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() {
+        return needle_lower.is_ascii()
+            && ascii_contains_folded(haystack.as_bytes(), needle_lower.as_bytes());
+    }
+    fold_buf.clear();
+    for ch in haystack.chars() {
+        if ch.is_ascii() {
+            fold_buf.push(ch.to_ascii_lowercase());
+        } else {
+            for lower in ch.to_lowercase() {
+                fold_buf.push(lower);
+            }
+        }
+    }
+    fold_buf.contains(needle_lower)
 }
 
 fn ascii_contains_folded(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -503,11 +829,14 @@ fn ascii_contains_folded(haystack: &[u8], needle_lower: &[u8]) -> bool {
 }
 
 fn matches_kind(entry: &FileEntry, kind: SearchKind) -> bool {
-    matches_mime_kind(&entry.mime_type, entry.is_dir, kind)
+    matches_kind_with(entry, kind, &file_utils::mime_db())
 }
 
-fn matches_mime_kind(mime_type: &str, is_dir: bool, kind: SearchKind) -> bool {
-    let db = file_utils::mime_db();
+fn matches_kind_with(entry: &FileEntry, kind: SearchKind, db: &MimeDb) -> bool {
+    matches_mime_kind(&entry.mime_type, entry.is_dir, kind, db)
+}
+
+fn matches_mime_kind(mime_type: &str, is_dir: bool, kind: SearchKind, db: &MimeDb) -> bool {
     let is = |of: &str| db.is_a(mime_type, of);
     match kind {
         SearchKind::Any => true,
@@ -545,6 +874,51 @@ fn matches_mime_kind(mime_type: &str, is_dir: bool, kind: SearchKind) -> bool {
     }
 }
 
+fn content_contains_ascii_stream(
+    mut limited: std::io::Take<fs::File>,
+    needle_lower: &[u8],
+    cancel: &AtomicBool,
+    buf: &mut Vec<u8>,
+) -> bool {
+    let overlap = needle_lower.len().saturating_sub(1);
+    let mut chunk = [0u8; READ_CHUNK];
+    buf.clear();
+    let mut matched = false;
+    let mut first_chunk = true;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        match limited.read(&mut chunk) {
+            Ok(0) => return matched,
+            Ok(n) => {
+                let data = &chunk[..n];
+                if data.contains(&0) {
+                    return false;
+                }
+                buf.extend_from_slice(data);
+                if ascii_contains_folded(buf, needle_lower) {
+                    matched = true;
+                    // Return early once a full 64 KiB sniff chunk has been verified NUL-free.
+                    if !first_chunk || n == READ_CHUNK {
+                        return true;
+                    }
+                }
+                first_chunk = false;
+                if overlap == 0 {
+                    buf.clear();
+                } else if buf.len() > overlap {
+                    let drop_len = buf.len() - overlap;
+                    buf.copy_within(drop_len.., 0);
+                    buf.truncate(overlap);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 fn content_contains_buf(
     path: &Path,
     needle_lower: &str,
@@ -563,8 +937,12 @@ fn content_contains_buf(
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
     }
+    let limited = file.take(CONTENT_LIMIT);
+    if needle_lower.is_ascii() {
+        return content_contains_ascii_stream(limited, needle_lower.as_bytes(), cancel, buf);
+    }
     buf.clear();
-    let mut limited = file.take(CONTENT_LIMIT);
+    let mut limited = limited;
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -582,13 +960,9 @@ fn content_contains_buf(
             Err(_) => return false,
         }
     }
-    let matched = if buf.is_ascii() && needle_lower.is_ascii() {
-        ascii_contains_folded(buf, needle_lower.as_bytes())
-    } else {
-        String::from_utf8_lossy(buf)
-            .to_lowercase()
-            .contains(needle_lower)
-    };
+    let matched = String::from_utf8_lossy(buf)
+        .to_lowercase()
+        .contains(needle_lower);
     if buf.capacity() > SCRATCH_CAP_LIMIT {
         buf.clear();
         buf.shrink_to(SCRATCH_CAP_LIMIT);
@@ -941,5 +1315,136 @@ mod tests {
             &worker_flag,
             &mut scratch
         ));
+    }
+
+    #[test]
+    fn streaming_content_search_matches_across_chunk_boundary_with_bounded_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let boundary = dir.path().join("boundary.txt");
+        let mut payload = vec![b'x'; READ_CHUNK - 3];
+        payload.extend_from_slice(b"NeEdLe");
+        payload.extend(std::iter::repeat_n(b'y', READ_CHUNK * 4));
+        fs::write(&boundary, payload).unwrap();
+
+        let mut scratch = Vec::new();
+        let cancel = AtomicBool::new(false);
+        assert!(content_contains_buf(
+            &boundary,
+            "needle",
+            &cancel,
+            &mut scratch
+        ));
+        assert!(
+            scratch.capacity() <= READ_CHUNK * 2,
+            "streaming ASCII content search must keep scratch bounded, got {}",
+            scratch.capacity()
+        );
+    }
+
+    #[test]
+    fn merge_results_matches_full_sort_across_interleaved_batches_and_duplicates() {
+        let root = Path::new("/work");
+        let make = |rel: &str, mime: &str, is_dir: bool| FileEntry {
+            path: root.join(rel),
+            name: Path::new(rel)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            display_name: Path::new(rel)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            mime_type: mime.to_owned(),
+            is_dir,
+            ..FileEntry::default()
+        };
+
+        let all = vec![
+            make("a/b/report_deep.txt", "text/plain", false),
+            make("report.txt", "text/plain", false),
+            make("a/report.png", "image/png", false),
+            make("report_dir", "inode/directory", true),
+            make("a/my_report.rs", "text/x-rust", false),
+            make("report_extra.pdf", "application/pdf", false),
+            make("a/b/c/report.txt", "text/plain", false),
+        ];
+        let query = SearchQuery {
+            text: "report".into(),
+            recursive: true,
+            ..SearchQuery::default()
+        };
+
+        for (sort_key, reversed, folders_first) in [
+            (SortKey::Name, false, true),
+            (SortKey::Name, true, false),
+            (SortKey::Type, false, true),
+            (SortKey::Type, true, true),
+        ] {
+            let mut expected = all.clone();
+            sort_results(
+                &mut expected,
+                Some(root),
+                &query,
+                sort_key,
+                reversed,
+                folders_first,
+            );
+
+            // Feed batches out of depth order and with duplicate entries.
+            let mut merged = Vec::new();
+            let batches = [
+                vec![all[0].clone(), all[2].clone()],
+                vec![all[6].clone(), all[2].clone(), all[4].clone()],
+                vec![
+                    all[1].clone(),
+                    all[3].clone(),
+                    all[5].clone(),
+                    all[1].clone(),
+                ],
+            ];
+            for batch in batches {
+                merge_results(
+                    &mut merged,
+                    batch,
+                    Some(root),
+                    &query,
+                    sort_key,
+                    reversed,
+                    folders_first,
+                );
+            }
+            assert_eq!(
+                merged.iter().map(|e| &e.path).collect::<Vec<_>>(),
+                expected.iter().map(|e| &e.path).collect::<Vec<_>>(),
+                "merge_results diverged from sort_results for ({sort_key:?}, {reversed}, {folders_first})"
+            );
+        }
+    }
+
+    #[test]
+    fn early_kind_filter_keeps_extensionless_magic_and_symlink_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let magic_img = dir.path().join("no_extension");
+        let real_png = dir.path().join("photo.png");
+        let link_img = dir.path().join("alias");
+        let text_file = dir.path().join("notes.txt");
+        fs::write(&magic_img, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&real_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::os::unix::fs::symlink(&real_png, &link_img).unwrap();
+        fs::write(&text_file, b"plain text").unwrap();
+
+        let query = SearchQuery {
+            kind: SearchKind::Images,
+            recursive: true,
+            ..SearchQuery::default()
+        };
+        let mut names = Vec::new();
+        run(dir.path(), &query, &AtomicBool::new(false), |hits| {
+            names.extend(hits.into_iter().map(|e| e.name));
+        });
+        names.sort();
+        assert_eq!(names, ["alias", "no_extension", "photo.png"]);
     }
 }

@@ -1,7 +1,7 @@
 //! Colour tags: stored in the file's `user.xdg.tags` extended attribute and indexed
 //! under `$XDG_DATA_HOME/spiral/tags` as `tag<TAB>uri` lines.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::lines::Lines;
 
 const XATTR_NAME: &str = "user.xdg.tags";
+const XATTR_NAME_C: &CStr = c"user.xdg.tags";
 
 pub const COLORS: [&str; 7] = ["red", "orange", "yellow", "green", "blue", "purple", "gray"];
 pub const MAX: usize = 7;
@@ -236,11 +237,15 @@ pub(crate) fn read_xattr_unchecked(path: &Path) -> Vec<String> {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return Vec::new();
     };
-    let Ok(cname) = CString::new(XATTR_NAME) else {
-        return Vec::new();
+    // SAFETY: cpath and XATTR_NAME_C are valid NUL-terminated C strings.
+    let len = unsafe {
+        libc::getxattr(
+            cpath.as_ptr(),
+            XATTR_NAME_C.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
     };
-    // SAFETY: cpath and cname are valid NUL-terminated C strings.
-    let len = unsafe { libc::getxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
     if len <= 0 {
         return Vec::new();
     }
@@ -249,7 +254,7 @@ pub(crate) fn read_xattr_unchecked(path: &Path) -> Vec<String> {
     let read = unsafe {
         libc::getxattr(
             cpath.as_ptr(),
-            cname.as_ptr(),
+            XATTR_NAME_C.as_ptr(),
             buf.as_mut_ptr().cast(),
             buf.len(),
         )
