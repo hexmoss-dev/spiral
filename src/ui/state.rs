@@ -281,6 +281,7 @@ pub struct PaneState {
     pub selection: Rc<Selection>,
     pub selection_mode: bool,
     pub search_open: bool,
+    pub search_filters_height: Option<f32>,
     pub search: SearchQuery,
     pub search_results: Option<Rc<Vec<FileEntry>>>,
     pub location_editing: bool,
@@ -417,6 +418,7 @@ impl PaneState {
             selection: Rc::new(Selection::default()),
             selection_mode: false,
             search_open: false,
+            search_filters_height: None,
             search: SearchQuery::default(),
             search_results: None,
             location_editing: false,
@@ -614,6 +616,7 @@ impl PaneState {
     pub fn reveal_here(&mut self, files: Vec<PathBuf>, needs_hidden: bool) -> bool {
         self.stop_search();
         self.search_open = false;
+        self.search_filters_height = None;
         self.search_results = None;
         self.search = SearchQuery::default();
         self.cancel_location_edit();
@@ -877,6 +880,7 @@ impl PaneState {
         self.clear_selection();
         self.selection_mode = false;
         self.search_open = false;
+        self.search_filters_height = None;
         self.search_results = None;
         self.search = SearchQuery::default();
         self.cursor = None;
@@ -1251,6 +1255,7 @@ pub enum Message {
     SearchKindChanged(WindowId, SearchKind),
     SearchDateChanged(WindowId, SearchDate),
     SearchMatchChanged(WindowId, SearchMatch),
+    SearchFiltersSized(WindowId, usize, f32),
     ClearSearch(WindowId),
     FocusSearchResults(WindowId),
     /// Back to the search the folder was opened from, else up to its parent.

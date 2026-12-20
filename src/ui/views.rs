@@ -11,9 +11,9 @@ use meridian_toolkit::{
     Align, Axis, Cursor, DragData, DragPreview, DropAction, DropData, DropEvent, DropPhase, Font,
     Insets, IntoView, Keystroke, Keysym, Modifiers, Paint, Role, Selection, Side, Sorted, Spring,
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
-    button, check, column, empty, empty_state, first_fitting, fitted_picture, icon, icon_button,
-    label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row, scroll, spinner, table,
-    themed_icon, wrap_box,
+    button, check, column, empty, empty_state, first_fitting, fitted_picture, floating_surface,
+    icon, icon_button, label, lazy_grid, level_bar, memo, overlay, paint, popover_card, row,
+    scroll, spinner, table, themed_icon, wrap_box,
 };
 
 use crate::disks::{DeviceGroup, DeviceOp, DiskDevice};
@@ -460,7 +460,10 @@ fn pane_files(
     let search_filters = pane
         .search_open
         .then(|| build_search_filters(win_id, pane_idx, pane))
-        .flatten();
+        .flatten()
+        .map(|filters| {
+            filters.on_sized(move |_, h| Message::SearchFiltersSized(win_id, pane_idx, h))
+        });
 
     let main_area: View<Message> = if let Some(err) = &pane.error {
         empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
@@ -545,16 +548,13 @@ fn pane_files(
         .key("selection-pill")
     });
 
-    let body_area: View<Message> = overlay![main_area.expand(), ..sel_pill].expand().into();
+    let body_area: View<Message> = overlay![main_area.expand(), ..search_filters, ..sel_pill]
+        .expand()
+        .into();
 
-    let mut content: View<Message> = column![
-        ..trash_banner,
-        ..network_banner,
-        ..search_filters,
-        body_area
-    ]
-    .expand()
-    .into();
+    let mut content: View<Message> = column![..trash_banner, ..network_banner, body_area]
+        .expand()
+        .into();
 
     if let Some(dir) = pane.location.as_path().map(std::path::Path::to_path_buf) {
         content = takes_files(content, win_id, Location::Path(dir), None);
@@ -600,28 +600,37 @@ fn render_sel_pill(key: &SelPillKey) -> View<Message> {
         tr!("count-item-selected", count = count)
     };
     let pill_h = key.density.metrics().small_button;
-    overlay![
+    floating_surface(
         label(summary)
             .font(Font::SMALL)
-            .align(Align::Center, Align::Center)
-            .margin(Insets::x(12.0))
-    ]
+            .align(Align::Center, Align::Center),
+        Insets::x(12.0),
+    )
     .min_size(0.0, pill_h)
     .radius(meridian_style::control_radius(pill_h))
-    .background(paint::WINDOW)
-    .border(1.0, Paint::Foreground(0.12))
     .key("selection-pill-body")
-    .into()
 }
 
-fn filter_dropdown(
-    current: String,
-    active: bool,
-    choices: Vec<(String, bool, Message)>,
-    key: &'static str,
-) -> View<Message> {
-    let metrics = meridian_toolkit::density_metrics();
-    let menu = column(choices.into_iter().map(|(text, chosen, msg)| {
+const FILTER_BAR_TOP: f32 = 4.0;
+const FILTER_BAR_BOTTOM: f32 = 8.0;
+
+fn search_filters_shown(pane: &PaneState) -> bool {
+    pane.search_open && !matches!(pane.location, Location::Network | Location::RemoteHost(_))
+}
+
+fn search_filter_clearance(pane: &PaneState) -> f32 {
+    if !search_filters_shown(pane) {
+        return 0.0;
+    }
+    let bar_h = pane
+        .search_filters_height
+        .filter(|h| *h > 0.0)
+        .unwrap_or_else(|| meridian_toolkit::density_metrics().small_button);
+    FILTER_BAR_TOP + bar_h + FILTER_BAR_BOTTOM
+}
+
+fn filter_dropdown_menu(choices: Vec<(String, bool, Message)>, item_height: f32) -> View<Message> {
+    column(choices.into_iter().map(|(text, chosen, msg)| {
         let item = overlay![
             row![
                 label(text.clone())
@@ -635,7 +644,7 @@ fn filter_dropdown(
             .align(Align::Fill, Align::Center)
             .margin(Insets::x(10.0))
         ]
-        .min_size(0.0, metrics.menu_item)
+        .min_size(0.0, item_height)
         .radius(8.0)
         .hover_background(paint::ROW_HOVER)
         .pressed_background(paint::LIST_ROW_PRESSED)
@@ -646,10 +655,29 @@ fn filter_dropdown(
         if chosen { item.autofocus() } else { item }
     }))
     .arrow_navigation()
-    .role(Role::Menu);
+    .role(Role::Menu)
+    .into()
+}
 
+fn filter_dropdown(
+    current: String,
+    active: bool,
+    choices: Vec<(String, bool, Message)>,
+    key: &'static str,
+) -> View<Message> {
+    let metrics = meridian_toolkit::density_metrics();
+    let menu = filter_dropdown_menu(choices, metrics.menu_item);
     let pill_h = metrics.small_button;
-    overlay![
+    let pill_radius = meridian_style::control_radius(pill_h);
+    let (hover_bg, pressed_bg) = if active {
+        (
+            paint::ACCENT_SOFT.opacity(1.4),
+            paint::ACCENT_SOFT.opacity(1.8),
+        )
+    } else {
+        (Paint::Foreground(0.10), Paint::Foreground(0.18))
+    };
+    let mut trigger = overlay![
         row![
             label(current.clone())
                 .font(Font::SMALL.bold())
@@ -661,26 +689,24 @@ fn filter_dropdown(
         .margin(Insets::x(12.0))
     ]
     .min_size(0.0, pill_h)
-    .radius(meridian_style::control_radius(pill_h))
-    .background(if active {
-        paint::ACCENT_SOFT
-    } else {
-        Paint::Foreground(0.08)
-    })
-    .foreground(if active {
-        paint::ACCENT_TEXT
-    } else {
-        paint::ON_WINDOW
-    })
-    .hover_background(Paint::Foreground(0.12))
-    .pressed_background(Paint::Foreground(0.18))
+    .radius(pill_radius)
+    .hover_background(hover_bg)
+    .pressed_background(pressed_bg)
     .color_transition(Spring::QUICK)
     .role(Role::ComboBox)
     .accessible_name(current)
     .popover_on_press(Side::Bottom, popover_card(menu).key((key, "menu")), None)
-    .align(Align::Start, Align::Center)
-    .key(key)
-    .into()
+    .key((key, "trigger"));
+    if active {
+        trigger = trigger
+            .background(paint::ACCENT_SOFT)
+            .foreground(paint::ACCENT_TEXT);
+    }
+    floating_surface(trigger, Insets::all(0.0))
+        .min_size(0.0, pill_h)
+        .radius(pill_radius)
+        .align(Align::Start, Align::Center)
+        .key(key)
 }
 
 fn filter_pill<T: Copy + PartialEq>(
@@ -766,16 +792,14 @@ fn build_search_filters(
     Some(
         wrap_box(pills)
             .spacing(8.0)
-            .align(Align::Center, Align::Center)
+            .align(Align::Center, Align::Start)
             .margin(Insets {
-                top: 0.0,
+                top: FILTER_BAR_TOP,
                 right: 16.0,
-                bottom: 8.0,
+                bottom: FILTER_BAR_BOTTOM,
                 left: 16.0,
             })
-            .clip()
-            .animate(Spring::SWIFT)
-            .collapse_transition()
+            .slide_fade_transition(Spring::SWIFT, 0.0, -8.0)
             .key("search-filters")
             .into(),
     )
@@ -1203,6 +1227,7 @@ struct GridKey {
     location: Location,
     listed_at: Option<Location>,
     has_search_results: bool,
+    filter_clearance: f32,
     entries: Rc<Vec<FileEntry>>,
     selection: Rc<Selection>,
     sel_mode: bool,
@@ -1226,6 +1251,7 @@ impl PartialEq for GridKey {
             && self.location == other.location
             && self.listed_at == other.listed_at
             && self.has_search_results == other.has_search_results
+            && self.filter_clearance.to_bits() == other.filter_clearance.to_bits()
             && Rc::ptr_eq(&self.entries, &other.entries)
             && Rc::ptr_eq(&self.selection, &other.selection)
             && self.sel_mode == other.sel_mode
@@ -1256,6 +1282,7 @@ fn build_grid(
         location: pane.location.clone(),
         listed_at: pane.listed_at.clone(),
         has_search_results: pane.search_results.is_some(),
+        filter_clearance: search_filter_clearance(pane),
         entries: pane.visible_entries_rc(),
         selection: Rc::clone(&pane.selection),
         sel_mode: pane.selection_mode,
@@ -1338,7 +1365,12 @@ fn render_grid(key: &GridKey) -> View<Message> {
         Axis::Down,
         grid_view
             .key(pane_focus_key(win_id, pane_idx))
-            .margin(Insets::all(spacing)),
+            .margin(Insets {
+                top: spacing + key.filter_clearance,
+                right: spacing,
+                bottom: spacing,
+                left: spacing,
+            }),
     )
     .scroll_insets(0.0, 0.0)
     .expand()
@@ -1363,6 +1395,7 @@ struct ListKey {
     depths: Option<Rc<Vec<usize>>>,
     has_search_results: bool,
     search_open: bool,
+    filter_clearance: f32,
     unfolds: bool,
     selection: Rc<Selection>,
     sel_mode: bool,
@@ -1397,6 +1430,7 @@ impl PartialEq for ListKey {
             }
             && self.has_search_results == other.has_search_results
             && self.search_open == other.search_open
+            && self.filter_clearance.to_bits() == other.filter_clearance.to_bits()
             && self.unfolds == other.unfolds
             && Rc::ptr_eq(&self.selection, &other.selection)
             && self.sel_mode == other.sel_mode
@@ -1446,6 +1480,7 @@ fn build_list(
         },
         has_search_results: pane.search_results.is_some(),
         search_open: pane.search_open,
+        filter_clearance: search_filter_clearance(pane),
         unfolds: pane.unfolds(),
         selection: Rc::clone(&pane.selection),
         sel_mode: pane.selection_mode,
@@ -1950,6 +1985,7 @@ fn render_list(key: &ListKey) -> View<Message> {
     let tbl = build_list_table(key, cols, cell_ctx, row_ctx, cursor)
         .on_key(move |keystroke| list_key_message(win_id, pane_idx, unfolds, keystroke))
         .margin(Insets {
+            top: key.filter_clearance,
             bottom: 8.0,
             ..Insets::default()
         });
@@ -2008,6 +2044,7 @@ fn build_strip(
     marks: FileMarks<'_>,
 ) -> View<Message> {
     let icon_size = list_icon_size(pane);
+    let filter_clearance = search_filter_clearance(pane);
     let here = pane.location.as_path().map(PathBuf::from);
     let marks_path = pane
         .strip
@@ -2020,15 +2057,29 @@ fn build_strip(
         .iter()
         .zip(marks_path)
         .map(|(column, mark)| {
-            strip_column(win_id, pane_idx, column, mark.as_deref(), icon_size, marks)
+            strip_column(
+                win_id,
+                pane_idx,
+                column,
+                mark.as_deref(),
+                icon_size,
+                filter_clearance,
+                marks,
+            )
         })
         .collect();
     columns.push(here_column(win_id, pane_idx, is_active, pane, marks));
-    columns.extend(
-        pane.strip_next
-            .iter()
-            .map(|column| strip_column(win_id, pane_idx, column, None, icon_size, marks)),
-    );
+    columns.extend(pane.strip_next.iter().map(|column| {
+        strip_column(
+            win_id,
+            pane_idx,
+            column,
+            None,
+            icon_size,
+            filter_clearance,
+            marks,
+        )
+    }));
     let mut strip: Vec<View<Message>> = Vec::new();
     for column in columns {
         if !strip.is_empty() {
@@ -2160,12 +2211,20 @@ fn strip_row(entry: &FileEntry, at: usize, chosen: bool, style: StripRowStyle) -
 }
 
 /// A column of the Columns view as wide as each, scrolling its rows.
-fn strip_scroll(rows: impl IntoView<Message>) -> View<Message> {
-    scroll(Axis::Down, rows.into().margin(Insets::all(6.0)))
-        .min_size(STRIP_COLUMN, 0.0)
-        .max_width(STRIP_COLUMN)
-        .expand_height()
-        .into()
+fn strip_scroll(rows: impl IntoView<Message>, filter_clearance: f32) -> View<Message> {
+    scroll(
+        Axis::Down,
+        rows.into().margin(Insets {
+            top: 6.0 + filter_clearance,
+            right: 6.0,
+            bottom: 6.0,
+            left: 6.0,
+        }),
+    )
+    .min_size(STRIP_COLUMN, 0.0)
+    .max_width(STRIP_COLUMN)
+    .expand_height()
+    .into()
 }
 
 /// A folder beside the one being viewed: a press on a folder in it goes
@@ -2176,6 +2235,7 @@ fn strip_column(
     column: &StripColumn,
     mark: Option<&Path>,
     icon_size: f32,
+    filter_clearance: f32,
     marks: FileMarks<'_>,
 ) -> View<Message> {
     let entries: Rc<Vec<FileEntry>> = column
@@ -2302,7 +2362,7 @@ fn strip_column(
     };
     let bg_dir = column.dir.clone();
     takes_files(
-        strip_scroll(rows).on_secondary_press(move |x, y| {
+        strip_scroll(rows, filter_clearance).on_secondary_press(move |x, y| {
             Message::OpenStripMenu(Box::new(StripMenuTarget {
                 win: win_id,
                 pane: pane_idx,
@@ -2414,14 +2474,17 @@ fn here_column(
         Some(at) => rows.scroll_into_view(at, at, pane.stepped),
         None => rows,
     };
-    strip_scroll(rows.key(pane_focus_key(win_id, pane_idx)))
-        .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-        .key((
-            "strip-here",
-            pane.id,
-            pane.listed_at.clone(),
-            pane.search_results.is_some(),
-        ))
+    strip_scroll(
+        rows.key(pane_focus_key(win_id, pane_idx)),
+        search_filter_clearance(pane),
+    )
+    .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+    .key((
+        "strip-here",
+        pane.id,
+        pane.listed_at.clone(),
+        pane.search_results.is_some(),
+    ))
 }
 
 /// What a press on a drive tells.
@@ -3310,6 +3373,20 @@ pub(crate) mod tests {
             narrow_h > wide_h + 20.0,
             "narrow filter strip must wrap onto another row instead of clipping (wide_h={wide_h}, narrow_h={narrow_h})"
         );
+
+        let overlay_narrow = probe_sizes(220.0, 200.0, move || {
+            let pane = build_pane();
+            let filters = build_search_filters(WindowId(1), 0, &pane)
+                .expect("path folder renders search filters")
+                .on_sized(|w, h| size_msg(0, w, h));
+            overlay![empty().expand(), filters].expand().into()
+        });
+        let (_, overlay_narrow_h) =
+            overlay_narrow[0].expect("narrow overlay filter strip measured");
+        assert!(
+            overlay_narrow_h > wide_h + 20.0,
+            "narrow floating filter strip must wrap inside overlay (wide_h={wide_h}, overlay_narrow_h={overlay_narrow_h})"
+        );
     }
 
     fn test_file_entry(name: &str) -> FileEntry {
@@ -3590,6 +3667,7 @@ pub(crate) mod tests {
                     density: self.choices.density,
                     corner_scale: self.choices.corner_scale,
                     simple_corners: self.choices.simple_corners,
+                    glass: self.choices.glass,
                     ..session
                 }
             }
@@ -3751,12 +3829,20 @@ pub(crate) mod tests {
                     },
                 });
 
+            let style = meridian_style::Style::new(choices);
+            let expected_fill = if style.glass {
+                style.glass(Tier::Bar).fill
+            } else {
+                style.sidebar.background
+            };
             let sel_rect = driver
                 .drawn_background_of_key("selection-pill-body")
                 .expect("sel_pill background drawn");
             let filter_rect = driver
                 .drawn_background_of_key("filter-kind")
                 .expect("filter_pill background drawn");
+            assert!(approx_color(sel_rect.color, expected_fill));
+            assert!(approx_color(filter_rect.color, expected_fill));
             sel_radii.push(assert_squircle_radius("sel_pill", corner_scale, &sel_rect));
             filter_radii.push(assert_squircle_radius(
                 "filter_pill",
@@ -3767,6 +3853,199 @@ pub(crate) mod tests {
 
         assert!(sel_radii[1] > sel_radii[0]);
         assert!(filter_radii[1] > filter_radii[0]);
+    }
+
+    #[test]
+    fn floating_pills_use_floating_surface_and_active_accent_state() {
+        let entries = Rc::new(vec![test_file_entry("report.pdf")]);
+        let mut sel = Selection::default();
+        sel.press(0, Modifiers::default());
+        let selection = Rc::new(sel);
+
+        for glass in [false, true] {
+            let entries = Rc::clone(&entries);
+            let selection = Rc::clone(&selection);
+            let choices = meridian_style::Choices {
+                glass,
+                ..meridian_style::Choices::default()
+            };
+            let style = meridian_style::Style::new(choices);
+            let expected_surface = if glass {
+                style.glass(Tier::Bar).fill
+            } else {
+                style.sidebar.background
+            };
+            let mut driver =
+                meridian_toolkit::testing::Driver::with_size(400.0, 200.0, |_| StyleProbe {
+                    choices,
+                    build: move || {
+                        let sel_pill = render_sel_pill(&SelPillKey {
+                            entries: Rc::clone(&entries),
+                            selection: Rc::clone(&selection),
+                            density: meridian_toolkit::density(),
+                        });
+                        let inactive = filter_dropdown(
+                            "Anything".into(),
+                            false,
+                            vec![("Anything".into(), true, Message::Noop)],
+                            "filter-kind",
+                        );
+                        let active = filter_dropdown(
+                            "Today".into(),
+                            true,
+                            vec![("Today".into(), true, Message::Noop)],
+                            "filter-date",
+                        );
+                        meridian_toolkit::column![sel_pill, inactive, active]
+                            .spacing(8.0)
+                            .align(Align::Start, Align::Start)
+                            .into()
+                    },
+                });
+
+            for key in ["selection-pill-body", "filter-kind", "filter-date"] {
+                let rect = driver
+                    .drawn_background_of_key(key)
+                    .expect("floating surface pill drawn");
+                assert!(approx_color(rect.color, expected_surface));
+            }
+            assert!(
+                driver
+                    .drawn_background_of_key(("filter-kind", "trigger"))
+                    .is_none()
+            );
+            let active_rest = driver
+                .drawn_background_of_key(("filter-date", "trigger"))
+                .expect("active filter trigger draws accent wash");
+            assert!(approx_color(active_rest.color, style.accent.soft));
+
+            let inactive_rect = driver.drawn_background_of_key("filter-kind").unwrap();
+            driver.pointer_move(
+                inactive_rect.rect.x + inactive_rect.rect.width / 2.0,
+                inactive_rect.rect.y + inactive_rect.rect.height / 2.0,
+            );
+            assert!(
+                driver
+                    .drawn_background_of_key(("filter-kind", "trigger"))
+                    .is_some()
+            );
+            assert!(approx_color(
+                driver.drawn_background_of_key("filter-kind").unwrap().color,
+                expected_surface,
+            ));
+
+            driver.pointer_move(
+                active_rest.rect.x + active_rest.rect.width / 2.0,
+                active_rest.rect.y + active_rest.rect.height / 2.0,
+            );
+            let active_hover = driver
+                .drawn_background_of_key(("filter-date", "trigger"))
+                .expect("hovered active filter trigger drawn");
+            assert!(approx_color(
+                active_hover.color,
+                meridian_style::alpha(style.accent.soft, 1.4),
+            ));
+        }
+    }
+
+    fn search_clearance_driver(
+        search_open: bool,
+        search_filters_height: Option<f32>,
+    ) -> (
+        meridian_toolkit::testing::Driver<StyleProbe<impl Fn() -> View<Message>>>,
+        PathBuf,
+    ) {
+        let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+        pane.view_mode = ViewMode::Grid;
+        pane.grid_zoom = 64;
+        pane.search_open = search_open;
+        pane.search_filters_height = search_filters_height;
+        pane.entries = Rc::new(
+            (0..16)
+                .map(|i| test_file_entry(&format!("file-{i:02}.txt")))
+                .collect(),
+        );
+        let first_path = pane.entries[0].path.clone();
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let mut sel = Selection::default();
+        sel.press(0, ctrl);
+        sel.press(1, ctrl);
+        pane.selection = Rc::new(sel);
+        let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let busy = Rc::new(HashMap::new());
+        let driver = meridian_toolkit::testing::Driver::with_size(480.0, 280.0, |_| StyleProbe {
+            choices: meridian_style::Choices::default(),
+            build: move || {
+                let marks = FileMarks {
+                    cut: &cut,
+                    dragging: &dragging,
+                    clock_24h: true,
+                };
+                pane_files(WindowId(1), 0, true, &pane, None, &[], &busy, marks)
+            },
+        });
+        (driver, first_path)
+    }
+
+    #[test]
+    fn search_filters_float_over_grid_with_clearance_and_scroll_underneath() {
+        let (mut open_driver, first_path) = search_clearance_driver(true, None);
+        let filter_rect = open_driver
+            .drawn_background_of_key("filter-kind")
+            .expect("filter pill drawn");
+        let first_tile = open_driver
+            .drawn_background_of_key(&first_path)
+            .expect("first grid tile drawn");
+        let filter_bottom = filter_rect.rect.y + filter_rect.rect.height;
+        assert!((filter_rect.rect.y - FILTER_BAR_TOP).abs() < 0.5);
+        assert!(
+            first_tile.rect.y >= filter_bottom + FILTER_BAR_BOTTOM - 0.5,
+            "first tile y={} must start below floating filter bar (bottom={filter_bottom})",
+            first_tile.rect.y
+        );
+
+        open_driver.scroll(48.0);
+        let filter_after = open_driver
+            .drawn_background_of_key("filter-kind")
+            .expect("filter pill stays pinned after scroll");
+        let scrolled_tile = open_driver
+            .drawn_background_of_key(&first_path)
+            .expect("scrolled tile remains rendered under floating filter bar");
+        assert!((filter_after.rect.y - FILTER_BAR_TOP).abs() < 0.5);
+        assert!(
+            scrolled_tile.rect.y < filter_bottom,
+            "scrolled tile y={} must pass underneath floating filter bar (bottom={filter_bottom})",
+            scrolled_tile.rect.y
+        );
+
+        let (wrapped_driver, wrapped_path) = search_clearance_driver(true, Some(64.0));
+        let wrapped_tile = wrapped_driver
+            .drawn_background_of_key(&wrapped_path)
+            .expect("first tile drawn below wrapped filter bar");
+        assert!(
+            wrapped_tile.rect.y >= FILTER_BAR_TOP + 64.0 + FILTER_BAR_BOTTOM - 0.5,
+            "wrapped clearance must shift first tile down (got y={})",
+            wrapped_tile.rect.y
+        );
+
+        let (closed_driver, closed_path) = search_clearance_driver(false, None);
+        assert!(
+            closed_driver
+                .drawn_background_of_key("filter-kind")
+                .is_none()
+        );
+        let closed_tile = closed_driver
+            .drawn_background_of_key(&closed_path)
+            .expect("first tile drawn when search is closed");
+        assert!(
+            closed_tile.rect.y + 20.0 < first_tile.rect.y,
+            "closing search must remove filter top clearance (closed y={}, open y={})",
+            closed_tile.rect.y,
+            first_tile.rect.y
+        );
     }
 
     fn density_test_pane() -> PaneState {
