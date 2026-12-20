@@ -827,11 +827,9 @@ impl PortalApp {
             let root = s.location.as_path().map(Path::to_path_buf);
             let (sort_key, sort_reversed) = (s.sort_key, s.sort_reversed);
             let results = s.search_results.get_or_insert_with(Vec::new);
-            let mut held: std::collections::HashSet<PathBuf> =
-                results.iter().map(|e| e.path.clone()).collect();
-            results.extend(entries.into_iter().filter(|e| held.insert(e.path.clone())));
-            crate::search::sort_results(
+            crate::search::merge_results(
                 results,
+                entries,
                 root.as_deref(),
                 &query,
                 sort_key,

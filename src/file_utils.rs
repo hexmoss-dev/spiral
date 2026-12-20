@@ -307,26 +307,27 @@ pub fn inspect_path_in_dir(
     parent_writable: Option<bool>,
     read_tags: bool,
 ) -> Option<FileEntry> {
+    let db = mime_db();
+    let supports_xattrs = read_tags.then(|| crate::disks::supports_xattrs(path));
     inspect_path_inner(
         path,
         parent_writable,
-        read_tags && crate::disks::supports_xattrs(path),
+        supports_xattrs.unwrap_or(false),
+        supports_xattrs,
+        &db,
+        None,
+        None,
     )
 }
 
-pub(crate) fn inspect_dir_entry(
-    path: &Path,
-    parent_writable: bool,
-    read_tags: bool,
-) -> Option<FileEntry> {
-    inspect_path_inner(path, Some(parent_writable), read_tags)
+pub(crate) struct ResolvedMeta {
+    pub meta: fs::Metadata,
+    pub is_symlink: bool,
+    pub is_broken_symlink: bool,
+    pub symlink_target: Option<PathBuf>,
 }
 
-fn inspect_path_inner(
-    path: &Path,
-    parent_writable: Option<bool>,
-    read_tags: bool,
-) -> Option<FileEntry> {
+pub(crate) fn resolve_path_meta(path: &Path) -> Option<ResolvedMeta> {
     let sym = fs::symlink_metadata(path).ok()?;
     let is_symlink = sym.file_type().is_symlink();
     let symlink_target = if is_symlink {
@@ -337,10 +338,56 @@ fn inspect_path_inner(
     let (meta, is_broken_symlink) = if is_symlink {
         match fs::metadata(path) {
             Ok(target_meta) => (target_meta, false),
-            Err(_) => (sym.clone(), true),
+            Err(_) => (sym, true),
         }
     } else {
         (sym, false)
+    };
+    Some(ResolvedMeta {
+        meta,
+        is_symlink,
+        is_broken_symlink,
+        symlink_target,
+    })
+}
+
+pub(crate) fn inspect_dir_entry_prechecked(
+    path: &Path,
+    parent_writable: bool,
+    read_tags: bool,
+    dir_xattrs: Option<bool>,
+    db: &MimeDb,
+    resolved: Option<ResolvedMeta>,
+    known_mime: Option<String>,
+) -> Option<FileEntry> {
+    inspect_path_inner(
+        path,
+        Some(parent_writable),
+        read_tags,
+        dir_xattrs,
+        db,
+        resolved,
+        known_mime,
+    )
+}
+
+fn inspect_path_inner(
+    path: &Path,
+    parent_writable: Option<bool>,
+    read_tags: bool,
+    dir_xattrs: Option<bool>,
+    db: &MimeDb,
+    resolved: Option<ResolvedMeta>,
+    known_mime: Option<String>,
+) -> Option<FileEntry> {
+    let ResolvedMeta {
+        meta,
+        is_symlink,
+        is_broken_symlink,
+        symlink_target,
+    } = match resolved {
+        Some(resolved) => resolved,
+        None => resolve_path_meta(path)?,
     };
     let is_dir = !is_broken_symlink && meta.is_dir();
     let name = path
@@ -353,21 +400,28 @@ fn inspect_path_inner(
     let may = |path: &Path, access| rustix::fs::access(path, access).is_ok();
     let is_locked = !is_broken_symlink
         && (!may(path, rustix::fs::Access::READ_OK)
-            || (!may(path, rustix::fs::Access::WRITE_OK)
-                && parent_writable.unwrap_or_else(|| {
-                    path.parent()
-                        .is_some_and(|dir| may(dir, rustix::fs::Access::WRITE_OK))
-                })));
+            || (parent_writable.unwrap_or_else(|| {
+                path.parent()
+                    .is_some_and(|dir| may(dir, rustix::fs::Access::WRITE_OK))
+            }) && !may(path, rustix::fs::Access::WRITE_OK)));
 
-    let db = mime_db();
     let mime_type = if is_dir {
         meridian_desktop::mime::FOLDER.to_owned()
     } else if is_broken_symlink {
         meridian_desktop::mime::UNKNOWN.to_owned()
+    } else if let Some(known) = known_mime {
+        known
+    } else if meta.is_file() {
+        let mut by_name = db.by_name(&name);
+        if by_name.len() == 1 {
+            by_name.pop().expect("length checked")
+        } else {
+            db.guess_file(path)
+        }
     } else {
         db.guess_file(path)
     };
-    let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, &db);
+    let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, db);
     let tags = if read_tags {
         crate::tags::read_xattr_unchecked(path)
     } else {
@@ -378,7 +432,12 @@ fn inspect_path_inner(
     } else {
         crate::starred::is_starred_uri(&uri_of_path(path))
     };
-    let thumbnail = is_dir.then(|| crate::custom_icon::of(path)).flatten();
+    let thumbnail = is_dir
+        .then(|| match dir_xattrs {
+            Some(has_xattrs) => crate::custom_icon::of_with_xattrs(path, has_xattrs),
+            None => crate::custom_icon::of(path),
+        })
+        .flatten();
 
     Some(FileEntry {
         path: path.to_path_buf(),
@@ -913,8 +972,69 @@ pub fn cmp_entries(
     ord.then_with(|| a.path.cmp(&b.path))
 }
 
+pub(crate) fn precompute_type_descriptions(entries: &[FileEntry]) -> Vec<String> {
+    let folder = tr!("folder");
+    let broken = tr!("broken-link");
+    let mut cache: HashMap<&str, String> = HashMap::new();
+    entries
+        .iter()
+        .map(|entry| {
+            if entry.is_dir {
+                folder.clone()
+            } else if entry.is_broken_symlink {
+                broken.clone()
+            } else {
+                cache
+                    .entry(entry.mime_type.as_str())
+                    .or_insert_with(|| mime_description(&entry.mime_type))
+                    .clone()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn apply_permutation<T>(slice: &mut [T], order: &[usize]) {
+    let mut placed = vec![false; order.len()];
+    for start in 0..order.len() {
+        if placed[start] || order[start] == start {
+            placed[start] = true;
+            continue;
+        }
+        let mut cur = start;
+        while !placed[cur] {
+            placed[cur] = true;
+            let next = order[cur];
+            if !placed[next] {
+                slice.swap(cur, next);
+            }
+            cur = next;
+        }
+    }
+}
+
 pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, folders_first: bool) {
-    entries.sort_unstable_by(|a, b| cmp_entries(a, b, key, reversed, folders_first));
+    if key != SortKey::Type || entries.len() < 2 {
+        entries.sort_unstable_by(|a, b| cmp_entries(a, b, key, reversed, folders_first));
+        return;
+    }
+    let types = precompute_type_descriptions(entries);
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&ia, &ib| {
+        let (a, b) = (&entries[ia], &entries[ib]);
+        if folders_first && a.is_dir != b.is_dir {
+            return if a.is_dir {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let ord = types[ia]
+            .cmp(&types[ib])
+            .then_with(|| natural_cmp(&a.display_name, &b.display_name));
+        let ord = if reversed { ord.reverse() } else { ord };
+        ord.then_with(|| a.path.cmp(&b.path))
+    });
+    apply_permutation(entries, &order);
 }
 
 /// Find an executable in `PATH`.

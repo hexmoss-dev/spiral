@@ -521,6 +521,67 @@ pub(crate) fn supports_xattrs(path: &Path) -> bool {
     is_local_path(path)
 }
 
+/// Caches mount-table lookups across a directory walk so repeated per-folder
+/// xattr checks do not reread `/proc/self/mounts`.
+pub(crate) struct XattrScope {
+    mounts: Option<String>,
+    managed_root: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    by_dev: HashMap<u64, bool>,
+}
+
+impl XattrScope {
+    pub(crate) fn new() -> Self {
+        Self {
+            mounts: fs::read_to_string("/proc/self/mounts").ok(),
+            managed_root: managed_mount_root(),
+            cwd: std::env::current_dir().ok(),
+            by_dev: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn supports_xattrs(&mut self, dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let dev = fs::metadata(dir).ok().map(|meta| meta.dev());
+        self.supports_xattrs_with_dev(dir, dev)
+    }
+
+    pub(crate) fn supports_xattrs_with_dev(&mut self, dir: &Path, dev: Option<u64>) -> bool {
+        if let Some(has_xattrs) = crate::vfs::has_xattrs_for_path(dir) {
+            return has_xattrs;
+        }
+        if self
+            .managed_root
+            .as_deref()
+            .is_some_and(|root| is_path_within(dir, root))
+        {
+            return false;
+        }
+        if let Some(dev_id) = dev
+            && let Some(&cached) = self.by_dev.get(&dev_id)
+        {
+            return cached;
+        }
+        let abs = if dir.is_absolute() {
+            std::borrow::Cow::Borrowed(dir)
+        } else if let Some(cwd) = &self.cwd {
+            std::borrow::Cow::Owned(cwd.join(dir))
+        } else {
+            std::borrow::Cow::Borrowed(dir)
+        };
+        let local = is_local_following_links(
+            &abs,
+            self.mounts.as_deref(),
+            self.managed_root.as_deref(),
+            |target| fs::read_link(target),
+        );
+        if let Some(dev_id) = dev {
+            self.by_dev.insert(dev_id, local);
+        }
+        local
+    }
+}
+
 pub(crate) fn should_empty_trash_on_unmount_with(
     device: &DiskDevice,
     mounts: Option<&str>,

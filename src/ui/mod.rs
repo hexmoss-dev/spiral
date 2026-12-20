@@ -1778,13 +1778,10 @@ impl SpiralApp {
             }
             let kept = p.selected_paths();
             let results = Rc::make_mut(p.search_results.get_or_insert_with(|| Rc::new(Vec::new())));
-            // A search going on from results brought back adds only what
-            // they do not hold.
-            let mut held: HashSet<PathBuf> = results.iter().map(|e| e.path.clone()).collect();
-            results.extend(entries.into_iter().filter(|e| held.insert(e.path.clone())));
             let folders_first = crate::prefs::folders_first();
-            crate::search::sort_results(
+            crate::search::merge_results(
                 results,
+                entries,
                 p.location.as_path(),
                 &p.search,
                 p.sort_key,
