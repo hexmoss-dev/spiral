@@ -34,6 +34,24 @@ pub(crate) const DRAGGING: f32 = 0.4;
 /// How a hidden file's item shows.
 const HIDDEN: f32 = 0.55;
 
+/// Vertical chrome clearance reserved around a pane under the floating toolbar.
+#[derive(Clone, Copy, Default)]
+pub struct PaneChrome {
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// Tab drag state forwarded into the floating tab strip overlay.
+#[derive(Clone, Copy, Default)]
+pub struct TabStripDrag {
+    pub taking: bool,
+    pub dragged: Option<usize>,
+}
+
+/// Bottom clearance reserved for the floating selection-mode action pill
+/// (60 px pill plus 30 px bottom offset, matching `AppWindow`'s action pill).
+pub(crate) const SELECTION_PILL_CLEARANCE: f32 = 90.0;
+
 /// Active URI sets that dim file items in place (cut to clipboard or in-flight drag).
 #[derive(Clone, Copy)]
 pub struct FileMarks<'a> {
@@ -209,6 +227,7 @@ fn split_panes(
     devices: &[DiskDevice],
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
+    chrome: PaneChrome,
 ) -> View<Message> {
     let tab = win.tab();
     let divider_w = split_divider_width();
@@ -238,8 +257,8 @@ fn split_panes(
             devices,
             busy_devices,
             marks,
-        )
-        .radius(12.0);
+            chrome,
+        );
         if active {
             pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
         }
@@ -258,32 +277,35 @@ fn split_panes(
     row(children)
         .expand()
         .on_sized(move |w, _| Message::SplitSized(win_id, w))
-        .margin(Insets {
-            top: 4.0,
-            right: 8.0,
-            bottom: 8.0,
-            left: 8.0,
-        })
         .into()
 }
 
-/// Build the main content area of a window (optional tab strip + single or split panes),
-/// the tab strip shown when `taking_tab`, for a tab dragged to be let go of there.
+/// Build the main content area of a window (floating tab strip + single or split panes),
+/// showing the tab strip when more than one tab is open or `tab_drag.taking` is true.
 pub fn build_content(
     win: &WindowState,
     devices: &[DiskDevice],
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     narrow: bool,
     marks: FileMarks<'_>,
-    taking_tab: bool,
-    dragged_tab: Option<usize>,
+    chrome: PaneChrome,
+    tab_drag: TabStripDrag,
 ) -> View<Message> {
     let tab = win.tab();
-    let tabs_strip = (!narrow || taking_tab)
-        .then(|| crate::ui::toolbar::tabs_strip(win, taking_tab, dragged_tab))
+    let tabs_strip = (!narrow || tab_drag.taking)
+        .then(|| crate::ui::toolbar::tabs_strip(win, tab_drag.taking, tab_drag.dragged))
         .flatten();
+    let tabs_clearance = if tabs_strip.is_some() {
+        crate::ui::toolbar::tabs_strip_clearance()
+    } else {
+        0.0
+    };
+    let pane_chrome = PaneChrome {
+        top: chrome.top + tabs_clearance,
+        bottom: chrome.bottom,
+    };
     let body = if tab.panes.len() > 1 && !narrow {
-        split_panes(win, devices, busy_devices, marks)
+        split_panes(win, devices, busy_devices, marks, pane_chrome)
     } else {
         build_pane(
             win.id,
@@ -294,10 +316,20 @@ pub fn build_content(
             devices,
             busy_devices,
             marks,
+            pane_chrome,
         )
         .key(("pane", tab.active_pane))
     };
-    column![..tabs_strip, body.expand()].expand().into()
+    let tabs_overlay = tabs_strip.map(|strip| {
+        overlay![strip]
+            .align(Align::Fill, Align::Start)
+            .margin(Insets {
+                top: chrome.top + crate::ui::toolbar::TABS_STRIP_TOP,
+                ..Insets::default()
+            })
+            .key("tabs-strip")
+    });
+    overlay![body.expand(), ..tabs_overlay].expand().into()
 }
 
 #[expect(
@@ -313,6 +345,7 @@ fn build_pane(
     devices: &[DiskDevice],
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
+    chrome: PaneChrome,
 ) -> View<Message> {
     #[expect(
         clippy::cast_possible_truncation,
@@ -328,12 +361,28 @@ fn build_pane(
         devices,
         busy_devices,
         marks,
+        chrome,
     )
     .on_zoom(zoomed)
 }
 
 fn in_pane(win_id: WindowId, pane_idx: usize, msg: Message) -> Message {
     Message::InPane(win_id, pane_idx, Box::new(msg))
+}
+
+fn key_pane_placeholder(
+    view: View<Message>,
+    win_id: WindowId,
+    pane_idx: usize,
+    search_open: bool,
+) -> View<Message> {
+    let view = if search_open {
+        view
+    } else {
+        view.focusable(true)
+            .on_key(move |keystroke| files_key(win_id, keystroke))
+    };
+    view.key(pane_focus_key(win_id, pane_idx))
 }
 
 #[expect(
@@ -349,6 +398,7 @@ fn pane_files(
     devices: &[DiskDevice],
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
+    chrome: PaneChrome,
 ) -> View<Message> {
     if pane.location == Location::Computer {
         let actions = ComputerActions {
@@ -390,10 +440,16 @@ fn pane_files(
             )),
             busy_devices: Rc::clone(busy_devices),
         };
-        return computer_page(devices, pane.computer_list_mode, pane_width, actions)
-            .focusable(true)
-            .focus_within()
-            .key(pane_focus_key(win_id, pane_idx));
+        return computer_page(
+            devices,
+            pane.computer_list_mode,
+            pane_width,
+            chrome,
+            actions,
+        )
+        .focusable(true)
+        .focus_within()
+        .key(pane_focus_key(win_id, pane_idx));
     }
 
     let network_banner = (pane.location == Location::Network).then(|| {
@@ -406,7 +462,7 @@ fn pane_files(
             .key("connect-to-server");
         row![empty().expand_width(), connect_btn]
             .margin(Insets {
-                top: 4.0,
+                top: chrome.top + 4.0,
                 right: 16.0,
                 bottom: 8.0,
                 left: 16.0,
@@ -446,7 +502,7 @@ fn pane_files(
         .radius(14.0)
         .background(paint::ACCENT.opacity(0.14))
         .margin(Insets {
-            top: 0.0,
+            top: chrome.top + 4.0,
             right: 16.0,
             bottom: 8.0,
             left: 16.0,
@@ -457,24 +513,47 @@ fn pane_files(
         .key("trash-banner")
     });
 
+    let has_banner = network_banner.is_some() || trash_banner.is_some();
+    let body_chrome = PaneChrome {
+        top: if has_banner { 0.0 } else { chrome.top },
+        bottom: chrome.bottom,
+    };
+
     let search_filters = pane
         .search_open
-        .then(|| build_search_filters(win_id, pane_idx, pane))
+        .then(|| build_search_filters(win_id, pane_idx, pane, body_chrome.top))
         .flatten()
         .map(|filters| {
             filters.on_sized(move |_, h| Message::SearchFiltersSized(win_id, pane_idx, h))
         });
 
+    let placeholder_insets = Insets {
+        top: body_chrome.top + search_filter_clearance(pane),
+        bottom: body_chrome.bottom,
+        ..Insets::default()
+    };
+
     let main_area: View<Message> = if let Some(err) = &pane.error {
-        empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
+        let state = empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
             .description(err.clone())
-            .into()
+            .margin(placeholder_insets);
+        key_pane_placeholder(
+            overlay![state].expand().into(),
+            win_id,
+            pane_idx,
+            pane.search_open,
+        )
     } else if (pane.loading && pane.entries.is_empty())
         || (pane.searching && pane.visible_entries().is_empty())
     {
-        overlay![spinner().align(Align::Center, Align::Center)]
-            .expand()
-            .into()
+        let loading = overlay![
+            spinner()
+                .align(Align::Center, Align::Center)
+                .margin(placeholder_insets)
+        ]
+        .expand()
+        .into();
+        key_pane_placeholder(loading, win_id, pane_idx, pane.search_open)
     } else if pane.visible_entries().is_empty() {
         let (ic, title, desc) = if pane.search_open && !pane.search.is_empty() {
             (
@@ -513,23 +592,19 @@ fn pane_files(
                 ),
             }
         };
-        let state = empty_state(ic, title).description(desc);
+        let state = empty_state(ic, title)
+            .description(desc)
+            .margin(placeholder_insets);
         let empty_view = overlay![state]
             .expand()
-            .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)));
-        let empty_view = if pane.search_open {
-            empty_view
-        } else {
-            empty_view
-                .focusable(true)
-                .on_key(move |keystroke| files_key(win_id, keystroke))
-        };
-        empty_view.key(pane_focus_key(win_id, pane_idx)).into()
+            .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+            .into();
+        key_pane_placeholder(empty_view, win_id, pane_idx, pane.search_open)
     } else {
         match pane.view_mode {
-            ViewMode::Grid => build_grid(win_id, pane_idx, is_active, pane, marks),
-            ViewMode::List => build_list(win_id, pane_idx, is_active, pane, marks),
-            ViewMode::Columns => build_strip(win_id, pane_idx, is_active, pane, marks),
+            ViewMode::Grid => build_grid(win_id, pane_idx, is_active, pane, marks, body_chrome),
+            ViewMode::List => build_list(win_id, pane_idx, is_active, pane, marks, body_chrome),
+            ViewMode::Columns => build_strip(win_id, pane_idx, is_active, pane, marks, body_chrome),
         }
     };
 
@@ -732,6 +807,7 @@ fn build_search_filters(
     win_id: WindowId,
     pane_idx: usize,
     pane: &PaneState,
+    top_clearance: f32,
 ) -> Option<View<Message>> {
     if matches!(pane.location, Location::Network | Location::RemoteHost(_)) {
         return None;
@@ -794,7 +870,7 @@ fn build_search_filters(
             .spacing(8.0)
             .align(Align::Center, Align::Start)
             .margin(Insets {
-                top: FILTER_BAR_TOP,
+                top: top_clearance + FILTER_BAR_TOP,
                 right: 16.0,
                 bottom: FILTER_BAR_BOTTOM,
                 left: 16.0,
@@ -1228,6 +1304,8 @@ struct GridKey {
     listed_at: Option<Location>,
     has_search_results: bool,
     filter_clearance: f32,
+    top_clearance: f32,
+    bottom_clearance: f32,
     entries: Rc<Vec<FileEntry>>,
     selection: Rc<Selection>,
     sel_mode: bool,
@@ -1252,6 +1330,8 @@ impl PartialEq for GridKey {
             && self.listed_at == other.listed_at
             && self.has_search_results == other.has_search_results
             && self.filter_clearance.to_bits() == other.filter_clearance.to_bits()
+            && self.top_clearance.to_bits() == other.top_clearance.to_bits()
+            && self.bottom_clearance.to_bits() == other.bottom_clearance.to_bits()
             && Rc::ptr_eq(&self.entries, &other.entries)
             && Rc::ptr_eq(&self.selection, &other.selection)
             && self.sel_mode == other.sel_mode
@@ -1273,6 +1353,7 @@ fn build_grid(
     is_active: bool,
     pane: &PaneState,
     marks: FileMarks<'_>,
+    chrome: PaneChrome,
 ) -> View<Message> {
     let key = GridKey {
         win_id,
@@ -1283,6 +1364,8 @@ fn build_grid(
         listed_at: pane.listed_at.clone(),
         has_search_results: pane.search_results.is_some(),
         filter_clearance: search_filter_clearance(pane),
+        top_clearance: chrome.top,
+        bottom_clearance: chrome.bottom,
         entries: pane.visible_entries_rc(),
         selection: Rc::clone(&pane.selection),
         sel_mode: pane.selection_mode,
@@ -1372,7 +1455,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
                 left: spacing,
             }),
     )
-    .scroll_insets(0.0, 0.0)
+    .scroll_insets(key.top_clearance, key.bottom_clearance)
     .expand()
     .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
     .key((
@@ -1396,6 +1479,8 @@ struct ListKey {
     has_search_results: bool,
     search_open: bool,
     filter_clearance: f32,
+    top_clearance: f32,
+    bottom_clearance: f32,
     unfolds: bool,
     selection: Rc<Selection>,
     sel_mode: bool,
@@ -1431,6 +1516,8 @@ impl PartialEq for ListKey {
             && self.has_search_results == other.has_search_results
             && self.search_open == other.search_open
             && self.filter_clearance.to_bits() == other.filter_clearance.to_bits()
+            && self.top_clearance.to_bits() == other.top_clearance.to_bits()
+            && self.bottom_clearance.to_bits() == other.bottom_clearance.to_bits()
             && self.unfolds == other.unfolds
             && Rc::ptr_eq(&self.selection, &other.selection)
             && self.sel_mode == other.sel_mode
@@ -1461,6 +1548,7 @@ fn build_list(
     is_active: bool,
     pane: &PaneState,
     marks: FileMarks<'_>,
+    chrome: PaneChrome,
 ) -> View<Message> {
     let mut column_widths: Vec<(&'static str, f32)> =
         pane.column_widths.iter().map(|(&k, &v)| (k, v)).collect();
@@ -1481,6 +1569,8 @@ fn build_list(
         has_search_results: pane.search_results.is_some(),
         search_open: pane.search_open,
         filter_clearance: search_filter_clearance(pane),
+        top_clearance: chrome.top,
+        bottom_clearance: chrome.bottom,
         unfolds: pane.unfolds(),
         selection: Rc::clone(&pane.selection),
         sel_mode: pane.selection_mode,
@@ -1916,7 +2006,7 @@ fn build_list_table(
     .row_spacing(list_row_spacing())
     .washed()
     .fill_min_width(NAME_LEAST)
-    .scroll_insets(0.0, 8.0)
+    .scroll_insets(0.0, 8.0 + key.bottom_clearance)
     .on_resize(move |resize| {
         let at = resize.column;
         Message::ColumnResize(
@@ -1985,8 +2075,8 @@ fn render_list(key: &ListKey) -> View<Message> {
     let tbl = build_list_table(key, cols, cell_ctx, row_ctx, cursor)
         .on_key(move |keystroke| list_key_message(win_id, pane_idx, unfolds, keystroke))
         .margin(Insets {
-            top: key.filter_clearance,
-            bottom: 8.0,
+            top: key.top_clearance + key.filter_clearance,
+            bottom: 0.0,
             ..Insets::default()
         });
     overlay![tbl]
@@ -2042,6 +2132,7 @@ fn build_strip(
     is_active: bool,
     pane: &PaneState,
     marks: FileMarks<'_>,
+    chrome: PaneChrome,
 ) -> View<Message> {
     let icon_size = list_icon_size(pane);
     let filter_clearance = search_filter_clearance(pane);
@@ -2063,12 +2154,15 @@ fn build_strip(
                 column,
                 mark.as_deref(),
                 icon_size,
+                chrome,
                 filter_clearance,
                 marks,
             )
         })
         .collect();
-    columns.push(here_column(win_id, pane_idx, is_active, pane, marks));
+    columns.push(here_column(
+        win_id, pane_idx, is_active, pane, marks, chrome,
+    ));
     columns.extend(pane.strip_next.iter().map(|column| {
         strip_column(
             win_id,
@@ -2076,6 +2170,7 @@ fn build_strip(
             column,
             None,
             icon_size,
+            chrome,
             filter_clearance,
             marks,
         )
@@ -2211,7 +2306,11 @@ fn strip_row(entry: &FileEntry, at: usize, chosen: bool, style: StripRowStyle) -
 }
 
 /// A column of the Columns view as wide as each, scrolling its rows.
-fn strip_scroll(rows: impl IntoView<Message>, filter_clearance: f32) -> View<Message> {
+fn strip_scroll(
+    rows: impl IntoView<Message>,
+    chrome: PaneChrome,
+    filter_clearance: f32,
+) -> View<Message> {
     scroll(
         Axis::Down,
         rows.into().margin(Insets {
@@ -2221,6 +2320,7 @@ fn strip_scroll(rows: impl IntoView<Message>, filter_clearance: f32) -> View<Mes
             left: 6.0,
         }),
     )
+    .scroll_insets(chrome.top, chrome.bottom)
     .min_size(STRIP_COLUMN, 0.0)
     .max_width(STRIP_COLUMN)
     .expand_height()
@@ -2229,12 +2329,17 @@ fn strip_scroll(rows: impl IntoView<Message>, filter_clearance: f32) -> View<Mes
 
 /// A folder beside the one being viewed: a press on a folder in it goes
 /// there, and on a file goes to the folder it is in and chooses it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "column builder forwards window, pane, icon, chrome, and file marks"
+)]
 fn strip_column(
     win_id: WindowId,
     pane_idx: usize,
     column: &StripColumn,
     mark: Option<&Path>,
     icon_size: f32,
+    chrome: PaneChrome,
     filter_clearance: f32,
     marks: FileMarks<'_>,
 ) -> View<Message> {
@@ -2362,7 +2467,7 @@ fn strip_column(
     };
     let bg_dir = column.dir.clone();
     takes_files(
-        strip_scroll(rows, filter_clearance).on_secondary_press(move |x, y| {
+        strip_scroll(rows, chrome, filter_clearance).on_secondary_press(move |x, y| {
             Message::OpenStripMenu(Box::new(StripMenuTarget {
                 win: win_id,
                 pane: pane_idx,
@@ -2433,6 +2538,7 @@ fn here_column(
     is_active: bool,
     pane: &PaneState,
     marks: FileMarks<'_>,
+    chrome: PaneChrome,
 ) -> View<Message> {
     let entries = pane.visible_entries_rc();
     let cursor = pane
@@ -2476,6 +2582,7 @@ fn here_column(
     };
     strip_scroll(
         rows.key(pane_focus_key(win_id, pane_idx)),
+        chrome,
         search_filter_clearance(pane),
     )
     .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
@@ -2623,6 +2730,7 @@ pub(crate) fn computer_page<M: Clone + 'static>(
     devices: &[DiskDevice],
     list_mode: bool,
     pane_width: Option<f32>,
+    chrome: PaneChrome,
     actions: ComputerActions<M>,
 ) -> View<M> {
     let hidden = crate::prefs::hidden_on_computer();
@@ -2752,7 +2860,15 @@ pub(crate) fn computer_page<M: Clone + 'static>(
     }
 
     if sections_views.is_empty() {
-        return empty_state("drive-harddisk-symbolic", tr!("no-drives-found")).into();
+        return overlay![
+            empty_state("drive-harddisk-symbolic", tr!("no-drives-found")).margin(Insets {
+                top: chrome.top,
+                bottom: chrome.bottom,
+                ..Insets::default()
+            })
+        ]
+        .expand()
+        .into();
     }
 
     scroll(
@@ -2761,6 +2877,7 @@ pub(crate) fn computer_page<M: Clone + 'static>(
             .spacing(20.0)
             .margin(Insets::all(page_margin)),
     )
+    .scroll_insets(chrome.top, chrome.bottom)
     .expand()
     .into()
 }
@@ -3351,7 +3468,7 @@ pub(crate) mod tests {
         };
         let wide = probe_sizes(600.0, 200.0, move || {
             let pane = build_pane();
-            let filters = build_search_filters(WindowId(1), 0, &pane)
+            let filters = build_search_filters(WindowId(1), 0, &pane, 0.0)
                 .expect("path folder renders search filters")
                 .on_sized(|w, h| size_msg(0, w, h));
             meridian_toolkit::column![filters, empty().expand()]
@@ -3360,7 +3477,7 @@ pub(crate) mod tests {
         });
         let narrow = probe_sizes(220.0, 200.0, move || {
             let pane = build_pane();
-            let filters = build_search_filters(WindowId(1), 0, &pane)
+            let filters = build_search_filters(WindowId(1), 0, &pane, 0.0)
                 .expect("path folder renders search filters")
                 .on_sized(|w, h| size_msg(0, w, h));
             meridian_toolkit::column![filters, empty().expand()]
@@ -3376,7 +3493,7 @@ pub(crate) mod tests {
 
         let overlay_narrow = probe_sizes(220.0, 200.0, move || {
             let pane = build_pane();
-            let filters = build_search_filters(WindowId(1), 0, &pane)
+            let filters = build_search_filters(WindowId(1), 0, &pane, 0.0)
                 .expect("path folder renders search filters")
                 .on_sized(|w, h| size_msg(0, w, h));
             overlay![empty().expand(), filters].expand().into()
@@ -3984,7 +4101,17 @@ pub(crate) mod tests {
                     dragging: &dragging,
                     clock_24h: true,
                 };
-                pane_files(WindowId(1), 0, true, &pane, None, &[], &busy, marks)
+                pane_files(
+                    WindowId(1),
+                    0,
+                    true,
+                    &pane,
+                    None,
+                    &[],
+                    &busy,
+                    marks,
+                    PaneChrome::default(),
+                )
             },
         });
         (driver, first_path)
@@ -4083,8 +4210,8 @@ pub(crate) mod tests {
             vec![("Anything".into(), true, Message::Noop)],
             "filter-kind",
         );
-        let list = build_list(WindowId(1), 0, false, pane, marks);
-        let grid = build_grid(WindowId(1), 0, false, pane, marks);
+        let list = build_list(WindowId(1), 0, false, pane, marks, PaneChrome::default());
+        let grid = build_grid(WindowId(1), 0, false, pane, marks, PaneChrome::default());
         let sel_pill = memo(
             SelPillKey {
                 entries: pane.visible_entries_rc(),
@@ -4181,7 +4308,7 @@ pub(crate) mod tests {
             ],
             "filter-three",
         );
-        let col = here_column(WindowId(1), 0, false, pane, marks);
+        let col = here_column(WindowId(1), 0, false, pane, marks, PaneChrome::default());
         meridian_toolkit::column![
             one,
             three,
@@ -4288,7 +4415,7 @@ pub(crate) mod tests {
                 connect_server: None,
                 busy_devices: Rc::default(),
             };
-            computer_page(&devs, false, pane_width, actions)
+            computer_page(&devs, false, pane_width, PaneChrome::default(), actions)
         };
 
         for split_w in [240.0_f32, 440.0_f32] {
@@ -4344,6 +4471,130 @@ pub(crate) mod tests {
             "wide multi-column card must keep fixed {} px width (got {})",
             DEVICE_TILE.0,
             wide_rect.width
+        );
+    }
+
+    #[test]
+    fn split_pane_loading_view_carries_pane_files_focus_key() {
+        let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+        pane.loading = true;
+        let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let busy = Rc::new(HashMap::new());
+        let mut driver =
+            meridian_toolkit::testing::Driver::with_size(480.0, 320.0, |_| InteractionProbe {
+                build: move || {
+                    let marks = FileMarks {
+                        cut: &cut,
+                        dragging: &dragging,
+                        clock_24h: true,
+                    };
+                    let loading = pane_files(
+                        WindowId(1),
+                        1,
+                        true,
+                        &pane,
+                        Some(240.0),
+                        &[],
+                        &busy,
+                        marks,
+                        PaneChrome::default(),
+                    );
+                    meridian_toolkit::column![
+                        button("Other").autofocus().on_press(Message::Noop),
+                        loading.expand(),
+                    ]
+                    .expand()
+                    .into()
+                },
+                messages: Vec::new(),
+            });
+        assert_eq!(driver.focused().as_deref(), Some("Other"));
+        driver.sender().focus(pane_focus_key(WindowId(1), 1));
+        driver.settle();
+        assert_ne!(
+            driver.focused().as_deref(),
+            Some("Other"),
+            "focusing pane_focus_key on a loading split pane must move focus off prior control"
+        );
+    }
+
+    #[test]
+    fn pane_chrome_applies_top_and_bottom_scroll_insets() {
+        let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+        pane.view_mode = ViewMode::Grid;
+        pane.grid_zoom = 64;
+        pane.entries = Rc::new(
+            (0..24)
+                .map(|i| test_file_entry(&format!("file-{i:02}.txt")))
+                .collect(),
+        );
+        let first_path = pane.entries[0].path.clone();
+        let last_path = pane.entries[23].path.clone();
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let mut sel = Selection::default();
+        sel.press(0, ctrl);
+        sel.press(23, ctrl);
+        pane.selection = Rc::new(sel);
+        let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let busy = Rc::new(HashMap::new());
+        let top_clearance =
+            meridian_toolkit::toolbar_height(1.5) + crate::ui::toolbar::tabs_strip_clearance();
+        let bottom_clearance = SELECTION_PILL_CLEARANCE;
+        let viewport_h = 360.0_f32;
+        let mut driver = meridian_toolkit::testing::Driver::with_size(480.0, viewport_h, |_| {
+            StyleProbe::new(
+                meridian_style::Choices {
+                    corner_scale: 1.5,
+                    ..meridian_style::Choices::default()
+                },
+                move || {
+                    let marks = FileMarks {
+                        cut: &cut,
+                        dragging: &dragging,
+                        clock_24h: true,
+                    };
+                    pane_files(
+                        WindowId(1),
+                        0,
+                        true,
+                        &pane,
+                        None,
+                        &[],
+                        &busy,
+                        marks,
+                        PaneChrome {
+                            top: top_clearance,
+                            bottom: bottom_clearance,
+                        },
+                    )
+                },
+            )
+        });
+
+        let spacing = grid_spacing();
+        let first_top = driver
+            .drawn_background_of_key(&first_path)
+            .expect("first tile drawn at top")
+            .rect;
+        assert!(
+            (first_top.y - (top_clearance + spacing)).abs() < 1.5,
+            "first tile y={} must start below top_clearance ({top_clearance}) + spacing ({spacing})",
+            first_top.y
+        );
+
+        // Scrolling to the end keeps the last tile clear above bottom_clearance (action_pill).
+        driver.scroll(4000.0);
+        let last_rect = driver
+            .drawn_background_of_key(&last_path)
+            .expect("last tile drawn at bottom")
+            .rect;
+        assert!(
+            last_rect.y + last_rect.height <= viewport_h - bottom_clearance + 1.5,
+            "last tile bottom={} must clear bottom_clearance={bottom_clearance} inside viewport_h={viewport_h}",
+            last_rect.y + last_rect.height
         );
     }
 }

@@ -27,6 +27,25 @@ pub(crate) fn location_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
 pub(crate) const LOCATION_ROOMY: f32 = 400.0;
 pub(crate) const LOCATION_WIDE: f32 = 240.0;
 
+/// Top gap below the toolbar before the floating tab strip begins.
+pub(crate) const TABS_STRIP_TOP: f32 = 4.0;
+/// Bottom gap below the tab strip before pane content begins.
+pub(crate) const TABS_STRIP_BOTTOM: f32 = 8.0;
+
+/// Vertical height reserved by the floating tab strip (top gap, capsule row, and bottom gap).
+pub(crate) fn tabs_strip_clearance() -> f32 {
+    TABS_STRIP_TOP + meridian_toolkit::density_metrics().capsule_height + TABS_STRIP_BOTTOM
+}
+
+/// Whether `pane` displays the floating bottom selection action pill.
+pub(crate) fn has_selection_action_pill(pane: &PaneState) -> bool {
+    pane.selection_mode
+        && !matches!(
+            pane.location,
+            Location::Computer | Location::Network | Location::RemoteHost(_)
+        )
+}
+
 fn selection_mode_actions(win_id: WindowId, pane: &PaneState) -> Vec<PillAction<Message>> {
     let has_sel = !pane.selection.is_empty();
     match pane.location {
@@ -471,12 +490,16 @@ pub fn tabs_strip(
     .on_detach(|_| Message::DetachTab);
     // TabBar already reserves 8 px on the left for tab shadow room; pad right to
     // align with the toolbar and bottom to keep clearance above pane chrome.
-    Some(View::from(bar.margin(Insets {
-        top: 0.0,
-        right: 8.0,
-        bottom: 8.0,
-        left: 0.0,
-    })))
+    Some(View::from(
+        bar.input_region()
+            .margin(Insets {
+                top: 0.0,
+                right: 8.0,
+                bottom: TABS_STRIP_BOTTOM,
+                left: 0.0,
+            })
+            .key("tabs-strip-bar"),
+    ))
 }
 
 #[cfg(test)]

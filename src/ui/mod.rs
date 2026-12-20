@@ -121,6 +121,7 @@ pub struct SpiralApp {
     quit_flushing: bool,
     quit_requested: bool,
     clock_24h: bool,
+    corner_scale: f32,
     /// The URIs of the files cut to the clipboard, until they leave it.
     cut: Rc<HashSet<String>>,
     /// The URIs of source files currently carried by an in-flight drag.
@@ -417,6 +418,7 @@ impl SpiralApp {
             quit_flushing: false,
             quit_requested: false,
             clock_24h: true,
+            corner_scale: 1.0,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
             dragging_win: None,
@@ -477,6 +479,7 @@ impl SpiralApp {
             quit_flushing: false,
             quit_requested: false,
             clock_24h: true,
+            corner_scale: 1.0,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
             dragging_win: None,
@@ -2866,16 +2869,33 @@ impl SpiralApp {
             dragging: &self.dragging,
             clock_24h: self.clock_24h,
         };
+        let chrome = views::PaneChrome {
+            top: meridian_toolkit::toolbar_height(self.corner_scale),
+            bottom: if toolbar::has_selection_action_pill(win.pane()) {
+                views::SELECTION_PILL_CLEARANCE
+            } else {
+                0.0
+            },
+        };
+        let tab_drag = views::TabStripDrag {
+            taking: taking_tab,
+            dragged: dragged_tab,
+        };
         let content = views::build_content(
             win,
             &self.devices,
             &self.busy_devices,
             narrow,
             marks,
-            taking_tab,
-            dragged_tab,
+            chrome,
+            tab_drag,
         );
-        let page = toolbar::decorate(Page::new(content).key("files"), win, &self.jobs, narrow);
+        let page = toolbar::decorate(
+            Page::new(content).under_toolbar().key("files"),
+            win,
+            &self.jobs,
+            narrow,
+        );
         let asking = self
             .asking
             .front()
@@ -2920,10 +2940,14 @@ impl SpiralApp {
             .min_size(360, 348)
             .maximized(wp.2);
         let clock_24h = self.clock_24h;
+        let corner_scale = self.corner_scale;
         let sender = self.sender.clone();
         ExtraWindow::new(("spiral-win", wid.0), title, move |cx| {
             if cx.clock_24h() != clock_24h {
                 sender.send(Message::ClockFormatChanged(cx.clock_24h()));
+            }
+            if (cx.style().corner_scale - corner_scale).abs() > 1e-4 {
+                sender.send(Message::CornerScaleChanged(cx.style().corner_scale));
             }
             body
         })
@@ -7011,6 +7035,9 @@ impl SpiralApp {
             Message::ClockFormatChanged(clock_24h) => {
                 self.clock_24h = clock_24h;
             }
+            Message::CornerScaleChanged(corner_scale) => {
+                self.corner_scale = corner_scale;
+            }
             Message::ToggleDetails(wid) => self.on_toggle_details(wid),
             Message::CloseWindow(wid) => self.close_window(wid),
             Message::Quit => self.on_quit(),
@@ -8028,6 +8055,11 @@ impl App for SpiralApp {
             Message::ClockFormatChanged(clock_24h) => {
                 let changed = self.clock_24h != clock_24h;
                 self.clock_24h = clock_24h;
+                changed
+            }
+            Message::CornerScaleChanged(corner_scale) => {
+                let changed = (self.corner_scale - corner_scale).abs() > 1e-4;
+                self.corner_scale = corner_scale;
                 changed
             }
             Message::ListScrolled(wid, pane_idx, offset) => {
@@ -13278,5 +13310,436 @@ mod tests {
         driver.send(Message::CloseWindow(wid));
         assert!(win_search.load(Ordering::Relaxed));
         assert!(win_load.load(Ordering::Relaxed));
+    }
+
+    fn driven_sized(
+        dir: &Path,
+        count: usize,
+        width: f32,
+        height: f32,
+    ) -> (meridian_toolkit::testing::AppDriver<SpiralApp>, WindowId) {
+        for i in 0..count {
+            fs::write(dir.join(format!("item_{i:02}.txt")), "x").unwrap();
+        }
+        let root = dir.to_path_buf();
+        let mut driver = meridian_toolkit::testing::AppDriver::with_size(width, height, |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            let pane = app.windows[0].pane_mut();
+            pane.view_mode = ViewMode::Grid;
+            pane.grid_zoom = 64;
+            app
+        });
+        let wid = driver.with(|app| app.windows[0].id);
+        load_pane_sync(&mut driver, wid, 0, 0, Location::Path(dir.to_path_buf()));
+        (driver, wid)
+    }
+
+    fn load_pane_sync(
+        driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>,
+        wid: WindowId,
+        tab: usize,
+        pane: usize,
+        loc: Location,
+    ) {
+        let listing = crate::folder::load(&loc, false, SortKey::Name, false);
+        let generation = driver.with(|app| app.win(wid).unwrap().tabs[tab].panes[pane].load_gen);
+        driver.send(Message::FolderLoaded {
+            win: wid,
+            tab,
+            pane,
+            generation,
+            entries: listing.entries,
+            error: None,
+            finished: true,
+        });
+    }
+
+    fn select_first_two(
+        driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>,
+        wid: WindowId,
+        pane_idx: usize,
+    ) {
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        driver.send(Message::ClearSelection(wid));
+        driver.send(Message::ItemClick(wid, pane_idx, 0, ctrl));
+        driver.send(Message::ItemClick(wid, pane_idx, 1, ctrl));
+    }
+
+    fn test_local_devices(count: usize) -> Vec<DiskDevice> {
+        (0..count)
+            .map(|i| DiskDevice {
+                id: format!("disk-{i}"),
+                object_path: None,
+                drive_path: None,
+                encrypted_path: None,
+                name: format!("Drive {i}"),
+                mount_point: Some(PathBuf::from(format!("/mnt/d{i}"))),
+                device_path: Some(format!("/dev/nvme0n1p{i}")),
+                fs_type: "ext4".to_owned(),
+                icon_name: "drive-harddisk".to_owned(),
+                group: crate::disks::DeviceGroup::Local,
+                is_system: i == 0,
+                is_mounted: true,
+                is_encrypted: false,
+                can_eject: false,
+                ejectable: false,
+                can_power_off: false,
+                has_active_siblings: false,
+                protocol_tag: None,
+                free_bytes: Some(100 << 30),
+                total_bytes: Some(500 << 30),
+                vfs_mount_id: None,
+                remote_uri: None,
+                is_saved_server: false,
+                subtitle: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn under_toolbar_grid_clears_toolbar_scrolls_underneath_and_keeps_step_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_sized(dir.path(), 32, 920.0, 420.0);
+        let first_path = dir.path().join("item_00.txt");
+        select_first_two(&mut driver, wid, 0);
+
+        let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+        let spacing = views::grid_spacing();
+        let path_bar = driver
+            .drawn_background_of_key("path-bar")
+            .expect("toolbar path-bar drawn")
+            .rect;
+        assert!(path_bar.y + path_bar.height <= toolbar_h + 0.5);
+
+        let first_at_top = driver
+            .drawn_background_of_key(&first_path)
+            .expect("first selected tile drawn")
+            .rect;
+        assert!(
+            (first_at_top.y - (toolbar_h + spacing)).abs() < 1.5,
+            "grid tile y={} must match toolbar_h ({toolbar_h}) + spacing ({spacing}) once",
+            first_at_top.y
+        );
+
+        driver.scroll_in("item_00.txt", 96.0);
+        let scrolled = driver
+            .drawn_background_of_key(&first_path)
+            .expect("scrolled tile remains rendered under toolbar")
+            .rect;
+        assert!(scrolled.y < toolbar_h);
+
+        // Clicking the toolbar handle while scrolled tiles sit behind it must not alter selection.
+        let before_sel = chosen(&mut driver);
+        driver.click_at(path_bar.x - 4.0, toolbar_h / 2.0);
+        assert_eq!(chosen(&mut driver), before_sel);
+
+        // Stepping back to item 0 after scrolling past it restores it cleanly below the toolbar.
+        driver.scroll_in("item_00.txt", 220.0);
+        driver.send(Message::Step(wid, 0, 1, Modifiers::default()));
+        driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
+        select_first_two(&mut driver, wid, 0);
+        let revealed = driver
+            .drawn_background_of_key(&first_path)
+            .expect("stepped tile visible")
+            .rect;
+        assert!(revealed.y >= toolbar_h + spacing - 0.5);
+    }
+
+    #[test]
+    fn under_toolbar_list_and_columns_clear_toolbar_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_sized(dir.path(), 28, 920.0, 440.0);
+        let first_path = dir.path().join("item_00.txt");
+        let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+        let header_h = meridian_toolkit::density_metrics().table_row;
+
+        driver.send(Message::SetViewMode(wid, ViewMode::List));
+        select_first_two(&mut driver, wid, 0);
+        let list_row = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("list row 0 drawn")
+            .rect;
+        assert!(
+            list_row.y >= toolbar_h + header_h - 0.5 && list_row.y < 2.0 * toolbar_h + header_h,
+            "list row 0 y={} must clear toolbar ({toolbar_h}) + header ({header_h}) once",
+            list_row.y
+        );
+
+        driver.send(Message::ToggleSearch(wid));
+        let filter_pill = driver
+            .drawn_background_of_key("filter-kind")
+            .expect("list search filter pill drawn")
+            .rect;
+        let search_row = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("list row 0 drawn with search open")
+            .rect;
+        assert!(filter_pill.y >= toolbar_h + 3.5);
+        assert!(search_row.y >= filter_pill.y + filter_pill.height + header_h - 0.5);
+        driver.send(Message::ClearSearch(wid));
+
+        driver.send(Message::SetViewMode(wid, ViewMode::Columns));
+        let col_row = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("columns row 0 drawn")
+            .rect;
+        assert!((col_row.y - (toolbar_h + 6.0)).abs() < 1.5);
+        driver.scroll_in("item_00.txt", 80.0);
+        let col_scrolled = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("columns row 0 rendered after scroll")
+            .rect;
+        assert!(col_scrolled.y < toolbar_h);
+    }
+
+    #[test]
+    fn under_toolbar_computer_and_banners_clear_toolbar() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_sized(dir.path(), 4, 920.0, 440.0);
+        let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+        let dev_gen = driver.with(SpiralApp::devices_generation);
+        driver.send(Message::DevicesRefreshed(dev_gen, test_local_devices(10)));
+        driver.send(Message::Navigate(wid, 0, Location::Computer));
+        let summary_top = driver
+            .drawn_background_of_key("computer-summary")
+            .expect("computer summary drawn")
+            .rect;
+        assert!((summary_top.y - (toolbar_h + 20.0)).abs() < 1.5);
+        driver.scroll(90.0);
+        let summary_scrolled = driver
+            .drawn_background_of_key("computer-summary")
+            .expect("computer summary rendered after scroll")
+            .rect;
+        assert!(summary_scrolled.y < toolbar_h);
+
+        let trash_a = FileEntry {
+            path: dir.path().join("trashed_a.txt"),
+            name: "trashed_a.txt".to_owned(),
+            display_name: "trashed_a.txt".to_owned(),
+            ..FileEntry::default()
+        };
+        let trash_b = FileEntry {
+            path: dir.path().join("trashed_b.txt"),
+            name: "trashed_b.txt".to_owned(),
+            display_name: "trashed_b.txt".to_owned(),
+            ..FileEntry::default()
+        };
+        let trash_path = trash_a.path.clone();
+        let mut trash_driver =
+            meridian_toolkit::testing::AppDriver::with_size(920.0, 440.0, |sender| {
+                let mut app = SpiralApp::for_test(sender, Location::Computer);
+                let pane = app.windows[0].pane_mut();
+                pane.location = Location::Trash;
+                pane.listed_at = Some(Location::Trash);
+                pane.listed = true;
+                pane.loading = false;
+                pane.view_mode = ViewMode::Grid;
+                pane.grid_zoom = 64;
+                pane.entries = Rc::new(vec![trash_a, trash_b]);
+                app
+            });
+        let trash_wid = trash_driver.with(|app| app.windows[0].id);
+        let trash_toolbar_h =
+            meridian_toolkit::toolbar_height(trash_driver.with(|app| app.corner_scale));
+        select_first_two(&mut trash_driver, trash_wid, 0);
+        let banner = trash_driver
+            .drawn_background_of_key("trash-banner")
+            .expect("trash banner drawn")
+            .rect;
+        assert!((banner.y - (trash_toolbar_h + 4.0)).abs() < 1.5);
+        let trashed_tile = trash_driver
+            .drawn_background_of_key(&trash_path)
+            .expect("trashed tile drawn")
+            .rect;
+        assert!(
+            trashed_tile.y >= banner.y + banner.height - 0.5
+                && trashed_tile.y < banner.y + banner.height + 32.0
+        );
+
+        let net_driver = meridian_toolkit::testing::AppDriver::with_size(920.0, 440.0, |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Computer);
+            let pane = app.windows[0].pane_mut();
+            pane.location = Location::Network;
+            pane.listed_at = Some(Location::Network);
+            pane.listed = true;
+            pane.loading = false;
+            app
+        });
+        let net_toolbar_h =
+            meridian_toolkit::toolbar_height(net_driver.with(|app| app.corner_scale));
+        let connect_btn = net_driver
+            .drawn_background_of_key("connect-to-server")
+            .expect("network connect button drawn")
+            .rect;
+        assert!(connect_btn.y >= net_toolbar_h + 3.5);
+    }
+
+    fn tab_pill_rects(
+        driver: &meridian_toolkit::testing::AppDriver<SpiralApp>,
+        toolbar_h: f32,
+        below_y: f32,
+    ) -> Vec<meridian_canvas::Rect> {
+        let capsule_h = meridian_toolkit::density_metrics().capsule_height;
+        driver
+            .drawn_backgrounds()
+            .into_iter()
+            .map(|r| r.rect)
+            .filter(|r| {
+                (r.height - capsule_h).abs() < 1.5
+                    && r.y >= toolbar_h - 0.5
+                    && r.y + r.height <= below_y + 0.5
+                    && r.width >= capsule_h - 1.0
+            })
+            .collect()
+    }
+
+    fn dual_folder_tabs_driver(
+        dir: &Path,
+    ) -> (
+        meridian_toolkit::testing::AppDriver<SpiralApp>,
+        WindowId,
+        PathBuf,
+        PathBuf,
+    ) {
+        let left_dir = dir.join("left");
+        let right_dir = dir.join("right");
+        fs::create_dir(&left_dir).unwrap();
+        fs::create_dir(&right_dir).unwrap();
+        for i in 0..64 {
+            fs::write(left_dir.join(format!("left_{i:02}.txt")), "l").unwrap();
+            fs::write(right_dir.join(format!("right_{i:02}.txt")), "r").unwrap();
+        }
+        let root = left_dir.clone();
+        let mut driver = meridian_toolkit::testing::AppDriver::with_size(1100.0, 560.0, |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            let pane = app.windows[0].pane_mut();
+            pane.view_mode = ViewMode::Grid;
+            pane.grid_zoom = 64;
+            app
+        });
+        let wid = driver.with(|app| app.windows[0].id);
+        load_pane_sync(&mut driver, wid, 0, 0, Location::Path(left_dir.clone()));
+        driver.send(Message::NewTab(
+            wid,
+            Some(Location::Path(right_dir.clone())),
+        ));
+        driver.send(Message::SelectTab(wid, 0));
+        (driver, wid, left_dir, right_dir)
+    }
+
+    #[test]
+    fn tabs_strip_and_search_filters_clear_toolbar_in_single_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid, left_dir, _) = dual_folder_tabs_driver(dir.path());
+        let left_first = left_dir.join("left_00.txt");
+        driver.send(Message::ToggleSearch(wid));
+        select_first_two(&mut driver, wid, 0);
+
+        let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+        let search_bar = driver
+            .drawn_background_of_key(toolbar::search_bar_key(wid))
+            .expect("search bar pill drawn")
+            .rect;
+        let filter_pill = driver
+            .drawn_background_of_key("filter-kind")
+            .expect("search filter pill drawn")
+            .rect;
+        let tab_pills = tab_pill_rects(&driver, toolbar_h, filter_pill.y);
+        assert!(tab_pills.len() >= 2);
+        let tab_pill = tab_pills[0];
+        let tab_bottom = tab_pill.y + tab_pill.height;
+        let filter_bottom = filter_pill.y + filter_pill.height;
+        let first_tile = driver
+            .drawn_background_of_key(&left_first)
+            .expect("first grid tile drawn")
+            .rect;
+
+        assert!(search_bar.y + search_bar.height <= toolbar_h + 0.5);
+        assert!(tab_pill.y >= toolbar_h + toolbar::TABS_STRIP_TOP - 0.5);
+        assert!(filter_pill.y >= tab_bottom + toolbar::TABS_STRIP_BOTTOM - 0.5);
+        assert!(first_tile.y >= filter_bottom - 0.5);
+
+        driver.scroll_in("left_00.txt", 120.0);
+        let tab_after = tab_pill_rects(&driver, toolbar_h, filter_pill.y)[0];
+        let filter_after = driver
+            .drawn_background_of_key("filter-kind")
+            .expect("filter pill stays pinned after scroll")
+            .rect;
+        let tile_after = driver
+            .drawn_background_of_key(&left_first)
+            .expect("scrolled tile remains rendered")
+            .rect;
+        assert!((tab_after.y - tab_pill.y).abs() < 0.5);
+        assert!((filter_after.y - filter_pill.y).abs() < 0.5);
+        assert!(tile_after.y < tab_bottom);
+    }
+
+    #[test]
+    fn tabs_strip_and_search_filters_clear_toolbar_in_split_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid, left_dir, right_dir) = dual_folder_tabs_driver(dir.path());
+        let left_first = left_dir.join("left_00.txt");
+        let right_first = right_dir.join("right_00.txt");
+
+        driver.send(Message::ToggleSplitPane(wid));
+        driver.send(Message::Navigate(wid, 1, Location::Path(right_dir.clone())));
+        load_pane_sync(&mut driver, wid, 0, 1, Location::Path(right_dir));
+        select_first_two(&mut driver, wid, 0);
+        driver.send(Message::FocusPane(wid, 1));
+        driver.send(Message::ToggleSearch(wid));
+        select_first_two(&mut driver, wid, 1);
+
+        let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+        let split_pane_rect = driver
+            .drawn_background_of_key(("pane", 1_usize))
+            .expect("active split pane border drawn")
+            .rect;
+        assert!(split_pane_rect.y.abs() < 0.5);
+
+        let split_filter = driver
+            .drawn_background_of_key("filter-kind")
+            .expect("pane 1 filter pill drawn in split mode")
+            .rect;
+        let split_tabs = tab_pill_rects(&driver, toolbar_h, split_filter.y);
+        assert!(split_tabs.len() >= 2);
+        let split_tab_bottom = split_tabs[0].y + split_tabs[0].height;
+        let split_filter_bottom = split_filter.y + split_filter.height;
+        assert!(split_tabs[0].y >= toolbar_h + toolbar::TABS_STRIP_TOP - 0.5);
+        assert!(split_filter.y >= split_tab_bottom + toolbar::TABS_STRIP_BOTTOM - 0.5);
+
+        let pane0_tile = driver
+            .drawn_background_of_key(&left_first)
+            .expect("pane 0 tile drawn in split mode")
+            .rect;
+        let pane1_tile = driver
+            .drawn_background_of_key(&right_first)
+            .expect("pane 1 tile drawn in split mode")
+            .rect;
+        assert!(pane0_tile.y >= split_tab_bottom + toolbar::TABS_STRIP_BOTTOM - 0.5);
+        assert!(pane1_tile.y >= split_filter_bottom - 0.5);
+
+        driver.scroll_in("right_00.txt", 120.0);
+        let pane1_scrolled = driver
+            .drawn_background_of_key(&right_first)
+            .expect("scrolled pane 1 tile remains rendered")
+            .rect;
+        assert!(pane1_scrolled.y < split_tab_bottom);
+    }
+
+    #[test]
+    fn toggle_split_pane_focuses_loading_pane_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_sized(dir.path(), 4, 1000.0, 560.0);
+        driver.focus(&tr!("search"));
+        assert_eq!(driver.focused().as_deref(), Some(tr!("search").as_str()));
+        driver.send(Message::ToggleSplitPane(wid));
+        assert_ne!(
+            driver.focused().as_deref(),
+            Some(tr!("search").as_str()),
+            "toggling split view must move focus to the new pane's loading view key"
+        );
     }
 }
