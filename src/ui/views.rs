@@ -207,15 +207,20 @@ pub(crate) fn split_divider_width() -> f32 {
     7.0
 }
 
-fn split_divider(win_id: WindowId, divider_w: f32) -> View<Message> {
+fn split_divider(win_id: WindowId, divider_w: f32, top_inset: f32) -> View<Message> {
     let line = empty()
         .min_size(1.0, 0.0)
         .background(Paint::Foreground(meridian_style::LINE))
         .align(Align::Center, Align::Fill)
-        .expand_height();
+        .expand_height()
+        .key("split-divider-line");
     overlay![line]
         .min_size(divider_w, 0.0)
         .expand_height()
+        .margin(Insets {
+            top: top_inset,
+            ..Insets::default()
+        })
         .cursor(Cursor::ColumnResize)
         .on_drag(move |drag| Message::DragSplit(win_id, drag.into()))
         .key("split-divider")
@@ -244,7 +249,7 @@ fn split_panes(
     let mut children: Vec<View<Message>> = Vec::new();
     for (idx, pane) in tab.panes.iter().enumerate() {
         if idx > 0 {
-            children.push(split_divider(win.id, divider_w));
+            children.push(split_divider(win.id, divider_w, chrome.top));
         }
         let active = idx == tab.active_pane;
         let pane_w = widths.map(|(left, right)| if idx == 0 { left } else { right });
@@ -260,7 +265,19 @@ fn split_panes(
             chrome,
         );
         if active {
-            pane_view = pane_view.border(1.0, paint::ACCENT.opacity(0.35));
+            let accent_bar = empty()
+                .min_size(0.0, 2.0)
+                .background(paint::ACCENT.opacity(0.65))
+                .radius(1.0)
+                .align(Align::Fill, Align::End)
+                .margin(Insets {
+                    left: 16.0,
+                    right: 16.0,
+                    bottom: 2.0,
+                    ..Insets::default()
+                })
+                .key("active-pane-indicator");
+            pane_view = overlay![pane_view.expand(), accent_bar].expand().into();
         }
         let pane_view = match pane_w {
             Some(width) => pane_view.fixed_width(width).expand_height(),
@@ -4595,6 +4612,55 @@ pub(crate) mod tests {
             last_rect.y + last_rect.height <= viewport_h - bottom_clearance + 1.5,
             "last tile bottom={} must clear bottom_clearance={bottom_clearance} inside viewport_h={viewport_h}",
             last_rect.y + last_rect.height
+        );
+    }
+
+    #[test]
+    fn split_divider_starts_below_toolbar_and_active_indicator_stays_at_bottom() {
+        let mut tab = crate::ui::state::TabState::new(Location::Path(PathBuf::from("/tmp")));
+        tab.panes
+            .push(PaneState::new(Location::Path(PathBuf::from("/tmp"))));
+        tab.active_pane = 1;
+        tab.split_width = 800.0;
+        let win = WindowState::test_window(tab, (800.0, 500.0));
+        let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let busy = Rc::new(HashMap::new());
+        let top_clearance = meridian_toolkit::toolbar_height(1.5);
+        let driver = meridian_toolkit::testing::Driver::with_size(800.0, 500.0, |_| {
+            StyleProbe::new(meridian_style::Choices::default(), move || {
+                let marks = FileMarks {
+                    cut: &cut,
+                    dragging: &dragging,
+                    clock_24h: true,
+                };
+                split_panes(
+                    &win,
+                    &[],
+                    &busy,
+                    marks,
+                    PaneChrome {
+                        top: top_clearance,
+                        bottom: 0.0,
+                    },
+                )
+            })
+        });
+        let divider = driver
+            .drawn_background_of_key("split-divider-line")
+            .expect("split divider line drawn")
+            .rect;
+        assert!(
+            divider.y >= top_clearance - 0.5,
+            "split divider y={} must start below toolbar top_clearance={top_clearance}",
+            divider.y
+        );
+        let indicator = driver
+            .drawn_background_of_key("active-pane-indicator")
+            .expect("active pane indicator drawn")
+            .rect;
+        assert!(
+            indicator.y > 400.0 && indicator.height <= 3.0,
+            "active pane indicator must sit cleanly at bottom, not under toolbar: {indicator:?}"
         );
     }
 }
