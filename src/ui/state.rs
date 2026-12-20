@@ -1203,6 +1203,7 @@ pub enum Message {
         active: bool,
     },
     ClockFormatChanged(bool),
+    CornerScaleChanged(f32),
     ToggleDetails(WindowId),
     CloseWindow(WindowId),
     Quit,

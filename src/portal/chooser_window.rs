@@ -2404,6 +2404,7 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
             devices,
             s.view_mode == ViewMode::List,
             content_width,
+            crate::ui::views::PaneChrome::default(),
             actions,
         )
     } else if visible.is_empty() && s.searched() && s.searching {
