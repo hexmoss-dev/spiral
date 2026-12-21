@@ -599,6 +599,100 @@ fn scan_dir(
     }
 }
 
+fn known_ext_mime(
+    name: &str,
+    file_type: fs::FileType,
+    by_name: bool,
+    ctx: &WalkContext<'_>,
+) -> Option<Option<String>> {
+    if !file_type.is_file() || (ctx.query.kind == SearchKind::Any && by_name) {
+        return Some(None);
+    }
+    let mut by_ext = ctx.mime_db.by_name(name);
+    if by_ext.len() != 1 {
+        return Some(None);
+    }
+    let mime = by_ext.pop().expect("length checked");
+    if !matches_mime_kind(&mime, false, ctx.query.kind, &ctx.mime_db) {
+        return None;
+    }
+    if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
+        return None;
+    }
+    Some(Some(mime))
+}
+
+fn check_hit_metadata(
+    path: &Path,
+    is_real_dir: bool,
+    by_name: bool,
+    known_mime: &mut Option<String>,
+    ctx: &mut WalkContext<'_>,
+) -> Option<Option<file_utils::ResolvedMeta>> {
+    let mut resolved = None;
+    if ctx.since.is_some() {
+        let pre = file_utils::resolve_path_meta(path)?;
+        let modified = pre
+            .meta
+            .modified()
+            .ok()
+            .and_then(|t| Timestamp::try_from(t).ok());
+        if !matches_since(modified, ctx.since) {
+            return None;
+        }
+        resolved = Some(pre);
+    }
+    if ctx.query.kind != SearchKind::Any && known_mime.is_none() && !is_real_dir {
+        let mime = ctx.mime_db.guess_file(path);
+        let is_dir_target = mime == meridian_desktop::mime::FOLDER;
+        if !matches_mime_kind(&mime, is_dir_target, ctx.query.kind, &ctx.mime_db) {
+            return None;
+        }
+        if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
+            return None;
+        }
+        *known_mime = Some(mime);
+    }
+    if !by_name
+        && !matches_content_candidate(
+            path,
+            is_real_dir,
+            resolved.as_ref(),
+            known_mime.as_deref(),
+            ctx,
+        )
+    {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn hit_dir_xattrs(
+    dir: &Path,
+    path: &Path,
+    is_real_dir: bool,
+    resolved: Option<&file_utils::ResolvedMeta>,
+    dir_access: &mut Option<(bool, bool)>,
+    ctx: &mut WalkContext<'_>,
+) -> (bool, bool, Option<bool>) {
+    let &mut (parent_writable, dir_xattrs) = dir_access.get_or_insert_with(|| {
+        let writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
+        let xattrs = ctx.xattrs.supports_xattrs(dir);
+        (writable, xattrs)
+    });
+    let entry_dir_xattrs = if is_real_dir {
+        use std::os::unix::fs::MetadataExt;
+        let dev = resolved.map(|pre| pre.meta.dev());
+        Some(match dev {
+            Some(dev_id) => ctx.xattrs.supports_xattrs_with_dev(path, Some(dev_id)),
+            None => ctx.xattrs.supports_xattrs(path),
+        })
+    } else {
+        Some(dir_xattrs)
+    };
+    (parent_writable, dir_xattrs, entry_dir_xattrs)
+}
+
 fn inspect_hit(
     dir: &Path,
     depth: usize,
@@ -627,71 +721,11 @@ fn inspect_hit(
     if ctx.query.match_mode == SearchMatch::Name && !by_name {
         return None;
     }
-    let mut known_mime = None;
-    if file_type.is_file() && (ctx.query.kind != SearchKind::Any || !by_name) {
-        let mut by_ext = ctx.mime_db.by_name(&name);
-        if by_ext.len() == 1 {
-            let mime = by_ext.pop().expect("length checked");
-            if !matches_mime_kind(&mime, false, ctx.query.kind, &ctx.mime_db) {
-                return None;
-            }
-            if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
-                return None;
-            }
-            known_mime = Some(mime);
-        }
-    }
+    let mut known_mime = known_ext_mime(&name, file_type, by_name, ctx)?;
     let path = item.path();
-    let mut resolved = None;
-    if ctx.since.is_some() {
-        let pre = file_utils::resolve_path_meta(&path)?;
-        let modified = pre
-            .meta
-            .modified()
-            .ok()
-            .and_then(|t| Timestamp::try_from(t).ok());
-        if !matches_since(modified, ctx.since) {
-            return None;
-        }
-        resolved = Some(pre);
-    }
-    if ctx.query.kind != SearchKind::Any && known_mime.is_none() && !is_real_dir {
-        let mime = ctx.mime_db.guess_file(&path);
-        let is_dir_target = mime == meridian_desktop::mime::FOLDER;
-        if !matches_mime_kind(&mime, is_dir_target, ctx.query.kind, &ctx.mime_db) {
-            return None;
-        }
-        if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
-            return None;
-        }
-        known_mime = Some(mime);
-    }
-    if !by_name
-        && !matches_content_candidate(
-            &path,
-            is_real_dir,
-            resolved.as_ref(),
-            known_mime.as_deref(),
-            ctx,
-        )
-    {
-        return None;
-    }
-    let &mut (parent_writable, dir_xattrs) = dir_access.get_or_insert_with(|| {
-        let writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
-        let xattrs = ctx.xattrs.supports_xattrs(dir);
-        (writable, xattrs)
-    });
-    let entry_dir_xattrs = if is_real_dir {
-        use std::os::unix::fs::MetadataExt;
-        let dev = resolved.as_ref().map(|pre| pre.meta.dev());
-        Some(match dev {
-            Some(dev_id) => ctx.xattrs.supports_xattrs_with_dev(&path, Some(dev_id)),
-            None => ctx.xattrs.supports_xattrs(&path),
-        })
-    } else {
-        Some(dir_xattrs)
-    };
+    let resolved = check_hit_metadata(&path, is_real_dir, by_name, &mut known_mime, ctx)?;
+    let (parent_writable, dir_xattrs, entry_dir_xattrs) =
+        hit_dir_xattrs(dir, &path, is_real_dir, resolved.as_ref(), dir_access, ctx);
     let entry = file_utils::inspect_dir_entry_prechecked(
         &path,
         parent_writable,
