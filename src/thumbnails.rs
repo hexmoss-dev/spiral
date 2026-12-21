@@ -516,7 +516,13 @@ fn thumbnail_dir(size: &str) -> PathBuf {
 }
 
 fn cache_name(uri: &str) -> String {
-    format!("{:x}.png", Md5::digest(uri.as_bytes()))
+    use std::fmt::Write;
+    let mut name = String::with_capacity(36);
+    for byte in Md5::digest(uri.as_bytes()) {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name.push_str(".png");
+    name
 }
 
 /// What the freedesktop cache holds for a file: a thumbnail made for this version of it,
