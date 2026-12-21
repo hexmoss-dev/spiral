@@ -1254,17 +1254,23 @@ fn special_tile(
 /// places chosen go where it is let go, on whichever display.
 const PLACES_CARRIED: &str = "spiral-desktop-places";
 
-/// A dialog or question of the desktop's, the card as a window of its own.
-pub(crate) fn card_window(win: WindowId, at: usize, card: DesktopCard) -> Surface<Message> {
+pub(crate) fn card_window_options(card: &DesktopCard) -> (bool, WindowOptions) {
     let resizable = card.min_size != (0, 0);
     let options = WindowOptions::new()
-        .title(card.title)
+        .title(card.title.clone())
         .app_id(DESKTOP_APP_ID)
         .tag(card.tag)
         .size(card.size.0, card.size.1)
         .min_size(card.min_size.0, card.min_size.1)
+        .resizable(resizable)
         .modal(!resizable)
         .corners(DIALOG_RADIUS as u32);
+    (resizable, options)
+}
+
+/// A dialog or question of the desktop's, the card as a window of its own.
+pub(crate) fn card_window(win: WindowId, at: usize, card: DesktopCard) -> Surface<Message> {
+    let (resizable, options) = card_window_options(&card);
     window(
         ("desktop-card", resizable, at),
         options,
@@ -1797,5 +1803,40 @@ mod tests {
                 captions(&prefs).len() as f32
             )
         );
+    }
+
+    #[test]
+    fn desktop_settings_card_window_locks_resize_while_preview_stays_resizable() {
+        let mut win = WindowState::test_window(
+            crate::ui::state::TabState::new(Location::Path(PathBuf::from("/tmp"))),
+            (1280.0, 800.0),
+        );
+        win.dialog = Some(crate::ui::state::WindowDialog::Preferences {
+            page: 3,
+            query: String::new(),
+            terminals: Vec::new(),
+            displays: Vec::new(),
+        });
+        let (_, _, cards) = crate::ui::dialogs::desktop_parts(&win, None, &[], false, None, true);
+        assert_eq!(cards.len(), 1);
+        let (resizable, options) = card_window_options(&cards[0]);
+        assert!(!resizable);
+        assert!(
+            !options.resizable,
+            "Desktop Settings card window must set WindowOptions::resizable(false)"
+        );
+        assert!(options.modal);
+
+        let preview_card = DesktopCard {
+            tag: "preview",
+            title: "Preview".into(),
+            view: empty(),
+            size: (640, 480),
+            min_size: (320, 240),
+        };
+        let (preview_resizable, preview_options) = card_window_options(&preview_card);
+        assert!(preview_resizable);
+        assert!(preview_options.resizable);
+        assert!(!preview_options.modal);
     }
 }
