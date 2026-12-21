@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::enums::{SortKey, ViewMode};
 use crate::file_utils::{self, FileEntry};
@@ -87,6 +88,109 @@ fn load_directory(
 /// How many entries of a folder are read between hands-over.
 const BATCH: usize = 64;
 
+/// Maximum entries probed inline for already-cached freedesktop thumbnails per
+/// directory read (covers several initial viewports without slowing down huge folders).
+const INLINE_THUMBNAIL_CHECK_LIMIT: usize = 256;
+
+/// Maximum wall-clock time spent preloading an initial local directory before
+/// falling back to the streaming async reader.
+pub(crate) const STARTUP_PRELOAD_BUDGET: Duration = Duration::from_millis(25);
+
+/// Maximum entries preloaded synchronously before the initial frame; larger
+/// folders hand off to the streaming async reader.
+pub(crate) const STARTUP_PRELOAD_LIMIT: usize = 512;
+
+/// Outcome of a bounded synchronous preload of a local directory.
+pub(crate) enum PreloadOutcome {
+    Complete(Vec<FileEntry>, Option<String>),
+    TimedOut,
+}
+
+struct DirReadCtx {
+    show_hidden: bool,
+    read_tags: bool,
+    dir_xattrs: bool,
+    count_items: bool,
+    parent_writable: bool,
+    check_thumbnails: bool,
+    mime_db: std::sync::Arc<meridian_desktop::mime::Database>,
+    thumb_checks: usize,
+}
+
+impl DirReadCtx {
+    fn new(dir: &Path, show_hidden: bool, read_tags: bool, count_items: bool) -> Self {
+        let dir_xattrs = crate::disks::supports_xattrs(dir);
+        let parent_writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
+        let check_thumbnails = crate::prefs::thumbnails_for(&Location::Path(dir.to_path_buf()));
+        Self {
+            show_hidden,
+            read_tags: read_tags && dir_xattrs,
+            dir_xattrs,
+            count_items,
+            parent_writable,
+            check_thumbnails,
+            mime_db: file_utils::mime_db(),
+            thumb_checks: 0,
+        }
+    }
+
+    fn read_entry(&mut self, item: &fs::DirEntry) -> Option<FileEntry> {
+        let mut entry = entry_of(
+            item,
+            self.show_hidden,
+            self.read_tags,
+            self.dir_xattrs,
+            self.count_items,
+            self.parent_writable,
+            &self.mime_db,
+        )?;
+        if self.check_thumbnails
+            && !entry.is_dir
+            && !entry.is_broken_symlink
+            && entry.thumbnail.is_none()
+            && self.thumb_checks < INLINE_THUMBNAIL_CHECK_LIMIT
+        {
+            self.thumb_checks += 1;
+            entry.thumbnail = crate::thumbnails::cached_png_for_entry(&entry);
+        }
+        Some(entry)
+    }
+}
+
+/// Attempts to preload a local directory synchronously within `budget` and
+/// `limit` entries so initial startup populates the first frame before falling
+/// back to the async reader.
+pub(crate) fn preload_directory(
+    dir: &Path,
+    show_hidden: bool,
+    read_tags: bool,
+    count_items: bool,
+    budget: Duration,
+    limit: usize,
+) -> PreloadOutcome {
+    if budget.is_zero() || limit == 0 || !crate::disks::is_local_path(dir) {
+        return PreloadOutcome::TimedOut;
+    }
+    let started = Instant::now();
+    let read = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            return PreloadOutcome::Complete(Vec::new(), Some(crate::ops::walk::describe(&e)));
+        }
+    };
+    let mut ctx = DirReadCtx::new(dir, show_hidden, read_tags, count_items);
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        if entries.len() >= limit || started.elapsed() >= budget {
+            return PreloadOutcome::TimedOut;
+        }
+        if let Some(entry) = ctx.read_entry(&item) {
+            entries.push(entry);
+        }
+    }
+    PreloadOutcome::Complete(entries, None)
+}
+
 /// Reads `dir`, handing what it holds to `found` in batches as it comes,
 /// until all is read or `cancel` is set; why it could not be opened.
 pub fn read_directory(
@@ -101,24 +205,11 @@ pub fn read_directory(
         Ok(r) => r,
         Err(e) => return Some(crate::ops::walk::describe(&e)),
     };
-    let dir_xattrs = crate::disks::supports_xattrs(dir);
-    let read_tags = read_tags && dir_xattrs;
-    let parent_writable = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok();
-    let mime_db = file_utils::mime_db();
+    let mut ctx = DirReadCtx::new(dir, show_hidden, read_tags, count_items);
     let mut read = read.flatten().peekable();
     while read.peek().is_some() && !cancel.load(Ordering::Relaxed) {
         let batch: Vec<FileEntry> = (read.by_ref().take(BATCH))
-            .filter_map(|item| {
-                entry_of(
-                    &item,
-                    show_hidden,
-                    read_tags,
-                    dir_xattrs,
-                    count_items,
-                    parent_writable,
-                    &mime_db,
-                )
-            })
+            .filter_map(|item| ctx.read_entry(&item))
             .collect();
         if !batch.is_empty() {
             found(batch);
@@ -181,5 +272,70 @@ pub fn guessed_view(entries: &[FileEntry], fallback: ViewMode) -> ViewMode {
         ViewMode::Grid
     } else {
         fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preload_directory_populates_inline_cached_thumbnails_and_respects_bounds() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.png");
+        let note = dir.path().join("note.txt");
+        fs::write(&photo, b"img").unwrap();
+        fs::write(&note, b"txt").unwrap();
+
+        let inspected = file_utils::inspect_path(&photo, false).unwrap();
+        let mtime = crate::thumbnails::mtime_of(&inspected);
+        let uri = meridian_desktop::exec::uri_of_path(&photo);
+        let cached_png = crate::thumbnails::cache_path(&uri);
+        fs::create_dir_all(cached_png.parent().unwrap()).unwrap();
+        let mut raw = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0x11, 0x22, 0x33, 0xff]))
+            .write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+        // Stamp via the public thumbnail path helper using the existing PNG writer.
+        fs::write(&cached_png, raw).unwrap();
+        let _cleanup = RemoveOnDrop(cached_png.clone());
+
+        assert!(matches!(
+            preload_directory(dir.path(), false, false, false, Duration::ZERO, 64),
+            PreloadOutcome::TimedOut
+        ));
+        assert!(matches!(
+            preload_directory(dir.path(), false, false, false, Duration::from_secs(1), 1),
+            PreloadOutcome::TimedOut
+        ));
+
+        let PreloadOutcome::Complete(entries, err) =
+            preload_directory(dir.path(), false, false, false, Duration::from_secs(1), 64)
+        else {
+            panic!("expected local directory preload to complete within bounds");
+        };
+        assert!(err.is_none());
+        assert_eq!(entries.len(), 2);
+        // Unstamped PNG must not be accepted as a valid cached thumbnail.
+        let photo_entry = entries.iter().find(|e| e.path == photo).unwrap();
+        assert!(photo_entry.thumbnail.is_none());
+
+        // Write a properly stamped freedesktop thumbnail and verify inline hit.
+        assert!(crate::thumbnails::stamp_for_test(&cached_png, &uri, mtime));
+        let PreloadOutcome::Complete(entries, err) =
+            preload_directory(dir.path(), false, false, false, Duration::from_secs(1), 64)
+        else {
+            panic!("expected preloaded entries with cached thumbnail");
+        };
+        assert!(err.is_none());
+        let photo_entry = entries.iter().find(|e| e.path == photo).unwrap();
+        assert_eq!(photo_entry.thumbnail.as_deref(), Some(cached_png.as_path()));
     }
 }

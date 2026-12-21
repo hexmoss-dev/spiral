@@ -640,9 +640,16 @@ fn pane_files(
         .key("selection-pill")
     });
 
-    let body_area: View<Message> = overlay![main_area.expand(), ..search_filters, ..sel_pill]
-        .expand()
-        .into();
+    let body_area: View<Message> = overlay![
+        overlay![main_area.expand()]
+            .expand()
+            .transition(Spring::SWIFT, filter_clearance_transition_key(pane))
+            .key(("pane-body", pane.id)),
+        ..search_filters,
+        ..sel_pill
+    ]
+    .expand()
+    .into();
 
     let mut content: View<Message> = column![..trash_banner, ..network_banner, body_area]
         .expand()
@@ -719,6 +726,10 @@ fn search_filter_clearance(pane: &PaneState) -> f32 {
         .filter(|h| *h > 0.0)
         .unwrap_or_else(|| meridian_toolkit::density_metrics().small_button);
     FILTER_BAR_TOP + bar_h + FILTER_BAR_BOTTOM
+}
+
+fn filter_clearance_transition_key(pane: &PaneState) -> u32 {
+    search_filter_clearance(pane).to_bits()
 }
 
 fn filter_dropdown_menu(choices: Vec<(String, bool, Message)>, item_height: f32) -> View<Message> {
@@ -4190,6 +4201,33 @@ pub(crate) mod tests {
             closed_tile.rect.y,
             first_tile.rect.y
         );
+    }
+
+    #[test]
+    fn search_filter_transition_key_tracks_only_clearance_changes() {
+        let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+        let closed = filter_clearance_transition_key(&pane);
+        pane.search_open = true;
+        let open_single = filter_clearance_transition_key(&pane);
+        assert_ne!(
+            closed, open_single,
+            "toggling search open must trigger the Spring::SWIFT layout transition"
+        );
+
+        pane.search.text = "report".into();
+        assert_eq!(
+            filter_clearance_transition_key(&pane),
+            open_single,
+            "typing search text without changing filter clearance must not retrigger the layout transition"
+        );
+
+        pane.search_filters_height = Some(68.0);
+        let open_wrapped = filter_clearance_transition_key(&pane);
+        assert_ne!(open_single, open_wrapped);
+
+        pane.search_open = false;
+        pane.search_filters_height = None;
+        assert_eq!(filter_clearance_transition_key(&pane), closed);
     }
 
     fn density_test_pane() -> PaneState {

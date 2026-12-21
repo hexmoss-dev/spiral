@@ -680,11 +680,76 @@ impl SpiralApp {
             pane.sort_reversed = prefs.sort_reversed;
         }
         let id = self.open_window_holding(tab, kind);
-        self.load_pane(id, 0, 0);
-        if split {
+        if !self.try_preload_local_pane(id, 0, 0) {
+            self.load_pane(id, 0, 0);
+        }
+        if split && !self.try_preload_local_pane(id, 0, 1) {
             self.load_pane(id, 0, 1);
         }
         id
+    }
+
+    fn try_preload_local_pane(
+        &mut self,
+        win_id: WindowId,
+        tab_idx: usize,
+        pane_idx: usize,
+    ) -> bool {
+        let Some((dir, location, show_hidden, sort_key, sort_reversed)) =
+            self.win(win_id).and_then(|w| {
+                let p = w.tabs.get(tab_idx)?.panes.get(pane_idx)?;
+                let dir = p.location.as_path()?.to_path_buf();
+                Some((
+                    dir,
+                    p.location.clone(),
+                    p.show_hidden,
+                    p.sort_key,
+                    p.sort_reversed,
+                ))
+            })
+        else {
+            return false;
+        };
+        let read_tags = crate::prefs::use_tags();
+        let count_items = crate::prefs::counts_for(&location);
+        let crate::folder::PreloadOutcome::Complete(mut entries, error) =
+            crate::folder::preload_directory(
+                &dir,
+                show_hidden,
+                read_tags,
+                count_items,
+                crate::folder::STARTUP_PRELOAD_BUDGET,
+                crate::folder::STARTUP_PRELOAD_LIMIT,
+            )
+        else {
+            return false;
+        };
+        let folders_first = crate::prefs::folders_first();
+        file_utils::sort_entries(&mut entries, sort_key, sort_reversed, folders_first);
+        if let Some(w) = self.win_mut(win_id)
+            && let Some(p) = w
+                .tabs
+                .get_mut(tab_idx)
+                .and_then(|t| t.panes.get_mut(pane_idx))
+        {
+            p.entries = Rc::new(entries);
+            p.listed = true;
+            p.listed_at = Some(location);
+            p.loading = false;
+            p.error = error;
+            if w.kind == WindowKind::Window
+                && (!crate::prefs::remember_view()
+                    || crate::prefs::remembered_view(&p.location.to_uri()).is_none())
+            {
+                p.view_mode = crate::folder::guessed_view(&p.entries, p.view_mode);
+            }
+            p.relist_tree();
+            let wanted = std::mem::take(&mut p.pending_select);
+            p.select_read(&wanted);
+            p.reveal = false;
+        }
+        self.refresh_details_metadata(win_id);
+        true
     }
 
     /// Opens a window of `kind` showing `tab` as it is.
@@ -13750,5 +13815,111 @@ mod tests {
             Some(tr!("search").as_str()),
             "toggling split view must move focus to the new pane's loading view key"
         );
+    }
+
+    #[test]
+    fn fresh_local_window_preloads_initial_entries_before_first_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+        fs::write(dir.path().join("beta.txt"), "b").unwrap();
+
+        let root = dir.path().to_path_buf();
+        let initial = Rc::new(std::cell::RefCell::new(None));
+        let capture = Rc::clone(&initial);
+        let driver = meridian_toolkit::testing::AppDriver::new(move |sender| {
+            let app = SpiralApp::for_test(sender, Location::Path(root));
+            let pane = app.windows[0].pane();
+            let names: Vec<String> = pane
+                .visible_entries()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            *capture.borrow_mut() = Some((pane.listed, pane.loading, names));
+            app
+        });
+        assert_eq!(
+            initial.borrow().clone(),
+            Some((true, false, vec!["alpha.txt".into(), "beta.txt".into()])),
+            "fresh local window must preload initial entries synchronously before the first frame"
+        );
+        assert!(driver.shows("alpha.txt"));
+        assert!(driver.shows("beta.txt"));
+    }
+
+    #[test]
+    fn toggle_search_clears_filters_and_restores_exact_y_across_grid_list_and_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_sized(dir.path(), 12, 920.0, 440.0);
+        let first_path = dir.path().join("item_00.txt");
+
+        // Grid
+        select_first_two(&mut driver, wid, 0);
+        let grid_before = driver
+            .drawn_background_of_key(&first_path)
+            .expect("grid tile drawn")
+            .rect
+            .y;
+        driver.send(Message::ToggleSearch(wid));
+        let filter_rect = driver
+            .drawn_background_of_key("filter-kind")
+            .expect("grid filter pill drawn")
+            .rect;
+        let grid_open = driver
+            .drawn_background_of_key(&first_path)
+            .expect("grid tile drawn with search open")
+            .rect
+            .y;
+        assert!(grid_open >= filter_rect.y + filter_rect.height - 0.5);
+        driver.send(Message::ToggleSearch(wid));
+        let grid_closed = driver
+            .drawn_background_of_key(&first_path)
+            .expect("grid tile drawn after closing search")
+            .rect
+            .y;
+        assert!((grid_closed - grid_before).abs() < 0.5);
+
+        // List
+        driver.send(Message::SetViewMode(wid, ViewMode::List));
+        let list_before = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("list row drawn")
+            .rect
+            .y;
+        driver.send(Message::ToggleSearch(wid));
+        let list_open = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("list row drawn with search open")
+            .rect
+            .y;
+        assert!(list_open > list_before + 20.0);
+        driver.send(Message::ToggleSearch(wid));
+        let list_closed = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("list row drawn after closing search")
+            .rect
+            .y;
+        assert!((list_closed - list_before).abs() < 0.5);
+
+        // Columns
+        driver.send(Message::SetViewMode(wid, ViewMode::Columns));
+        let col_before = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("columns row drawn")
+            .rect
+            .y;
+        driver.send(Message::ToggleSearch(wid));
+        let col_open = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("columns row drawn with search open")
+            .rect
+            .y;
+        assert!(col_open > col_before + 20.0);
+        driver.send(Message::ToggleSearch(wid));
+        let col_closed = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("columns row drawn after closing search")
+            .rect
+            .y;
+        assert!((col_closed - col_before).abs() < 0.5);
     }
 }
