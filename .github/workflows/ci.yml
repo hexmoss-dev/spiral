@@ -114,7 +114,7 @@ jobs:
     name: Release
     needs: [check, test, deny]
     if: startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/release.yml
+    uses: $/.github/workflows/release.yml
     permissions:
       contents: write
 
@@ -123,9 +123,8 @@ jobs:
     # After the release, whose files the build downloads.
     needs: release
     if: startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/copr.yml
+    uses: $/.github/workflows/copr.yml
     permissions:
       contents: read
-    # A called workflow sees no secrets, its environment's included, unless the
-    # caller passes them on.
-    secrets: inherit
+    secrets:
+      COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}

@@ -5,6 +5,9 @@ name: Copr
 # workflow_dispatch.
 on:
   workflow_call:
+    secrets:
+      COPR_WEBHOOK:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
