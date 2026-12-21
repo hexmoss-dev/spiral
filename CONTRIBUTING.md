@@ -12,7 +12,7 @@ Before a change goes in:
   someone using Spiral.
 - Every string the user sees is a message of `locale/en-US/spiral.ftl`, and a change that
   adds strings brings their translations along in `locale/<lang>/spiral.ftl` where it can.
-- Behaviour described in `docs/` changes with the code that implements it.
+- Behavior described in `docs/` changes with the code that implements it.
 
 ## Where things are
 
@@ -57,7 +57,7 @@ the pictures.
     src/dbus/              FileManager1
     src/prefs.rs           settings, kept in TOML files through the toolkit
     src/naming.rs          name validation
-    src/tags.rs            colour tags: the xattr on the file, the index, the setting
+    src/tags.rs            color tags: the xattr on the file, the index, the setting
     src/file_utils.rs      names, dates, sizes, icons
     src/lines.rs           the tag index and the favorites in memory, and who watches them
 
@@ -77,7 +77,7 @@ kept, and forgotten again when something says they have changed.
     just run-portal      # the backend, needs a session bus and xdg-desktop-portal
     just check           # fmt, clippy -D warnings, desktop file and metainfo validation
     just test            # the unit tests
-    cargo deny check     # advisories, licences and sources of the dependencies
+    cargo deny check     # advisories, licenses and sources of the dependencies
 
 `target/debug/spiral [PATH]` runs the file manager in the running session.
 `RUST_LOG=spiral_core=debug` turns on the debug log.
