@@ -13,6 +13,100 @@ use crate::location::Location;
 use crate::ops::JobManager;
 use crate::ui::state::{Message, PaneState, WindowId, WindowState};
 
+/// Toolbar search input pill shared by the file manager and portal chooser.
+pub(crate) fn search_pill<M: Clone + 'static>(
+    text: &str,
+    placeholder: String,
+    on_input: impl Fn(String) -> M + 'static,
+    clear_msg: M,
+    escape_msg: M,
+    key: impl std::hash::Hash,
+) -> View<M> {
+    let clear = (!text.is_empty()).then(|| {
+        icon_button("edit-clear-symbolic", tr!("cancel"))
+            .on_toolbar()
+            .on_press(clear_msg)
+            .fade_transition(Spring::QUICK)
+            .key("clear")
+    });
+    let field = row![
+        icon("system-search-symbolic", 16.0)
+            .opacity(DIM)
+            .align(Align::Center, Align::Center),
+        entry(text)
+            .placeholder(placeholder)
+            .role(Role::SearchInput)
+            .on_input(on_input)
+            .autofocus()
+            .expand_width()
+            .align(Align::Fill, Align::Center)
+            .key("field"),
+        ..clear,
+    ]
+    .spacing(6.0);
+    pill(
+        field,
+        Insets {
+            left: 12.0,
+            right: if text.is_empty() { 12.0 } else { 3.0 },
+            top: 3.0,
+            bottom: 3.0,
+        },
+    )
+    .max_width(420.0)
+    .min_width(200.0)
+    .focus_within()
+    .shortcut("Escape", escape_msg)
+    .key(key)
+}
+
+/// Toolbar location-edit pill and cancel toggle shared by the file manager and portal chooser.
+pub(crate) fn location_edit_row<M: Clone + 'static>(
+    text: &str,
+    completion: Option<&str>,
+    on_input: impl Fn(String) -> M + 'static,
+    on_submit: M,
+    on_cancel: M,
+    key: impl std::hash::Hash,
+) -> View<M> {
+    let min_capsule = meridian_toolkit::density_metrics().capsule_height;
+    let completion = completion.unwrap_or_default();
+    let on_input = std::rc::Rc::new(on_input);
+    let field = |least: f32| {
+        let input_cb = std::rc::Rc::clone(&on_input);
+        let typed = entry(text)
+            .placeholder(tr!("enter-location"))
+            .completion(completion)
+            .on_input(move |t| input_cb(t))
+            .on_submit(on_submit.clone())
+            .align(Align::Fill, Align::Center)
+            .autofocus()
+            .shortcut("Escape", on_cancel.clone());
+        pill(
+            typed,
+            Insets {
+                left: 12.0,
+                ..Insets::all(3.0)
+            },
+        )
+        .min_width(least.max(min_capsule))
+        .expand_width()
+        .focus_within()
+    };
+    let done = icon_button("document-edit-symbolic", tr!("edit-location"))
+        .active(true)
+        .on_press(on_cancel.clone());
+    row![
+        first_fitting([field(LOCATION_ROOMY), field(LOCATION_WIDE), field(0.0)]).key(key),
+        capsule([done])
+    ]
+    .spacing(8.0)
+    .max_width(460.0)
+    .align(Align::Center, Align::Center)
+    .key("location-edit-row")
+    .into()
+}
+
 /// The key of a window's search entry pill.
 pub(crate) fn search_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
     ("search-bar", win_id)
@@ -143,92 +237,29 @@ pub fn decorate(
     }
 
     let middle: View<Message> = if pane.search_open {
-        let clear = (!pane.search.text.is_empty()).then(|| {
-            icon_button("edit-clear-symbolic", tr!("cancel"))
-                .on_toolbar()
-                .on_press(Message::SearchInput(win_id, String::new()))
-                .fade_transition(Spring::QUICK)
-                .key("clear")
-        });
-        let field = row![
-            icon("system-search-symbolic", 16.0)
-                .opacity(DIM)
-                .align(Align::Center, Align::Center),
-            entry(&pane.search.text)
-                .placeholder(tr!("search-files"))
-                .role(Role::SearchInput)
-                .on_input(move |text| Message::SearchInput(win_id, text))
-                .autofocus()
-                .expand_width()
-                .align(Align::Fill, Align::Center)
-                .key("field"),
-            ..clear,
-        ]
-        .spacing(6.0);
-        pill(
-            field,
-            Insets {
-                left: 12.0,
-                right: if pane.search.text.is_empty() {
-                    12.0
-                } else {
-                    3.0
-                },
-                top: 3.0,
-                bottom: 3.0,
-            },
-        )
-        .max_width(420.0)
-        .min_width(200.0)
-        .focus_within()
-        .shortcut(
-            "Escape",
-            if pane.searching {
-                Message::Stop(win_id)
-            } else {
-                Message::ClearSearch(win_id)
-            },
+        let escape = if pane.searching {
+            Message::Stop(win_id)
+        } else {
+            Message::ClearSearch(win_id)
+        };
+        search_pill(
+            &pane.search.text,
+            tr!("search-files"),
+            move |text| Message::SearchInput(win_id, text),
+            Message::SearchInput(win_id, String::new()),
+            escape,
+            search_bar_key(win_id),
         )
         .shortcut("Down", Message::FocusSearchResults(win_id))
-        .key(search_bar_key(win_id))
     } else if pane.location_editing {
-        // The location typed on a pill in place of the path's, the edit
-        // button lit on its own pill beside it, putting the path back.
-        // As wide as the path's most where there is room, narrower where not.
-        let min_capsule = meridian_toolkit::density_metrics().capsule_height;
-        let field = |least: f32| {
-            let typed = entry(&pane.location_input)
-                .placeholder(tr!("enter-location"))
-                .completion(pane.location_completion.as_deref().unwrap_or_default())
-                .on_input(move |t| Message::EditLocationInput(win_id, t))
-                .on_submit(Message::SubmitLocation(win_id))
-                .align(Align::Fill, Align::Center)
-                .autofocus()
-                .shortcut("Escape", Message::CancelEditLocation(win_id));
-            pill(
-                typed,
-                Insets {
-                    left: 12.0,
-                    ..Insets::all(3.0)
-                },
-            )
-            .min_width(least.max(min_capsule))
-            .expand_width()
-            .focus_within()
-        };
-        let done = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .active(true)
-            .on_press(Message::CancelEditLocation(win_id));
-        row![
-            first_fitting([field(LOCATION_ROOMY), field(LOCATION_WIDE), field(0.0)])
-                .key(location_bar_key(win_id)),
-            capsule([done])
-        ]
-        .spacing(8.0)
-        .max_width(460.0)
-        .align(Align::Center, Align::Center)
-        .key("location-edit-row")
-        .into()
+        location_edit_row(
+            &pane.location_input,
+            pane.location_completion.as_deref(),
+            move |t| Message::EditLocationInput(win_id, t),
+            Message::SubmitLocation(win_id),
+            Message::CancelEditLocation(win_id),
+            location_bar_key(win_id),
+        )
     } else {
         let steps = pane.location.crumbs();
         let targets: Vec<Location> = steps.iter().map(|(_, _, target)| target.clone()).collect();
