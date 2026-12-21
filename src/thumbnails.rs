@@ -46,6 +46,11 @@ fn max_parallel() -> usize {
         .unwrap_or(2)
 }
 
+/// Concurrent on-disk freedesktop thumbnail cache probes (stat + 8 KiB PNG
+/// header read only, no subprocesses), kept separate from `max_parallel()`
+/// so cached thumbnails never stall behind bubblewrap thumbnailers.
+const CACHE_PROBE_LIMIT: usize = 16;
+
 /// Largest explicit custom-icon picture accepted for pre-scaling.
 const CUSTOM_ICON_LIMIT: u64 = 64 << 20;
 
@@ -84,12 +89,16 @@ struct Queue {
     /// What was found or made, or that nothing could be, for each file asked about.
     answers: HashMap<Key, Option<PathBuf>>,
     answered: VecDeque<Key>,
+    cache_waiting: Vec<Job>,
+    cache_probing: usize,
+    cache_served_soon: bool,
     waiting: Vec<Job>,
     running: usize,
     round: u64,
     served_soon: bool,
     ready: Vec<(PathBuf, u64, PathBuf)>,
     flush_scheduled: bool,
+    flush_immediate: bool,
     /// Callbacks waiting on explicit picture pre-scale jobs (for custom folder icons).
     picture_done: HashMap<Key, Vec<PictureDone>>,
 }
@@ -127,6 +136,40 @@ pub(crate) fn cached_for_file(path: &Path) -> Option<(u64, u64, Option<PathBuf>)
     Some((mtime, size, cached))
 }
 
+/// Returns any valid cached freedesktop thumbnail PNG already on disk for `entry`
+/// without spawning a thumbnailer.
+pub(crate) fn cached_png_for_entry(entry: &FileEntry) -> Option<PathBuf> {
+    if entry.is_dir || entry.is_broken_symlink || entry.thumbnail.is_some() {
+        return None;
+    }
+    let uri = uri_of_path(&entry.path);
+    match cached_thumbnail(&uri, mtime_of(entry)) {
+        Cached::Png(png) => Some(png),
+        Cached::Failed | Cached::Missing => None,
+    }
+}
+
+fn bump_queued_job(q: &mut Queue, key: &Key, at: usize, round: u64, custom_icon: bool) {
+    if let Some(job) = q
+        .cache_waiting
+        .iter_mut()
+        .chain(q.waiting.iter_mut())
+        .find(|job| job.key == *key)
+    {
+        job.round = round;
+        job.at = at;
+        job.custom_icon |= custom_icon;
+    }
+}
+
+fn enqueue_cache_probe(q: &mut Queue, job: Job) {
+    q.cache_waiting.push(job);
+    if !q.cache_served_soon {
+        q.cache_served_soon = true;
+        meridian_loop::Task::start(async { serve_cache_probes() }).detach();
+    }
+}
+
 /// Queues sandboxed 256 px thumbnail generation for a custom folder icon image
 /// and invokes `done` on the UI thread with the resulting cached PNG (or `None`
 /// if it could not be generated).
@@ -146,24 +189,19 @@ pub(crate) fn want_picture(
         q.picture_done.entry(key.clone()).or_default().push(done);
         let round = q.round;
         if !q.asked.insert(key.clone()) {
-            if let Some(job) = q.waiting.iter_mut().find(|job| job.key == key) {
-                job.round = round;
-                job.at = 0;
-                job.custom_icon = true;
-            }
+            bump_queued_job(&mut q, &key, 0, round, true);
             return None;
         }
-        q.waiting.push(Job {
-            key,
-            content_type,
-            at: 0,
-            round,
-            custom_icon: true,
-        });
-        if !q.served_soon {
-            q.served_soon = true;
-            meridian_loop::Task::start(async { serve_waiting() }).detach();
-        }
+        enqueue_cache_probe(
+            &mut q,
+            Job {
+                key,
+                content_type,
+                at: 0,
+                round,
+                custom_icon: true,
+            },
+        );
         None
     });
     if let Some((done, answer)) = immediate {
@@ -176,17 +214,19 @@ fn queue_ready(q: &mut Queue, item: (PathBuf, u64, PathBuf), immediate: bool) {
         return;
     }
     q.ready.push(item);
-    if !q.flush_scheduled {
-        q.flush_scheduled = true;
-        if immediate {
+    if immediate {
+        if !q.flush_immediate {
+            q.flush_immediate = true;
+            q.flush_scheduled = true;
             meridian_loop::Task::start(async { flush_ready() }).detach();
-        } else {
-            meridian_loop::Task::start(async {
-                meridian_loop::sleep(Duration::from_millis(16)).await;
-                flush_ready();
-            })
-            .detach();
         }
+    } else if !q.flush_scheduled {
+        q.flush_scheduled = true;
+        meridian_loop::Task::start(async {
+            meridian_loop::sleep(Duration::from_millis(16)).await;
+            flush_ready();
+        })
+        .detach();
     }
 }
 
@@ -194,6 +234,7 @@ fn flush_ready() {
     let pending = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.flush_scheduled = false;
+        q.flush_immediate = false;
         if q.ready.is_empty() {
             return None;
         }
@@ -224,51 +265,148 @@ pub(crate) fn want(entry: &FileEntry, at: usize) {
         }
         let round = q.round;
         if !q.asked.insert(key.clone()) {
-            if let Some(job) = q.waiting.iter_mut().find(|job| job.key == key) {
-                job.round = round;
-                job.at = at;
-            }
+            bump_queued_job(&mut q, &key, at, round, false);
             return;
         }
-        q.waiting.push(Job {
-            key,
-            content_type: entry.mime_type.clone(),
-            at,
-            round,
-            custom_icon: false,
+        enqueue_cache_probe(
+            &mut q,
+            Job {
+                key,
+                content_type: entry.mime_type.clone(),
+                at,
+                round,
+                custom_icon: false,
+            },
+        );
+    });
+}
+
+fn evict_waiting_overflow(
+    jobs: &mut Vec<Job>,
+    asked: &mut HashSet<Key>,
+    picture_done: &mut HashMap<Key, Vec<PictureDone>>,
+) -> Vec<PictureDone> {
+    let mut evicted = Vec::new();
+    if jobs.len() > WAITING_LIMIT {
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.round));
+        for gone in jobs.split_off(WAITING_LIMIT) {
+            asked.remove(&gone.key);
+            if let Some(callbacks) = picture_done.remove(&gone.key) {
+                evicted.extend(callbacks);
+            }
+        }
+    }
+    evicted
+}
+
+fn pop_next_job(jobs: &mut Vec<Job>) -> Option<Job> {
+    let next = (jobs.iter().enumerate())
+        .max_by_key(|(_, job)| (job.round, std::cmp::Reverse(job.at)))
+        .map(|(i, _)| i)?;
+    Some(jobs.swap_remove(next))
+}
+
+fn record_answer(q: &mut Queue, key: Key, made: Option<PathBuf>) -> Vec<PictureDone> {
+    q.asked.remove(&key);
+    let callbacks = q.picture_done.remove(&key).unwrap_or_default();
+    q.answered.push_back(key.clone());
+    q.answers.insert(key, made);
+    while q.answered.len() > ANSWERS_KEPT {
+        if let Some(gone) = q.answered.pop_front() {
+            q.answers.remove(&gone);
+        }
+    }
+    callbacks
+}
+
+fn take_cache_probe_batch() -> (Vec<PictureDone>, Vec<Job>) {
+    QUEUE.with(|q| {
+        let mut guard = q.borrow_mut();
+        let q = &mut *guard;
+        q.cache_served_soon = false;
+        q.round += 1;
+        let evicted =
+            evict_waiting_overflow(&mut q.cache_waiting, &mut q.asked, &mut q.picture_done);
+        let mut started = Vec::new();
+        while q.cache_probing < CACHE_PROBE_LIMIT {
+            let Some(job) = pop_next_job(&mut q.cache_waiting) else {
+                break;
+            };
+            q.cache_probing += 1;
+            started.push(job);
+        }
+        (evicted, started)
+    })
+}
+
+fn spawn_cache_probe_job(job: Job) {
+    meridian_loop::Task::start(async move {
+        let key = job.key.clone();
+        let probed = blocking::unblock(move || {
+            let uri = uri_of_path(&job.key.0);
+            let cached = cached_thumbnail(&uri, job.key.1);
+            (job, cached)
+        })
+        .await;
+        let (job, cached) = probed;
+        let (callbacks, made, enqueue_generate) = QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.cache_probing -= 1;
+            match cached {
+                Cached::Png(png) => {
+                    queue_ready(&mut q, (key.0.clone(), key.1, png.clone()), true);
+                    let callbacks = record_answer(&mut q, key, Some(png.clone()));
+                    (callbacks, Some(png), false)
+                }
+                Cached::Failed => {
+                    let callbacks = record_answer(&mut q, key, None);
+                    (callbacks, None, false)
+                }
+                Cached::Missing => {
+                    q.waiting.push(job);
+                    let trigger = !q.served_soon;
+                    if trigger {
+                        q.served_soon = true;
+                    }
+                    (Vec::new(), None, trigger)
+                }
+            }
         });
-        if !q.served_soon {
-            q.served_soon = true;
+        for done in callbacks {
+            done(made.clone());
+        }
+        if enqueue_generate {
             meridian_loop::Task::start(async { serve_waiting() }).detach();
         }
-    });
+        serve_cache_probes();
+    })
+    .detach();
+}
+
+fn serve_cache_probes() {
+    let (evicted, started) = take_cache_probe_batch();
+    for done in evicted {
+        done(None);
+    }
+    for job in started {
+        spawn_cache_probe_job(job);
+    }
 }
 
 fn take_waiting_batch() -> (Vec<PictureDone>, Vec<Job>) {
     QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
+        let mut guard = q.borrow_mut();
+        let q = &mut *guard;
         q.served_soon = false;
         q.round += 1;
-        let mut evicted = Vec::new();
-        if q.waiting.len() > WAITING_LIMIT {
-            q.waiting.sort_by_key(|job| std::cmp::Reverse(job.round));
-            for gone in q.waiting.split_off(WAITING_LIMIT) {
-                q.asked.remove(&gone.key);
-                if let Some(callbacks) = q.picture_done.remove(&gone.key) {
-                    evicted.extend(callbacks);
-                }
-            }
-        }
+        let evicted = evict_waiting_overflow(&mut q.waiting, &mut q.asked, &mut q.picture_done);
         let mut started = Vec::new();
         while q.running < LIMIT.get() {
-            let Some(next) = (q.waiting.iter().enumerate())
-                .max_by_key(|(_, job)| (job.round, std::cmp::Reverse(job.at)))
-                .map(|(i, _)| i)
-            else {
+            let Some(job) = pop_next_job(&mut q.waiting) else {
                 break;
             };
             q.running += 1;
-            started.push(q.waiting.swap_remove(next));
+            started.push(job);
         }
         (evicted, started)
     })
@@ -277,23 +415,14 @@ fn take_waiting_batch() -> (Vec<PictureDone>, Vec<Job>) {
 fn spawn_thumbnail_job(job: Job) {
     meridian_loop::Task::start(async move {
         let key = job.key.clone();
-        let made = blocking::unblock(move || thumbnail_of(&job)).await;
+        let made = blocking::unblock(move || generate_thumbnail(&job)).await;
         let callbacks = QUEUE.with(|q| {
             let mut q = q.borrow_mut();
             q.running -= 1;
-            q.asked.remove(&key);
             if let Some(thumb) = &made {
                 queue_ready(&mut q, (key.0.clone(), key.1, thumb.clone()), false);
             }
-            let callbacks = q.picture_done.remove(&key).unwrap_or_default();
-            q.answered.push_back(key.clone());
-            q.answers.insert(key, made.clone());
-            while q.answered.len() > ANSWERS_KEPT {
-                if let Some(gone) = q.answered.pop_front() {
-                    q.answers.remove(&gone);
-                }
-            }
-            callbacks
+            record_answer(&mut q, key, made.clone())
         });
         for done in callbacks {
             done(made.clone());
@@ -320,16 +449,11 @@ pub(crate) fn mtime_of(entry: &FileEntry) -> u64 {
         .map_or(0, |m| u64::try_from(m.as_second()).unwrap_or(0))
 }
 
-/// Runs on a worker thread: the thumbnail the cache holds for the file of `job`, or one
-/// made now.
-fn thumbnail_of(job: &Job) -> Option<PathBuf> {
+/// Runs on a worker thread after an on-disk cache miss: generates a thumbnail
+/// inside bubblewrap for the file of `job`.
+fn generate_thumbnail(job: &Job) -> Option<PathBuf> {
     let (path, mtime, size) = (&job.key.0, job.key.1, job.key.2);
     let uri = uri_of_path(path);
-    match cached_thumbnail(&uri, mtime) {
-        Cached::Png(png) => return Some(png),
-        Cached::Failed => return None,
-        Cached::Missing => {}
-    }
     // Only pictures are weighed: a video thumbnailer reads a frame, not the file, so the
     // size of the file says nothing about what it will cost.
     let limit = if job.custom_icon {
@@ -964,6 +1088,11 @@ fn apply_orientation(img: image::DynamicImage, orientation: u32) -> image::Dynam
 }
 
 #[cfg(test)]
+pub(crate) fn stamp_for_test(png: &Path, uri: &str, mtime: u64) -> bool {
+    stamp(png, uri, mtime)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1189,5 +1318,53 @@ mod tests {
         bad.extend_from_slice(b"IHDR");
         bad.extend_from_slice(&[0u8; 32]);
         assert!(with_text(&bad, "file:///x.png", 10).is_none());
+    }
+
+    #[test]
+    fn cached_thumbnail_probes_bypass_generation_limit_and_flush_immediately() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cached_photo.png");
+        fs::write(&file, b"img").unwrap();
+        let entry = crate::file_utils::inspect_path(&file, false).unwrap();
+        let mtime = mtime_of(&entry);
+        let uri = uri_of_path(&file);
+        let cached_png = cache_path(&uri);
+        private_dir(cached_png.parent().unwrap()).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0x22, 0x44, 0x66, 0xff]))
+            .save(&cached_png)
+            .unwrap();
+        assert!(stamp(&cached_png, &uri, mtime));
+        let _cleanup = RemoveOnDrop(cached_png.clone());
+
+        let mut looping = meridian_loop::Loop::new().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let slot = Rc::clone(&received);
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            *q = Queue::default();
+            q.running = LIMIT.get();
+        });
+        serve(Box::new(move |batch| {
+            slot.borrow_mut().extend(batch);
+        }));
+
+        want(&entry, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while received.borrow().is_empty() && std::time::Instant::now() < deadline {
+            looping.turn(Some(Duration::from_millis(5))).unwrap();
+        }
+        assert_eq!(
+            received.borrow().as_slice(),
+            &[(file, mtime, cached_png)],
+            "cached thumbnail must be delivered even while bubblewrap generation slots are saturated"
+        );
+        QUEUE.with(|q| *q.borrow_mut() = Queue::default());
     }
 }
