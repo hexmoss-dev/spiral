@@ -3955,74 +3955,54 @@ impl SpiralApp {
         }
     }
 
-    fn on_cycle_view_mode(&mut self, wid: WindowId) {
-        if let Some(w) = self.win_mut(wid) {
-            let pane = w.pane_mut();
-            if pane.location == Location::Computer {
-                pane.computer_list_mode = !pane.computer_list_mode;
-                if crate::prefs::remember_view() {
-                    crate::prefs::set_remembered_view(
-                        &pane.location.to_uri(),
-                        if pane.computer_list_mode {
-                            ViewMode::List
-                        } else {
-                            ViewMode::Grid
-                        },
-                        pane.sort_key,
-                        pane.sort_reversed,
-                    );
-                }
-            } else {
-                pane.view_mode = pane.view_mode.next();
-                pane.unfold();
-                if crate::prefs::remember_view() {
-                    crate::prefs::set_remembered_view(
-                        &pane.location.to_uri(),
-                        pane.view_mode,
-                        pane.sort_key,
-                        pane.sort_reversed,
-                    );
-                }
-                crate::prefs::change_views(|v| v.view_mode = pane.view_mode);
+    fn apply_view_mode(&mut self, wid: WindowId, mode: Option<ViewMode>) {
+        let Some(w) = self.win_mut(wid) else {
+            return;
+        };
+        let pane = w.pane_mut();
+        if pane.location == Location::Computer {
+            let next_list = match mode {
+                Some(ViewMode::Grid) => false,
+                Some(ViewMode::List) => true,
+                Some(ViewMode::Columns) => return,
+                None => !pane.computer_list_mode,
+            };
+            pane.computer_list_mode = next_list;
+            if crate::prefs::remember_view() {
+                let remembered = if next_list {
+                    ViewMode::List
+                } else {
+                    ViewMode::Grid
+                };
+                crate::prefs::set_remembered_view(
+                    &pane.location.to_uri(),
+                    remembered,
+                    pane.sort_key,
+                    pane.sort_reversed,
+                );
             }
+            return;
         }
+        let next_mode = mode.unwrap_or_else(|| pane.view_mode.next());
+        pane.view_mode = next_mode;
+        pane.unfold();
+        if crate::prefs::remember_view() {
+            crate::prefs::set_remembered_view(
+                &pane.location.to_uri(),
+                next_mode,
+                pane.sort_key,
+                pane.sort_reversed,
+            );
+        }
+        crate::prefs::change_views(|v| v.view_mode = next_mode);
+    }
+
+    fn on_cycle_view_mode(&mut self, wid: WindowId) {
+        self.apply_view_mode(wid, None);
     }
 
     fn on_set_view_mode(&mut self, wid: WindowId, mode: ViewMode) {
-        if let Some(w) = self.win_mut(wid) {
-            let pane = w.pane_mut();
-            if pane.location == Location::Computer {
-                match mode {
-                    ViewMode::Grid => pane.computer_list_mode = false,
-                    ViewMode::List => pane.computer_list_mode = true,
-                    ViewMode::Columns => return,
-                }
-                if crate::prefs::remember_view() {
-                    crate::prefs::set_remembered_view(
-                        &pane.location.to_uri(),
-                        if pane.computer_list_mode {
-                            ViewMode::List
-                        } else {
-                            ViewMode::Grid
-                        },
-                        pane.sort_key,
-                        pane.sort_reversed,
-                    );
-                }
-            } else {
-                pane.view_mode = mode;
-                pane.unfold();
-                if crate::prefs::remember_view() {
-                    crate::prefs::set_remembered_view(
-                        &pane.location.to_uri(),
-                        pane.view_mode,
-                        pane.sort_key,
-                        pane.sort_reversed,
-                    );
-                }
-                crate::prefs::change_views(|v| v.view_mode = mode);
-            }
-        }
+        self.apply_view_mode(wid, Some(mode));
     }
 
     fn on_set_sort(&mut self, wid: WindowId, key: SortKey, reversed: bool) {
@@ -6664,7 +6644,10 @@ impl SpiralApp {
             })
             .unwrap_or_default();
         if let Some(mime) = mime_to_set {
-            let _ = meridian_desktop::defaults::set_default(&[mime.as_str()], app.id());
+            let app_id = app.id().to_owned();
+            report_default_app_save(self.sender.clone(), wid, move || {
+                meridian_desktop::defaults::set_default(&[mime.as_str()], &app_id)
+            });
         }
         if !paths.is_empty() {
             file_utils::open_with_entry(app, paths);
@@ -8545,6 +8528,18 @@ fn dir_size(dir: &Path) -> (u64, usize) {
         }
     }
     (bytes, count)
+}
+
+fn report_default_app_save<F>(sender: meridian_toolkit::Sender<Message>, wid: WindowId, save: F)
+where
+    F: FnOnce() -> std::io::Result<()> + Send + 'static,
+{
+    meridian_loop::Task::start(async move {
+        if let Ok(Err(err)) = meridian_loop::off_thread(save).await {
+            sender.send(Message::ShowToast(wid, err.to_string()));
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -13921,5 +13916,41 @@ mod tests {
             .rect
             .y;
         assert!((col_closed - col_before).abs() < 0.5);
+    }
+
+    #[test]
+    fn default_app_save_runs_off_thread_and_toasts_on_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_sized(dir.path(), 1, 900.0, 500.0);
+        let main_thread = std::thread::current().id();
+        let ran_off_main = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran_off_main);
+        let sender = driver.with(|app| app.sender.clone());
+
+        report_default_app_save(sender, wid, move || {
+            flag.store(
+                std::thread::current().id() != main_thread,
+                Ordering::Relaxed,
+            );
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot write mimeapps.list",
+            ))
+        });
+
+        driver.run_until("default app error toast displayed", |d| {
+            d.with(|app| {
+                app.win(wid)
+                    .and_then(|w| w.toast.as_ref())
+                    .is_some_and(|t| t.message.contains("cannot write mimeapps.list"))
+            })
+        });
+        assert!(
+            ran_off_main.load(Ordering::Relaxed),
+            "default app save must execute off the UI thread"
+        );
     }
 }

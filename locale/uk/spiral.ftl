@@ -172,6 +172,7 @@ folder-is-empty = Тека порожня
 file-name = Назва файла
 filter = Фільтр
 cancel = Скасувати
+clear = Очистити
 pause = Пауза
 resume = Продовжити
 new-folder = Нова тека
