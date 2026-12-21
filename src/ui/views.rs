@@ -402,6 +402,238 @@ fn key_pane_placeholder(
     view.key(pane_focus_key(win_id, pane_idx))
 }
 
+fn pane_computer_view(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    pane_width: Option<f32>,
+    devices: &[DiskDevice],
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
+    chrome: PaneChrome,
+) -> View<Message> {
+    let actions = ComputerActions {
+        activate: Rc::new(move |dev: &DiskDevice| {
+            in_pane(
+                win_id,
+                pane_idx,
+                Message::ActivateDevice(win_id, Box::new(dev.clone())),
+            )
+        }),
+        open_new_tab: Some(Rc::new(move |dev: &DiskDevice| {
+            dev.mount_point
+                .as_ref()
+                .map(|mp| Message::NewTab(win_id, Some(Location::Path(mp.clone()))))
+        })),
+        eject: Some(Rc::new(move |dev: &DiskDevice| {
+            Message::EjectDevice(win_id, Box::new(dev.clone()))
+        })),
+        menu: Some(Rc::new(move |dev: &DiskDevice, hidden, at| {
+            in_pane(
+                win_id,
+                pane_idx,
+                Message::OpenComputerTileMenu(win_id, Box::new(dev.clone()), hidden, at),
+            )
+        })),
+        show_hidden: Some((
+            pane.computer_show_hidden,
+            in_pane(win_id, pane_idx, Message::ToggleComputerShowHidden(win_id)),
+        )),
+        on_drop: Some(Rc::new(move |dev: &DiskDevice, ev: DropEvent| {
+            let mp = dev.mount_point.as_ref()?;
+            dropped_files(win_id, &Location::Path(mp.clone()), ev)
+        })),
+        ask_drop: crate::prefs::ask_on_drop(),
+        connect_server: Some(in_pane(
+            win_id,
+            pane_idx,
+            Message::OpenConnectServer(win_id),
+        )),
+        busy_devices: Rc::clone(busy_devices),
+    };
+    computer_page(
+        devices,
+        pane.computer_list_mode,
+        pane_width,
+        chrome,
+        actions,
+    )
+    .focusable(true)
+    .focus_within()
+    .key(pane_focus_key(win_id, pane_idx))
+}
+
+fn pane_network_banner(win_id: WindowId, pane_idx: usize, top: f32) -> View<Message> {
+    let connect_btn = button(tr!("connect-to-server-ellipsis"))
+        .on_press(in_pane(
+            win_id,
+            pane_idx,
+            Message::OpenConnectServer(win_id),
+        ))
+        .key("connect-to-server");
+    row![empty().expand_width(), connect_btn]
+        .margin(Insets {
+            top: top + 4.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0,
+        })
+        .key("network-banner")
+        .into()
+}
+
+fn pane_trash_banner(win_id: WindowId, pane_idx: usize, has_sel: bool, top: f32) -> View<Message> {
+    let restore = has_sel.then(|| {
+        button(tr!("restore"))
+            .on_press(in_pane(win_id, pane_idx, Message::RestoreSelected(win_id)))
+            .key("restore")
+    });
+    let empty_btn = button(tr!("empty-trash"))
+        .destructive()
+        .on_press(in_pane(win_id, pane_idx, Message::AskEmptyTrash(win_id)))
+        .key("empty-trash");
+    overlay![
+        row![
+            label(tr!("items-in-trash-can-be-restored"))
+                .wrap()
+                .align(Align::Start, Align::Center)
+                .expand_width(),
+            ..restore,
+            empty_btn,
+        ]
+        .spacing(8.0)
+        .margin(Insets {
+            top: 8.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0,
+        })
+    ]
+    .min_size(0.0, 48.0)
+    .radius(14.0)
+    .background(paint::ACCENT.opacity(0.14))
+    .margin(Insets {
+        top: top + 4.0,
+        right: 16.0,
+        bottom: 8.0,
+        left: 16.0,
+    })
+    .clip()
+    .animate(Spring::SWIFT)
+    .collapse_transition()
+    .key("trash-banner")
+    .into()
+}
+
+fn empty_pane_copy(pane: &PaneState) -> (&'static str, String, String) {
+    if pane.search_open && !pane.search.is_empty() {
+        return (
+            "system-search-symbolic",
+            tr!("no-results-found"),
+            tr!("try-a-different-search-term-or"),
+        );
+    }
+    match pane.location {
+        Location::Trash => ("user-trash-symbolic", tr!("trash-is-empty"), String::new()),
+        Location::Favorites => (
+            "starred-symbolic",
+            tr!("no-favorites"),
+            tr!("star-files-and-folders-to-find"),
+        ),
+        Location::Recent => (
+            "document-open-recent-symbolic",
+            tr!("no-recent-files"),
+            String::new(),
+        ),
+        Location::Tag(_) => ("tag-symbolic", tr!("no-tagged-files"), String::new()),
+        Location::Network => (
+            "network-workgroup-symbolic",
+            tr!("no-servers-found"),
+            tr!("no-servers-found-description"),
+        ),
+        Location::RemoteHost(_) => (
+            "folder-remote-symbolic",
+            tr!("no-shared-folders"),
+            String::new(),
+        ),
+        _ => (
+            "folder-open-symbolic",
+            tr!("folder-is-empty"),
+            String::new(),
+        ),
+    }
+}
+
+fn pane_main_area(
+    win_id: WindowId,
+    pane_idx: usize,
+    is_active: bool,
+    pane: &PaneState,
+    marks: FileMarks<'_>,
+    body_chrome: PaneChrome,
+) -> View<Message> {
+    let placeholder_insets = Insets {
+        top: body_chrome.top + search_filter_clearance(pane),
+        bottom: body_chrome.bottom,
+        ..Insets::default()
+    };
+    if let Some(err) = &pane.error {
+        let state = empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
+            .description(err.clone())
+            .margin(placeholder_insets);
+        return key_pane_placeholder(
+            overlay![state].expand().into(),
+            win_id,
+            pane_idx,
+            pane.search_open,
+        );
+    }
+    if (pane.loading && pane.entries.is_empty())
+        || (pane.searching && pane.visible_entries().is_empty())
+    {
+        let loading = overlay![
+            spinner()
+                .align(Align::Center, Align::Center)
+                .margin(placeholder_insets)
+        ]
+        .expand()
+        .into();
+        return key_pane_placeholder(loading, win_id, pane_idx, pane.search_open);
+    }
+    if pane.visible_entries().is_empty() {
+        let (ic, title, desc) = empty_pane_copy(pane);
+        let state = empty_state(ic, title)
+            .description(desc)
+            .margin(placeholder_insets);
+        let empty_view = overlay![state]
+            .expand()
+            .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+            .into();
+        return key_pane_placeholder(empty_view, win_id, pane_idx, pane.search_open);
+    }
+    match pane.view_mode {
+        ViewMode::Grid => build_grid(win_id, pane_idx, is_active, pane, marks, body_chrome),
+        ViewMode::List => build_list(win_id, pane_idx, is_active, pane, marks, body_chrome),
+        ViewMode::Columns => build_strip(win_id, pane_idx, is_active, pane, marks, body_chrome),
+    }
+}
+
+fn pane_sel_pill(pane: &PaneState) -> Option<View<Message>> {
+    (!pane.selection.is_empty() && !pane.selection_mode).then(|| {
+        memo(
+            SelPillKey {
+                entries: pane.visible_entries_rc(),
+                selection: Rc::clone(&pane.selection),
+                density: meridian_toolkit::density(),
+            },
+            render_sel_pill,
+        )
+        .align(Align::End, Align::End)
+        .margin(Insets::all(12.0))
+        .inert()
+        .key("selection-pill")
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "pane content builder carries split geometry and shared file state"
@@ -418,124 +650,26 @@ fn pane_files(
     chrome: PaneChrome,
 ) -> View<Message> {
     if pane.location == Location::Computer {
-        let actions = ComputerActions {
-            activate: Rc::new(move |dev: &DiskDevice| {
-                in_pane(
-                    win_id,
-                    pane_idx,
-                    Message::ActivateDevice(win_id, Box::new(dev.clone())),
-                )
-            }),
-            open_new_tab: Some(Rc::new(move |dev: &DiskDevice| {
-                dev.mount_point
-                    .as_ref()
-                    .map(|mp| Message::NewTab(win_id, Some(Location::Path(mp.clone()))))
-            })),
-            eject: Some(Rc::new(move |dev: &DiskDevice| {
-                Message::EjectDevice(win_id, Box::new(dev.clone()))
-            })),
-            menu: Some(Rc::new(move |dev: &DiskDevice, hidden, at| {
-                in_pane(
-                    win_id,
-                    pane_idx,
-                    Message::OpenComputerTileMenu(win_id, Box::new(dev.clone()), hidden, at),
-                )
-            })),
-            show_hidden: Some((
-                pane.computer_show_hidden,
-                in_pane(win_id, pane_idx, Message::ToggleComputerShowHidden(win_id)),
-            )),
-            on_drop: Some(Rc::new(move |dev: &DiskDevice, ev: DropEvent| {
-                let mp = dev.mount_point.as_ref()?;
-                dropped_files(win_id, &Location::Path(mp.clone()), ev)
-            })),
-            ask_drop: crate::prefs::ask_on_drop(),
-            connect_server: Some(in_pane(
-                win_id,
-                pane_idx,
-                Message::OpenConnectServer(win_id),
-            )),
-            busy_devices: Rc::clone(busy_devices),
-        };
-        return computer_page(
-            devices,
-            pane.computer_list_mode,
+        return pane_computer_view(
+            win_id,
+            pane_idx,
+            pane,
             pane_width,
+            devices,
+            busy_devices,
             chrome,
-            actions,
-        )
-        .focusable(true)
-        .focus_within()
-        .key(pane_focus_key(win_id, pane_idx));
+        );
     }
 
-    let network_banner = (pane.location == Location::Network).then(|| {
-        let connect_btn = button(tr!("connect-to-server-ellipsis"))
-            .on_press(in_pane(
-                win_id,
-                pane_idx,
-                Message::OpenConnectServer(win_id),
-            ))
-            .key("connect-to-server");
-        row![empty().expand_width(), connect_btn]
-            .margin(Insets {
-                top: chrome.top + 4.0,
-                right: 16.0,
-                bottom: 8.0,
-                left: 16.0,
-            })
-            .key("network-banner")
-    });
-
-    let trash_banner = (pane.location == Location::Trash && !pane.entries.is_empty()).then(|| {
-        let has_sel = !pane.selection.is_empty();
-        let restore = has_sel.then(|| {
-            button(tr!("restore"))
-                .on_press(in_pane(win_id, pane_idx, Message::RestoreSelected(win_id)))
-                .key("restore")
-        });
-        let empty_btn = button(tr!("empty-trash"))
-            .destructive()
-            .on_press(in_pane(win_id, pane_idx, Message::AskEmptyTrash(win_id)))
-            .key("empty-trash");
-        overlay![
-            row![
-                label(tr!("items-in-trash-can-be-restored"))
-                    .wrap()
-                    .align(Align::Start, Align::Center)
-                    .expand_width(),
-                ..restore,
-                empty_btn,
-            ]
-            .spacing(8.0)
-            .margin(Insets {
-                top: 8.0,
-                right: 16.0,
-                bottom: 8.0,
-                left: 16.0,
-            })
-        ]
-        .min_size(0.0, 48.0)
-        .radius(14.0)
-        .background(paint::ACCENT.opacity(0.14))
-        .margin(Insets {
-            top: chrome.top + 4.0,
-            right: 16.0,
-            bottom: 8.0,
-            left: 16.0,
-        })
-        .clip()
-        .animate(Spring::SWIFT)
-        .collapse_transition()
-        .key("trash-banner")
-    });
-
+    let network_banner = (pane.location == Location::Network)
+        .then(|| pane_network_banner(win_id, pane_idx, chrome.top));
+    let trash_banner = (pane.location == Location::Trash && !pane.entries.is_empty())
+        .then(|| pane_trash_banner(win_id, pane_idx, !pane.selection.is_empty(), chrome.top));
     let has_banner = network_banner.is_some() || trash_banner.is_some();
     let body_chrome = PaneChrome {
         top: if has_banner { 0.0 } else { chrome.top },
         bottom: chrome.bottom,
     };
-
     let search_filters = pane
         .search_open
         .then(|| build_search_filters(win_id, pane_idx, pane, body_chrome.top))
@@ -543,103 +677,8 @@ fn pane_files(
         .map(|filters| {
             filters.on_sized(move |_, h| Message::SearchFiltersSized(win_id, pane_idx, h))
         });
-
-    let placeholder_insets = Insets {
-        top: body_chrome.top + search_filter_clearance(pane),
-        bottom: body_chrome.bottom,
-        ..Insets::default()
-    };
-
-    let main_area: View<Message> = if let Some(err) = &pane.error {
-        let state = empty_state("dialog-error-symbolic", tr!("could-not-open-folder"))
-            .description(err.clone())
-            .margin(placeholder_insets);
-        key_pane_placeholder(
-            overlay![state].expand().into(),
-            win_id,
-            pane_idx,
-            pane.search_open,
-        )
-    } else if (pane.loading && pane.entries.is_empty())
-        || (pane.searching && pane.visible_entries().is_empty())
-    {
-        let loading = overlay![
-            spinner()
-                .align(Align::Center, Align::Center)
-                .margin(placeholder_insets)
-        ]
-        .expand()
-        .into();
-        key_pane_placeholder(loading, win_id, pane_idx, pane.search_open)
-    } else if pane.visible_entries().is_empty() {
-        let (ic, title, desc) = if pane.search_open && !pane.search.is_empty() {
-            (
-                "system-search-symbolic",
-                tr!("no-results-found"),
-                tr!("try-a-different-search-term-or"),
-            )
-        } else {
-            match pane.location {
-                Location::Trash => ("user-trash-symbolic", tr!("trash-is-empty"), String::new()),
-                Location::Favorites => (
-                    "starred-symbolic",
-                    tr!("no-favorites"),
-                    tr!("star-files-and-folders-to-find"),
-                ),
-                Location::Recent => (
-                    "document-open-recent-symbolic",
-                    tr!("no-recent-files"),
-                    String::new(),
-                ),
-                Location::Tag(_) => ("tag-symbolic", tr!("no-tagged-files"), String::new()),
-                Location::Network => (
-                    "network-workgroup-symbolic",
-                    tr!("no-servers-found"),
-                    tr!("no-servers-found-description"),
-                ),
-                Location::RemoteHost(_) => (
-                    "folder-remote-symbolic",
-                    tr!("no-shared-folders"),
-                    String::new(),
-                ),
-                _ => (
-                    "folder-open-symbolic",
-                    tr!("folder-is-empty"),
-                    String::new(),
-                ),
-            }
-        };
-        let state = empty_state(ic, title)
-            .description(desc)
-            .margin(placeholder_insets);
-        let empty_view = overlay![state]
-            .expand()
-            .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-            .into();
-        key_pane_placeholder(empty_view, win_id, pane_idx, pane.search_open)
-    } else {
-        match pane.view_mode {
-            ViewMode::Grid => build_grid(win_id, pane_idx, is_active, pane, marks, body_chrome),
-            ViewMode::List => build_list(win_id, pane_idx, is_active, pane, marks, body_chrome),
-            ViewMode::Columns => build_strip(win_id, pane_idx, is_active, pane, marks, body_chrome),
-        }
-    };
-
-    let sel_pill = (!pane.selection.is_empty() && !pane.selection_mode).then(|| {
-        memo(
-            SelPillKey {
-                entries: pane.visible_entries_rc(),
-                selection: Rc::clone(&pane.selection),
-                density: meridian_toolkit::density(),
-            },
-            render_sel_pill,
-        )
-        .align(Align::End, Align::End)
-        .margin(Insets::all(12.0))
-        .inert()
-        .key("selection-pill")
-    });
-
+    let main_area = pane_main_area(win_id, pane_idx, is_active, pane, marks, body_chrome);
+    let sel_pill = pane_sel_pill(pane);
     let body_area: View<Message> = overlay![
         overlay![main_area.expand()]
             .expand()
@@ -650,11 +689,9 @@ fn pane_files(
     ]
     .expand()
     .into();
-
     let mut content: View<Message> = column![..trash_banner, ..network_banner, body_area]
         .expand()
         .into();
-
     if let Some(dir) = pane.location.as_path().map(std::path::Path::to_path_buf) {
         content = takes_files(content, win_id, Location::Path(dir), None);
     }
@@ -2753,6 +2790,123 @@ fn computer_summary_card<M: Clone + 'static>(devices: &[DiskDevice]) -> View<M> 
 /// Minimum pane width where `lazy_grid` with `DEVICE_TILE` and page margins fits cleanly.
 const COMPUTER_GRID_MIN_WIDTH: f32 = DEVICE_TILE.0 + 40.0;
 
+fn computer_group_heading<M: Clone + 'static>(
+    heading: String,
+    connect_btn: Option<View<M>>,
+    compact_pane: bool,
+) -> View<M> {
+    let title = label(heading)
+        .font(Font::HEADING)
+        .ellipsize()
+        .align(Align::Start, Align::Center);
+    let Some(btn) = connect_btn else {
+        return title.into();
+    };
+    if compact_pane {
+        column![title, btn.align(Align::Start, Align::Center)]
+            .spacing(6.0)
+            .into()
+    } else {
+        row![title.expand_width(), btn].spacing(8.0).into()
+    }
+}
+
+fn computer_group_body<M: Clone + 'static>(
+    tiles: Vec<(DiskDevice, bool, String)>,
+    list_mode: bool,
+    compact_pane: bool,
+    actions: &ComputerActions<M>,
+) -> View<M> {
+    if list_mode || compact_pane {
+        return column(
+            tiles
+                .iter()
+                .map(|(dev, is_h, key)| device_tile(actions, dev, *is_h, list_mode, true, key)),
+        )
+        .spacing(if list_mode { 6.0 } else { 12.0 })
+        .into();
+    }
+    let count = tiles.len();
+    let actions = actions.clone();
+    lazy_grid(1, count, DEVICE_TILE, move |at| {
+        let (dev, is_h, key) = &tiles[at];
+        device_tile(&actions, dev, *is_h, false, false, key)
+    })
+    .spacing(12.0)
+    .fit_columns(1, 4)
+    .keep_cell_width()
+    .into()
+}
+
+fn computer_group_section<M: Clone + 'static>(
+    group: DeviceGroup,
+    heading: String,
+    devices: &[DiskDevice],
+    hidden: &[String],
+    list_mode: bool,
+    compact_pane: bool,
+    actions: &ComputerActions<M>,
+) -> Option<View<M>> {
+    let show_hidden = actions
+        .show_hidden
+        .as_ref()
+        .is_some_and(|(shown, _)| *shown);
+    let is_hidden = |id: &str| hidden.iter().any(|h| h == id);
+    let group_devs: Vec<&DiskDevice> = devices
+        .iter()
+        .filter(|d| d.group == group && (!is_hidden(&d.id) || show_hidden))
+        .collect();
+    let connect_btn = (group == DeviceGroup::Network)
+        .then(|| actions.connect_server.clone())
+        .flatten()
+        .map(|msg| {
+            button(tr!("connect-to-server-ellipsis"))
+                .flat()
+                .on_press(msg)
+                .key("computer-connect-to-server")
+                .into()
+        });
+    if group_devs.is_empty() && connect_btn.is_none() {
+        return None;
+    }
+    let heading_view = computer_group_heading(heading, connect_btn, compact_pane);
+    if group_devs.is_empty() {
+        return Some(column![heading_view].spacing(10.0).into());
+    }
+    let mut seen_keys = HashMap::new();
+    let tiles: Vec<(DiskDevice, bool, String)> = group_devs
+        .into_iter()
+        .map(|dev| {
+            let key = crate::disks::unique_device_key(&dev.id, &mut seen_keys);
+            (dev.clone(), is_hidden(&dev.id), key)
+        })
+        .collect();
+    let body = computer_group_body(tiles, list_mode, compact_pane, actions);
+    Some(column![heading_view, body].spacing(10.0).into())
+}
+
+fn computer_hidden_toggle<M: Clone + 'static>(
+    actions: &ComputerActions<M>,
+    hidden_count: usize,
+) -> Option<View<M>> {
+    let (show_hidden, toggle) = actions.show_hidden.clone()?;
+    if hidden_count == 0 {
+        return None;
+    }
+    let toggle_lbl = if show_hidden {
+        tr!("hide-hidden-drives")
+    } else {
+        tr!("show-count-hidden-drive", count = hidden_count as u32)
+    };
+    Some(
+        button(toggle_lbl)
+            .flat()
+            .on_press(toggle)
+            .align(Align::Start, Align::Center)
+            .into(),
+    )
+}
+
 /// The drives of the computer by kind, as cards or a list.
 pub(crate) fn computer_page<M: Clone + 'static>(
     devices: &[DiskDevice],
@@ -2762,131 +2916,36 @@ pub(crate) fn computer_page<M: Clone + 'static>(
     actions: ComputerActions<M>,
 ) -> View<M> {
     let hidden = crate::prefs::hidden_on_computer();
-    let show_hidden = actions
-        .show_hidden
-        .as_ref()
-        .is_some_and(|(shown, _)| *shown);
-    let is_hidden = |id: &str| hidden.iter().any(|h| h == id);
     let compact_pane = pane_width.is_some_and(|w| w < COMPUTER_GRID_MIN_WIDTH);
     let page_margin = if compact_pane { 14.0 } else { 20.0 };
-
     let mut sections_views: Vec<View<M>> = Vec::new();
-
     if crate::prefs::with_views(|v| v.show_computer_summary) {
         sections_views.push(computer_summary_card(devices));
     }
-
-    let groups = [
+    let use_network = crate::prefs::use_network();
+    for (group, heading) in [
         (DeviceGroup::Local, tr!("this-computer")),
         (DeviceGroup::Removable, tr!("removable-drives")),
         (DeviceGroup::Network, tr!("network")),
-    ];
-
-    let use_network = crate::prefs::use_network();
-    for (group, heading) in groups {
+    ] {
         if group == DeviceGroup::Network && !use_network {
             continue;
         }
-        let group_devs: Vec<&DiskDevice> = devices
-            .iter()
-            .filter(|d| d.group == group && (!is_hidden(&d.id) || show_hidden))
-            .collect();
-        let connect_btn = (group == DeviceGroup::Network)
-            .then(|| actions.connect_server.clone())
-            .flatten()
-            .map(|msg| {
-                button(tr!("connect-to-server-ellipsis"))
-                    .flat()
-                    .on_press(msg)
-                    .key("computer-connect-to-server")
-            });
-        if group_devs.is_empty() && connect_btn.is_none() {
-            continue;
+        if let Some(section) = computer_group_section(
+            group,
+            heading,
+            devices,
+            &hidden,
+            list_mode,
+            compact_pane,
+            &actions,
+        ) {
+            sections_views.push(section);
         }
-        let heading_view: View<M> = if let Some(btn) = connect_btn {
-            if compact_pane {
-                column![
-                    label(heading)
-                        .font(Font::HEADING)
-                        .ellipsize()
-                        .align(Align::Start, Align::Center),
-                    btn.align(Align::Start, Align::Center),
-                ]
-                .spacing(6.0)
-                .into()
-            } else {
-                row![
-                    label(heading)
-                        .font(Font::HEADING)
-                        .ellipsize()
-                        .align(Align::Start, Align::Center)
-                        .expand_width(),
-                    btn,
-                ]
-                .spacing(8.0)
-                .into()
-            }
-        } else {
-            label(heading)
-                .font(Font::HEADING)
-                .ellipsize()
-                .align(Align::Start, Align::Center)
-                .into()
-        };
-
-        if group_devs.is_empty() {
-            sections_views.push(column![heading_view].spacing(10.0).into());
-            continue;
-        }
-
-        let mut seen_keys = HashMap::new();
-        let tiles: Vec<(DiskDevice, bool, String)> = group_devs
-            .into_iter()
-            .map(|dev| {
-                let key = crate::disks::unique_device_key(&dev.id, &mut seen_keys);
-                (dev.clone(), is_hidden(&dev.id), key)
-            })
-            .collect();
-
-        let body: View<M> = if list_mode || compact_pane {
-            column(tiles.iter().map(|(dev, hidden, key)| {
-                device_tile(&actions, dev, *hidden, list_mode, true, key)
-            }))
-            .spacing(if list_mode { 6.0 } else { 12.0 })
-            .into()
-        } else {
-            let count = tiles.len();
-            let actions = actions.clone();
-            lazy_grid(1, count, DEVICE_TILE, move |at| {
-                let (dev, hidden, key) = &tiles[at];
-                device_tile(&actions, dev, *hidden, false, false, key)
-            })
-            .spacing(12.0)
-            .fit_columns(1, 4)
-            .keep_cell_width()
-            .into()
-        };
-        sections_views.push(column![heading_view, body].spacing(10.0).into());
     }
-
-    if let Some((_, toggle)) = actions.show_hidden.clone()
-        && !hidden.is_empty()
-    {
-        let toggle_lbl = if show_hidden {
-            tr!("hide-hidden-drives")
-        } else {
-            let n = hidden.len() as u32;
-            tr!("show-count-hidden-drive", count = n)
-        };
-        sections_views.push(
-            button(toggle_lbl)
-                .flat()
-                .on_press(toggle)
-                .align(Align::Start, Align::Center)
-                .into(),
-        );
+    if let Some(toggle) = computer_hidden_toggle(&actions, hidden.len()) {
+        sections_views.push(toggle);
     }
-
     if sections_views.is_empty() {
         return overlay![
             empty_state("drive-harddisk-symbolic", tr!("no-drives-found")).margin(Insets {
@@ -2898,7 +2957,6 @@ pub(crate) fn computer_page<M: Clone + 'static>(
         .expand()
         .into();
     }
-
     scroll(
         Axis::Down,
         column(sections_views)
