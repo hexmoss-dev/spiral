@@ -22,9 +22,9 @@ use meridian_toolkit::{
     Align, Answer, App, Axis, Body, Context, Crumb, Display, ExtraWindow, Font, Insets, Keystroke,
     Keysym, MenuItem, Modifiers, Page, Paint, Program, Secret, Selection, Sender, Sorted,
     TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, alert, button,
-    capsule, check, column, combo_row, dropdown, empty, empty_state, entry, entry_row,
-    first_fitting, form_dialog, icon_button, label, lazy_grid, overlay, paint, path_bar, pill, row,
-    scroll, search_entry, sidebar, sidebar_item, sidebar_title, spinner, switch_row, table,
+    capsule, check, column, combo_row, dropdown, empty, empty_state, entry, entry_row, form_dialog,
+    icon_button, label, lazy_grid, overlay, paint, path_bar, row, scroll, sidebar, sidebar_item,
+    sidebar_title, spinner, switch_row, table,
 };
 
 use crate::config::APP_ID;
@@ -110,6 +110,7 @@ struct ChooserSession {
     _cancel_watch: Option<meridian_loop::Task>,
     window_size: Option<(f32, f32)>,
     narrow: bool,
+    edit_left_out: bool,
     /// The location typed in place of the path, while it is.
     location_input: Option<String>,
     /// What completes `location_input`, as it was when it was typed.
@@ -139,6 +140,8 @@ pub enum Message {
     GoBack(u64),
     GoForward(u64),
     ToggleView(u64),
+    SetViewMode(u64, ViewMode),
+    EditLeftOut(u64, bool),
     ToggleHidden(u64),
     SetSort(u64, SortKey, bool),
     ToggleSearch(u64),
@@ -169,6 +172,7 @@ pub enum Message {
         height: f32,
     },
     ClockFormatChanged(bool),
+    CornerScaleChanged(f32),
     GoUp(u64),
     StartEditLocation(u64),
     EditLocationInput(u64, String),
@@ -240,6 +244,7 @@ pub struct PortalApp {
     /// The disks the sidebar lists, as last read.
     devices: Vec<DiskDevice>,
     clock_24h: bool,
+    corner_scale: f32,
     _rx_task: Option<meridian_loop::Task>,
     _theme_watch: Option<meridian_loop::Source>,
     _vfs_watch: Option<meridian_loop::Task>,
@@ -296,6 +301,7 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
                 sessions: Vec::new(),
                 devices: Vec::new(),
                 clock_24h: true,
+                corner_scale: 1.0,
                 _rx_task: Some(rx_task),
                 _theme_watch: theme_watch,
                 _vfs_watch: Some(vfs_watch),
@@ -328,6 +334,7 @@ impl PortalApp {
             sessions: Vec::new(),
             devices: Vec::new(),
             clock_24h: true,
+            corner_scale: 1.0,
             _rx_task: rx_task,
             _theme_watch: None,
             _vfs_watch: None,
@@ -736,6 +743,15 @@ impl PortalApp {
                 self.read_devices();
             }
             self.load_session(id, loc, h, k, r);
+        }
+    }
+
+    fn set_view_mode(&mut self, id: u64, mode: ViewMode) {
+        if let Some(s) = self.session_mut(id)
+            && s.view_mode != mode
+        {
+            s.view_mode = mode;
+            crate::prefs::change_views(|v| v.chooser_view_mode = mode);
         }
     }
 
@@ -1192,6 +1208,7 @@ impl PortalApp {
         match message {
             Message::Incoming(slot) => self.accept_incoming(slot),
             Message::ClockFormatChanged(clock_24h) => self.clock_24h = clock_24h,
+            Message::CornerScaleChanged(corner_scale) => self.corner_scale = corner_scale,
             Message::Devices(devices) => self.devices = devices,
             Message::Redraw => {}
             Message::ThumbnailsReady(batch) => self.apply_thumbnails_ready(batch),
@@ -1272,7 +1289,15 @@ impl PortalApp {
     fn update_navigation(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::Navigate(id, loc) => self.navigate_session(id, loc),
-            Message::GoBack(id) => self.step_history(id, false),
+            Message::GoBack(id) => {
+                if self.sessions.iter().any(|s| s.id == id && s.search_open) {
+                    if let Some(s) = self.session_mut(id) {
+                        s.end_search();
+                    }
+                } else {
+                    self.step_history(id, false);
+                }
+            }
             Message::GoForward(id) => self.step_history(id, true),
             Message::GoUp(id) => {
                 if let Some(parent) = self.session_mut(id).and_then(|s| s.location.parent()) {
@@ -1280,6 +1305,12 @@ impl PortalApp {
                 }
             }
             Message::ToggleView(id) => self.toggle_view(id),
+            Message::SetViewMode(id, mode) => self.set_view_mode(id, mode),
+            Message::EditLeftOut(id, left) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.edit_left_out = left;
+                }
+            }
             Message::ToggleHidden(id) => self.toggle_hidden(id),
             Message::SetSort(id, key, rev) => self.set_sort(id, key, rev),
             Message::Reload(id) => self.reload_session(id),
@@ -1720,6 +1751,19 @@ impl App for PortalApp {
             self.clock_24h = clock_24h;
             return changed;
         }
+        if let Message::CornerScaleChanged(corner_scale) = message {
+            let changed = (self.corner_scale - corner_scale).abs() > 1e-4;
+            self.corner_scale = corner_scale;
+            return changed;
+        }
+        if let Message::EditLeftOut(id, left) = message {
+            if let Some(s) = self.session_mut(id) {
+                let changed = s.edit_left_out != left;
+                s.edit_left_out = left;
+                return changed;
+            }
+            return false;
+        }
         if let Message::WindowChanged { id, width, height } = message {
             if let Some(s) = self.session_mut(id) {
                 let prev_narrow = s.narrow;
@@ -1751,7 +1795,7 @@ impl App for PortalApp {
                 if let Some(parent) = &s.parent {
                     opts = opts.parent(parent);
                 }
-                let body = chooser_body(s, &self.devices, self.clock_24h)
+                let body = chooser_body(s, &self.devices, self.clock_24h, self.corner_scale)
                     .on_close(Message::Cancel(id))
                     .on_window_change(move |geom| Message::WindowChanged {
                         id,
@@ -1759,10 +1803,14 @@ impl App for PortalApp {
                         height: geom.height,
                     });
                 let clock_24h = self.clock_24h;
+                let corner_scale = self.corner_scale;
                 let sender = self.sender.clone();
                 ExtraWindow::new(("portal-chooser", id), s.title.clone(), move |cx| {
                     if cx.clock_24h() != clock_24h {
                         sender.send(Message::ClockFormatChanged(cx.clock_24h()));
+                    }
+                    if (cx.style().corner_scale - corner_scale).abs() > 1e-4 {
+                        sender.send(Message::CornerScaleChanged(cx.style().corner_scale));
                     }
                     body
                 })
@@ -2107,6 +2155,7 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
         error: None,
         window_size: None,
         narrow: false,
+        edit_left_out: false,
         location_input: None,
         location_completion: None,
         grid_zoom: vp.chooser_grid_zoom,
@@ -2127,8 +2176,28 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
     }
 }
 
-fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> Body<Message> {
+fn chooser_toolbar_middle(s: &ChooserSession) -> View<Message> {
     let id = s.id;
+    if s.search_open {
+        return crate::ui::toolbar::search_pill(
+            &s.search_text,
+            tr!("search-folder"),
+            move |t| Message::SearchInput(id, t),
+            Message::SearchInput(id, String::new()),
+            Message::ToggleSearch(id),
+            ("search-bar", id),
+        );
+    }
+    if let Some(typed) = &s.location_input {
+        return crate::ui::toolbar::location_edit_row(
+            typed,
+            s.location_completion.as_deref(),
+            move |t| Message::EditLocationInput(id, t),
+            Message::SubmitLocation(id),
+            Message::CancelEditLocation(id),
+            ("location-bar", id),
+        );
+    }
     let crumbs: Vec<Crumb<Message>> = s
         .location
         .crumbs()
@@ -2141,106 +2210,278 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
             }
         })
         .collect();
+    let edit = icon_button("document-edit-symbolic", tr!("edit-location"))
+        .active(false)
+        .on_press(Message::StartEditLocation(id));
+    row![
+        path_bar(crumbs).key("path-bar"),
+        capsule([edit]).overflow_priority(u32::MAX - 1),
+    ]
+    .spacing(8.0)
+    .max_width(460.0)
+    .align(Align::Center, Align::Center)
+    .on_overflow(move |left| Message::EditLeftOut(id, !left.is_empty()))
+    .key("path-bar-row")
+    .into()
+}
 
-    let middle: View<Message> = if s.search_open {
-        search_entry(&s.search_text, tr!("search-folder"), move |t| {
-            Message::SearchInput(id, t)
-        })
-        .autofocus()
-        .max_width(360.0)
-        .min_width(200.0)
-        .shortcut("Escape", Message::ToggleSearch(id))
-        .key(("search-bar", id))
-        .into()
-    } else if let Some(typed) = &s.location_input {
-        // The location typed on a pill in place of the path's, the edit
-        // button lit on its own pill beside it.
-        let min_capsule = meridian_toolkit::density_metrics().capsule_height;
-        let field = |least: f32| {
-            let field = entry(typed)
-                .placeholder(tr!("enter-location"))
-                .completion(s.location_completion.as_deref().unwrap_or_default())
-                .on_input(move |t| Message::EditLocationInput(id, t))
-                .on_submit(Message::SubmitLocation(id))
-                .align(Align::Fill, Align::Center)
-                .autofocus()
-                .shortcut("Escape", Message::CancelEditLocation(id));
-            pill(
-                field,
-                Insets {
-                    left: 12.0,
-                    ..Insets::all(3.0)
-                },
-            )
-            .min_width(least.max(min_capsule))
-            .expand_width()
-            .focus_within()
-        };
-        let done = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .active(true)
-            .on_press(Message::CancelEditLocation(id));
-        row![
-            first_fitting([
-                field(crate::ui::toolbar::LOCATION_ROOMY),
-                field(crate::ui::toolbar::LOCATION_WIDE),
-                field(0.0),
-            ])
-            .key(("location-bar", id)),
-            capsule([done]),
-        ]
-        .spacing(8.0)
-        .max_width(460.0)
-        .align(Align::Center, Align::Center)
-        .key("location-edit-row")
-        .into()
+fn chooser_sidebar_places(
+    s: &ChooserSession,
+    is_hidden: &impl Fn(&str) -> bool,
+) -> (Vec<View<Message>>, Vec<View<Message>>) {
+    let id = s.id;
+    let place_row = |icon: &str, name: String, location: Location| {
+        let key = location.to_uri();
+        sidebar_item(
+            icon,
+            name,
+            s.location == location,
+            Message::Navigate(id, location),
+        )
+        .key(key)
+    };
+    let places: Vec<View<Message>> = if is_hidden("section:places") {
+        Vec::new()
     } else {
-        let edit = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .active(false)
-            .on_press(Message::StartEditLocation(id));
-        row![path_bar(crumbs), capsule([edit])]
-            .spacing(8.0)
-            .max_width(460.0)
-            .align(Align::Center, Align::Center)
-            .key("path-bar-row")
-            .into()
+        crate::ui::sidebar::places(false)
+            .into_iter()
+            .filter(|(_, _, location)| {
+                *location != Location::Trash && !is_hidden(&location.to_uri())
+            })
+            .map(|(icon, name, location)| place_row(icon, name, location))
+            .collect()
     };
+    let marked: Vec<View<Message>> = if is_hidden("section:bookmarks") {
+        Vec::new()
+    } else {
+        crate::ui::sidebar::bookmarked()
+            .into_iter()
+            .filter(|(_, _, location, _)| !is_hidden(&location.to_uri()))
+            .map(|(icon, name, location, _)| place_row(icon, name, location))
+            .collect()
+    };
+    (places, marked)
+}
 
-    let can_back = s.history_pos > 0;
-    let can_forward = s.history_pos + 1 < s.history.len();
-    let has_parent = s.location.parent().is_some();
-    let back = icon_button("go-previous-symbolic", tr!("back"))
-        .enabled(can_back)
-        .on_press_maybe(can_back.then_some(Message::GoBack(id)));
-    let forward = icon_button("go-next-symbolic", tr!("forward"))
-        .enabled(can_forward)
-        .on_press_maybe(can_forward.then_some(Message::GoForward(id)));
-    let up = icon_button("go-up-symbolic", tr!("parent-folder"))
-        .enabled(has_parent)
-        .on_press_maybe(has_parent.then_some(Message::GoUp(id)));
-    // The Computer page is no folder: nothing to search, no order to
-    // choose, nothing to pick or save in.
-    let computer = s.location == Location::Computer;
-    let search = icon_button("system-search-symbolic", tr!("search"))
-        .active(s.search_open)
-        .enabled(!computer)
-        .on_press_maybe((!computer).then_some(Message::ToggleSearch(id)));
-    let other_view = match s.view_mode {
-        ViewMode::Grid => ViewMode::List,
-        _ => ViewMode::Grid,
-    };
-    let switch_view =
-        icon_button(other_view.icon(), other_view.label()).on_press(Message::ToggleView(id));
-    let makes_folders = matches!(
-        s.mode,
-        Mode::Save
-            | Mode::SaveFiles(_)
-            | Mode::Open {
-                directory: true,
-                ..
+fn chooser_sidebar_devices(
+    s: &ChooserSession,
+    devices: &[DiskDevice],
+    is_hidden: &impl Fn(&str) -> bool,
+) -> Vec<View<Message>> {
+    if is_hidden("section:devices") {
+        return Vec::new();
+    }
+    let id = s.id;
+    let use_network = crate::prefs::use_network();
+    let mut seen_keys = HashMap::new();
+    devices
+        .iter()
+        .filter(|dev| {
+            !dev.is_system
+                && !dev.is_saved_server
+                && (dev.group != crate::disks::DeviceGroup::Network || use_network)
+                && !is_hidden(&dev.id)
+        })
+        .map(|dev| {
+            let chosen = dev
+                .mount_point
+                .as_ref()
+                .is_some_and(|mp| s.location == Location::Path(mp.clone()));
+            let row_key = crate::disks::unique_device_key(&dev.id, &mut seen_keys);
+            let row = sidebar_item(
+                crate::ui::sidebar::device_symbol(dev),
+                dev.name.clone(),
+                chosen,
+                Message::ActivateDevice(id, Box::new(dev.clone())),
+            )
+            .tooltip(dev.tooltip())
+            .key(("dev", row_key));
+            if dev.is_mounted {
+                row
+            } else {
+                row.opacity(DISABLED)
             }
-    );
+        })
+        .collect()
+}
 
-    let sorts: Vec<_> = [
+fn chooser_sidebar_tags(
+    s: &ChooserSession,
+    is_hidden: &impl Fn(&str) -> bool,
+) -> Vec<View<Message>> {
+    let opening = matches!(s.mode, Mode::Open { .. });
+    if !(opening && crate::prefs::views().use_tags && !is_hidden("section:tags")) {
+        return Vec::new();
+    }
+    let id = s.id;
+    let sidebar_row = meridian_toolkit::density_metrics().sidebar_row;
+    crate::tags::all()
+        .into_iter()
+        .filter(|tag| !is_hidden(&Location::Tag(tag.name.clone()).to_uri()))
+        .map(|tag| {
+            let location = Location::Tag(tag.name.clone());
+            let chosen = s.location == location;
+            let content = crate::ui::sidebar::tag_content(&tag);
+            let item = overlay![if chosen {
+                content.foreground(paint::ACCENT_TEXT)
+            } else {
+                content
+            }]
+            .min_size(0.0, sidebar_row)
+            .radius(8.0)
+            .hover_background(paint::LIST_ROW_HOVER)
+            .pressed_background(paint::LIST_ROW_PRESSED)
+            .on_press(Message::Navigate(id, location))
+            .accessible_name(tag.name.clone())
+            .key(("tag", tag.name));
+            if chosen {
+                item.background(Paint::Foreground(0.1)).into()
+            } else {
+                item.into()
+            }
+        })
+        .collect()
+}
+
+fn chooser_sidebar(s: &ChooserSession, devices: &[DiskDevice]) -> View<Message> {
+    let hidden = crate::prefs::hidden_places();
+    let is_hidden = |key: &str| hidden.iter().any(|h| h == key);
+    let (places, marked) = chooser_sidebar_places(s, &is_hidden);
+    let disks = chooser_sidebar_devices(s, devices, &is_hidden);
+    let tagged = chooser_sidebar_tags(s, &is_hidden);
+    let mut sections = Vec::new();
+    for (key, title, rows) in [
+        ("sec-places", tr!("places"), places),
+        ("sec-bookmarks", tr!("bookmarks"), marked),
+        ("sec-devices", tr!("devices"), disks),
+        ("sec-tags", tr!("tags"), tagged),
+    ] {
+        if !rows.is_empty() {
+            sections.push((sidebar_title(title).key(key), rows));
+        }
+    }
+    sidebar(sections).expand().into()
+}
+
+#[derive(Clone, Copy)]
+struct ChooserGridStyle {
+    id: u64,
+    zoom: f32,
+    cell_width: f32,
+    tile_pad: f32,
+    is_network: bool,
+    thumbnails: bool,
+    multiple: bool,
+    sel_mode: bool,
+}
+
+fn chooser_grid_tile(
+    entry: &FileEntry,
+    idx: usize,
+    chosen: bool,
+    style: ChooserGridStyle,
+) -> View<Message> {
+    if style.thumbnails {
+        crate::thumbnails::want(entry, idx);
+    }
+    let ic: View<Message> = crate::ui::views::file_icon(entry, style.zoom, 8.0);
+    let proto = style
+        .is_network
+        .then_some(entry.protocol_tag.as_deref())
+        .flatten()
+        .map(|tag| {
+            crate::ui::views::protocol_sticker(tag)
+                .align(Align::End, Align::End)
+                .margin(Insets::all(2.0))
+        });
+    let icon_box = overlay![ic.align(Align::Center, Align::Center), ..proto]
+        .min_size(style.zoom, style.zoom)
+        .max_width(style.zoom)
+        .max_height(style.zoom);
+    let check_badge = style.sel_mode.then(|| {
+        check(chosen)
+            .align(Align::End, Align::Start)
+            .margin(Insets::all(6.0))
+    });
+    let id = style.id;
+    let tile = crate::ui::views::washed_tile(
+        overlay![
+            column![
+                icon_box.align(Align::Center, Align::Start),
+                label(entry.display_name.clone())
+                    .ellipsize_in_middle()
+                    .max_lines(2)
+                    .centered()
+                    .max_text_width(style.cell_width - 2.0 * style.tile_pad)
+                    .align(Align::Center, Align::Start),
+            ]
+            .spacing(6.0)
+            .margin(Insets::all(style.tile_pad)),
+            ..check_badge,
+        ]
+        .radius(10.0)
+        .selected(chosen),
+        chosen,
+    )
+    .on_press_with(move |keys| Message::ItemClick(id, idx, keys));
+    let tile = if style.multiple {
+        tile.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
+    } else {
+        tile
+    };
+    tile.key(entry.path.clone()).into()
+}
+
+fn chooser_grid(
+    s: &ChooserSession,
+    visible: Rc<[FileEntry]>,
+    thumbnails: bool,
+    multiple: bool,
+    sel_mode: bool,
+    body_top: f32,
+) -> View<Message> {
+    let id = s.id;
+    let sel = s.selection.clone();
+    let cursor = s
+        .cursor
+        .as_ref()
+        .and_then(|c| visible.iter().position(|e| &e.path == c));
+    #[expect(clippy::cast_precision_loss, reason = "an icon size")]
+    let zoom = s.grid_zoom as f32;
+    let cell = crate::ui::views::grid_cell(zoom, 0.0);
+    let spacing = crate::ui::views::grid_spacing();
+    let style = ChooserGridStyle {
+        id,
+        zoom,
+        cell_width: cell.0,
+        tile_pad: crate::ui::views::grid_tile_padding(),
+        is_network: s.location == Location::Network,
+        thumbnails,
+        multiple,
+        sel_mode,
+    };
+    let grid = lazy_grid(4, visible.len(), cell, move |idx| {
+        chooser_grid_tile(&visible[idx], idx, sel.is_chosen(idx), style)
+    })
+    .spacing(spacing)
+    .fit_columns(1, 16)
+    .on_band(move |band| Message::BandSelect(id, band.into()))
+    .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
+    .on_key(move |keystroke| chooser_files_key(id, keystroke))
+    .autofocus();
+    let grid = match cursor {
+        Some(at) => grid.scroll_into_view(at, at, s.stepped),
+        None => grid,
+    };
+    scroll(Axis::Down, grid.margin(Insets::all(spacing)))
+        .scroll_insets(body_top, 0.0)
+        .expand()
+        .into()
+}
+
+fn chooser_sort_items(s: &ChooserSession) -> Vec<MenuItem<Message>> {
+    let id = s.id;
+    [
         (tr!("a-z"), SortKey::Name, false),
         (tr!("z-a"), SortKey::Name, true),
         (tr!("last-modified"), SortKey::Modified, true),
@@ -2254,445 +2495,309 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
             && (s.sort_reversed == reversed || !matches!(key, SortKey::Name | SortKey::Modified));
         MenuItem::new(label, Message::SetSort(id, key, reversed)).checked(on)
     })
-    .collect();
+    .collect()
+}
+
+fn chooser_menu(s: &ChooserSession, has_parent: bool, can_forward: bool) -> Vec<MenuItem<Message>> {
+    let id = s.id;
+    let computer = s.location == Location::Computer;
+    let edit_in_menu = s.edit_left_out && s.location_input.is_none() && !s.search_open;
     let mut menu = Vec::new();
+    if s.narrow {
+        let mut nav = vec![
+            MenuItem::new(tr!("parent-folder"), Message::GoUp(id)).enabled(has_parent),
+            MenuItem::new(tr!("forward"), Message::GoForward(id)).enabled(can_forward),
+        ];
+        if edit_in_menu {
+            nav.push(MenuItem::new(
+                tr!("edit-location"),
+                Message::StartEditLocation(id),
+            ));
+        }
+        menu.push(MenuItem::submenu(tr!("navigation"), vec![nav]));
+    } else if edit_in_menu {
+        menu.push(MenuItem::new(
+            tr!("edit-location"),
+            Message::StartEditLocation(id),
+        ));
+    }
+    let modes = vec![
+        MenuItem::new(tr!("grid"), Message::SetViewMode(id, ViewMode::Grid))
+            .checked(s.view_mode == ViewMode::Grid),
+        MenuItem::new(tr!("list"), Message::SetViewMode(id, ViewMode::List))
+            .checked(s.view_mode != ViewMode::Grid),
+    ];
+    let mut view_sections = vec![modes];
     if !computer {
-        menu.push(MenuItem::submenu(tr!("sort"), vec![sorts]));
+        view_sections.push(vec![
+            MenuItem::new(tr!("larger-icons"), Message::Zoom(id, true)),
+            MenuItem::new(tr!("smaller-icons"), Message::Zoom(id, false)),
+            MenuItem::new(tr!("normal-size"), Message::ZoomReset(id)),
+        ]);
+    }
+    menu.push(MenuItem::submenu(tr!("view"), view_sections));
+    if !computer {
+        menu.push(MenuItem::submenu(tr!("sort"), vec![chooser_sort_items(s)]));
     }
     menu.push(
         MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(id)).checked(s.show_hidden),
     );
-    if s.view_mode == ViewMode::Grid && !computer {
-        menu.extend([
-            MenuItem::new(tr!("larger-icons"), Message::Zoom(id, true)),
-            MenuItem::new(tr!("smaller-icons"), Message::Zoom(id, false)),
-        ]);
-    }
+    menu
+}
 
-    let place_row = |icon: &str, name: String, location: Location| {
-        sidebar_item(
-            icon,
-            name,
-            s.location == location,
-            Message::Navigate(id, location),
-        )
-    };
-    // The window's places but the trash, which holds nothing to choose.
-    let places: Vec<View<Message>> = crate::ui::sidebar::places(false)
-        .into_iter()
-        .filter(|(_, _, location)| *location != Location::Trash)
-        .map(|(icon, name, location)| place_row(icon, name, location))
-        .collect();
-    let marked: Vec<View<Message>> = crate::ui::sidebar::bookmarked()
-        .into_iter()
-        .map(|(icon, name, location, _)| place_row(icon, name, location))
-        .collect();
-    let hidden = crate::prefs::hidden_places();
-    let is_hidden = |key: &str| hidden.iter().any(|h| h == key);
-    let disks: Vec<View<Message>> = if is_hidden("section:devices") {
-        Vec::new()
-    } else {
-        devices
-            .iter()
-            .filter(|dev| {
-                !dev.is_system
-                    && !dev.is_saved_server
-                    && (dev.group != crate::disks::DeviceGroup::Network
-                        || crate::prefs::use_network())
-                    && !is_hidden(&dev.id)
-            })
-            .map(|dev| {
-                let symbol = if dev.is_encrypted && !dev.is_mounted {
-                    "changes-prevent-symbolic"
-                } else if dev.group == crate::disks::DeviceGroup::Network {
-                    "folder-remote-symbolic"
-                } else if crate::disks::is_mobile_fstype(&dev.fs_type) {
-                    "phone-symbolic"
-                } else if dev.can_eject {
-                    "drive-removable-media-symbolic"
-                } else {
-                    "drive-harddisk-symbolic"
-                };
-                let chosen = dev
-                    .mount_point
-                    .as_ref()
-                    .is_some_and(|mp| s.location == Location::Path(mp.clone()));
-                let row = sidebar_item(
-                    symbol,
-                    dev.name.clone(),
-                    chosen,
-                    Message::ActivateDevice(id, Box::new(dev.clone())),
-                )
-                .tooltip(dev.tooltip());
-                if dev.is_mounted {
-                    row
-                } else {
-                    row.opacity(DISABLED)
+#[derive(Clone, Copy)]
+struct ChooserListStyle {
+    sel_mode: bool,
+    thumbnails: bool,
+    icon_size: f32,
+    is_network: bool,
+    clock_24h: bool,
+}
+
+fn chooser_list_cell(
+    e: &FileEntry,
+    kind: Shown,
+    row_chosen: bool,
+    row_idx: usize,
+    style: ChooserListStyle,
+) -> View<Message> {
+    match kind {
+        Shown::Name => row![
+            ..style.sel_mode.then(|| check(row_chosen)),
+            {
+                if style.thumbnails {
+                    crate::thumbnails::want(e, row_idx);
                 }
-            })
-            .collect()
-    };
-    // A tag lists files from anywhere: something to open, nowhere to save.
-    let opening = matches!(s.mode, Mode::Open { .. });
-    let sidebar_row = meridian_toolkit::density_metrics().sidebar_row;
-    let tagged: Vec<View<Message>> =
-        if opening && crate::prefs::views().use_tags && !is_hidden("section:tags") {
-            crate::tags::all()
-                .into_iter()
-                .filter(|tag| !is_hidden(&Location::Tag(tag.name.clone()).to_uri()))
-                .map(|tag| {
-                    let location = Location::Tag(tag.name.clone());
-                    let chosen = s.location == location;
-                    let content = crate::ui::sidebar::tag_content(&tag);
-                    let item = overlay![if chosen {
-                        content.foreground(paint::ACCENT_TEXT)
-                    } else {
-                        content
-                    }]
-                    .min_size(0.0, sidebar_row)
-                    .radius(8.0)
-                    .hover_background(paint::LIST_ROW_HOVER)
-                    .pressed_background(paint::LIST_ROW_PRESSED)
-                    .on_press(Message::Navigate(id, location))
-                    .accessible_name(tag.name.clone());
-                    if chosen {
-                        item.background(Paint::Foreground(0.1)).into()
-                    } else {
-                        item.into()
-                    }
-                })
-                .collect()
+                crate::ui::views::file_icon(e, style.icon_size, 4.0)
+                    .align(Align::Center, Align::Center)
+            },
+            label(e.display_name.clone()).ellipsize_in_middle(),
+            ..style
+                .is_network
+                .then_some(e.protocol_tag.as_deref())
+                .flatten()
+                .map(crate::ui::views::protocol_sticker::<Message>),
+            empty().expand_width(),
+        ]
+        .spacing(8.0)
+        .into(),
+        Shown::Location => label(
+            e.path
+                .parent()
+                .map(crate::file_utils::folder_shown)
+                .unwrap_or_default(),
+        )
+        .font(Font::SMALL)
+        .opacity(DIM)
+        .ellipsize_in_middle()
+        .align(Align::Start, Align::Center)
+        .into(),
+        Shown::Size => label(if e.is_dir {
+            "—".into()
         } else {
-            Vec::new()
-        };
-    let mut sections = vec![(sidebar_title(tr!("places")), places)];
-    for (title, rows) in [
-        (tr!("bookmarks"), marked),
-        (tr!("devices"), disks),
-        (tr!("tags"), tagged),
-    ] {
-        if !rows.is_empty() {
-            sections.push((sidebar_title(title), rows));
-        }
+            crate::prefs::size(e.size)
+        })
+        .font(Font::SMALL)
+        .opacity(DIM)
+        .into(),
+        Shown::Modified => label(
+            e.modified
+                .as_ref()
+                .map(|ts| crate::prefs::date(ts, style.clock_24h))
+                .unwrap_or_default(),
+        )
+        .font(Font::SMALL)
+        .opacity(DIM)
+        .into(),
     }
-    let side = sidebar(sections);
+}
 
+fn chooser_list_columns(searched: bool) -> (Vec<TableColumn<Message>>, Rc<[Shown]>) {
+    let column = |title, width: Option<f32>, align| {
+        let col = TableColumn::new(title).align(align);
+        match width {
+            Some(w) => col.width(w),
+            None => col.fill(),
+        }
+    };
+    let mut cols = vec![column(tr!("name"), None, Align::Start)];
+    let mut kinds = vec![Shown::Name];
+    if searched {
+        cols.push(column(tr!("location"), Some(LOCATION_WIDTH), Align::Start));
+        kinds.push(Shown::Location);
+    }
+    cols.push(column(tr!("size"), Some(96.0), Align::End));
+    cols.push(column(tr!("modified"), Some(128.0), Align::Start));
+    kinds.extend([Shown::Size, Shown::Modified]);
+    (cols, kinds.into())
+}
+
+fn chooser_list(
+    s: &ChooserSession,
+    visible: Rc<[FileEntry]>,
+    thumbnails: bool,
+    multiple: bool,
+    sel_mode: bool,
+    clock_24h: bool,
+    body_top: f32,
+) -> View<Message> {
+    let id = s.id;
+    let cursor = s
+        .cursor
+        .as_ref()
+        .and_then(|c| visible.iter().position(|e| &e.path == c));
+    #[expect(clippy::cast_precision_loss, reason = "an icon size")]
+    let icon_size = s.list_zoom.clamp(16, 64) as f32;
+    let (cols, kinds) = chooser_list_columns(s.search_results.is_some());
+    let sel = s.selection.clone();
+    let row_sel = sel.clone();
+    let vis_cell = Rc::clone(&visible);
+    let sorted_by = |kind| kinds.iter().position(|&k| k == kind).unwrap_or(0);
+    let sorted = Some(Sorted {
+        column: match s.sort_key {
+            SortKey::Size => sorted_by(Shown::Size),
+            SortKey::Modified => sorted_by(Shown::Modified),
+            _ => 0,
+        },
+        ascending: !s.sort_reversed,
+    });
+    let sorting = Rc::clone(&kinds);
+    let style = ChooserListStyle {
+        sel_mode,
+        thumbnails,
+        icon_size,
+        is_network: s.location == Location::Network,
+        clock_24h,
+    };
+    let tbl = table(cols, visible.len(), move |row_idx, col_idx| {
+        let e = &vis_cell[row_idx];
+        let kind = kinds.get(col_idx).copied().unwrap_or(Shown::Name);
+        chooser_list_cell(e, kind, row_sel.is_chosen(row_idx), row_idx, style)
+    })
+    .sorted(sorted, move |st| {
+        let key = match sorting.get(st.column) {
+            Some(Shown::Size) => SortKey::Size,
+            Some(Shown::Modified) => SortKey::Modified,
+            _ => SortKey::Name,
+        };
+        Message::SetSort(id, key, !st.ascending)
+    })
+    .on_press(move |idx, keys| Message::ItemClick(id, idx, keys))
+    .row_selected(move |idx| sel.is_chosen(idx))
+    .each_row(move |idx, row| {
+        if multiple {
+            row.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
+        } else {
+            row
+        }
+    })
+    .row_height(crate::ui::views::list_row_height(icon_size))
+    .row_spacing(crate::ui::views::list_row_spacing())
+    .washed()
+    .scroll_insets(0.0, 8.0)
+    .on_band(move |band| Message::BandSelect(id, band.into()))
+    .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
+    .autofocus();
+    let tbl = match cursor {
+        Some(at) => tbl.scroll_into_view(at, at, s.stepped),
+        None => tbl,
+    };
+    View::from(tbl)
+        .on_key(move |keystroke| chooser_files_key(id, keystroke))
+        .margin(Insets {
+            top: body_top,
+            bottom: 0.0,
+            ..Insets::default()
+        })
+}
+
+fn chooser_computer_area(
+    s: &ChooserSession,
+    devices: &[DiskDevice],
+    body_top: f32,
+) -> View<Message> {
+    let id = s.id;
+    let actions = crate::ui::views::ComputerActions {
+        activate: Rc::new(move |dev: &DiskDevice| {
+            Message::ActivateDevice(id, Box::new(dev.clone()))
+        }),
+        open_new_tab: None,
+        eject: Some(Rc::new(move |dev: &DiskDevice| {
+            Message::EjectDevice(id, Box::new(dev.clone()))
+        })),
+        menu: None,
+        show_hidden: None,
+        on_drop: None,
+        ask_drop: false,
+        connect_server: Some(Message::OpenConnectServer(id)),
+        busy_devices: Rc::default(),
+    };
+    let content_width = s
+        .window_size
+        .map(|(w, _)| if s.narrow { w } else { (w - 220.0).max(0.0) });
+    crate::ui::views::computer_page(
+        devices,
+        s.view_mode == ViewMode::List,
+        content_width,
+        crate::ui::views::PaneChrome {
+            top: body_top,
+            bottom: 0.0,
+        },
+        actions,
+    )
+}
+
+fn chooser_list_area(
+    s: &ChooserSession,
+    devices: &[DiskDevice],
+    clock_24h: bool,
+    multiple: bool,
+    sel_mode: bool,
+    body_top: f32,
+) -> View<Message> {
+    if s.location == Location::Computer {
+        return chooser_computer_area(s, devices, body_top);
+    }
+    let id = s.id;
     let visible: Rc<[FileEntry]> = s.visible_entries().into();
     let thumbnails = crate::prefs::thumbnails_for(&s.location);
-    let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
-    let sel_mode = multiple && s.selection_mode;
-    let list_area: View<Message> = if computer {
-        let actions = crate::ui::views::ComputerActions {
-            activate: Rc::new(move |dev: &DiskDevice| {
-                Message::ActivateDevice(id, Box::new(dev.clone()))
-            }),
-            open_new_tab: None,
-            eject: Some(Rc::new(move |dev: &DiskDevice| {
-                Message::EjectDevice(id, Box::new(dev.clone()))
-            })),
-            menu: None,
-            show_hidden: None,
-            on_drop: None,
-            ask_drop: false,
-            connect_server: Some(Message::OpenConnectServer(id)),
-            busy_devices: Rc::default(),
-        };
-        let content_width = s
-            .window_size
-            .map(|(w, _)| if s.narrow { w } else { (w - 220.0).max(0.0) });
-        crate::ui::views::computer_page(
-            devices,
-            s.view_mode == ViewMode::List,
-            content_width,
-            crate::ui::views::PaneChrome::default(),
-            actions,
-        )
-    } else if visible.is_empty() && s.searched() && s.searching {
-        overlay![spinner().align(Align::Center, Align::Center)]
-            .expand()
-            .into()
+    let placeholder_insets = Insets {
+        top: body_top,
+        ..Insets::default()
+    };
+    let area: View<Message> = if visible.is_empty() && s.searched() && s.searching {
+        overlay![
+            spinner()
+                .align(Align::Center, Align::Center)
+                .margin(placeholder_insets)
+        ]
+        .expand()
+        .into()
     } else if visible.is_empty() && s.searched() {
         empty_state("system-search-symbolic", tr!("no-results-found"))
             .description(tr!("try-a-different-search-term-or"))
+            .margin(placeholder_insets)
             .into()
     } else if visible.is_empty() {
-        empty_state("folder-open-symbolic", tr!("folder-is-empty")).into()
-    } else if s.view_mode == ViewMode::Grid {
-        let is_network = s.location == Location::Network;
-        let sel = s.selection.clone();
-        let cursor = s
-            .cursor
-            .as_ref()
-            .and_then(|c| visible.iter().position(|e| &e.path == c));
-        #[expect(clippy::cast_precision_loss, reason = "an icon size")]
-        let zoom = s.grid_zoom as f32;
-        let cell = crate::ui::views::grid_cell(zoom, 0.0);
-        let tile_pad = crate::ui::views::grid_tile_padding() + 2.0;
-        let grid_gap = crate::ui::views::grid_tile_padding();
-        let grid_margin = tile_pad + 2.0;
-        let grid = lazy_grid(4, visible.len(), cell, move |idx| {
-            let e = &visible[idx];
-            let chosen = sel.is_chosen(idx);
-            if thumbnails {
-                crate::thumbnails::want(e, idx);
-            }
-            let ic: View<Message> = crate::ui::views::file_icon(e, zoom, 8.0);
-            let proto = is_network
-                .then_some(e.protocol_tag.as_deref())
-                .flatten()
-                .map(|tag| {
-                    crate::ui::views::protocol_sticker(tag)
-                        .align(Align::End, Align::End)
-                        .margin(Insets::all(2.0))
-                });
-            let icon_box = overlay![ic.align(Align::Center, Align::Center), ..proto]
-                .min_size(zoom, zoom)
-                .max_width(zoom)
-                .max_height(zoom);
-            let check_badge = sel_mode.then(|| {
-                check(chosen)
-                    .align(Align::End, Align::Start)
-                    .margin(Insets::all(6.0))
-            });
-            let tile = crate::ui::views::washed_tile(
-                overlay![
-                    column![
-                        icon_box.align(Align::Center, Align::Start),
-                        label(e.display_name.clone())
-                            .ellipsize_in_middle()
-                            .max_lines(2)
-                            .centered()
-                            .max_text_width(cell.0 - 2.0 * tile_pad)
-                            .align(Align::Center, Align::Start),
-                    ]
-                    .spacing(6.0)
-                    .margin(Insets::all(tile_pad)),
-                    ..check_badge,
-                ]
-                .radius(10.0)
-                .selected(chosen),
-                chosen,
-            )
-            .on_press_with(move |keys| Message::ItemClick(id, idx, keys));
-            let tile = if multiple {
-                tile.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
-            } else {
-                tile
-            };
-            tile.key(e.path.clone())
-        })
-        .spacing(grid_gap)
-        .fit_columns(2, 8)
-        .on_band(move |band| Message::BandSelect(id, band.into()))
-        .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
-        .on_key(move |keystroke| chooser_files_key(id, keystroke))
-        .autofocus();
-        let grid = match cursor {
-            Some(at) => grid.scroll_into_view(at, at, s.stepped),
-            None => grid,
-        };
-        scroll(Axis::Down, grid.margin(Insets::all(grid_margin)))
-            .expand()
+        empty_state("folder-open-symbolic", tr!("folder-is-empty"))
+            .margin(placeholder_insets)
             .into()
+    } else if s.view_mode == ViewMode::Grid {
+        chooser_grid(s, visible, thumbnails, multiple, sel_mode, body_top)
     } else {
-        // Search results come from folders in this one too: where each is
-        // shows beside its name.
-        let searched = s.search_results.is_some();
-        let cursor = s
-            .cursor
-            .as_ref()
-            .and_then(|c| visible.iter().position(|e| &e.path == c));
-        #[expect(clippy::cast_precision_loss, reason = "an icon size")]
-        let icon_size = s.list_zoom.clamp(16, 64) as f32;
-        let column = |title, width: Option<f32>, align| {
-            let col = TableColumn::new(title).align(align);
-            match width {
-                Some(w) => col.width(w),
-                None => col.fill(),
-            }
-        };
-        let mut cols = vec![column(tr!("name"), None, Align::Start)];
-        let mut kinds = vec![Shown::Name];
-        if searched {
-            cols.push(column(tr!("location"), Some(LOCATION_WIDTH), Align::Start));
-            kinds.push(Shown::Location);
-        }
-        cols.push(column(tr!("size"), Some(96.0), Align::End));
-        cols.push(column(tr!("modified"), Some(128.0), Align::Start));
-        kinds.extend([Shown::Size, Shown::Modified]);
-        let sel = s.selection.clone();
-        let row_sel = sel.clone();
-        let vis_cell = Rc::clone(&visible);
-        let sorted_by = |kind| kinds.iter().position(|&k| k == kind).unwrap_or(0);
-        let sorted = Some(Sorted {
-            column: match s.sort_key {
-                SortKey::Size => sorted_by(Shown::Size),
-                SortKey::Modified => sorted_by(Shown::Modified),
-                _ => 0,
-            },
-            ascending: !s.sort_reversed,
-        });
-        let kinds: Rc<[Shown]> = kinds.into();
-        let sorting = Rc::clone(&kinds);
-        let is_network = s.location == Location::Network;
-        let tbl = table(
-            cols,
-            visible.len(),
-            move |row_idx, col_idx| -> View<Message> {
-                let e = &vis_cell[row_idx];
-                match kinds.get(col_idx).copied().unwrap_or(Shown::Name) {
-                    Shown::Name => row![
-                        ..sel_mode.then(|| check(row_sel.is_chosen(row_idx))),
-                        {
-                            if thumbnails {
-                                crate::thumbnails::want(e, row_idx);
-                            }
-                            crate::ui::views::file_icon(e, icon_size, 4.0)
-                                .align(Align::Center, Align::Center)
-                        },
-                        label(e.display_name.clone()).ellipsize_in_middle(),
-                        ..is_network
-                            .then_some(e.protocol_tag.as_deref())
-                            .flatten()
-                            .map(crate::ui::views::protocol_sticker::<Message>),
-                        empty().expand_width(),
-                    ]
-                    .spacing(8.0)
-                    .into(),
-                    Shown::Location => label(
-                        e.path
-                            .parent()
-                            .map(crate::file_utils::folder_shown)
-                            .unwrap_or_default(),
-                    )
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .ellipsize_in_middle()
-                    .align(Align::Start, Align::Center)
-                    .into(),
-                    Shown::Size => label(if e.is_dir {
-                        "—".into()
-                    } else {
-                        crate::prefs::size(e.size)
-                    })
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .into(),
-                    Shown::Modified => label(
-                        e.modified
-                            .as_ref()
-                            .map(|ts| crate::prefs::date(ts, clock_24h))
-                            .unwrap_or_default(),
-                    )
-                    .font(Font::SMALL)
-                    .opacity(DIM)
-                    .into(),
-                }
-            },
+        chooser_list(
+            s, visible, thumbnails, multiple, sel_mode, clock_24h, body_top,
         )
-        .sorted(sorted, move |st| {
-            let key = match sorting.get(st.column) {
-                Some(Shown::Size) => SortKey::Size,
-                Some(Shown::Modified) => SortKey::Modified,
-                _ => SortKey::Name,
-            };
-            Message::SetSort(id, key, !st.ascending)
-        })
-        .on_press(move |idx, keys| Message::ItemClick(id, idx, keys))
-        .row_selected(move |idx| sel.is_chosen(idx))
-        .each_row(move |idx, row| {
-            if multiple {
-                row.on_finger_menu(move |_, _| Message::EnterSelectionMode(id, idx))
-            } else {
-                row
-            }
-        })
-        .row_height(crate::ui::views::list_row_height(icon_size))
-        .row_spacing(crate::ui::views::list_row_spacing())
-        .washed()
-        .on_band(move |band| Message::BandSelect(id, band.into()))
-        .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
-        .autofocus();
-        let tbl = match cursor {
-            Some(at) => tbl.scroll_into_view(at, at, s.stepped),
-            None => tbl,
-        };
-        View::from(tbl)
-            .on_key(move |keystroke| chooser_files_key(id, keystroke))
-            .margin(Insets {
-                bottom: 8.0,
-                ..Insets::default()
-            })
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "notches of a wheel, a few at a time"
+    )]
+    area.on_zoom(move |steps: f32| Message::ZoomSteps(id, steps as i32))
+}
 
-    let list_area = if computer {
-        list_area
-    } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "notches of a wheel, a few at a time"
-        )]
-        let zoomed = move |steps: f32| Message::ZoomSteps(id, steps as i32);
-        list_area.on_zoom(zoomed)
-    };
-
-    let footer = chooser_footer(s, sel_mode);
-
-    let title_bar = (!s.title.is_empty()).then(|| {
-        label(s.title.clone())
-            .font(Font::HEADING)
-            .ellipsize()
-            .align(Align::Start, Align::Center)
-            .margin(Insets {
-                top: 2.0,
-                right: 16.0,
-                bottom: 6.0,
-                left: 16.0,
-            })
-    });
-
-    let network_bar = (s.location == Location::Network).then(|| {
-        row![
-            empty().expand_width(),
-            button(tr!("connect-to-server-ellipsis"))
-                .on_press(Message::OpenConnectServer(id))
-                .key("chooser-connect-to-server"),
-        ]
-        .margin(Insets {
-            top: 4.0,
-            right: 16.0,
-            bottom: 8.0,
-            left: 16.0,
-        })
-    });
-
-    let content = column![
-        ..title_bar,
-        ..network_bar,
-        list_area.expand(),
-        empty()
-            .min_size(0.0, 1.0)
-            .background(Paint::Foreground(meridian_style::LINE))
-            .expand_width(),
-        footer,
-    ];
-
-    let mut page = Page::new(content)
-        .key("chooser")
-        .leading(back)
-        .leading(forward)
-        .up(up)
-        .middle(middle)
-        .action(search);
-    if makes_folders {
-        page = page.action(
-            icon_button("folder-new-symbolic", tr!("new-folder"))
-                .on_press(Message::OpenNewFolder(id)),
-        );
-    }
-    page = page.action(switch_view).menu(menu);
-
-    let mut body = Body::sidebar(side, page);
+fn chooser_overlays(s: &ChooserSession) -> Vec<View<Message>> {
+    let id = s.id;
     let mut overlays = Vec::new();
     if let Some(preview) = &s.preview {
         overlays.push(crate::ui::preview::quick_card(
@@ -2734,9 +2839,11 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
             Message::ConfirmUnlock(id),
         ));
     }
-    if !overlays.is_empty() {
-        body = body.over(overlays);
-    }
+    overlays
+}
+
+fn chooser_shortcuts(s: &ChooserSession, makes_folders: bool) -> Vec<(&'static str, Message)> {
+    let id = s.id;
     let mut shortcuts = vec![
         ("Escape", Message::EscapePressed(id)),
         ("<Control>h", Message::ToggleHidden(id)),
@@ -2760,6 +2867,129 @@ fn chooser_body(s: &ChooserSession, devices: &[DiskDevice], clock_24h: bool) -> 
         shortcuts.push(("<Control><Shift>n", Message::OpenNewFolder(id)));
     }
     shortcuts
+}
+
+fn chooser_page(s: &ChooserSession, content: View<Message>, makes_folders: bool) -> Page<Message> {
+    let id = s.id;
+    let can_back = s.history_pos > 0 || s.search_open;
+    let can_forward = s.history_pos + 1 < s.history.len();
+    let has_parent = s.location.parent().is_some();
+    let computer = s.location == Location::Computer;
+    let back = icon_button("go-previous-symbolic", tr!("back"))
+        .enabled(can_back)
+        .on_press_maybe(can_back.then_some(Message::GoBack(id)));
+    let mut page = Page::new(content)
+        .under_toolbar()
+        .key("chooser")
+        .leading(back);
+    if !s.narrow {
+        let forward = icon_button("go-next-symbolic", tr!("forward"))
+            .enabled(can_forward)
+            .on_press_maybe(can_forward.then_some(Message::GoForward(id)));
+        let up = icon_button("go-up-symbolic", tr!("parent-folder"))
+            .enabled(has_parent)
+            .on_press_maybe(has_parent.then_some(Message::GoUp(id)));
+        page = page.leading(forward).up(up);
+    }
+    page = page.middle(chooser_toolbar_middle(s));
+    if !computer {
+        let search = icon_button("system-search-symbolic", tr!("search"))
+            .active(s.search_open)
+            .on_press(Message::ToggleSearch(id));
+        page = page.action(search);
+    }
+    if makes_folders {
+        page = page.action(
+            icon_button("folder-new-symbolic", tr!("new-folder"))
+                .on_press(Message::OpenNewFolder(id)),
+        );
+    }
+    if !s.narrow {
+        let other_view = match s.view_mode {
+            ViewMode::Grid => ViewMode::List,
+            _ => ViewMode::Grid,
+        };
+        page = page.action(
+            icon_button(other_view.icon(), other_view.label()).on_press(Message::ToggleView(id)),
+        );
+    }
+    page.menu(chooser_menu(s, has_parent, can_forward))
+}
+
+fn chooser_body(
+    s: &ChooserSession,
+    devices: &[DiskDevice],
+    clock_24h: bool,
+    corner_scale: f32,
+) -> Body<Message> {
+    let id = s.id;
+    let makes_folders = matches!(
+        s.mode,
+        Mode::Save
+            | Mode::SaveFiles(_)
+            | Mode::Open {
+                directory: true,
+                ..
+            }
+    );
+    let top_clearance = meridian_toolkit::toolbar_height(corner_scale);
+    let title_bar = (!s.title.is_empty()).then(|| {
+        label(s.title.clone())
+            .font(Font::HEADING)
+            .ellipsize()
+            .align(Align::Start, Align::Center)
+            .margin(Insets {
+                top: top_clearance + 2.0,
+                right: 16.0,
+                bottom: 6.0,
+                left: 16.0,
+            })
+            .key("chooser-title")
+    });
+    let network_bar = (s.location == Location::Network).then(|| {
+        row![
+            empty().expand_width(),
+            button(tr!("connect-to-server-ellipsis"))
+                .on_press(Message::OpenConnectServer(id))
+                .key("chooser-connect-to-server"),
+        ]
+        .margin(Insets {
+            top: if title_bar.is_some() {
+                4.0
+            } else {
+                top_clearance + 4.0
+            },
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0,
+        })
+    });
+    let body_top = if title_bar.is_some() || network_bar.is_some() {
+        0.0
+    } else {
+        top_clearance
+    };
+    let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
+    let sel_mode = multiple && s.selection_mode;
+    let list_area = chooser_list_area(s, devices, clock_24h, multiple, sel_mode, body_top);
+    let content: View<Message> = column![
+        ..title_bar,
+        ..network_bar,
+        list_area.expand(),
+        empty()
+            .min_size(0.0, 1.0)
+            .background(Paint::Foreground(meridian_style::LINE))
+            .expand_width(),
+        chooser_footer(s, sel_mode),
+    ]
+    .into();
+    let page = chooser_page(s, content, makes_folders);
+    let mut body = Body::sidebar(chooser_sidebar(s, devices), page);
+    let overlays = chooser_overlays(s);
+    if !overlays.is_empty() {
+        body = body.over(overlays);
+    }
+    chooser_shortcuts(s, makes_folders)
         .into_iter()
         .fold(body, |body, (accelerator, told)| {
             body.shortcut(accelerator, told)
@@ -2781,6 +3011,7 @@ fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message
         .min_size(200.0, height)
         .radius(meridian_style::control_radius(height))
         .background(Paint::Foreground(0.08))
+        .focus_within()
         .align(Align::Fill, Align::Center)
         .expand_width()
         .key("chooser-save-name")
@@ -3059,6 +3290,7 @@ mod tests {
             sessions: Vec::new(),
             devices: Vec::new(),
             clock_24h: true,
+            corner_scale: 1.0,
             _rx_task: None,
             _theme_watch: None,
             _vfs_watch: None,
@@ -3901,5 +4133,296 @@ mod tests {
         assert!(!flag3.load(Ordering::Relaxed));
         driver.send(Message::Cancel(id));
         assert!(flag3.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn chooser_sidebar_matches_bare_scroll_alignment_and_respects_hidden_places() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+        use meridian_toolkit::Placed;
+        use std::cell::Cell;
+
+        struct SidebarProbe {
+            bare: bool,
+            placed: Rc<Cell<Option<Placed>>>,
+        }
+
+        impl meridian_toolkit::App for SidebarProbe {
+            type Message = Message;
+
+            fn update(&mut self, _message: Message) {}
+
+            fn body(&self, _: &Context) -> Body<Message> {
+                let (reply_tx, _reply_rx) = oneshot::channel();
+                let req = Request {
+                    kind: Kind::Open(OpenFileOptions::default()),
+                    title: "Open".into(),
+                    parent: None,
+                    reply: reply_tx,
+                };
+                let session = build_session(1, req);
+                let placed = Rc::clone(&self.placed);
+                let side: View<Message> = if self.bare {
+                    sidebar(vec![(
+                        sidebar_title(tr!("places")),
+                        vec![sidebar_item(
+                            "user-home-symbolic",
+                            tr!("home"),
+                            true,
+                            Message::Navigate(1, Location::Path(meridian_dirs::home())),
+                        )],
+                    )])
+                    .expand()
+                    .into()
+                } else {
+                    chooser_sidebar(&session, &[])
+                };
+                Body::sidebar(
+                    side.on_placed(move |at| {
+                        placed.set(Some(at));
+                        Message::Redraw
+                    }),
+                    Page::new(empty()),
+                )
+            }
+        }
+
+        let bare_placed = Rc::new(Cell::new(None));
+        let bare_slot = Rc::clone(&bare_placed);
+        let _bare =
+            meridian_toolkit::testing::AppDriver::with_size(900.0, 300.0, move |_| SidebarProbe {
+                bare: true,
+                placed: bare_slot,
+            });
+
+        let chooser_placed = Rc::new(Cell::new(None));
+        let chooser_slot = Rc::clone(&chooser_placed);
+        let _chooser =
+            meridian_toolkit::testing::AppDriver::with_size(900.0, 300.0, move |_| SidebarProbe {
+                bare: false,
+                placed: chooser_slot,
+            });
+
+        let bare_at = bare_placed.get().expect("bare sidebar placed");
+        let chooser_at = chooser_placed.get().expect("chooser sidebar placed");
+        assert!(
+            (chooser_at.y - bare_at.y).abs() < 0.5,
+            "chooser sidebar y={} must match bare sidebar Scroll y={}",
+            chooser_at.y,
+            bare_at.y
+        );
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(OpenFileOptions::default()),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let session = build_session(1, req);
+        let home_uri = Location::Path(meridian_dirs::home()).to_uri();
+        let (all_places, _) = chooser_sidebar_places(&session, &|_| false);
+        let (without_home, _) = chooser_sidebar_places(&session, &|key| key == home_uri);
+        assert_eq!(without_home.len() + 1, all_places.len());
+        let (hidden_section, _) = chooser_sidebar_places(&session, &|key| key == "section:places");
+        assert!(hidden_section.is_empty());
+
+        let removable = DiskDevice {
+            id: "usb-1".into(),
+            object_path: None,
+            drive_path: None,
+            encrypted_path: None,
+            name: "Thumb".into(),
+            mount_point: Some(PathBuf::from("/media/thumb")),
+            device_path: Some("/dev/sdb1".into()),
+            fs_type: "vfat".into(),
+            icon_name: "drive-removable-media-symbolic".into(),
+            group: crate::disks::DeviceGroup::Removable,
+            is_system: false,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: true,
+            ejectable: true,
+            can_power_off: false,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: Some(500),
+            total_bytes: Some(1_000),
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        };
+        assert_eq!(
+            chooser_sidebar_devices(&session, std::slice::from_ref(&removable), &|_| false).len(),
+            1
+        );
+        assert!(
+            chooser_sidebar_devices(&session, std::slice::from_ref(&removable), &|k| {
+                k == "usb-1"
+            })
+            .is_empty()
+        );
+        assert!(
+            chooser_sidebar_devices(&session, &[removable], &|k| k == "section:devices").is_empty()
+        );
+    }
+
+    #[test]
+    fn chooser_under_toolbar_clears_title_grid_and_list() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let entries: Vec<FileEntry> = (0..24)
+            .map(|i| {
+                let p = dir.path().join(format!("item_{i:02}.txt"));
+                std::fs::write(&p, "x").unwrap();
+                crate::file_utils::inspect_path(&p, false).unwrap()
+            })
+            .collect();
+        let first_path = entries[0].path.clone();
+
+        let titled = chooser_driver(
+            meridian_toolkit::Density::Default,
+            Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            |session| {
+                session.view_mode = ViewMode::Grid;
+                session.grid_zoom = 64;
+                session.entries = entries.clone();
+                session.selection.press(0, Modifiers::default());
+            },
+        );
+        let toolbar_h = meridian_toolkit::toolbar_height(titled.with(|app| app.inner.corner_scale));
+        let path_bar = titled
+            .drawn_background_of_key("path-bar")
+            .expect("chooser path-bar drawn")
+            .rect;
+        assert!(path_bar.y + path_bar.height <= toolbar_h + 0.5);
+        let titled_tile = titled
+            .drawn_background_of_key(&first_path)
+            .expect("titled chooser tile drawn")
+            .rect;
+        assert!(
+            titled_tile.y > toolbar_h + 16.0,
+            "titled chooser tile y={} must clear toolbar ({toolbar_h}) and title",
+            titled_tile.y
+        );
+
+        let mut untitled = chooser_driver(
+            meridian_toolkit::Density::Default,
+            Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            |session| {
+                session.title.clear();
+                session.view_mode = ViewMode::Grid;
+                session.grid_zoom = 64;
+                session.entries = entries.clone();
+                session.selection.press(0, Modifiers::default());
+            },
+        );
+        let spacing = crate::ui::views::grid_spacing();
+        let at_top = untitled
+            .drawn_background_of_key(&first_path)
+            .expect("untitled chooser tile drawn")
+            .rect;
+        assert!(
+            (at_top.y - (toolbar_h + spacing)).abs() < 1.5,
+            "untitled grid tile y={} must start at toolbar_h ({toolbar_h}) + spacing ({spacing})",
+            at_top.y
+        );
+        untitled.scroll_in("item_00.txt", 96.0);
+        let scrolled = untitled
+            .drawn_background_of_key(&first_path)
+            .expect("scrolled tile remains rendered under toolbar")
+            .rect;
+        assert!(
+            scrolled.y < toolbar_h,
+            "grid tile y={} must scroll underneath the floating toolbar ({toolbar_h})",
+            scrolled.y
+        );
+
+        let header_h = meridian_toolkit::density_metrics().table_row;
+        let list_driver = chooser_driver(
+            meridian_toolkit::Density::Default,
+            Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            |session| {
+                session.title.clear();
+                session.view_mode = ViewMode::List;
+                session.list_zoom = 20;
+                session.entries = entries;
+                session.selection.press(0, Modifiers::default());
+            },
+        );
+        let row_h = crate::ui::views::list_row_height(20.0);
+        let selected_row = list_driver
+            .drawn_backgrounds()
+            .into_iter()
+            .find(|r| (r.rect.height - row_h).abs() < 0.5 && r.rect.width > 300.0)
+            .expect("selected chooser list row drawn")
+            .rect;
+        assert!(
+            selected_row.y >= toolbar_h + header_h - 0.5
+                && selected_row.y < 2.0 * toolbar_h + header_h,
+            "untitled list row y={} must clear toolbar ({toolbar_h}) + header ({header_h}) once",
+            selected_row.y
+        );
+    }
+
+    #[test]
+    fn chooser_search_back_and_narrow_toolbar_match_main_window() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("note.txt"), b"hi").unwrap();
+
+        let mut driver = chooser_driver(
+            meridian_toolkit::Density::Default,
+            Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(&sub)),
+            ),
+            |session| {
+                session.history = vec![
+                    Location::Path(dir.path().to_path_buf()),
+                    Location::Path(sub.clone()),
+                ];
+                session.history_pos = 1;
+                session.search_open = true;
+                session.search_text = "note".into();
+            },
+        );
+        // Back closes search first instead of stepping directory history.
+        driver.send(Message::GoBack(1));
+        assert!(!driver.with(|app| app.inner.sessions[0].search_open));
+        assert_eq!(
+            driver.with(|app| app.inner.sessions[0].location.clone()),
+            Location::Path(sub.clone())
+        );
+
+        // Narrow mode hides Forward/Up/View buttons from toolbar and keeps view switch via SetViewMode.
+        driver.send(Message::WindowChanged {
+            id: 1,
+            width: 420.0,
+            height: 700.0,
+        });
+        assert!(driver.with(|app| app.inner.sessions[0].narrow));
+        assert!(!driver.shows(&tr!("forward")));
+        assert!(!driver.shows(&tr!("parent-folder")));
+
+        driver.send(Message::SetViewMode(1, ViewMode::List));
+        assert_eq!(
+            driver.with(|app| app.inner.sessions[0].view_mode),
+            ViewMode::List
+        );
+        driver.send(Message::SetViewMode(1, ViewMode::Grid));
+        assert_eq!(
+            driver.with(|app| app.inner.sessions[0].view_mode),
+            ViewMode::Grid
+        );
     }
 }

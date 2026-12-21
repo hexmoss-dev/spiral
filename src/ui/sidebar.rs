@@ -489,7 +489,7 @@ fn devices_section(
     (!items.is_empty()).then(|| (sidebar_title(tr!("devices")).key("sec-devices"), items))
 }
 
-fn device_symbol(dev: &DiskDevice) -> &'static str {
+pub(crate) fn device_symbol(dev: &DiskDevice) -> &'static str {
     if dev.is_encrypted && !dev.is_mounted {
         "changes-prevent-symbolic"
     } else if dev.group == crate::disks::DeviceGroup::Network {
