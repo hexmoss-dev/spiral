@@ -1342,7 +1342,26 @@ fn tag_colours(chosen: &str, pick: impl Fn(String) -> Message, custom: Message) 
         .into()
 }
 
-/// A dot of `fill`, `color` the colour it shows, ticked while `picked`.
+fn linear_srgb_channel(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn tag_tick_foreground(rgba: [f32; 4]) -> [f32; 4] {
+    let luminance = 0.2126 * linear_srgb_channel(rgba[0])
+        + 0.7152 * linear_srgb_channel(rgba[1])
+        + 0.0722 * linear_srgb_channel(rgba[2]);
+    if 1.05 / (luminance + 0.05) >= 3.0 {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [0.0, 0.0, 0.0, 0.8]
+    }
+}
+
+/// A dot of `fill`, `color` the color it shows, ticked while `picked`.
 fn colour_dot(
     fill: View<Message>,
     color: &str,
@@ -1350,14 +1369,9 @@ fn colour_dot(
     name: String,
     pressed: Message,
 ) -> View<Message> {
-    let light = tags::rgba(color)[..3].iter().sum::<f32>() > 2.0;
     let tick = picked.then(|| {
         icon("object-select-symbolic", 14.0)
-            .foreground(if light {
-                [0.0, 0.0, 0.0, 0.8]
-            } else {
-                [1.0, 1.0, 1.0, 1.0]
-            })
+            .foreground(tag_tick_foreground(tags::rgba(color)))
             .align(Align::Center, Align::Center)
     });
     overlay![fill.expand(), ..tick]
@@ -3457,6 +3471,26 @@ mod tests {
                 (row.rect.height - expected).abs() < 0.5,
                 "{density:?}: folder chooser row height {} != table_row {expected}",
                 row.rect.height
+            );
+        }
+    }
+
+    #[test]
+    fn tag_dot_tick_foreground_uses_wcag_luminance_for_bright_swatches() {
+        let dark_ink = [0.0, 0.0, 0.0, 0.8];
+        let white_ink = [1.0, 1.0, 1.0, 1.0];
+        for bright in ["yellow", "green", "orange", "#f6d32d", "#57e389", "#ffa348"] {
+            assert_eq!(
+                tag_tick_foreground(tags::rgba(bright)),
+                dark_ink,
+                "bright swatch {bright} must use dark tick ink for WCAG contrast"
+            );
+        }
+        for dark in ["red", "blue", "purple", "gray"] {
+            assert_eq!(
+                tag_tick_foreground(tags::rgba(dark)),
+                white_ink,
+                "dark swatch {dark} must use white tick ink"
             );
         }
     }

@@ -161,6 +161,7 @@ folder-is-empty = Folder is Empty
 file-name = File name
 filter = Filter
 cancel = Cancel
+clear = Clear
 pause = Pause
 resume = Resume
 new-folder = New Folder

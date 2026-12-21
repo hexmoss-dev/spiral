@@ -23,7 +23,7 @@ pub(crate) fn search_pill<M: Clone + 'static>(
     key: impl std::hash::Hash,
 ) -> View<M> {
     let clear = (!text.is_empty()).then(|| {
-        icon_button("edit-clear-symbolic", tr!("cancel"))
+        icon_button("edit-clear-symbolic", tr!("clear"))
             .on_toolbar()
             .on_press(clear_msg)
             .fade_transition(Spring::QUICK)
@@ -185,64 +185,105 @@ fn selection_mode_actions(win_id: WindowId, pane: &PaneState) -> Vec<PillAction<
     }
 }
 
-/// Attach toolbar controls, middle bar, page menu, and selection action pill to `page`.
-pub fn decorate(
+fn decorate_selection_mode(
     mut page: Page<Message>,
-    win: &WindowState,
-    jobs: &JobManager,
-    narrow: bool,
+    win_id: WindowId,
+    pane: &PaneState,
 ) -> Page<Message> {
-    let win_id = win.id;
-    let pane = win.pane();
-    let pane_idx = win.tab().active_pane;
-
-    if pane.selection_mode {
-        let count = pane.selection.len() as u32;
-        let title = tr!("count-selected", count = count);
-        let actions = selection_mode_actions(win_id, pane);
-        page = page
-            .title(title)
-            .action(button(tr!("select-all")).on_press(Message::SelectAll(win_id)))
-            .action(
-                button(tr!("done"))
-                    .suggested()
-                    .on_press(Message::ExitSelectionMode(win_id)),
-            )
-            .menu(vec![
-                MenuItem::new(tr!("selection-mode"), Message::ToggleSelectionMode(win_id))
-                    .checked(true),
-            ]);
-        if !actions.is_empty() {
-            page = page.action_pill(actions);
-        }
-        return page;
+    let count = pane.selection.len() as u32;
+    let actions = selection_mode_actions(win_id, pane);
+    page = page
+        .title(tr!("count-selected", count = count))
+        .action(button(tr!("select-all")).on_press(Message::SelectAll(win_id)))
+        .action(
+            button(tr!("done"))
+                .suggested()
+                .on_press(Message::ExitSelectionMode(win_id)),
+        )
+        .menu(vec![
+            MenuItem::new(tr!("selection-mode"), Message::ToggleSelectionMode(win_id))
+                .checked(true),
+        ]);
+    if !actions.is_empty() {
+        page = page.action_pill(actions);
     }
+    page
+}
 
-    // History Back / Forward and Up beside the sidebar button (app-window.md).
+fn toolbar_leading(
+    page: Page<Message>,
+    win_id: WindowId,
+    pane: &PaneState,
+    narrow: bool,
+    has_parent: bool,
+) -> Page<Message> {
     let can_back = pane.can_go_back() || pane.search_open;
     let back_btn = icon_button("go-previous-symbolic", tr!("back"))
         .enabled(can_back)
         .on_press_maybe(can_back.then_some(Message::GoBack(win_id)));
-    let has_parent = pane.location.parent().is_some();
     if narrow {
-        page = page.leading(back_btn);
-    } else {
-        let fwd_btn = icon_button("go-next-symbolic", tr!("forward"))
-            .enabled(pane.can_go_forward())
-            .on_press_maybe(pane.can_go_forward().then_some(Message::GoForward(win_id)));
-        let up_btn = icon_button("go-up-symbolic", tr!("parent-folder"))
-            .enabled(has_parent)
-            .on_press_maybe(has_parent.then_some(Message::GoUp(win_id)));
-        page = page.leading(back_btn).leading(fwd_btn).up(up_btn);
+        return page.leading(back_btn);
     }
+    let fwd_btn = icon_button("go-next-symbolic", tr!("forward"))
+        .enabled(pane.can_go_forward())
+        .on_press_maybe(pane.can_go_forward().then_some(Message::GoForward(win_id)));
+    let up_btn = icon_button("go-up-symbolic", tr!("parent-folder"))
+        .enabled(has_parent)
+        .on_press_maybe(has_parent.then_some(Message::GoUp(win_id)));
+    page.leading(back_btn).leading(fwd_btn).up(up_btn)
+}
 
-    let middle: View<Message> = if pane.search_open {
+fn toolbar_path_bar(win_id: WindowId, pane_idx: usize, pane: &PaneState) -> View<Message> {
+    let steps = pane.location.crumbs();
+    let targets: Vec<Location> = steps.iter().map(|(_, _, target)| target.clone()).collect();
+    let crumbs: Vec<Crumb<Message>> = steps
+        .into_iter()
+        .map(|(ic, name, target)| {
+            let crumb = Crumb::new(name, Message::Navigate(win_id, pane_idx, target));
+            match ic {
+                Some(ic) => crumb.icon(ic),
+                None => crumb,
+            }
+        })
+        .collect();
+    let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
+        .active(false)
+        .on_press(Message::StartEditLocation(win_id));
+    let menu_targets = targets.clone();
+    let path = path_bar_with(
+        crumbs,
+        move |at, x, y| Message::OpenCrumbMenu(win_id, menu_targets[at].clone(), (x, y)),
+        move |at, step| match &targets[at] {
+            target @ Location::Path(_) => {
+                let opens = Message::Navigate(win_id, pane_idx, target.clone());
+                crate::ui::views::drop_highlight(crate::ui::views::takes_files(
+                    step,
+                    win_id,
+                    target.clone(),
+                    Some(opens),
+                ))
+            }
+            _ => step,
+        },
+    )
+    .key("path-bar");
+    row![path, capsule([edit_btn]).overflow_priority(u32::MAX - 1)]
+        .spacing(8.0)
+        .max_width(460.0)
+        .align(Align::Center, Align::Center)
+        .on_overflow(move |left| Message::EditLeftOut(win_id, !left.is_empty()))
+        .key("path-bar-row")
+        .into()
+}
+
+fn toolbar_middle(win_id: WindowId, pane_idx: usize, pane: &PaneState) -> View<Message> {
+    if pane.search_open {
         let escape = if pane.searching {
             Message::Stop(win_id)
         } else {
             Message::ClearSearch(win_id)
         };
-        search_pill(
+        return search_pill(
             &pane.search.text,
             tr!("search-files"),
             move |text| Message::SearchInput(win_id, text),
@@ -250,94 +291,48 @@ pub fn decorate(
             escape,
             search_bar_key(win_id),
         )
-        .shortcut("Down", Message::FocusSearchResults(win_id))
-    } else if pane.location_editing {
-        location_edit_row(
+        .shortcut("Down", Message::FocusSearchResults(win_id));
+    }
+    if pane.location_editing {
+        return location_edit_row(
             &pane.location_input,
             pane.location_completion.as_deref(),
             move |t| Message::EditLocationInput(win_id, t),
             Message::SubmitLocation(win_id),
             Message::CancelEditLocation(win_id),
             location_bar_key(win_id),
-        )
-    } else {
-        let steps = pane.location.crumbs();
-        let targets: Vec<Location> = steps.iter().map(|(_, _, target)| target.clone()).collect();
-        let crumbs: Vec<Crumb<Message>> = steps
-            .into_iter()
-            .map(|(ic, name, target)| {
-                let crumb = Crumb::new(name, Message::Navigate(win_id, pane_idx, target));
-                match ic {
-                    Some(ic) => crumb.icon(ic),
-                    None => crumb,
-                }
-            })
-            .collect();
-        let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
-            .active(false)
-            .on_press(Message::StartEditLocation(win_id));
-        let menu_targets = targets.clone();
-        // A folder's step takes files dropped on it, and opens under a drag
-        // resting on it, as a folder in the view does.
-        let path = path_bar_with(
-            crumbs,
-            move |at, x, y| Message::OpenCrumbMenu(win_id, menu_targets[at].clone(), (x, y)),
-            move |at, step| match &targets[at] {
-                target @ Location::Path(_) => {
-                    let opens = Message::Navigate(win_id, pane_idx, target.clone());
-                    crate::ui::views::drop_highlight(crate::ui::views::takes_files(
-                        step,
-                        win_id,
-                        target.clone(),
-                        Some(opens),
-                    ))
-                }
-                _ => step,
-            },
-        )
-        .key("path-bar");
-        // Short of room, the edit button leaves for the window menu after
-        // the page's actions and before the details button.
-        row![path, capsule([edit_btn]).overflow_priority(u32::MAX - 1)]
-            .spacing(8.0)
-            .max_width(460.0)
-            .align(Align::Center, Align::Center)
-            .on_overflow(move |left| Message::EditLeftOut(win_id, !left.is_empty()))
-            .key("path-bar-row")
-            .into()
-    };
-    page = page.middle(middle);
+        );
+    }
+    toolbar_path_bar(win_id, pane_idx, pane)
+}
 
+fn toolbar_actions(
+    mut page: Page<Message>,
+    win: &WindowState,
+    jobs: &JobManager,
+    narrow: bool,
+) -> Page<Message> {
+    let win_id = win.id;
+    let pane = win.pane();
     if pane.location != Location::Computer {
         let search_btn = icon_button("system-search-symbolic", tr!("search"))
             .active(pane.search_open)
             .on_press(Message::ToggleSearch(win_id));
         page = page.action(search_btn);
     }
-
     if !narrow {
-        let view_icon = if pane.location == Location::Computer {
+        let (view_icon, view_label) = if pane.location == Location::Computer {
             if pane.computer_list_mode {
-                "view-grid-symbolic"
+                ("view-grid-symbolic", tr!("card-view"))
             } else {
-                "view-list-symbolic"
+                ("view-list-symbolic", tr!("list-view"))
             }
         } else {
-            pane.view_mode.next().icon()
-        };
-        let view_label = if pane.location == Location::Computer {
-            if pane.computer_list_mode {
-                tr!("card-view")
-            } else {
-                tr!("list-view")
-            }
-        } else {
-            pane.view_mode.next().label()
+            (pane.view_mode.next().icon(), pane.view_mode.next().label())
         };
         page = page
             .action(icon_button(view_icon, view_label).on_press(Message::CycleViewMode(win_id)));
     }
-
     if narrow && win.tabs.len() > 1 {
         page = page.action(
             button(win.tabs.len().to_string())
@@ -347,8 +342,6 @@ pub fn decorate(
                 .accessible_name(tr!("show-all-tabs")),
         );
     }
-
-    // The sidebar's foot lists them where the sidebar is docked.
     if narrow && let Some(pct) = jobs.overall_progress() {
         let tip = tr!(
             "operations-percent",
@@ -362,8 +355,14 @@ pub fn decorate(
             ),
         );
     }
+    page
+}
 
-    let files = pane.location != Location::Computer;
+fn toolbar_view_sections(
+    win_id: WindowId,
+    pane: &PaneState,
+    files: bool,
+) -> Vec<Vec<MenuItem<Message>>> {
     let modes: Vec<MenuItem<Message>> = [
         (tr!("grid"), ViewMode::Grid),
         (tr!("list"), ViewMode::List),
@@ -385,25 +384,30 @@ pub fn decorate(
     })
     .collect();
     let mut view_sections = vec![modes];
-    if files {
-        view_sections.push(vec![
-            MenuItem::new(tr!("larger-icons"), Message::ZoomIn(win_id)),
-            MenuItem::new(tr!("smaller-icons"), Message::ZoomOut(win_id)),
-            MenuItem::new(tr!("normal-size"), Message::ZoomReset(win_id)),
-        ]);
-        match pane.view_mode {
-            ViewMode::List => view_sections.push(vec![MenuItem::new(
-                tr!("visible-columns-2"),
-                Message::OpenVisibleColumns(win_id),
-            )]),
-            ViewMode::Grid => view_sections.push(vec![MenuItem::new(
-                tr!("captions-2"),
-                Message::OpenCaptions(win_id),
-            )]),
-            ViewMode::Columns => {}
-        }
+    if !files {
+        return view_sections;
     }
-    let sorts: Vec<_> = [
+    view_sections.push(vec![
+        MenuItem::new(tr!("larger-icons"), Message::ZoomIn(win_id)),
+        MenuItem::new(tr!("smaller-icons"), Message::ZoomOut(win_id)),
+        MenuItem::new(tr!("normal-size"), Message::ZoomReset(win_id)),
+    ]);
+    match pane.view_mode {
+        ViewMode::List => view_sections.push(vec![MenuItem::new(
+            tr!("visible-columns-2"),
+            Message::OpenVisibleColumns(win_id),
+        )]),
+        ViewMode::Grid => view_sections.push(vec![MenuItem::new(
+            tr!("captions-2"),
+            Message::OpenCaptions(win_id),
+        )]),
+        ViewMode::Columns => {}
+    }
+    view_sections
+}
+
+fn toolbar_sort_items(win_id: WindowId, pane: &PaneState) -> Vec<MenuItem<Message>> {
+    [
         (tr!("a-z"), SortKey::Name, false),
         (tr!("z-a"), SortKey::Name, true),
         (tr!("last-modified"), SortKey::Modified, true),
@@ -418,10 +422,16 @@ pub fn decorate(
                 || !matches!(key, SortKey::Name | SortKey::Modified));
         MenuItem::new(label, Message::SetSort(win_id, key, reversed)).checked(on)
     })
-    .collect();
+    .collect()
+}
 
-    let mut page_menu = Vec::new();
-    let edit_in_menu = win.edit_left_out && !pane.location_editing && !pane.search_open;
+fn toolbar_navigation_menu(
+    win_id: WindowId,
+    pane: &PaneState,
+    narrow: bool,
+    has_parent: bool,
+    edit_in_menu: bool,
+) -> Option<MenuItem<Message>> {
     if narrow {
         let mut nav = vec![
             MenuItem::new(tr!("parent-folder"), Message::GoUp(win_id)).enabled(has_parent),
@@ -434,16 +444,29 @@ pub fn decorate(
                 Message::StartEditLocation(win_id),
             ));
         }
-        page_menu.push(MenuItem::submenu(tr!("navigation"), vec![nav]));
-    } else if edit_in_menu {
-        page_menu.push(MenuItem::new(
-            tr!("edit-location"),
-            Message::StartEditLocation(win_id),
-        ));
+        return Some(MenuItem::submenu(tr!("navigation"), vec![nav]));
     }
-    page_menu.push(MenuItem::submenu(tr!("view"), view_sections));
+    edit_in_menu.then(|| MenuItem::new(tr!("edit-location"), Message::StartEditLocation(win_id)))
+}
+
+fn toolbar_page_menu(win: &WindowState, narrow: bool, has_parent: bool) -> Vec<MenuItem<Message>> {
+    let win_id = win.id;
+    let pane = win.pane();
+    let files = pane.location != Location::Computer;
+    let edit_in_menu = win.edit_left_out && !pane.location_editing && !pane.search_open;
+    let mut page_menu: Vec<MenuItem<Message>> =
+        toolbar_navigation_menu(win_id, pane, narrow, has_parent, edit_in_menu)
+            .into_iter()
+            .collect();
+    page_menu.push(MenuItem::submenu(
+        tr!("view"),
+        toolbar_view_sections(win_id, pane, files),
+    ));
     if files {
-        page_menu.push(MenuItem::submenu(tr!("sort"), vec![sorts]));
+        page_menu.push(MenuItem::submenu(
+            tr!("sort"),
+            vec![toolbar_sort_items(win_id, pane)],
+        ));
         page_menu.push(
             MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
                 .checked(pane.show_hidden),
@@ -461,7 +484,28 @@ pub fn decorate(
                 .checked(win.tab().panes.len() > 1),
         );
     }
-    page.menu(page_menu)
+    page_menu
+}
+
+/// Attach toolbar controls, middle bar, page menu, and selection action pill to `page`.
+pub fn decorate(
+    page: Page<Message>,
+    win: &WindowState,
+    jobs: &JobManager,
+    narrow: bool,
+) -> Page<Message> {
+    let win_id = win.id;
+    let pane = win.pane();
+    if pane.selection_mode {
+        return decorate_selection_mode(page, win_id, pane);
+    }
+    let has_parent = pane.location.parent().is_some();
+    let page = toolbar_leading(page, win_id, pane, narrow, has_parent).middle(toolbar_middle(
+        win_id,
+        win.tab().active_pane,
+        pane,
+    ));
+    toolbar_actions(page, win, jobs, narrow).menu(toolbar_page_menu(win, narrow, has_parent))
 }
 
 /// Horizontal tab bar shown below the toolbar when a window has more than one tab, or
@@ -775,6 +819,42 @@ mod tests {
         assert_eq!(
             searching.check_state(&tr!("search")),
             Some(CheckState::Checked)
+        );
+    }
+
+    #[test]
+    fn search_pill_clear_button_uses_clear_accessible_name() {
+        use meridian_toolkit::surface::{Component, Surface, WindowOptions, window};
+        use meridian_toolkit::testing::Driver;
+
+        struct SearchPillProbe;
+
+        impl Component for SearchPillProbe {
+            type Message = Message;
+
+            fn update(&mut self, _: Message) {}
+
+            fn view(&self, _: &meridian_toolkit::Context) -> Vec<Surface<Message>> {
+                let pill_view = search_pill(
+                    "report",
+                    tr!("search-files"),
+                    |_| Message::Noop,
+                    Message::Noop,
+                    Message::Noop,
+                    "probe-search",
+                );
+                vec![window("probe", WindowOptions::new(), pill_view)]
+            }
+        }
+
+        let driver = Driver::with_size(480.0, 120.0, |_| SearchPillProbe);
+        assert!(
+            driver.shows(&tr!("clear")),
+            "search clear button must expose Clear accessible name"
+        );
+        assert!(
+            !driver.shows(&tr!("cancel")),
+            "search clear button must not expose Cancel"
         );
     }
 }

@@ -172,6 +172,7 @@ folder-is-empty = Папка пуста
 file-name = Имя файла
 filter = Фильтр
 cancel = Отмена
+clear = Очистить
 pause = Пауза
 resume = Продолжить
 new-folder = Новая папка

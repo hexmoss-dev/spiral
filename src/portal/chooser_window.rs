@@ -1767,9 +1767,12 @@ impl App for PortalApp {
         if let Message::WindowChanged { id, width, height } = message {
             if let Some(s) = self.session_mut(id) {
                 let prev_narrow = s.narrow;
+                let prev_stacked = s.footer_stacked();
                 s.window_size = Some((width, height));
                 s.narrow = width < 600.0;
-                return s.narrow != prev_narrow || s.preview.is_some();
+                return s.narrow != prev_narrow
+                    || s.footer_stacked() != prev_stacked
+                    || s.preview.is_some();
             }
             return false;
         }
@@ -2996,9 +2999,16 @@ fn chooser_body(
         })
 }
 
+impl ChooserSession {
+    fn footer_stacked(&self) -> bool {
+        self.narrow || self.window_size.is_some_and(|(w, _)| w < 760.0)
+    }
+}
+
 fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message> {
     let id = s.id;
     let height = meridian_toolkit::density_metrics().regular_button;
+    let stacked = s.footer_stacked();
     let save_input = matches!(s.mode, Mode::Save).then(|| {
         overlay![
             entry(&s.save_name)
@@ -3008,7 +3018,7 @@ fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message
                 .margin(Insets::x(12.0))
                 .align(Align::Fill, Align::Center)
         ]
-        .min_size(200.0, height)
+        .min_size(if stacked { 0.0 } else { 140.0 }, height)
         .radius(meridian_style::control_radius(height))
         .background(Paint::Foreground(0.08))
         .focus_within()
@@ -3018,13 +3028,22 @@ fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message
     });
     let filter_picker = (!s.filters.is_empty()).then(|| {
         let names: Vec<String> = s.filters.iter().map(|f| f.label().to_owned()).collect();
-        dropdown(&names, s.active_filter, move |idx| {
+        let picker = dropdown(&names, s.active_filter, move |idx| {
             Message::SelectFilter(id, idx)
         })
         .tooltip(tr!("filter"))
-        .accessible_name(tr!("filter"))
-        .max_width(240.0)
-        .align(Align::Start, Align::Center)
+        .accessible_name(tr!("filter"));
+        if stacked {
+            picker
+                .align(Align::Fill, Align::Center)
+                .expand_width()
+                .key("chooser-filter-picker")
+        } else {
+            picker
+                .max_width(180.0)
+                .align(Align::Start, Align::Center)
+                .key("chooser-filter-picker")
+        }
     });
     let exit_select = sel_mode.then(|| {
         button(tr!("done"))
@@ -3045,19 +3064,40 @@ fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message
         Mode::Save => !s.save_name.trim().is_empty() && s.location.as_path().is_some(),
         Mode::SaveFiles(names) => s.location.as_path().is_some() && !names.is_empty(),
     };
+    let cancel_btn = button(tr!("cancel"))
+        .on_press(Message::Cancel(id))
+        .align(Align::Start, Align::Center)
+        .key("chooser-cancel");
+    let accept_btn = button(s.accept_label.clone())
+        .suggested()
+        .enabled(can_accept)
+        .on_press_maybe(can_accept.then_some(Message::Accept(id)))
+        .align(Align::Start, Align::Center)
+        .key("chooser-accept");
+    if stacked && (save_input.is_some() || filter_picker.is_some()) {
+        return column![
+            ..save_input,
+            ..filter_picker,
+            row![
+                ..exit_select,
+                empty().expand_width(),
+                cancel_btn,
+                accept_btn
+            ]
+            .spacing(8.0)
+            .align(Align::Fill, Align::Center),
+        ]
+        .spacing(8.0)
+        .align(Align::Fill, Align::Center)
+        .into();
+    }
     row![
         ..exit_select,
         ..filter_picker,
         ..save_input,
         empty().expand_width(),
-        button(tr!("cancel"))
-            .on_press(Message::Cancel(id))
-            .align(Align::Start, Align::Center),
-        button(s.accept_label.clone())
-            .suggested()
-            .enabled(can_accept)
-            .on_press_maybe(can_accept.then_some(Message::Accept(id)))
-            .align(Align::Start, Align::Center),
+        cancel_btn,
+        accept_btn,
     ]
     .spacing(8.0)
     .align(Align::Fill, Align::Center)
@@ -4424,5 +4464,93 @@ mod tests {
             driver.with(|app| app.inner.sessions[0].view_mode),
             ViewMode::Grid
         );
+    }
+
+    #[test]
+    fn save_chooser_footer_fits_within_narrow_widths_with_filters() {
+        use ashpd::desktop::file_chooser::SaveFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Save(
+                SaveFileOptions::default()
+                    .set_current_folder(crate::portal::file_path(dir.path()))
+                    .set_current_name("document.html")
+                    .set_filters([
+                        FileFilter::new("All Supported Webpage Documents").glob("*.html"),
+                        FileFilter::new("All Files").glob("*"),
+                    ]),
+            ),
+            title: "Save".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let session = build_session(1, req);
+        let mut driver = meridian_toolkit::testing::AppDriver::new(|sender| {
+            let mut inner = PortalApp::headless(sender, None);
+            inner.sessions.push(session);
+            DensityChooserApp {
+                density: meridian_toolkit::Density::Default,
+                inner,
+            }
+        });
+        for width in [420.0_f32, 520.0_f32, 700.0_f32, 900.0_f32] {
+            driver.resize(width, 600.0);
+            driver.run_until("chooser footer resized", |d| {
+                d.with(|app| app.inner.sessions[0].window_size == Some((width, 600.0)))
+            });
+            let save = driver
+                .drawn_background_of_key("chooser-save-name")
+                .unwrap_or_else(|| panic!("chooser-save-name must be drawn at width {width}"))
+                .rect;
+            let filter = driver
+                .drawn_background_of_key("chooser-filter-picker")
+                .unwrap_or_else(|| panic!("chooser-filter-picker must be drawn at width {width}"))
+                .rect;
+            let cancel = driver
+                .drawn_background_of_key("chooser-cancel")
+                .unwrap_or_else(|| panic!("chooser-cancel must be drawn at width {width}"))
+                .rect;
+            let accept = driver
+                .drawn_background_of_key("chooser-accept")
+                .unwrap_or_else(|| panic!("chooser-accept must be drawn at width {width}"))
+                .rect;
+            for (name, rect) in [
+                ("chooser-save-name", save),
+                ("chooser-filter-picker", filter),
+                ("chooser-cancel", cancel),
+                ("chooser-accept", accept),
+            ] {
+                assert!(
+                    rect.x >= 0.0 && rect.x + rect.width <= width + 0.5,
+                    "{name} ({rect:?}) overflowed width {width}"
+                );
+            }
+            assert!(
+                save.width >= 140.0,
+                "save input squeezed to {} px at width {width}",
+                save.width
+            );
+            assert!(
+                cancel.width >= 48.0 && accept.width >= 48.0,
+                "footer buttons squeezed at width {width}: cancel={cancel:?} accept={accept:?}"
+            );
+            assert!(
+                cancel.x + cancel.width <= accept.x + 0.5,
+                "cancel ({cancel:?}) overlaps accept ({accept:?}) at width {width}"
+            );
+            if width < 760.0 {
+                assert!(
+                    accept.y >= save.y + save.height - 0.5,
+                    "narrow footer at width {width} must stack accept ({accept:?}) below save input ({save:?})"
+                );
+            } else {
+                assert!(
+                    (accept.y - save.y).abs() < 4.0,
+                    "wide footer at width {width} must stay on one row: save={save:?} accept={accept:?}"
+                );
+            }
+        }
     }
 }
