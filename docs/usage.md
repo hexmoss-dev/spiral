@@ -53,7 +53,7 @@ disk in three groups: This Computer, with the system's own disk first; Removable
 Network, with the shares the system has mounted. A share
 is tagged with its protocol, such as SMB, NFS or SFTP, and a drive rclone mounted with
 rclone, which reaches too many services to name one. Each tile has a bar of how full the
-disk is, which turns to the warning colour past 90%, and the free space under it; a share
+disk is, which turns to the warning color past 90%, and the free space under it; a share
 that does not say how big it is shows the user and the server instead. Its tooltip says
 where the disk is mounted and with which filesystem. A disk the user can unmount has an
 eject button, and a spinner stands in for it while the disk is mounted or ejected; one the
@@ -62,8 +62,9 @@ mounting it first where it needs to be, and files dropped on one go to the top o
 disk. A tile's menu offers what the disk's entry in the sidebar does. The view button lays the page out as cards or as a
 list, a row for each disk, and the page keeps the choice apart from the view of the
 folders. Cards are all one width, as many to a line as there is room for and four at
-most; where only one fits, it takes the whole line, and the list puts the free space
-under each name. The free space is read again whenever the page comes back on screen, when the
+most; in a narrow pane or split view, cards stack into a single full-width column and the
+system summary stacks its storage meter below the host row, while the list puts the free
+space under each name. The free space is read again whenever the page comes back on screen, when the
 window comes back to the front and when a copy or a move ends.
 
 The page hides disks apart from the sidebar: a disk hidden from the sidebar, to keep it
@@ -95,10 +96,11 @@ selected into the folder the other pane shows and Ctrl+Shift+X moves it there, "
 Other Pane" and "Move to Other Pane" in the context menu too; what arrives is selected
 there. It stays as you leave it,
 for new tabs and windows too. F6 moves between the panes, and so does clicking in one.
-The pane in charge is outlined, and the path bar, the header buttons and the keyboard all
-act on that one. Drag the handle to give a pane more room. A window too narrow for two
-panes shows the left one alone and takes the second one back, at the folder it was
-showing, when it grows.
+The active pane has an accent bar along its bottom edge, and the path bar, the header
+buttons and the keyboard all act on that one. Clicking an inactive pane focuses it and
+handles the click there. Drag the divider below the toolbar to give a pane more room. A
+window too narrow for two panes shows the left one alone and restores the second pane, at
+the folder it was showing, when it grows.
 
 ## Getting around
 
@@ -120,23 +122,25 @@ stopped that way is a list of what had been read, and stops following what happe
 folder until F5 reads it again.
 ## Network locations
 
-Spiral reaches shares on other machines where the system has mounted them: NFS, SMB, a
-share over SSH through sshfs, WebDAV through davfs2, or a drive rclone mounts. Each shows
-among the devices in the sidebar and under Network in `computer:///`, tagged with its
-protocol, and works there as any folder on a disk does: bookmarks, drag and drop, copying,
-renaming, search, thumbnails and item counts. Spiral does not connect to servers itself, so
-it takes no `smb://` or `sftp://` addresses and lists no machines on the network; a share
-is mounted by fstab, systemd, `mount` or the tool that serves it, and Spiral sees it as soon
-as it is in the mount table.
+Spiral reaches both system-mounted shares (NFS, SMB, sshfs, WebDAV through davfs2, or
+rclone) and servers connected directly through its built-in VFS daemons (`smb://`,
+`sftp://`, `ssh://`, `dav://`, `davs://`, `mtp://`, and `nfs://`). Open Network in the
+sidebar to browse discovered servers and connect to a server address, or type a remote URI
+in the location bar. Mounted shares appear under Devices in the sidebar and under Network
+in `computer:///`, tagged with their protocol, and support bookmarks, drag and drop,
+copying, renaming, search, thumbnails, and item counts.
 
 ## Search
 
-Typing with the view focused, or Ctrl+F, starts a search. It looks through the current
-folder and, for local folders by default ("Search in Subfolders" in Preferences), every
-folder below it; the list view then shows where each result lives. The filter button next
-to the entry narrows results by type (folders, documents, images, audio, videos, PDF,
-text, spreadsheets), by modification date, and can match file contents instead of or as
-well as names. Content matching reads text files up to 10 MB with nothing indexed ahead of
+Typing with the view focused, or Ctrl+F, starts a search in the toolbar search pill. It
+looks through the current folder and, for local folders by default ("Search in Subfolders"
+in Preferences), every folder below it; the list view then shows where each result lives.
+Floating filter pills at the top of the pane narrow results by type (folders, documents,
+images, audio, videos, PDF, text, spreadsheets), by modification date, and by matching file
+contents instead of or as well as names; scrolled results pass smoothly behind the pills
+and toolbar. Results are ranked by directory depth relative to the searched folder and then
+by filename match quality (exact, stem, prefix, word boundary, substring, content) before
+applying the active sort order. Content matching reads text files up to 10 MB with nothing indexed ahead of
 time, so it is only as fast as the disk. Each tab keeps its own filters; "Open Item
 Location" on a result jumps to its folder, and "Open Item Location in New Tab" opens the
 folder in a tab behind the results, the item selected in both cases. A folder left while
@@ -177,7 +181,7 @@ A folder opened takes the keyboard with it, so the keys that act on files work a
 it is on screen, without a click first.
 
 Files and folders you cannot read or change carry a small lock, and the actions they do
-not allow (cut, rename, trash, delete) are greyed out. Symbolic links carry a small arrow.
+not allow (cut, rename, trash, delete) are grayed out. Symbolic links carry a small arrow.
 Folders you are looking at update themselves when something else creates, deletes or
 rewrites a file in them.
 
@@ -187,7 +191,7 @@ unfolds its contents in place, as deep as you like; the grid never shows childre
 The grid can show up to three lines under each name: size or item count, date, permissions,
 type, MIME type, owner, group; "Captions…" in the view menu picks them. In the list, "Visible
 Columns…" chooses among size, type, modified, accessed, created, owner, group, permissions
-and a star column that toggles favourites; the name column always stays, and only name, size,
+and a star column that toggles favorites; the name column always stays, and only name, size,
 type and modified sort. The name column takes whatever the others leave, so as a window
 narrows the columns are dropped from the right, one after another, rather than the name being
 squeezed into an ellipsis; they come back as it widens. A name too long for the column it has
@@ -232,8 +236,8 @@ tag, is a single column: the files in it come from anywhere, so there is no path
 Double click opens by default; Preferences has a single-click option. Files open in
 their default application; "Open With..." lists the alternatives and can change the
 default. An application whose desktop entry asks for a terminal is given the one from
-Preferences (see [terminal.md](terminal.md)), so a terminal editor works as a default. Rubber-band selection works in both views. The pill in the corner shows what is
-selected and how big it is. A click on empty space clears the selection and gives the
+Preferences (see [terminal.md](terminal.md)), so a terminal editor works as a default. Rubber-band selection works in both views. A floating selection summary pill in the
+bottom-right corner shows what is selected and how big it is. A click on empty space clears the selection and gives the
 files the keyboard, so Ctrl+A and the rest of the file keys work right after it. Ctrl+S
 asks for a pattern — `*.png`, `file??.txt` — and selects the names in the folder that match
 it; Ctrl+Shift+I selects everything the selection leaves out.
@@ -297,8 +301,8 @@ conflicts and undo is in [file-operations.md](file-operations.md).
 Executable files get "Run as a Program": scripts run in the terminal so their output can
 be read, binaries start on their own, and a desktop entry starts the application it names.
 Opening an AppImage, a program or a desktop entry of type Application on this machine starts
-it, unless an application has been chosen for AppImages, as AppImageLauncher does; scripts
-and Windows programs open in what opens their type. One that is not marked executable, as
+it, unless a default application has been chosen for AppImages; scripts
+and PE executables open in what opens their type. One that is not marked executable, as
 nothing downloaded or sent is, asks first, with the command a desktop entry runs, and
 "Mark as Executable and Run" marks it for every class that can read it. Nothing on a share
 or a server starts this way. In Favorites, "Open Item Location" jumps to the
@@ -323,15 +327,14 @@ behind the last button. Cancel, or taking out the last file, ends it.
 
 When the window is narrow enough for the sidebar to fold away, a finger swiped in from
 the edge brings it out and a swipe back puts it away; a touchpad is left out of this, so
-scrolling sideways never pulls the sidebar out. While the window is being used with a
-finger, the colour dots of the tag menu are spread further apart.
+scrolling sideways never pulls the sidebar out.
 
 ## Preview
 
 Space shows the selected file without opening an application, and closes the preview
 again; Escape closes it too. It takes one file: with several selected, Space does
 nothing. Pictures and text files are drawn by Spiral itself, and PDFs a page at a time.
-Text is shown as it is, in a monospace font and without colours, with the lines numbered
+Text is shown as it is, in a monospace font and without colors, with the lines numbered
 down the side. Lines are not wrapped, since source is read the way it was written, and long
 ones scroll sideways. The Left and Right arrows walk through the folder without leaving the
 preview, Page Up and Page Down turn the pages of a PDF, and Return hands the file to its
@@ -372,11 +375,11 @@ line.
 
 ## Tags
 
-Off by default; "Colour Tags" in Preferences turns them on. Seven tags named after their
-colours come with it. There are never more than seven: remove one, and "New Tag…" in the
-menu of a tag in the sidebar makes another, with a name and one of the seven colours or a
-colour of your own from the colour dialog. A file carries one tag at a time, and is washed
-with its colour: across its row in the list and column views, behind its name in the grid.
+Off by default; "Color Tags" in Preferences turns them on. Seven tags named after their
+colors come with it. There are never more than seven: remove one, and "New Tag…" in the
+menu of a tag in the sidebar makes another, with a name and one of the seven colors or a
+color of your own from the color dialog. A file carries one tag at a time, and is washed
+with its color: across its row in the list and column views, behind its name in the grid.
 
 The context menu of a selection shows the tags as a row of dots: a click puts the tag on
 every selected file in place of the one it had, or takes it off when they all have it; a
@@ -384,9 +387,9 @@ dot with a tick is on all of them, a faded tick on some. Dropping files on a tag
 sidebar gives them that tag, in place of their own.
 
 Each tag in the sidebar opens the list of what carries it; the "Tags" crumb above it lists
-every tagged file. A tag's own menu there renames it, changes its colour, removes it, or
+every tagged file. A tag's own menu there renames it, changes its color, removes it, or
 makes a new one. Renaming and removing rewrite every file known to carry the tag, so
-removing asks first. Removing every tag brings the seven colours back. Dragging a tag up or
+removing asks first. Removing every tag brings the seven colors back. Dragging a tag up or
 down the sidebar reorders the tags, there and in the context menu.
 
 A file's tags are the `user.xdg.tags` extended attribute on the file itself, the one other
@@ -398,13 +401,13 @@ tag, `~/.local/share/spiral/tags`, one `tag<TAB>uri` line per pair; a file tagge
 or moved by another program joins it when a listing shows it, provided the tag is one on
 offer, and an entry that has stopped being true is dropped when the tag is listed. A
 folder seen under two paths, through a link or a bind mount as well as where it is, is in
-the index under both and listed once, and so is a favourite starred under both. A file
+the index under both and listed once, and so is a favorite starred under both. A file
 trashed or deleted here leaves the index, and its tag's list, at once. Every Spiral running,
 the file chooser as well, follows the index, so a file tagged in one window shows up at once
 in a tag's list open in another, and what is selected there stays selected. Restored from the
 trash it comes back, and so do the tagged files inside a folder trashed since Spiral
 started; those in one trashed earlier come back when a listing shows them. The tags
-themselves, name and colour each, are the `tags` setting.
+themselves, name and color each, are the `tags` setting.
 
 ## Properties
 
@@ -444,7 +447,7 @@ and its sound, with the bit depth of lossless sound and the average bitrate wher
 stream does not give one; a video its size, upright when the phone was held upright, its
 length, its video and sound streams, how many sound tracks it has and the languages of its
 subtitles; a PDF its pages, page size, title and author, from `pdfinfo` in poppler-utils;
-an OpenDocument or Microsoft Office file its title, author, pages and words, or slides; an
+an OpenDocument or Office Open XML file its title, author, pages and words, or slides; an
 EPUB its title and author. That is read by the bundled `spiral-thumbnailer` in the
 thumbnailers' sandbox, `ffprobe` for recordings and videos and `pdfinfo` for PDFs, and
 never by Spiral itself, so without bubblewrap there is none of it. Where a photo was taken

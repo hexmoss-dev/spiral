@@ -47,8 +47,8 @@ immediately to open windows.
 | views | `show-computer` | bool | false | Show Computer Page, under Sidebar |
 | views | `show-computer-summary` | bool | true | Computer System Summary, under Sidebar |
 | views | `start-location` | `home`, `computer` | `home` | Start New Windows At, under Sidebar |
-| views | `use-tags` | bool | false | Colour Tags, under Sidebar |
-| views | `tags` | list of `"name:colour"` | empty | edited from the sidebar and the Tags… dialog |
+| views | `use-tags` | bool | false | Color Tags, under Sidebar |
+| views | `tags` | list of `"name:color"` | empty | edited from the sidebar and the Tags… dialog |
 | views | `hidden-places` | list of location URIs, `uuid:`, `device:` and `section:` entries | empty | edited from the sidebar |
 | views | `computer-hidden-places` | list of location URIs, `uuid:` and `device:` entries | empty | edited from the Computer page |
 | views | `chooser-view-mode` | `grid`, `list`, `columns` | `list` | |
@@ -101,9 +101,9 @@ there next time, provided the tools for it are still installed.
 a drop within Spiral moves, one from another app copies, Ctrl copies and Shift moves, and
 both held ask.
 
-`tags` holds every tag, seven at most, as a name and a colour, the colour one of `red`,
+`tags` holds every tag, seven at most, as a name and a color, the color one of `red`,
 `orange`, `yellow`, `green`, `blue`, `purple`, `gray` or a `#rrggbb` of your own. Empty, which is how it starts, stands
-for the seven colours named after themselves in the interface language.
+for the seven colors named after themselves in the interface language.
 
 `local` for thumbnails and item counts means files on the local disk only; network
 mounts are skipped because reading every file on a share can take a while.
