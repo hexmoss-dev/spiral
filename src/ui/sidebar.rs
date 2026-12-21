@@ -8,9 +8,9 @@ use meridian_desktop::exec::path_of_uri;
 use meridian_files::user::Folder;
 use meridian_style::DISABLED;
 use meridian_toolkit::{
-    Align, DragData, DropData, DropEvent, DropPhase, Insets, Spring, View, Widget, WidgetAccess,
-    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, empty, icon, icon_button, label,
-    memo, overlay, paint, row, sidebar, sidebar_item, sidebar_title, spinner, swatch,
+    Align, DragData, DropData, DropEvent, DropPhase, Insets, Scroll, Spring, View, Widget,
+    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, empty, icon,
+    icon_button, label, overlay, paint, row, sidebar, sidebar_item, sidebar_title, spinner, swatch,
 };
 
 use crate::bookmarks;
@@ -197,38 +197,6 @@ pub(crate) fn tag_content<M: 'static>(tag: &tags::Tag) -> View<M> {
     .into()
 }
 
-struct SidebarKey {
-    win_id: WindowId,
-    active_pane: usize,
-    active_loc: Location,
-    show_hidden: bool,
-    trash_full: bool,
-    prefs_gen: u64,
-    bookmarks_gen: u64,
-    user_dirs_gen: u64,
-    drag: Option<SidebarDrag>,
-    devices: Rc<Vec<DiskDevice>>,
-    busy_devices: Rc<HashMap<String, DeviceOp>>,
-    density: meridian_toolkit::Density,
-}
-
-impl PartialEq for SidebarKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.win_id == other.win_id
-            && self.active_pane == other.active_pane
-            && self.active_loc == other.active_loc
-            && self.show_hidden == other.show_hidden
-            && self.trash_full == other.trash_full
-            && self.prefs_gen == other.prefs_gen
-            && self.bookmarks_gen == other.bookmarks_gen
-            && self.user_dirs_gen == other.user_dirs_gen
-            && self.drag == other.drag
-            && Rc::ptr_eq(&self.devices, &other.devices)
-            && Rc::ptr_eq(&self.busy_devices, &other.busy_devices)
-            && self.density == other.density
-    }
-}
-
 pub fn build(
     win: &WindowState,
     devices: &Rc<Vec<DiskDevice>>,
@@ -237,31 +205,21 @@ pub fn build(
     trash_full: bool,
     drag: Option<&SidebarDrag>,
 ) -> View<Message> {
-    let key = SidebarKey {
-        win_id: win.id,
-        active_pane: win.tab().active_pane,
-        active_loc: win.pane().location.clone(),
-        show_hidden: win.sidebar_show_hidden,
-        trash_full,
-        prefs_gen: crate::prefs::generation(),
-        bookmarks_gen: bookmarks::generation(),
-        user_dirs_gen: crate::file_utils::user_dirs_generation(),
-        drag: drag.cloned(),
-        devices: Rc::clone(devices),
-        busy_devices: Rc::clone(busy_devices),
-        density: meridian_toolkit::density(),
+    // Return the bare Scroll without memo/column wrappers when no footer is
+    // shown so AppWindow applies panel top padding inside the scroll content
+    // instead of clipping scrolled rows below the top of the sidebar.
+    let places = build_places(win, devices, busy_devices, trash_full, drag);
+    let Some(btn) = crate::ui::jobs::jobs_button(jobs) else {
+        return places.into();
     };
-    let places = memo(key, build_places).expand();
-    let jobs_footer = crate::ui::jobs::jobs_button(jobs).map(|btn| {
-        column![
-            empty()
-                .min_size(0.0, 1.0)
-                .background(meridian_toolkit::Paint::Foreground(meridian_style::LINE))
-                .expand_width(),
-            btn,
-        ]
-    });
-    column![places, ..jobs_footer].into()
+    let footer = column![
+        empty()
+            .min_size(0.0, 1.0)
+            .background(meridian_toolkit::Paint::Foreground(meridian_style::LINE))
+            .expand_width(),
+        btn,
+    ];
+    column![places.expand(), footer].into()
 }
 
 struct SidebarCtx<'a> {
@@ -844,27 +802,33 @@ fn tag_row(ctx: &SidebarCtx<'_>, spec: TagRowSpec, tag_keys: Rc<[String]>) -> Vi
     item.animate(Spring::SWIFT).key(("tag", spec.tag.name))
 }
 
-fn build_places(key: &SidebarKey) -> View<Message> {
-    let win_id = key.win_id;
+fn build_places(
+    win: &WindowState,
+    devices: &Rc<Vec<DiskDevice>>,
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
+    trash_full: bool,
+    drag: Option<&SidebarDrag>,
+) -> Scroll<Message> {
+    let win_id = win.id;
     let (hidden, use_tags) = crate::prefs::with_views(|v| (v.hidden_places.clone(), v.use_tags));
     let ctx = SidebarCtx {
         win_id,
-        active_pane: key.active_pane,
-        active_loc: &key.active_loc,
-        show_hidden: key.show_hidden,
+        active_pane: win.tab().active_pane,
+        active_loc: &win.pane().location,
+        show_hidden: win.sidebar_show_hidden,
         hidden: &hidden,
-        drag: key.drag.as_ref(),
-        busy_devices: key.busy_devices.as_ref(),
-        row_h: key.density.metrics().sidebar_row,
+        drag,
+        busy_devices: busy_devices.as_ref(),
+        row_h: meridian_toolkit::density_metrics().sidebar_row,
     };
     let mut sections: Vec<(View<Message>, Vec<View<Message>>)> = Vec::new();
-    if let Some(sec) = places_section(&ctx, key.trash_full) {
+    if let Some(sec) = places_section(&ctx, trash_full) {
         sections.push(sec);
     }
     if let Some(sec) = bookmarks_section(&ctx) {
         sections.push(sec);
     }
-    if let Some(sec) = devices_section(&ctx, key.devices.as_slice()) {
+    if let Some(sec) = devices_section(&ctx, devices.as_slice()) {
         sections.push(sec);
     }
     if use_tags && let Some(sec) = tags_section(&ctx) {
@@ -882,7 +846,6 @@ fn build_places(key: &SidebarKey) -> View<Message> {
             _ => None,
         })
         .expand()
-        .into()
 }
 
 #[cfg(test)]
@@ -1013,6 +976,97 @@ mod tests {
             count.load(Ordering::Relaxed),
             0,
             "sidebar devices with duplicate dev.id must not emit duplicate sibling key warnings"
+        );
+    }
+
+    #[test]
+    fn sidebar_build_exposes_direct_scroll_alignment_matching_bare_sidebar() {
+        use meridian_toolkit::testing::AppDriver;
+        use meridian_toolkit::{App, Body, Context, Page, Placed};
+        use std::cell::Cell;
+
+        struct SidebarProbe {
+            bare: bool,
+            placed: Rc<Cell<Option<Placed>>>,
+        }
+
+        impl App for SidebarProbe {
+            type Message = Message;
+
+            fn update(&mut self, _message: Message) {}
+
+            fn body(&self, _: &Context) -> Body<Message> {
+                let win = WindowState::test_window(
+                    TabState::new(Location::Path(meridian_dirs::home())),
+                    (900.0, 260.0),
+                );
+                let devices = Rc::new(vec![sample_device()]);
+                let busy = Rc::new(HashMap::new());
+                let jobs = JobManager::new();
+                let placed = Rc::clone(&self.placed);
+                let side: View<Message> = if self.bare {
+                    sidebar(vec![(
+                        sidebar_title(tr!("places")),
+                        vec![sidebar_item(
+                            "user-home-symbolic",
+                            tr!("home"),
+                            true,
+                            Message::Noop,
+                        )],
+                    )])
+                    .expand()
+                    .into()
+                } else {
+                    build(&win, &devices, &busy, &jobs, false, None)
+                };
+                Body::sidebar(
+                    side.on_placed(move |at| {
+                        placed.set(Some(at));
+                        Message::Noop
+                    }),
+                    Page::new(empty()),
+                )
+            }
+        }
+
+        let bare_placed = Rc::new(Cell::new(None));
+        let bare_slot = Rc::clone(&bare_placed);
+        let _bare = AppDriver::with_size(900.0, 260.0, move |_| SidebarProbe {
+            bare: true,
+            placed: bare_slot,
+        });
+
+        let spiral_placed = Rc::new(Cell::new(None));
+        let spiral_slot = Rc::clone(&spiral_placed);
+        let mut spiral_driver = AppDriver::with_size(900.0, 260.0, move |_| SidebarProbe {
+            bare: false,
+            placed: spiral_slot,
+        });
+
+        let bare_at = bare_placed.get().expect("bare sidebar placed");
+        let spiral_at = spiral_placed.get().expect("spiral sidebar placed");
+        assert!(
+            (spiral_at.y - bare_at.y).abs() < 0.5,
+            "sidebar::build y={} must match bare sidebar Scroll y={} so AppWindow pads inside the scroll instead of clipping at the top",
+            spiral_at.y,
+            bare_at.y
+        );
+
+        let home_key = Location::Path(meridian_dirs::home()).to_uri();
+        let before = spiral_driver
+            .drawn_background_of_key(&home_key)
+            .expect("selected Home row drawn")
+            .rect;
+        spiral_driver.scroll_in(&tr!("home"), 60.0);
+        let after = spiral_driver
+            .drawn_background_of_key(&home_key)
+            .expect("scrolled Home row remains rendered into top padding band")
+            .rect;
+        assert!(
+            after.y < before.y - 20.0,
+            "scrolling sidebar must move Home row upward (before={}, after={})",
+            before.y,
+            after.y
         );
     }
 }
