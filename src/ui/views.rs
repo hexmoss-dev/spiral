@@ -1368,6 +1368,7 @@ struct GridKey {
     location: Location,
     listed_at: Option<Location>,
     has_search_results: bool,
+    search_open: bool,
     filter_clearance: f32,
     top_clearance: f32,
     bottom_clearance: f32,
@@ -1394,6 +1395,7 @@ impl PartialEq for GridKey {
             && self.location == other.location
             && self.listed_at == other.listed_at
             && self.has_search_results == other.has_search_results
+            && self.search_open == other.search_open
             && self.filter_clearance.to_bits() == other.filter_clearance.to_bits()
             && self.top_clearance.to_bits() == other.top_clearance.to_bits()
             && self.bottom_clearance.to_bits() == other.bottom_clearance.to_bits()
@@ -1428,6 +1430,7 @@ fn build_grid(
         location: pane.location.clone(),
         listed_at: pane.listed_at.clone(),
         has_search_results: pane.search_results.is_some(),
+        search_open: pane.search_open,
         filter_clearance: search_filter_clearance(pane),
         top_clearance: chrome.top,
         bottom_clearance: chrome.bottom,
@@ -1499,7 +1502,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
             Message::Step(win_id, pane_idx, to, keys)
         })
         .on_key(move |keystroke| files_key(win_id, keystroke));
-    let grid_view = if key.is_active {
+    let grid_view = if key.is_active && !key.search_open {
         grid_view.autofocus()
     } else {
         grid_view
@@ -2088,7 +2091,11 @@ fn build_list_table(
     .on_step(cursor, move |to, keys| {
         Message::Step(win_id, pane_idx, to, keys)
     });
-    let tbl = if key.is_active { tbl.autofocus() } else { tbl };
+    let tbl = if key.is_active && !key.search_open {
+        tbl.autofocus()
+    } else {
+        tbl
+    };
     let tbl: View<Message> = match cursor {
         Some(at) => tbl.scroll_into_view(at, at, key.stepped).into(),
         None => tbl.into(),
@@ -2640,7 +2647,11 @@ fn here_column(
     .on_key(move |keystroke| {
         here_column_key(win_id, pane_idx, out.as_ref(), into.as_ref(), keystroke)
     });
-    let rows = if is_active { rows.autofocus() } else { rows };
+    let rows = if is_active && !pane.search_open {
+        rows.autofocus()
+    } else {
+        rows
+    };
     let rows = match cursor {
         Some(at) => rows.scroll_into_view(at, at, pane.stepped),
         None => rows,

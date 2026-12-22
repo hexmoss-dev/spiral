@@ -998,7 +998,8 @@ fn open_with_dialog(
         search_entry(search, tr!("filter-applications"), move |t| {
             Message::OpenWithSearch(win_id, t)
         })
-        .autofocus(),
+        .autofocus()
+        .key("open-with-search"),
         list,
         section(String::new()).rows([
             View::from(
