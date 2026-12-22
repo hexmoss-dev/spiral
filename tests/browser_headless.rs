@@ -2459,3 +2459,129 @@ fn split_pane_computer_fits_within_window_across_narrow_split_widths() {
         "left pane device card overflowed split pane (disk={left_disk:?}, pane=[{left_pane_left}, {left_pane_right}])"
     );
 }
+
+#[test]
+fn clicking_search_clear_keeps_focus_in_search_field_across_view_modes() {
+    let ws = TestWorkspace::new();
+    ws.write_file("report.txt", b"top");
+    ws.write_file("next_doc.txt", b"other");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+
+    for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+        driver.send(Message::SetViewMode(wid, mode));
+        if !driver.with(|app| app.windows()[0].pane().search_open) {
+            driver.send(Message::ToggleSearch(wid));
+        }
+        driver.shortcut("r");
+        driver.shortcut("e");
+        assert_eq!(
+            driver.with(|app| app.windows()[0].pane().search.text.clone()),
+            "re",
+            "mode={mode:?}: typing after opening search should enter search field"
+        );
+
+        let pill = driver
+            .drawn_background_of_key(("search-bar", wid))
+            .expect("search pill drawn")
+            .rect;
+        driver.click_at(pill.x + pill.width - 17.0, pill.y + pill.height / 2.0);
+        assert!(
+            driver.with(|app| app.windows()[0].pane().search.text.is_empty()),
+            "mode={mode:?}: clicking clear button should empty search text"
+        );
+
+        driver.shortcut("n");
+        driver.shortcut("e");
+        driver.shortcut("x");
+        driver.shortcut("t");
+        assert_eq!(
+            driver.with(|app| app.windows()[0].pane().search.text.clone()),
+            "next",
+            "mode={mode:?}: typing after clicking clear must stay in search field"
+        );
+        driver.send(Message::ToggleSearch(wid));
+    }
+}
+
+#[test]
+fn clicking_open_with_search_clear_keeps_focus_in_filter_field() {
+    let ws = TestWorkspace::new();
+    let file = ws.write_file("report.txt", b"top");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::OpenWithDialog(
+        wid,
+        vec![file],
+        "text/plain".into(),
+    ));
+
+    driver.shortcut("a");
+    driver.shortcut("b");
+    let query = |d: &AppDriver<SpiralApp>| {
+        d.with(|app| match app.windows()[0].dialog.as_ref() {
+            Some(WindowDialog::OpenWith { search, .. }) => search.clone(),
+            other => panic!("expected OpenWith dialog, got {other:?}"),
+        })
+    };
+    assert_eq!(query(&driver), "ab");
+
+    let pill = driver
+        .drawn_background_of_key("open-with-search")
+        .expect("OpenWith search entry drawn")
+        .rect;
+    driver.click_at(pill.x + pill.width - 17.0, pill.y + pill.height / 2.0);
+    assert!(
+        query(&driver).is_empty(),
+        "clicking clear in OpenWith should clear filter text"
+    );
+
+    driver.shortcut("x");
+    driver.shortcut("y");
+    assert_eq!(
+        query(&driver),
+        "xy",
+        "typing after clearing OpenWith search must stay in filter field"
+    );
+}
+
+#[test]
+fn search_pill_keeps_fixed_rect_when_typing_and_clearing() {
+    let ws = TestWorkspace::new();
+    ws.write_file("report.txt", b"top");
+
+    let (mut driver, wid) = spawn_browser(ws.root());
+    driver.send(Message::ToggleSearch(wid));
+    let empty_pill = driver
+        .drawn_background_of_key(("search-bar", wid))
+        .expect("empty search pill drawn")
+        .rect;
+
+    driver.shortcut("r");
+    assert_eq!(
+        driver.with(|app| app.windows()[0].pane().search.text.clone()),
+        "r"
+    );
+    let typed_pill = driver
+        .drawn_background_of_key(("search-bar", wid))
+        .expect("typed search pill drawn")
+        .rect;
+    assert_eq!(
+        typed_pill, empty_pill,
+        "typing first character must not shift or resize search pill"
+    );
+
+    driver.click_at(
+        typed_pill.x + typed_pill.width - 17.0,
+        typed_pill.y + typed_pill.height / 2.0,
+    );
+    assert!(driver.with(|app| app.windows()[0].pane().search.text.is_empty()));
+    let cleared_pill = driver
+        .drawn_background_of_key(("search-bar", wid))
+        .expect("cleared search pill drawn")
+        .rect;
+    assert_eq!(
+        cleared_pill, empty_pill,
+        "clicking clear must not shift or resize search pill"
+    );
+}

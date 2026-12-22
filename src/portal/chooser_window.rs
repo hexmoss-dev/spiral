@@ -2470,8 +2470,12 @@ fn chooser_grid(
     .fit_columns(1, 16)
     .on_band(move |band| Message::BandSelect(id, band.into()))
     .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
-    .on_key(move |keystroke| chooser_files_key(id, keystroke))
-    .autofocus();
+    .on_key(move |keystroke| chooser_files_key(id, keystroke));
+    let grid = if s.search_open {
+        grid
+    } else {
+        grid.autofocus()
+    };
     let grid = match cursor {
         Some(at) => grid.scroll_into_view(at, at, s.stepped),
         None => grid,
@@ -2699,8 +2703,8 @@ fn chooser_list(
     .washed()
     .scroll_insets(0.0, 8.0)
     .on_band(move |band| Message::BandSelect(id, band.into()))
-    .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
-    .autofocus();
+    .on_step(cursor, move |to, keys| Message::Step(id, to, keys));
+    let tbl = if s.search_open { tbl } else { tbl.autofocus() };
     let tbl = match cursor {
         Some(at) => tbl.scroll_into_view(at, at, s.stepped),
         None => tbl,
@@ -4551,6 +4555,91 @@ mod tests {
                     "wide footer at width {width} must stay on one row: save={save:?} accept={accept:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn clicking_chooser_search_clear_keeps_focus_in_search_field() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        struct PrimaryChooserApp(PortalApp);
+
+        impl meridian_toolkit::App for PrimaryChooserApp {
+            type Message = Message;
+
+            fn update(&mut self, message: Message) {
+                self.0.update(message);
+            }
+
+            fn body(&self, cx: &Context) -> Body<Message> {
+                let session = &self.0.sessions[0];
+                chooser_body(
+                    session,
+                    &self.0.devices,
+                    cx.clock_24h(),
+                    cx.style().corner_scale,
+                )
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report.txt");
+        let next = dir.path().join("next.txt");
+        std::fs::write(&report, b"top").unwrap();
+        std::fs::write(&next, b"other").unwrap();
+        let entries = vec![
+            crate::file_utils::inspect_path(&report, false).unwrap(),
+            crate::file_utils::inspect_path(&next, false).unwrap(),
+        ];
+
+        for mode in [ViewMode::Grid, ViewMode::List] {
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            let req = Request {
+                kind: Kind::Open(
+                    OpenFileOptions::default()
+                        .set_current_folder(crate::portal::file_path(dir.path())),
+                ),
+                title: "Chooser".into(),
+                parent: None,
+                reply: reply_tx,
+            };
+            let mut session = build_session(1, req);
+            session.view_mode = mode;
+            session.entries = entries.clone();
+            let mut driver = meridian_toolkit::testing::AppDriver::with_size(900.0, 600.0, |tx| {
+                let mut inner = PortalApp::headless(tx, None);
+                inner.sessions.push(session);
+                PrimaryChooserApp(inner)
+            });
+
+            driver.send(Message::ToggleSearch(1));
+            driver.shortcut("r");
+            driver.shortcut("e");
+            assert_eq!(
+                driver.with(|app| app.0.sessions[0].search_text.clone()),
+                "re",
+                "mode={mode:?}: typing after opening chooser search should enter search field"
+            );
+
+            let pill = driver
+                .drawn_background_of_key(("search-bar", 1_u64))
+                .expect("chooser search pill drawn")
+                .rect;
+            driver.click_at(pill.x + pill.width - 17.0, pill.y + pill.height / 2.0);
+            assert!(
+                driver.with(|app| app.0.sessions[0].search_text.is_empty()),
+                "mode={mode:?}: clicking chooser clear button should empty search text"
+            );
+
+            driver.shortcut("n");
+            driver.shortcut("e");
+            driver.shortcut("x");
+            driver.shortcut("t");
+            assert_eq!(
+                driver.with(|app| app.0.sessions[0].search_text.clone()),
+                "next",
+                "mode={mode:?}: typing after clicking chooser clear must stay in search field"
+            );
         }
     }
 }

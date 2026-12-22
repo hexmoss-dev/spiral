@@ -5,7 +5,7 @@ use meridian_style::DIM;
 use meridian_toolkit::{
     Align, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring, TabItem, View, Widget,
     WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule, entry,
-    first_fitting, icon, icon_button, path_bar_with, pill, row, tab_bar_items,
+    first_fitting, icon, icon_button, overlay, path_bar_with, pill, row, tab_bar_items,
 };
 
 use crate::enums::{SortKey, ViewMode};
@@ -22,13 +22,19 @@ pub(crate) fn search_pill<M: Clone + 'static>(
     escape_msg: M,
     key: impl std::hash::Hash,
 ) -> View<M> {
+    let clear_size = meridian_toolkit::density_metrics().small_button;
     let clear = (!text.is_empty()).then(|| {
         icon_button("edit-clear-symbolic", tr!("clear"))
             .on_toolbar()
+            .focusable(false)
             .on_press(clear_msg)
-            .fade_transition(Spring::QUICK)
+            .fade_scaled(Spring::QUICK, 0.75)
             .key("clear")
     });
+    let clear_slot = overlay![..clear]
+        .min_size(clear_size, clear_size)
+        .align(Align::Center, Align::Center)
+        .key("clear-slot");
     let field = row![
         icon("system-search-symbolic", 16.0)
             .opacity(DIM)
@@ -41,14 +47,14 @@ pub(crate) fn search_pill<M: Clone + 'static>(
             .expand_width()
             .align(Align::Fill, Align::Center)
             .key("field"),
-        ..clear,
+        clear_slot,
     ]
     .spacing(6.0);
     pill(
         field,
         Insets {
             left: 12.0,
-            right: if text.is_empty() { 12.0 } else { 3.0 },
+            right: 3.0,
             top: 3.0,
             bottom: 3.0,
         },
