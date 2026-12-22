@@ -390,6 +390,7 @@ impl Desktop {
             clock_24h: marks.clock_24h,
             alone: alone_file,
             thumbnails: crate::prefs::thumbnails_for(&pane.location),
+            thumbnail_store: marks.thumbnails.clone(),
             is_network_page: false,
         };
         let shown_on = self
@@ -436,6 +437,7 @@ impl Desktop {
                 Rc::new(DesktopPile {
                     gathered: total_chosen,
                     entries: Rc::clone(&entries),
+                    thumbnails: marks.thumbnails.clone(),
                     items: pile_items,
                 })
             });
@@ -1021,6 +1023,7 @@ fn desktop_key(win_id: WindowId, keystroke: &Keystroke) -> Option<Message> {
 struct DesktopPile {
     gathered: usize,
     entries: Rc<Vec<FileEntry>>,
+    thumbnails: crate::thumbnails::ThumbnailStore,
     items: Vec<(Place, Point, DesktopPileIcon)>,
 }
 
@@ -1035,7 +1038,15 @@ impl DesktopPile {
             DesktopPileIcon::File(idx) => self
                 .entries
                 .get(*idx)
-                .map(|entry| file_icon(entry, drag::CARD_ICON_SIDE, drag::CARD_ICON_RADIUS))
+                .map(|entry| {
+                    let thumb = self.thumbnails.thumbnail_for(entry);
+                    file_icon(
+                        entry,
+                        thumb.as_deref(),
+                        drag::CARD_ICON_SIDE,
+                        drag::CARD_ICON_RADIUS,
+                    )
+                })
                 .unwrap_or_else(empty),
             DesktopPileIcon::Special(names) => {
                 themed_icon(names.clone(), drag::CARD_ICON_SIDE).into()
@@ -1616,9 +1627,11 @@ mod tests {
             &self,
             _: &meridian_toolkit::Context,
         ) -> Vec<meridian_toolkit::surface::Surface<Self::Message>> {
+            let thumbnails = crate::thumbnails::ThumbnailStore::default();
             let marks = FileMarks {
                 cut: &self.cut,
                 dragging: &self.dragging,
+                thumbnails: &thumbnails,
                 clock_24h: true,
             };
             self.desktop.surfaces(&self.win, Vec::new(), marks)

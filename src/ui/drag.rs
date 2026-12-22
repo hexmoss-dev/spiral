@@ -394,11 +394,13 @@ pub(crate) fn selection_fellows(
     entries: &[FileEntry],
     lead: usize,
     selection: &Selection,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
     realized: &[Fellow],
     vertical_only: bool,
 ) -> Vec<PileFellow> {
     selection_fellows_with(entries, lead, selection, realized, vertical_only, |entry| {
-        file_icon(entry, CARD_ICON_SIDE, CARD_ICON_RADIUS)
+        let thumb = thumbnails.thumbnail_for(entry);
+        file_icon(entry, thumb.as_deref(), CARD_ICON_SIDE, CARD_ICON_RADIUS)
     })
 }
 
@@ -455,17 +457,26 @@ pub(crate) fn grid_drag_preview(
     entries: &[FileEntry],
     lead: usize,
     selection: &Selection,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
     preview: &DragPreview,
     gathered: usize,
 ) -> View<Message> {
     let Some(entry) = entries.get(lead) else {
         return empty();
     };
-    let lead_icon = file_icon(entry, CARD_ICON_SIDE, CARD_ICON_RADIUS);
+    let thumb = thumbnails.thumbnail_for(entry);
+    let lead_icon = file_icon(entry, thumb.as_deref(), CARD_ICON_SIDE, CARD_ICON_RADIUS);
     if gathered <= 1 {
         return single_card(lead_icon, preview);
     }
-    let fellows = selection_fellows(entries, lead, selection, &preview.fellows, false);
+    let fellows = selection_fellows(
+        entries,
+        lead,
+        selection,
+        thumbnails,
+        &preview.fellows,
+        false,
+    );
     build_pile(lead_icon, fellows, preview, gathered)
 }
 
@@ -474,17 +485,19 @@ pub(crate) fn row_drag_preview(
     entries: &[FileEntry],
     lead: usize,
     selection: &Selection,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
     preview: &DragPreview,
     gathered: usize,
 ) -> View<Message> {
     let Some(entry) = entries.get(lead) else {
         return empty();
     };
-    let lead_icon = file_icon(entry, CARD_ICON_SIDE, CARD_ICON_RADIUS);
+    let thumb = thumbnails.thumbnail_for(entry);
+    let lead_icon = file_icon(entry, thumb.as_deref(), CARD_ICON_SIDE, CARD_ICON_RADIUS);
     if gathered <= 1 {
         return single_card(lead_icon, preview);
     }
-    let fellows = selection_fellows(entries, lead, selection, &preview.fellows, true);
+    let fellows = selection_fellows(entries, lead, selection, thumbnails, &preview.fellows, true);
     build_pile(lead_icon, fellows, preview, gathered)
 }
 
@@ -683,14 +696,15 @@ mod tests {
             y: 68.0,
         }];
 
-        let rows = selection_fellows(&entries, 0, &selection, &realized, true);
+        let thumbs = crate::thumbnails::ThumbnailStore::default();
+        let rows = selection_fellows(&entries, 0, &selection, &thumbs, &realized, true);
         assert_eq!(rows.len(), MAX_BACKING);
         assert_eq!(rows[0].key, 2);
         assert_eq!(rows[0].offset, (0.0, 68.0));
         assert_eq!(rows[1].offset.0, 0.0, "list fallback gathers vertically");
         assert!(rows[1].offset.1 > 0.0);
 
-        let grid = selection_fellows(&entries, 0, &selection, &realized, false);
+        let grid = selection_fellows(&entries, 0, &selection, &thumbs, &realized, false);
         assert_eq!(grid.len(), MAX_BACKING);
         assert_eq!(grid[0].key, 2);
         assert!(grid[1].offset.0 > 0.0 && grid[1].offset.1 > 0.0);
@@ -711,7 +725,7 @@ mod tests {
         let single_driver = AppDriver::new(move |_| PreviewHarness {
             view: Box::new(move || {
                 build_pile_for(
-                    file_icon(&entries_single[0], CARD_ICON_SIDE, CARD_ICON_RADIUS),
+                    file_icon(&entries_single[0], None, CARD_ICON_SIDE, CARD_ICON_RADIUS),
                     Vec::new(),
                     DragState::default(),
                     1,
@@ -729,10 +743,12 @@ mod tests {
         let sel_copy = selection.clone();
         let copy_driver = AppDriver::new(move |_| PreviewHarness {
             view: Box::new(move || {
+                let thumbs = crate::thumbnails::ThumbnailStore::default();
                 let fellows = selection_fellows(
                     &entries_copy,
                     0,
                     &sel_copy,
+                    &thumbs,
                     &[Fellow {
                         cell: 1,
                         x: 0.0,
@@ -741,7 +757,7 @@ mod tests {
                     true,
                 );
                 build_pile_for(
-                    file_icon(&entries_copy[0], CARD_ICON_SIDE, CARD_ICON_RADIUS),
+                    file_icon(&entries_copy[0], None, CARD_ICON_SIDE, CARD_ICON_RADIUS),
                     fellows,
                     DragState {
                         taken: true,
@@ -759,9 +775,10 @@ mod tests {
 
         let ask_driver = AppDriver::new(move |_| PreviewHarness {
             view: Box::new(move || {
-                let fellows = selection_fellows(&entries, 0, &selection, &[], true);
+                let thumbs = crate::thumbnails::ThumbnailStore::default();
+                let fellows = selection_fellows(&entries, 0, &selection, &thumbs, &[], true);
                 build_pile_for(
-                    file_icon(&entries[0], CARD_ICON_SIDE, CARD_ICON_RADIUS),
+                    file_icon(&entries[0], None, CARD_ICON_SIDE, CARD_ICON_RADIUS),
                     fellows,
                     DragState {
                         taken: true,

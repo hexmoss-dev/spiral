@@ -52,11 +52,12 @@ pub struct TabStripDrag {
 /// (60 px pill plus 30 px bottom offset, matching `AppWindow`'s action pill).
 pub(crate) const SELECTION_PILL_CLEARANCE: f32 = 90.0;
 
-/// Active URI sets that dim file items in place (cut to clipboard or in-flight drag).
+/// Active URI sets and shared side stores used while building file views.
 #[derive(Clone, Copy)]
 pub struct FileMarks<'a> {
     pub cut: &'a Rc<HashSet<String>>,
     pub dragging: &'a Rc<HashSet<String>>,
+    pub thumbnails: &'a crate::thumbnails::ThumbnailStore,
     pub clock_24h: bool,
 }
 
@@ -981,10 +982,36 @@ pub(crate) fn files_key_parts(
     typed.then(|| Message::TypeToSearch(win_id, text.to_owned()))
 }
 
+fn view_thumbnail(
+    entry: &FileEntry,
+    at: usize,
+    enabled: bool,
+    store: &crate::thumbnails::ThumbnailStore,
+) -> Option<PathBuf> {
+    if !enabled {
+        return None;
+    }
+    let thumb = store.thumbnail_for(entry);
+    if thumb.is_none() {
+        crate::thumbnails::want(entry, at);
+    }
+    thumb
+}
+
 /// A file's icon `size` large: its thumbnail or the picture set as its
 /// icon, its corners rounded by `radius`, or else its type's icon.
-pub(crate) fn file_icon<M: 'static>(entry: &FileEntry, size: f32, radius: f32) -> View<M> {
-    match &entry.thumbnail {
+pub(crate) fn file_icon<M: 'static>(
+    entry: &FileEntry,
+    thumbnail: Option<&Path>,
+    size: f32,
+    radius: f32,
+) -> View<M> {
+    let resolved = if entry.is_dir {
+        entry.thumbnail.as_deref()
+    } else {
+        thumbnail.or(entry.thumbnail.as_deref())
+    };
+    match resolved {
         Some(picture) if entry.is_dir => match crate::custom_icon::resolve(picture, size) {
             crate::custom_icon::Resolved::Themed(name) => themed_icon([name], size).into(),
             crate::custom_icon::Resolved::Picture(path) => fitted_picture(path)
@@ -994,7 +1021,7 @@ pub(crate) fn file_icon<M: 'static>(entry: &FileEntry, size: f32, radius: f32) -
                 .radius(radius),
             crate::custom_icon::Resolved::Pending => themed_icon(entry.icon_names(), size).into(),
         },
-        Some(picture) => fitted_picture(picture.clone())
+        Some(picture) => fitted_picture(picture.to_path_buf())
             .min_size(size, size)
             .max_width(size)
             .max_height(size)
@@ -1124,6 +1151,7 @@ pub(crate) struct GridTiles {
     /// Whether the tiles' files are shown by their thumbnails where they
     /// have them.
     pub(crate) thumbnails: bool,
+    pub(crate) thumbnail_store: crate::thumbnails::ThumbnailStore,
     /// Protocol stickers overlap the icon's bottom-right corner strictly on `network:///`.
     pub(crate) is_network_page: bool,
 }
@@ -1149,10 +1177,9 @@ impl GridTiles {
         let (win_id, pane_idx, zoom) = (self.win_id, self.pane_idx, self.zoom);
         let (cell_w, cell_h) = self.cell;
         let chosen = self.selection.is_chosen(idx);
-        if self.thumbnails {
-            crate::thumbnails::want(entry, idx);
-        }
-        let icon_area = file_icon(entry, zoom, 8.0).align(Align::Center, Align::Center);
+        let thumb = view_thumbnail(entry, idx, self.thumbnails, &self.thumbnail_store);
+        let icon_area =
+            file_icon(entry, thumb.as_deref(), zoom, 8.0).align(Align::Center, Align::Center);
 
         let mut badges: Vec<View<Message>> = Vec::new();
         if entry.is_starred {
@@ -1237,6 +1264,7 @@ impl GridTiles {
         };
         let drag_entries = Rc::clone(&self.entries);
         let drag_selection = Rc::clone(&self.selection);
+        let drag_thumbs = self.thumbnail_store.clone();
         let event_entries = Rc::clone(&self.entries);
         let event_selection = Rc::clone(&self.selection);
         let carry_entries = Rc::clone(&self.entries);
@@ -1245,7 +1273,14 @@ impl GridTiles {
             if chosen && let Some(custom) = &custom_pile {
                 custom(preview)
             } else {
-                drag::grid_drag_preview(&drag_entries, idx, &drag_selection, preview, gathered)
+                drag::grid_drag_preview(
+                    &drag_entries,
+                    idx,
+                    &drag_selection,
+                    &drag_thumbs,
+                    preview,
+                    gathered,
+                )
             }
         };
         let base = overlay![inner]
@@ -1382,6 +1417,8 @@ struct GridKey {
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
     icon_gen: u64,
+    thumb_gen: u64,
+    thumbnails: crate::thumbnails::ThumbnailStore,
     density: meridian_toolkit::Density,
     clock_24h: bool,
 }
@@ -1409,6 +1446,7 @@ impl PartialEq for GridKey {
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
+            && self.thumb_gen == other.thumb_gen
             && self.density == other.density
             && self.clock_24h == other.clock_24h
     }
@@ -1444,6 +1482,8 @@ fn build_grid(
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
+        thumb_gen: pane.thumb_gen,
+        thumbnails: marks.thumbnails.clone(),
         density: meridian_toolkit::density(),
         clock_24h: marks.clock_24h,
     };
@@ -1489,6 +1529,7 @@ fn render_grid(key: &GridKey) -> View<Message> {
         clock_24h: key.clock_24h,
         alone: (key.selection.chosen().next()).filter(|_| key.selection.len() == 1),
         thumbnails: crate::prefs::thumbnails_for(&key.location),
+        thumbnail_store: key.thumbnails.clone(),
         is_network_page: key.location == Location::Network,
     };
     let alone = tiles.alone;
@@ -1563,6 +1604,8 @@ struct ListKey {
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
     icon_gen: u64,
+    thumb_gen: u64,
+    thumbnails: crate::thumbnails::ThumbnailStore,
     density: meridian_toolkit::Density,
     clock_24h: bool,
 }
@@ -1605,6 +1648,7 @@ impl PartialEq for ListKey {
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
             && self.icon_gen == other.icon_gen
+            && self.thumb_gen == other.thumb_gen
             && self.density == other.density
             && self.clock_24h == other.clock_24h
     }
@@ -1653,6 +1697,8 @@ fn build_list(
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
         icon_gen: crate::custom_icon::generation(),
+        thumb_gen: pane.thumb_gen,
+        thumbnails: marks.thumbnails.clone(),
         density: meridian_toolkit::density(),
         clock_24h: marks.clock_24h,
     };
@@ -1799,6 +1845,7 @@ struct ListCellCtx {
     selection: Rc<Selection>,
     sel_mode: bool,
     thumbnails: bool,
+    thumbnail_store: crate::thumbnails::ThumbnailStore,
     show_tags: bool,
     icon_size: f32,
     expander_w: f32,
@@ -1848,11 +1895,9 @@ impl ListCellCtx {
         let indent = (depth > 0).then(|| empty().min_size(depth as f32 * self.expander_w, 1.0));
         let expander = self.unfolds.then(|| self.tree_expander(entry));
         let check_box = self.sel_mode.then(|| check(self.selection.is_chosen(at)));
-        if self.thumbnails {
-            crate::thumbnails::want(entry, at);
-        }
-        let thumb_or_icon =
-            file_icon(entry, self.icon_size, 4.0).align(Align::Center, Align::Center);
+        let thumb = view_thumbnail(entry, at, self.thumbnails, &self.thumbnail_store);
+        let thumb_or_icon = file_icon(entry, thumb.as_deref(), self.icon_size, 4.0)
+            .align(Align::Center, Align::Center);
         let tag_dots = self.show_tags.then(|| tag_dot_row(entry, 3)).flatten();
         let proto_tag = self
             .is_network_page
@@ -1941,6 +1986,7 @@ struct RowInteractionCtx {
     selection: Rc<Selection>,
     cut: Rc<HashSet<String>>,
     dragging: Rc<HashSet<String>>,
+    thumbnails: crate::thumbnails::ThumbnailStore,
 }
 
 fn decorate_file_row(
@@ -1962,6 +2008,7 @@ fn decorate_file_row(
     let carry_selection = Rc::clone(&ctx.selection);
     let drag_entries = Rc::clone(&ctx.entries);
     let drag_selection = Rc::clone(&ctx.selection);
+    let drag_thumbs = ctx.thumbnails.clone();
     let row = row
         .on_key(move |keystroke| row_open_key(win_id, keystroke))
         .on_secondary_press(move |x, y| Message::OpenItemMenu(win_id, pane_idx, at, (x, y), false))
@@ -1975,7 +2022,14 @@ fn decorate_file_row(
         row,
         move || drag_uris_for(&carry_entries, &carry_selection, at),
         move |preview| {
-            drag::row_drag_preview(&drag_entries, at, &drag_selection, preview, gathered)
+            drag::row_drag_preview(
+                &drag_entries,
+                at,
+                &drag_selection,
+                &drag_thumbs,
+                preview,
+                gathered,
+            )
         },
     )
     .accessible_name(entry.display_name.clone());
@@ -2128,6 +2182,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         selection: Rc::clone(&key.selection),
         sel_mode: key.sel_mode,
         thumbnails: crate::prefs::thumbnails_for(&key.location),
+        thumbnail_store: key.thumbnails.clone(),
         show_tags,
         icon_size: key.list_zoom.clamp(16, 64) as f32,
         expander_w: key.density.metrics().small_button,
@@ -2142,6 +2197,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         selection: Rc::clone(&key.selection),
         cut: Rc::clone(&key.cut),
         dragging: Rc::clone(&key.dragging),
+        thumbnails: key.thumbnails.clone(),
     };
     let unfolds = key.unfolds;
     let tbl = build_list_table(key, cols, cell_ctx, row_ctx, cursor)
@@ -2344,12 +2400,16 @@ struct StripRowStyle {
     is_network_page: bool,
 }
 
-fn strip_row(entry: &FileEntry, at: usize, chosen: bool, style: StripRowStyle) -> View<Message> {
-    if style.thumbnails {
-        crate::thumbnails::want(entry, at);
-    }
+fn strip_row(
+    entry: &FileEntry,
+    at: usize,
+    chosen: bool,
+    style: StripRowStyle,
+    thumbnail_store: &crate::thumbnails::ThumbnailStore,
+) -> View<Message> {
+    let thumb = view_thumbnail(entry, at, style.thumbnails, thumbnail_store);
     let check_box = style.sel_mode.then(|| check(chosen));
-    let shown: View<Message> = file_icon(entry, style.icon_size, 4.0);
+    let shown: View<Message> = file_icon(entry, thumb.as_deref(), style.icon_size, 4.0);
     let tag_dots = style.show_tags.then(|| tag_dot_row(entry, 3)).flatten();
     let proto_tag = style
         .is_network_page
@@ -2426,6 +2486,7 @@ fn strip_column(
     let show_tags = crate::prefs::use_tags();
     let cut = Rc::clone(marks.cut);
     let dragging = Rc::clone(marks.dragging);
+    let thumbnail_store = marks.thumbnails.clone();
     let rows = lazy_grid(
         1,
         entries.len(),
@@ -2446,6 +2507,7 @@ fn strip_column(
                 )
             };
             let drag_entries = Rc::clone(&entries);
+            let drag_thumbs = thumbnail_store.clone();
             let event_entries = Rc::clone(&entries);
             let carry_entries = Rc::clone(&entries);
             let menu_dir = dir.clone();
@@ -2459,37 +2521,40 @@ fn strip_column(
                 sel_mode: false,
                 is_network_page: false,
             };
-            let row = washed_tile(strip_row(entry, at, chosen, style).selected(chosen), chosen)
-                .on_press(pressed)
-                .on_secondary_press(move |x, y| {
-                    Message::OpenStripMenu(Box::new(StripMenuTarget {
-                        win: win_id,
-                        pane: pane_idx,
-                        dir: menu_dir.clone(),
-                        item: Some(menu_path.clone()),
-                        at: (x, y),
-                        by_finger: false,
-                    }))
+            let row = washed_tile(
+                strip_row(entry, at, chosen, style, &thumbnail_store).selected(chosen),
+                chosen,
+            )
+            .on_press(pressed)
+            .on_secondary_press(move |x, y| {
+                Message::OpenStripMenu(Box::new(StripMenuTarget {
+                    win: win_id,
+                    pane: pane_idx,
+                    dir: menu_dir.clone(),
+                    item: Some(menu_path.clone()),
+                    at: (x, y),
+                    by_finger: false,
+                }))
+            })
+            .on_finger_menu(move |x, y| {
+                Message::OpenStripMenu(Box::new(StripMenuTarget {
+                    win: win_id,
+                    pane: pane_idx,
+                    dir: finger_dir.clone(),
+                    item: Some(finger_path.clone()),
+                    at: (x, y),
+                    by_finger: true,
+                }))
+            })
+            .on_drag(move |drag| {
+                file_drag_event_lazy(win_id, &drag, || {
+                    event_entries
+                        .get(at)
+                        .map(FileEntry::uri)
+                        .into_iter()
+                        .collect()
                 })
-                .on_finger_menu(move |x, y| {
-                    Message::OpenStripMenu(Box::new(StripMenuTarget {
-                        win: win_id,
-                        pane: pane_idx,
-                        dir: finger_dir.clone(),
-                        item: Some(finger_path.clone()),
-                        at: (x, y),
-                        by_finger: true,
-                    }))
-                })
-                .on_drag(move |drag| {
-                    file_drag_event_lazy(win_id, &drag, || {
-                        event_entries
-                            .get(at)
-                            .map(FileEntry::uri)
-                            .into_iter()
-                            .collect()
-                    })
-                });
+            });
             let mut row = attach_draggable_files(
                 row,
                 move || {
@@ -2503,8 +2568,17 @@ fn strip_column(
                     drag_entries
                         .get(at)
                         .map(|e| {
+                            let thumb = style
+                                .thumbnails
+                                .then(|| drag_thumbs.thumbnail_for(e))
+                                .flatten();
                             drag::single_card(
-                                file_icon(e, drag::CARD_ICON_SIDE, drag::CARD_ICON_RADIUS),
+                                file_icon(
+                                    e,
+                                    thumb.as_deref(),
+                                    drag::CARD_ICON_SIDE,
+                                    drag::CARD_ICON_RADIUS,
+                                ),
                                 preview,
                             )
                         })
@@ -2591,9 +2665,11 @@ fn here_column_rows(
                 return empty();
             };
             let chosen = row_ctx.selection.is_chosen(at);
-            let row: View<Message> =
-                washed_tile(strip_row(entry, at, chosen, style).selected(chosen), chosen)
-                    .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
+            let row: View<Message> = washed_tile(
+                strip_row(entry, at, chosen, style, &row_ctx.thumbnails).selected(chosen),
+                chosen,
+            )
+            .on_press_with(move |keys| Message::ItemClick(win_id, pane_idx, at, keys));
             decorate_file_row(row, &row_ctx, at, entry)
         },
     )
@@ -2629,6 +2705,7 @@ fn here_column(
         selection: Rc::clone(&pane.selection),
         cut: Rc::clone(marks.cut),
         dragging: Rc::clone(marks.dragging),
+        thumbnails: marks.thumbnails.clone(),
     };
     let rows = here_column_rows(
         row_ctx,
@@ -3419,6 +3496,7 @@ pub(crate) mod tests {
             clock_24h: true,
             alone: None,
             thumbnails: false,
+            thumbnail_store: crate::thumbnails::ThumbnailStore::default(),
             is_network_page: false,
         };
 
@@ -3640,6 +3718,7 @@ pub(crate) mod tests {
             clock_24h: true,
             alone,
             thumbnails: false,
+            thumbnail_store: crate::thumbnails::ThumbnailStore::default(),
             is_network_page: false,
         }
     }
@@ -4189,6 +4268,7 @@ pub(crate) mod tests {
         sel.press(1, ctrl);
         pane.selection = Rc::new(sel);
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let thumbnails = crate::thumbnails::ThumbnailStore::default();
         let busy = Rc::new(HashMap::new());
         let driver = meridian_toolkit::testing::Driver::with_size(480.0, 280.0, |_| StyleProbe {
             choices: meridian_style::Choices::default(),
@@ -4196,6 +4276,7 @@ pub(crate) mod tests {
                 let marks = FileMarks {
                     cut: &cut,
                     dragging: &dragging,
+                    thumbnails: &thumbnails,
                     clock_24h: true,
                 };
                 pane_files(
@@ -4307,6 +4388,7 @@ pub(crate) mod tests {
             pane: PaneState,
             cut: Rc<HashSet<String>>,
             dragging: Rc<HashSet<String>>,
+            thumbnails: crate::thumbnails::ThumbnailStore,
             busy: Rc<HashMap<String, DeviceOp>>,
         }
 
@@ -4323,6 +4405,7 @@ pub(crate) mod tests {
                 let marks = FileMarks {
                     cut: &self.cut,
                     dragging: &self.dragging,
+                    thumbnails: &self.thumbnails,
                     clock_24h: true,
                 };
                 let body = pane_files(
@@ -4363,6 +4446,7 @@ pub(crate) mod tests {
                 pane,
                 cut: Rc::new(HashSet::new()),
                 dragging: Rc::new(HashSet::new()),
+                thumbnails: crate::thumbnails::ThumbnailStore::default(),
                 busy: Rc::new(HashMap::new()),
             });
         let wide_key = driver.with(|p| filter_clearance_transition_key(&p.pane));
@@ -4427,9 +4511,11 @@ pub(crate) mod tests {
         cut: &Rc<HashSet<String>>,
         dragging: &Rc<HashSet<String>>,
     ) -> View<Message> {
+        let thumbnails = crate::thumbnails::ThumbnailStore::default();
         let marks = FileMarks {
             cut,
             dragging,
+            thumbnails: &thumbnails,
             clock_24h: true,
         };
         let filter = filter_dropdown(
@@ -4515,9 +4601,11 @@ pub(crate) mod tests {
         cut: &Rc<HashSet<String>>,
         dragging: &Rc<HashSet<String>>,
     ) -> View<Message> {
+        let thumbnails = crate::thumbnails::ThumbnailStore::default();
         let marks = FileMarks {
             cut,
             dragging,
+            thumbnails: &thumbnails,
             clock_24h: true,
         };
         let one = filter_dropdown(
@@ -4707,6 +4795,7 @@ pub(crate) mod tests {
         let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
         pane.loading = true;
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let thumbnails = crate::thumbnails::ThumbnailStore::default();
         let busy = Rc::new(HashMap::new());
         let mut driver =
             meridian_toolkit::testing::Driver::with_size(480.0, 320.0, |_| InteractionProbe {
@@ -4714,6 +4803,7 @@ pub(crate) mod tests {
                     let marks = FileMarks {
                         cut: &cut,
                         dragging: &dragging,
+                        thumbnails: &thumbnails,
                         clock_24h: true,
                     };
                     let loading = pane_files(
@@ -4767,6 +4857,7 @@ pub(crate) mod tests {
         sel.press(23, ctrl);
         pane.selection = Rc::new(sel);
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let thumbnails = crate::thumbnails::ThumbnailStore::default();
         let busy = Rc::new(HashMap::new());
         let top_clearance =
             meridian_toolkit::toolbar_height(1.5) + crate::ui::toolbar::tabs_strip_clearance();
@@ -4782,6 +4873,7 @@ pub(crate) mod tests {
                     let marks = FileMarks {
                         cut: &cut,
                         dragging: &dragging,
+                        thumbnails: &thumbnails,
                         clock_24h: true,
                     };
                     pane_files(
@@ -4835,6 +4927,7 @@ pub(crate) mod tests {
         tab.split_width = 800.0;
         let win = WindowState::test_window(tab, (800.0, 500.0));
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
+        let thumbnails = crate::thumbnails::ThumbnailStore::default();
         let busy = Rc::new(HashMap::new());
         let top_clearance = meridian_toolkit::toolbar_height(1.5);
         let driver = meridian_toolkit::testing::Driver::with_size(800.0, 500.0, |_| {
@@ -4842,6 +4935,7 @@ pub(crate) mod tests {
                 let marks = FileMarks {
                     cut: &cut,
                     dragging: &dragging,
+                    thumbnails: &thumbnails,
                     clock_24h: true,
                 };
                 split_panes(
@@ -4873,5 +4967,100 @@ pub(crate) mod tests {
             indicator.y > 400.0 && indicator.height <= 3.0,
             "active pane indicator must sit cleanly at bottom, not under toolbar: {indicator:?}"
         );
+    }
+
+    #[test]
+    fn disabled_thumbnails_do_not_draw_cached_store_thumbnails() {
+        let entry = test_file_entry("photo.png");
+        let thumb_path = PathBuf::from("/tmp/cached-photo-thumb.png");
+        let thumbnails = crate::thumbnails::ThumbnailStore::default();
+        thumbnails.insert_batch(&[(
+            entry.path.clone(),
+            crate::thumbnails::mtime_of(&entry),
+            thumb_path,
+        )]);
+        assert!(
+            !crate::prefs::thumbnails_for(&Location::Network),
+            "test assumes thumbnails are disabled on non-local locations by default"
+        );
+
+        let cut = Rc::new(HashSet::new());
+        let dragging = Rc::new(HashSet::new());
+        let busy = Rc::new(HashMap::new());
+
+        for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+            thumbnails.reset_lookup_count();
+            let mut disabled_pane = PaneState::new(Location::Network);
+            disabled_pane.view_mode = mode;
+            disabled_pane.entries = Rc::new(vec![entry.clone()]);
+            let (cut_d, dragging_d, busy_d, thumbs_d) = (
+                Rc::clone(&cut),
+                Rc::clone(&dragging),
+                Rc::clone(&busy),
+                thumbnails.clone(),
+            );
+            let _driver = meridian_toolkit::testing::Driver::with_size(640.0, 400.0, |_| {
+                StyleProbe::new(meridian_style::Choices::default(), move || {
+                    let marks = FileMarks {
+                        cut: &cut_d,
+                        dragging: &dragging_d,
+                        thumbnails: &thumbs_d,
+                        clock_24h: true,
+                    };
+                    pane_files(
+                        WindowId(1),
+                        0,
+                        true,
+                        &disabled_pane,
+                        None,
+                        &[],
+                        &busy_d,
+                        marks,
+                        PaneChrome::default(),
+                    )
+                })
+            });
+            assert_eq!(
+                thumbnails.lookup_count(),
+                0,
+                "mode={mode:?}: disabled thumbnails must not look up ThumbnailStore"
+            );
+
+            thumbnails.reset_lookup_count();
+            let mut enabled_pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+            enabled_pane.view_mode = mode;
+            enabled_pane.entries = Rc::new(vec![entry.clone()]);
+            let (cut_e, dragging_e, busy_e, thumbs_e) = (
+                Rc::clone(&cut),
+                Rc::clone(&dragging),
+                Rc::clone(&busy),
+                thumbnails.clone(),
+            );
+            let _driver = meridian_toolkit::testing::Driver::with_size(640.0, 400.0, |_| {
+                StyleProbe::new(meridian_style::Choices::default(), move || {
+                    let marks = FileMarks {
+                        cut: &cut_e,
+                        dragging: &dragging_e,
+                        thumbnails: &thumbs_e,
+                        clock_24h: true,
+                    };
+                    pane_files(
+                        WindowId(1),
+                        0,
+                        true,
+                        &enabled_pane,
+                        None,
+                        &[],
+                        &busy_e,
+                        marks,
+                        PaneChrome::default(),
+                    )
+                })
+            });
+            assert!(
+                thumbnails.lookup_count() > 0,
+                "mode={mode:?}: enabled thumbnails must still look up ThumbnailStore"
+            );
+        }
     }
 }
