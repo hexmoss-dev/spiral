@@ -1,14 +1,14 @@
 //! File chooser windows shown for `org.freedesktop.impl.portal.FileChooser` requests.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::tr;
 use ashpd::PortalError;
@@ -20,11 +20,11 @@ use meridian_style::{DIM, DISABLED};
 use meridian_toolkit::surface::WindowOptions;
 use meridian_toolkit::{
     Align, Answer, App, Axis, Body, Context, Crumb, Display, ExtraWindow, Font, Insets, Keystroke,
-    Keysym, MenuItem, Modifiers, Page, Paint, Program, Secret, Selection, Sender, Sorted,
-    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, alert, button,
-    capsule, check, column, combo_row, dropdown, empty, empty_state, entry, entry_row, form_dialog,
-    icon_button, label, lazy_grid, overlay, paint, path_bar, row, scroll, sidebar, sidebar_item,
-    sidebar_title, spinner, switch_row, table,
+    Keysym, MenuItem, Modifiers, Page, Paint, Program, Secret, Selection, Sender, Sorted, Spring,
+    TableColumn, View, Widget, WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion,
+    alert, button, capsule, check, column, combo_row, dropdown, empty, empty_state, entry,
+    entry_row, form_dialog, icon_button, label, lazy_grid, memo, overlay, paint, path_bar, row,
+    scroll, sidebar, sidebar_item, sidebar_title, spinner, switch_row, table,
 };
 
 use crate::config::APP_ID;
@@ -38,6 +38,9 @@ use crate::ui::state::BandPick;
 use super::{Kind, Request};
 
 const DOUBLE_CLICK_MS: u128 = 450;
+const CHOOSER_HANDOVER: Duration = Duration::from_millis(100);
+const SIDEBAR_SPACING: f32 = 4.0;
+const SIDEBAR_SECTIONS: f32 = 11.0;
 
 /// How wide the list's column of where search results are is: the name
 /// takes what the columns of a set width leave.
@@ -86,12 +89,13 @@ struct ChooserSession {
     location: Location,
     history: Vec<Location>,
     history_pos: usize,
-    entries: Vec<FileEntry>,
-    selection: Selection,
+    entries: Rc<Vec<FileEntry>>,
+    visible: Rc<Vec<FileEntry>>,
+    selection: Rc<Selection>,
     selection_mode: bool,
     cursor: Option<PathBuf>,
     stepped: u64,
-    band_base: Option<Selection>,
+    band_base: Option<Rc<Selection>>,
     view_mode: ViewMode,
     sort_key: SortKey,
     sort_reversed: bool,
@@ -99,7 +103,7 @@ struct ChooserSession {
     search_open: bool,
     search_text: String,
     /// What a search from the folder shown found so far, while one is typed.
-    search_results: Option<Vec<FileEntry>>,
+    search_results: Option<Rc<Vec<FileEntry>>>,
     searching: bool,
     search_cancel: crate::search::CancelGuard,
     search_gen: u64,
@@ -125,9 +129,15 @@ struct ChooserSession {
     replace_agreed: Vec<PathBuf>,
     /// The folder just made, chosen once the listing has it.
     select_after: Option<PathBuf>,
+    /// Selection preserved across streamed folder chunks during a reload.
+    pending_select: Vec<PathBuf>,
     preview: Option<ChooserPreview>,
     preview_gen: u64,
     load_gen: u64,
+    load_cancel: crate::search::CancelGuard,
+    load_listed: bool,
+    load_sort: (SortKey, bool, bool),
+    thumb_gen: u64,
     connect_server: Option<crate::ui::vfs_dialogs::ConnectServerState>,
     vfs_prompt: Option<crate::ui::vfs_dialogs::VfsPromptState>,
     unlock: Option<UnlockPrompt>,
@@ -166,6 +176,7 @@ pub enum Message {
     Accept(u64),
     Cancel(u64),
     FolderLoaded(u64, u64, Vec<FileEntry>),
+    FolderChunk(u64, u64, Vec<FileEntry>, bool),
     WindowChanged {
         id: u64,
         width: f32,
@@ -243,7 +254,8 @@ pub struct PortalApp {
     next_id: u64,
     sessions: Vec<ChooserSession>,
     /// The disks the sidebar lists, as last read.
-    devices: Vec<DiskDevice>,
+    devices: Rc<Vec<DiskDevice>>,
+    thumbnails: crate::thumbnails::ThumbnailStore,
     clock_24h: bool,
     corner_scale: f32,
     _rx_task: Option<meridian_loop::Task>,
@@ -305,7 +317,8 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
                 sender,
                 next_id: 1,
                 sessions: Vec::new(),
-                devices: Vec::new(),
+                devices: Rc::new(Vec::new()),
+                thumbnails: crate::thumbnails::ThumbnailStore::default(),
                 clock_24h: true,
                 corner_scale: 1.0,
                 _rx_task: Some(rx_task),
@@ -339,7 +352,8 @@ impl PortalApp {
             sender,
             next_id: 1,
             sessions: Vec::new(),
-            devices: Vec::new(),
+            devices: Rc::new(Vec::new()),
+            thumbnails: crate::thumbnails::ThumbnailStore::default(),
             clock_24h: true,
             corner_scale: 1.0,
             _rx_task: rx_task,
@@ -362,7 +376,7 @@ impl PortalApp {
             id: s.id,
             location: s.location.clone(),
             raw_entry_count: s.entries.len(),
-            visible_entries: s.visible_entries(),
+            visible_entries: s.visible_entries().to_vec(),
             selected: s.selection.chosen().collect(),
             active_filter: s.active_filter,
             save_name: s.save_name.clone(),
@@ -422,6 +436,41 @@ impl PortalApp {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
+    /// Preloads a local directory synchronously on initial session open within
+    /// the startup budget so the first frame populates before falling back to
+    /// async streaming.
+    fn try_preload_session(&mut self, id: u64) -> bool {
+        let folders_first = crate::prefs::folders_first();
+        let Some((dir, show_hidden, sort, rev, generation)) = self.session_mut(id).and_then(|s| {
+            let dir = s.location.as_path()?.to_path_buf();
+            s.load_cancel.cancel();
+            s.load_cancel = crate::search::CancelGuard::new();
+            s.load_gen += 1;
+            s.load_listed = false;
+            s.load_sort = (s.sort_key, s.sort_reversed, folders_first);
+            Some((dir, s.show_hidden, s.sort_key, s.sort_reversed, s.load_gen))
+        }) else {
+            return false;
+        };
+        let read_tags = crate::prefs::use_tags();
+        let count_items = crate::prefs::counts_for(&Location::Path(dir.clone()));
+        let crate::folder::PreloadOutcome::Complete(mut entries, _) =
+            crate::folder::preload_directory(
+                &dir,
+                show_hidden,
+                read_tags,
+                count_items,
+                crate::folder::STARTUP_PRELOAD_BUDGET,
+                crate::folder::STARTUP_PRELOAD_LIMIT,
+            )
+        else {
+            return false;
+        };
+        crate::file_utils::sort_entries(&mut entries, sort, rev, folders_first);
+        self.apply_folder_loaded(id, generation, entries);
+        true
+    }
+
     fn load_session(
         &mut self,
         id: u64,
@@ -430,18 +479,31 @@ impl PortalApp {
         sort: SortKey,
         rev: bool,
     ) {
-        let Some(generation) = self.session_mut(id).map(|s| {
+        let folders_first = crate::prefs::folders_first();
+        let Some((generation, cancel)) = self.session_mut(id).map(|s| {
+            s.load_cancel.cancel();
+            s.load_cancel = crate::search::CancelGuard::new();
             s.load_gen += 1;
-            s.load_gen
+            s.load_listed = false;
+            s.load_sort = (sort, rev, folders_first);
+            (s.load_gen, s.load_cancel.flag())
         }) else {
             return;
         };
         let sender = self.sender.clone();
         match loc {
+            Location::Computer => {
+                if let Some(s) = self.session_mut(id) {
+                    s.entries = Rc::new(Vec::new());
+                    s.refresh_visible();
+                }
+                self.read_devices();
+            }
             Location::Network => {
                 let cached = crate::vfs::discovered_file_entries(&crate::vfs::cached_discovered());
                 if let Some(s) = self.session_mut(id) {
-                    s.entries = cached;
+                    s.entries = Rc::new(cached);
+                    s.refresh_visible();
                 }
                 if self.display.is_some() {
                     meridian_loop::Task::start(async move {
@@ -470,6 +532,46 @@ impl PortalApp {
                 }
                 self.start_remote_mount(id, generation, remote_uri, false);
             }
+            Location::Path(dir) => {
+                let read_tags = crate::prefs::use_tags();
+                let count_items = crate::prefs::counts_for(&Location::Path(dir.clone()));
+                meridian_loop::Task::start(async move {
+                    let (found, arrived) = async_channel::bounded::<Vec<FileEntry>>(4);
+                    let read = blocking::unblock(move || {
+                        let mut held = Vec::new();
+                        let mut handed = Instant::now();
+                        let _ = crate::folder::read_directory(
+                            &dir,
+                            show_hidden,
+                            read_tags,
+                            count_items,
+                            &cancel,
+                            |batch| {
+                                held.extend(batch);
+                                if handed.elapsed() >= CHOOSER_HANDOVER {
+                                    let mut chunk = std::mem::take(&mut held);
+                                    crate::file_utils::sort_entries(
+                                        &mut chunk,
+                                        sort,
+                                        rev,
+                                        folders_first,
+                                    );
+                                    let _ = found.send_blocking(chunk);
+                                    handed = Instant::now();
+                                }
+                            },
+                        );
+                        crate::file_utils::sort_entries(&mut held, sort, rev, folders_first);
+                        held
+                    });
+                    while let Ok(chunk) = arrived.recv().await {
+                        sender.send(Message::FolderChunk(id, generation, chunk, false));
+                    }
+                    let rest = read.await;
+                    sender.send(Message::FolderChunk(id, generation, rest, true));
+                })
+                .detach();
+            }
             other => {
                 meridian_loop::Task::start(async move {
                     let listing = blocking::unblock(move || {
@@ -494,11 +596,12 @@ impl PortalApp {
         s.search_cancel.cancel();
         s.search_cancel = crate::search::CancelGuard::new();
         s.search_gen += 1;
-        s.selection.clear();
+        s.clear_selection();
         let query = s.search_query();
         if query.is_empty() {
             s.search_results = None;
             s.searching = false;
+            s.refresh_visible();
             return;
         }
         let Some(root) = s.location.as_path().map(Path::to_path_buf) else {
@@ -516,12 +619,14 @@ impl PortalApp {
                 s.sort_reversed,
                 crate::prefs::folders_first(),
             );
-            s.search_results = Some(hits);
+            s.search_results = Some(Rc::new(hits));
             s.searching = false;
+            s.refresh_visible();
             return;
         };
-        s.search_results = Some(Vec::new());
+        s.search_results = Some(Rc::new(Vec::new()));
         s.searching = true;
+        s.refresh_visible();
         let generation = s.search_gen;
         let cancel = s.search_cancel.flag();
         crate::search::start(root, query, cancel, move |entries, finished| {
@@ -546,6 +651,7 @@ impl PortalApp {
     fn finish_session(&mut self, id: u64, res: ashpd::backend::Result<SelectedFiles>) {
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
             let mut sess = self.sessions.remove(pos);
+            sess.load_cancel.cancel();
             sess.search_cancel.cancel();
             if let Some(prompt) = sess.vfs_prompt.take() {
                 prompt.cancel();
@@ -581,23 +687,57 @@ impl PortalApp {
             sess.sort_reversed,
         );
         self.sessions.push(sess);
-        self.load_session(id, loc, show_hidden, sort, rev);
-        self.read_devices();
+        let is_computer = loc == Location::Computer;
+        if !self.try_preload_session(id) {
+            self.load_session(id, loc, show_hidden, sort, rev);
+        }
+        if !is_computer {
+            self.read_devices();
+        }
     }
 
-    fn apply_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) {
-        for (path, modified, thumb) in batch {
-            let files = self.sessions.iter_mut().flat_map(|s| {
-                s.entries
-                    .iter_mut()
-                    .chain(s.search_results.iter_mut().flatten())
-            });
-            for e in files.filter(|e| {
-                e.path == path && !e.is_dir && crate::thumbnails::mtime_of(e) == modified
-            }) {
-                e.thumbnail = Some(thumb.clone());
+    fn apply_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) -> bool {
+        if batch.is_empty() {
+            return false;
+        }
+        self.thumbnails.insert_batch(&batch);
+        let by_path: HashMap<&Path, (u64, &PathBuf)> = batch
+            .iter()
+            .map(|(path, modified, thumb)| (path.as_path(), (*modified, thumb)))
+            .collect();
+        let batch_parents: HashSet<&Path> = batch
+            .iter()
+            .filter_map(|(path, _, _)| path.parent())
+            .collect();
+        let matches = |e: &FileEntry| -> Option<&PathBuf> {
+            if e.is_dir {
+                return None;
+            }
+            let &(modified, thumb) = by_path.get(e.path.as_path())?;
+            (crate::thumbnails::mtime_of(e) == modified).then_some(thumb)
+        };
+        let mut changed = false;
+        for s in &mut self.sessions {
+            if let Some(preview) = &mut s.preview
+                && let Some(thumb) = matches(&preview.entry)
+            {
+                preview.entry.thumbnail = Some(thumb.clone());
+                changed = true;
+            }
+            let entries_may_match = s
+                .location
+                .as_path()
+                .is_none_or(|dir| batch_parents.contains(dir));
+            let matched = (entries_may_match && s.entries.iter().any(|e| matches(e).is_some()))
+                || s.search_results
+                    .as_deref()
+                    .is_some_and(|r| r.iter().any(|e| matches(e).is_some()));
+            if matched {
+                s.thumb_gen = s.thumb_gen.wrapping_add(1);
+                changed = true;
             }
         }
+        changed
     }
 
     fn vfs_prompt_handler(&self, id: u64) -> crate::vfs::PromptHandler {
@@ -751,9 +891,6 @@ impl PortalApp {
             (s.show_hidden, s.sort_key, s.sort_reversed)
         });
         if let Some((h, k, r)) = params {
-            if loc == Location::Computer {
-                self.read_devices();
-            }
             self.load_session(id, loc, h, k, r);
         }
     }
@@ -810,10 +947,16 @@ impl PortalApp {
             s.sort_key = key;
             s.sort_reversed = rev;
             let folders_first = crate::prefs::folders_first();
-            crate::file_utils::sort_entries(&mut s.entries, key, rev, folders_first);
+            crate::file_utils::sort_entries(
+                Rc::make_mut(&mut s.entries).as_mut_slice(),
+                key,
+                rev,
+                folders_first,
+            );
+            s.load_sort = (key, rev, folders_first);
             if let Some(results) = &mut s.search_results {
                 crate::search::sort_results(
-                    results,
+                    Rc::make_mut(results).as_mut_slice(),
                     root.as_deref(),
                     &query,
                     key,
@@ -821,6 +964,7 @@ impl PortalApp {
                     folders_first,
                 );
             }
+            s.refresh_visible();
             s.select_paths(&kept);
         }
     }
@@ -854,7 +998,7 @@ impl PortalApp {
             let query = s.search_query();
             let root = s.location.as_path().map(Path::to_path_buf);
             let (sort_key, sort_reversed) = (s.sort_key, s.sort_reversed);
-            let results = s.search_results.get_or_insert_with(Vec::new);
+            let results = Rc::make_mut(s.search_results.get_or_insert_with(|| Rc::new(Vec::new())));
             crate::search::merge_results(
                 results,
                 entries,
@@ -864,6 +1008,7 @@ impl PortalApp {
                 sort_reversed,
                 crate::prefs::folders_first(),
             );
+            s.refresh_visible();
             s.select_paths(&kept);
             if finished {
                 s.searching = false;
@@ -894,7 +1039,7 @@ impl PortalApp {
             } else {
                 Modifiers::default()
             };
-            s.selection.press(idx, click_keys);
+            s.selection_mut().press(idx, click_keys);
             if matches!(s.mode, Mode::Save) && !entry.is_dir {
                 s.save_name = entry.display_name.clone();
             }
@@ -919,7 +1064,7 @@ impl PortalApp {
         {
             s.selection_mode = true;
             if !s.selection.is_chosen(idx) {
-                s.selection.press(
+                s.selection_mut().press(
                     idx,
                     Modifiers {
                         control: true,
@@ -935,7 +1080,8 @@ impl PortalApp {
             return;
         };
         let visible = s.visible_entries();
-        let Some(entry) = visible.get(to) else {
+        let entry = visible.get(to).cloned();
+        let Some(entry) = entry else {
             return;
         };
         s.cursor = Some(entry.path.clone());
@@ -943,27 +1089,40 @@ impl PortalApp {
         let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
         let step_keys = if multiple { keys } else { Modifiers::default() };
         if !step_keys.control {
-            s.selection.press(to, step_keys);
+            s.selection_mut().press(to, step_keys);
         }
         if matches!(s.mode, Mode::Save) && !entry.is_dir {
             s.save_name = entry.display_name.clone();
         }
     }
 
-    fn band_select(&mut self, id: u64, band: BandPick) {
+    fn band_select(&mut self, id: u64, band: BandPick) -> bool {
         let Some(s) = self.session_mut(id) else {
-            return;
+            return false;
         };
         if matches!(s.mode, Mode::Open { multiple: true, .. }) {
-            let base = s.band_base.get_or_insert_with(|| s.selection.clone());
-            let mut selection = base.clone();
+            let base = s.band_base.get_or_insert_with(|| Rc::clone(&s.selection));
+            let mut selection = (**base).clone();
             selection.band(band.cells, band.keys);
-            s.selection = selection;
+            let changed = selection != *s.selection;
+            if changed {
+                s.selection = Rc::new(selection);
+            }
             if band.ended {
                 s.band_base = None;
             }
+            changed
         } else if let Some(&first) = band.cells.first() {
-            s.selection.press(first, Modifiers::default());
+            let mut next = (*s.selection).clone();
+            next.press(first, Modifiers::default());
+            if next != *s.selection {
+                s.selection = Rc::new(next);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         }
     }
 
@@ -1006,13 +1165,14 @@ impl PortalApp {
     }
 
     fn toggle_preview(&mut self, id: u64) {
+        let thumbnails = self.thumbnails.clone();
         let to_load = self.session_mut(id).and_then(|s| {
             if s.preview.is_some() {
                 s.preview = None;
                 return None;
             }
             let visible = s.visible_entries();
-            let entry = s
+            let mut entry = s
                 .selection
                 .chosen()
                 .next()
@@ -1021,6 +1181,7 @@ impl PortalApp {
             if entry.is_dir {
                 return None;
             }
+            thumbnails.attach_to(&mut entry);
             s.preview_gen += 1;
             let generation = s.preview_gen;
             s.preview = Some(ChooserPreview {
@@ -1071,7 +1232,7 @@ impl PortalApp {
                 true
             } else if s.selection_mode {
                 s.selection_mode = false;
-                s.selection.clear();
+                s.clear_selection();
                 true
             } else {
                 false
@@ -1086,7 +1247,9 @@ impl PortalApp {
         if let Some(s) = self.session_mut(id)
             && s.load_gen == generation
         {
-            s.entries = entries;
+            s.load_listed = true;
+            s.pending_select.clear();
+            s.entries = Rc::new(entries);
             if s.searched() && s.location.as_path().is_none() {
                 let kept = s.selected_paths();
                 let query = s.search_query();
@@ -1104,15 +1267,80 @@ impl PortalApp {
                     s.sort_reversed,
                     crate::prefs::folders_first(),
                 );
-                s.search_results = Some(hits);
+                s.search_results = Some(Rc::new(hits));
+                s.refresh_visible();
                 s.select_paths(&kept);
+            } else {
+                s.refresh_visible();
             }
             if let Some(made) = s.select_after.take()
                 && let Some(at) = s.visible_entries().iter().position(|e| e.path == made)
             {
-                s.selection.clear();
-                s.selection.press(at, Modifiers::default());
+                s.clear_selection();
+                s.selection_mut().press(at, Modifiers::default());
                 s.cursor = Some(made);
+            }
+        }
+    }
+
+    fn apply_folder_chunk(
+        &mut self,
+        id: u64,
+        generation: u64,
+        chunk: Vec<FileEntry>,
+        finished: bool,
+    ) {
+        if let Some(s) = self.session_mut(id)
+            && s.load_gen == generation
+        {
+            if !s.load_listed {
+                s.load_listed = true;
+                if s.pending_select.is_empty() {
+                    s.pending_select = s.selected_paths();
+                }
+                s.entries = Rc::new(Vec::new());
+            }
+            let mut wanted = s.selected_paths();
+            for path in &s.pending_select {
+                if !wanted.contains(path) {
+                    wanted.push(path.clone());
+                }
+            }
+            if !chunk.is_empty() {
+                let current_sort = (s.sort_key, s.sort_reversed, crate::prefs::folders_first());
+                let target = Rc::make_mut(&mut s.entries);
+                if s.load_sort != current_sort {
+                    target.extend(chunk);
+                    crate::file_utils::sort_entries(
+                        target,
+                        current_sort.0,
+                        current_sort.1,
+                        current_sort.2,
+                    );
+                    s.load_sort = current_sort;
+                } else {
+                    crate::file_utils::merge_sorted_entries(
+                        target,
+                        chunk,
+                        current_sort.0,
+                        current_sort.1,
+                        current_sort.2,
+                    );
+                }
+            }
+            s.refresh_visible();
+            if !wanted.is_empty() {
+                s.select_paths(&wanted);
+            }
+            if finished {
+                s.pending_select.clear();
+                if let Some(made) = s.select_after.take()
+                    && let Some(at) = s.visible_entries().iter().position(|e| e.path == made)
+                {
+                    s.clear_selection();
+                    s.selection_mut().press(at, Modifiers::default());
+                    s.cursor = Some(made);
+                }
             }
         }
     }
@@ -1221,14 +1449,20 @@ impl PortalApp {
             Message::Incoming(slot) => self.accept_incoming(slot),
             Message::ClockFormatChanged(clock_24h) => self.clock_24h = clock_24h,
             Message::CornerScaleChanged(corner_scale) => self.corner_scale = corner_scale,
-            Message::Devices(devices) => self.devices = devices,
+            Message::Devices(devices) => {
+                if *self.devices != devices {
+                    self.devices = Rc::new(devices);
+                }
+            }
             Message::DevicesChanged => {
                 if !self.sessions.is_empty() {
                     self.read_devices();
                 }
             }
             Message::Redraw => {}
-            Message::ThumbnailsReady(batch) => self.apply_thumbnails_ready(batch),
+            Message::ThumbnailsReady(batch) => {
+                let _ = self.apply_thumbnails_ready(batch);
+            }
             Message::ActivateDevice(id, dev) => self.activate_device(id, *dev),
             Message::DeviceMounted(id, mounted) => self.finish_device_mount(id, mounted),
             Message::EjectDevice(id, dev) => {
@@ -1260,10 +1494,11 @@ impl PortalApp {
             }
             Message::VfsDiscovered(entries) => {
                 crate::vfs::set_cached_discovered(entries.clone());
-                let listed = crate::vfs::discovered_file_entries(&entries);
+                let listed = Rc::new(crate::vfs::discovered_file_entries(&entries));
                 for s in &mut self.sessions {
                     if s.location == Location::Network {
-                        s.entries = listed.clone();
+                        s.entries = Rc::clone(&listed);
+                        s.refresh_visible();
                     }
                 }
             }
@@ -1334,6 +1569,9 @@ impl PortalApp {
             Message::FolderLoaded(id, generation, entries) => {
                 self.apply_folder_loaded(id, generation, entries);
             }
+            Message::FolderChunk(id, generation, chunk, finished) => {
+                self.apply_folder_chunk(id, generation, chunk, finished);
+            }
             Message::Zoom(id, inward) => self.zoom_session(id, if inward { 1 } else { -1 }),
             Message::ZoomSteps(id, steps) => self.zoom_session(id, steps),
             Message::ZoomReset(id) => self.reset_zoom(id),
@@ -1366,7 +1604,8 @@ impl PortalApp {
                     && s.active_filter != idx
                 {
                     s.active_filter = idx;
-                    s.selection.clear();
+                    s.refresh_visible();
+                    s.clear_selection();
                     s.band_base = None;
                     s.last_click = None;
                     if let Some(cursor) = &s.cursor
@@ -1386,17 +1625,19 @@ impl PortalApp {
             Message::ExitSelectionMode(id) => {
                 if let Some(s) = self.session_mut(id) {
                     s.selection_mode = false;
-                    s.selection.clear();
+                    s.clear_selection();
                 }
             }
             Message::Step(id, to, keys) => self.step_selection(id, to, keys),
-            Message::BandSelect(id, band) => self.band_select(id, band),
+            Message::BandSelect(id, band) => {
+                let _ = self.band_select(id, band);
+            }
             Message::SelectAll(id) => {
                 if let Some(s) = self.session_mut(id)
                     && matches!(s.mode, Mode::Open { multiple: true, .. })
                 {
                     let len = s.visible_entries().len();
-                    s.selection.all(len);
+                    s.selection_mut().all(len);
                 }
             }
             Message::ActivateSelection(id) => self.activate_selection(id),
@@ -1781,14 +2022,35 @@ impl App for PortalApp {
             }
             return false;
         }
+        if let Message::Devices(devices) = message {
+            if *self.devices == devices {
+                return false;
+            }
+            self.devices = Rc::new(devices);
+            return true;
+        }
+        if let Message::DevicesChanged = message {
+            if !self.sessions.is_empty() {
+                self.read_devices();
+            }
+            return false;
+        }
+        if let Message::ThumbnailsReady(batch) = message {
+            return self.apply_thumbnails_ready(batch);
+        }
+        if let Message::BandSelect(id, band) = message {
+            return self.band_select(id, band);
+        }
         if let Message::WindowChanged { id, width, height } = message {
             if let Some(s) = self.session_mut(id) {
                 let prev_narrow = s.narrow;
                 let prev_stacked = s.footer_stacked();
+                let prev_compact = s.computer_compact();
                 s.window_size = Some((width, height));
                 s.narrow = width < 600.0;
                 return s.narrow != prev_narrow
                     || s.footer_stacked() != prev_stacked
+                    || (s.location == Location::Computer && s.computer_compact() != prev_compact)
                     || s.preview.is_some();
             }
             return false;
@@ -1815,13 +2077,19 @@ impl App for PortalApp {
                 if let Some(parent) = &s.parent {
                     opts = opts.parent(parent);
                 }
-                let body = chooser_body(s, &self.devices, self.clock_24h, self.corner_scale)
-                    .on_close(Message::Cancel(id))
-                    .on_window_change(move |geom| Message::WindowChanged {
-                        id,
-                        width: geom.width,
-                        height: geom.height,
-                    });
+                let body = chooser_body(
+                    s,
+                    &self.devices,
+                    &self.thumbnails,
+                    self.clock_24h,
+                    self.corner_scale,
+                )
+                .on_close(Message::Cancel(id))
+                .on_window_change(move |geom| Message::WindowChanged {
+                    id,
+                    width: geom.width,
+                    height: geom.height,
+                });
                 let clock_24h = self.clock_24h;
                 let corner_scale = self.corner_scale;
                 let sender = self.sender.clone();
@@ -1842,8 +2110,19 @@ impl App for PortalApp {
 }
 
 impl ChooserSession {
+    fn selection_mut(&mut self) -> &mut Selection {
+        Rc::make_mut(&mut self.selection)
+    }
+
+    fn clear_selection(&mut self) {
+        if !self.selection.is_empty() {
+            Rc::make_mut(&mut self.selection).clear();
+        }
+    }
+
     fn reset_for_navigation(&mut self) {
-        self.selection.clear();
+        self.clear_selection();
+        self.pending_select.clear();
         self.selection_mode = false;
         self.cursor = None;
         self.band_base = None;
@@ -1859,6 +2138,7 @@ impl ChooserSession {
         self.search_results = None;
         self.search_open = false;
         self.search_text.clear();
+        self.refresh_visible();
     }
 
     fn search_query(&self) -> crate::search::SearchQuery {
@@ -1884,28 +2164,28 @@ impl ChooserSession {
     }
 
     fn select_paths(&mut self, paths: &[PathBuf]) {
-        let visible = self.visible_entries();
-        let indices: Vec<usize> = visible
+        let indices: Vec<usize> = self
+            .visible
             .iter()
             .enumerate()
             .filter(|(_, e)| paths.contains(&e.path))
             .map(|(i, _)| i)
             .collect();
-        self.selection.clear();
+        self.clear_selection();
         if let Some(&first) = indices.first() {
-            self.selection.press(first, Modifiers::default());
+            self.selection_mut().press(first, Modifiers::default());
             if indices.len() > 1 {
-                self.selection.band(indices, Modifiers::default());
+                self.selection_mut().band(indices, Modifiers::default());
             }
         }
         if let Some(cursor) = &self.cursor
-            && !visible.iter().any(|e| &e.path == cursor)
+            && !self.visible.iter().any(|e| &e.path == cursor)
         {
             self.cursor = None;
         }
     }
 
-    fn visible_entries(&self) -> Vec<FileEntry> {
+    fn refresh_visible(&mut self) {
         let dir_only = matches!(
             self.mode,
             Mode::Open {
@@ -1914,10 +2194,15 @@ impl ChooserSession {
             }
         );
         let filter = self.filters.get(self.active_filter);
-
-        self.search_results
-            .as_ref()
-            .unwrap_or(&self.entries)
+        let source = self.search_results.as_ref().unwrap_or(&self.entries);
+        let passthrough = !dir_only
+            && filter
+                .is_none_or(|f| f.pattern_filters().is_empty() && f.mimetype_filters().is_empty());
+        if passthrough {
+            self.visible = Rc::clone(source);
+            return;
+        }
+        let filtered: Vec<FileEntry> = source
             .iter()
             .filter(|e| {
                 if dir_only && !e.is_dir {
@@ -1932,7 +2217,16 @@ impl ChooserSession {
                 true
             })
             .cloned()
-            .collect()
+            .collect();
+        self.visible = Rc::new(filtered);
+    }
+
+    fn visible_entries(&self) -> &[FileEntry] {
+        self.visible.as_slice()
+    }
+
+    fn visible_entries_rc(&self) -> Rc<Vec<FileEntry>> {
+        Rc::clone(&self.visible)
     }
 }
 
@@ -2155,8 +2449,9 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
         history: vec![start_loc.clone()],
         history_pos: 0,
         location: start_loc,
-        entries: Vec::new(),
-        selection: Selection::default(),
+        entries: Rc::new(Vec::new()),
+        visible: Rc::new(Vec::new()),
+        selection: Rc::new(Selection::default()),
         selection_mode: false,
         cursor: None,
         stepped: 0,
@@ -2184,9 +2479,18 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
         replacing: None,
         replace_agreed: Vec::new(),
         select_after: None,
+        pending_select: Vec::new(),
         preview: None,
         preview_gen: 0,
         load_gen: 0,
+        load_cancel: crate::search::CancelGuard::new(),
+        load_listed: false,
+        load_sort: (
+            vp.chooser_sort_key,
+            vp.chooser_sort_reversed,
+            crate::prefs::folders_first(),
+        ),
+        thumb_gen: 0,
         connect_server: None,
         vfs_prompt: None,
         unlock: None,
@@ -2246,16 +2550,16 @@ fn chooser_toolbar_middle(s: &ChooserSession) -> View<Message> {
 }
 
 fn chooser_sidebar_places(
-    s: &ChooserSession,
+    id: u64,
+    active_location: &Location,
     is_hidden: &impl Fn(&str) -> bool,
 ) -> (Vec<View<Message>>, Vec<View<Message>>) {
-    let id = s.id;
     let place_row = |icon: &str, name: String, location: Location| {
         let key = location.to_uri();
         sidebar_item(
             icon,
             name,
-            s.location == location,
+            *active_location == location,
             Message::Navigate(id, location),
         )
         .key(key)
@@ -2284,14 +2588,14 @@ fn chooser_sidebar_places(
 }
 
 fn chooser_sidebar_devices(
-    s: &ChooserSession,
+    id: u64,
+    active_location: &Location,
     devices: &[DiskDevice],
     is_hidden: &impl Fn(&str) -> bool,
 ) -> Vec<View<Message>> {
     if is_hidden("section:devices") {
         return Vec::new();
     }
-    let id = s.id;
     let use_network = crate::prefs::use_network();
     let mut seen_keys = HashMap::new();
     devices
@@ -2306,7 +2610,7 @@ fn chooser_sidebar_devices(
             let chosen = dev
                 .mount_point
                 .as_ref()
-                .is_some_and(|mp| s.location == Location::Path(mp.clone()));
+                .is_some_and(|mp| *active_location == Location::Path(mp.clone()));
             let row_key = crate::disks::unique_device_key(&dev.id, &mut seen_keys);
             let row = sidebar_item(
                 crate::ui::sidebar::device_symbol(dev),
@@ -2326,21 +2630,21 @@ fn chooser_sidebar_devices(
 }
 
 fn chooser_sidebar_tags(
-    s: &ChooserSession,
+    id: u64,
+    active_location: &Location,
+    opening: bool,
+    sidebar_row: f32,
     is_hidden: &impl Fn(&str) -> bool,
 ) -> Vec<View<Message>> {
-    let opening = matches!(s.mode, Mode::Open { .. });
     if !(opening && crate::prefs::views().use_tags && !is_hidden("section:tags")) {
         return Vec::new();
     }
-    let id = s.id;
-    let sidebar_row = meridian_toolkit::density_metrics().sidebar_row;
     crate::tags::all()
         .into_iter()
         .filter(|tag| !is_hidden(&Location::Tag(tag.name.clone()).to_uri()))
         .map(|tag| {
             let location = Location::Tag(tag.name.clone());
-            let chosen = s.location == location;
+            let chosen = *active_location == location;
             let content = crate::ui::sidebar::tag_content(&tag);
             let item = overlay![if chosen {
                 content.foreground(paint::ACCENT_TEXT)
@@ -2363,24 +2667,77 @@ fn chooser_sidebar_tags(
         .collect()
 }
 
-fn chooser_sidebar(s: &ChooserSession, devices: &[DiskDevice]) -> View<Message> {
+struct ChooserSidebarKey {
+    id: u64,
+    location: Location,
+    opening: bool,
+    devices: Rc<Vec<DiskDevice>>,
+    prefs_gen: u64,
+    bookmarks_gen: u64,
+    user_dirs_gen: u64,
+    density: meridian_toolkit::Density,
+}
+
+impl PartialEq for ChooserSidebarKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.location == other.location
+            && self.opening == other.opening
+            && Rc::ptr_eq(&self.devices, &other.devices)
+            && self.prefs_gen == other.prefs_gen
+            && self.bookmarks_gen == other.bookmarks_gen
+            && self.user_dirs_gen == other.user_dirs_gen
+            && self.density == other.density
+    }
+}
+
+fn render_chooser_sidebar(key: &ChooserSidebarKey) -> View<Message> {
     let hidden = crate::prefs::hidden_places();
-    let is_hidden = |key: &str| hidden.iter().any(|h| h == key);
-    let (places, marked) = chooser_sidebar_places(s, &is_hidden);
-    let disks = chooser_sidebar_devices(s, devices, &is_hidden);
-    let tagged = chooser_sidebar_tags(s, &is_hidden);
-    let mut sections = Vec::new();
-    for (key, title, rows) in [
+    let is_hidden = |k: &str| hidden.iter().any(|h| h == k);
+    let (places, marked) = chooser_sidebar_places(key.id, &key.location, &is_hidden);
+    let disks = chooser_sidebar_devices(key.id, &key.location, key.devices.as_slice(), &is_hidden);
+    let tagged = chooser_sidebar_tags(
+        key.id,
+        &key.location,
+        key.opening,
+        key.density.metrics().sidebar_row,
+        &is_hidden,
+    );
+    let mut sections: Vec<View<Message>> = Vec::new();
+    for (sec_key, title, rows) in [
         ("sec-places", tr!("places"), places),
         ("sec-bookmarks", tr!("bookmarks"), marked),
         ("sec-devices", tr!("devices"), disks),
         ("sec-tags", tr!("tags"), tagged),
     ] {
         if !rows.is_empty() {
-            sections.push((sidebar_title(title).key(key), rows));
+            sections.push(
+                column([sidebar_title(title)].into_iter().chain(rows))
+                    .spacing(SIDEBAR_SPACING)
+                    .animate(Spring::SWIFT)
+                    .key(sec_key)
+                    .into(),
+            );
         }
     }
-    sidebar(sections).expand().into()
+    column(sections).spacing(SIDEBAR_SECTIONS).into()
+}
+
+fn chooser_sidebar(s: &ChooserSession, devices: &Rc<Vec<DiskDevice>>) -> View<Message> {
+    let key = ChooserSidebarKey {
+        id: s.id,
+        location: s.location.clone(),
+        opening: matches!(s.mode, Mode::Open { .. }),
+        devices: Rc::clone(devices),
+        prefs_gen: crate::prefs::generation(),
+        bookmarks_gen: crate::bookmarks::generation(),
+        user_dirs_gen: crate::file_utils::user_dirs_generation(),
+        density: meridian_toolkit::density(),
+    };
+    let content = memo(key, render_chooser_sidebar);
+    sidebar(std::iter::once((content, Vec::new())))
+        .expand()
+        .into()
 }
 
 #[derive(Clone, Copy)]
@@ -2400,11 +2757,16 @@ fn chooser_grid_tile(
     idx: usize,
     chosen: bool,
     style: ChooserGridStyle,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
 ) -> View<Message> {
-    if style.thumbnails {
+    let thumb = style
+        .thumbnails
+        .then(|| thumbnails.thumbnail_for(entry))
+        .flatten();
+    if style.thumbnails && thumb.is_none() {
         crate::thumbnails::want(entry, idx);
     }
-    let ic: View<Message> = crate::ui::views::file_icon(entry, None, style.zoom, 8.0);
+    let ic: View<Message> = crate::ui::views::file_icon(entry, thumb.as_deref(), style.zoom, 8.0);
     let proto = style
         .is_network
         .then_some(entry.protocol_tag.as_deref())
@@ -2452,22 +2814,56 @@ fn chooser_grid_tile(
     tile.key(entry.path.clone()).into()
 }
 
-fn chooser_grid(
-    s: &ChooserSession,
-    visible: Rc<[FileEntry]>,
-    thumbnails: bool,
+struct ChooserGridKey {
+    id: u64,
+    location: Location,
+    search_open: bool,
+    visible: Rc<Vec<FileEntry>>,
+    selection: Rc<Selection>,
+    cursor: Option<PathBuf>,
+    stepped: u64,
+    grid_zoom: u32,
     multiple: bool,
     sel_mode: bool,
     body_top: f32,
-) -> View<Message> {
-    let id = s.id;
-    let sel = s.selection.clone();
-    let cursor = s
+    prefs_gen: u64,
+    icon_gen: u64,
+    thumb_gen: u64,
+    thumbnails: crate::thumbnails::ThumbnailStore,
+    density: meridian_toolkit::Density,
+}
+
+impl PartialEq for ChooserGridKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.location == other.location
+            && self.search_open == other.search_open
+            && Rc::ptr_eq(&self.visible, &other.visible)
+            && Rc::ptr_eq(&self.selection, &other.selection)
+            && self.cursor == other.cursor
+            && self.stepped == other.stepped
+            && self.grid_zoom == other.grid_zoom
+            && self.multiple == other.multiple
+            && self.sel_mode == other.sel_mode
+            && self.body_top.to_bits() == other.body_top.to_bits()
+            && self.prefs_gen == other.prefs_gen
+            && self.icon_gen == other.icon_gen
+            && self.thumb_gen == other.thumb_gen
+            && self.density == other.density
+    }
+}
+
+fn render_chooser_grid(key: &ChooserGridKey) -> View<Message> {
+    let id = key.id;
+    let visible = Rc::clone(&key.visible);
+    let sel = Rc::clone(&key.selection);
+    let thumbs = key.thumbnails.clone();
+    let cursor = key
         .cursor
         .as_ref()
         .and_then(|c| visible.iter().position(|e| &e.path == c));
     #[expect(clippy::cast_precision_loss, reason = "an icon size")]
-    let zoom = s.grid_zoom as f32;
+    let zoom = key.grid_zoom as f32;
     let cell = crate::ui::views::grid_cell(zoom, 0.0);
     let spacing = crate::ui::views::grid_spacing();
     let style = ChooserGridStyle {
@@ -2475,32 +2871,61 @@ fn chooser_grid(
         zoom,
         cell_width: cell.0,
         tile_pad: crate::ui::views::grid_tile_padding(),
-        is_network: s.location == Location::Network,
-        thumbnails,
-        multiple,
-        sel_mode,
+        is_network: key.location == Location::Network,
+        thumbnails: crate::prefs::thumbnails_for(&key.location),
+        multiple: key.multiple,
+        sel_mode: key.sel_mode,
     };
     let grid = lazy_grid(4, visible.len(), cell, move |idx| {
-        chooser_grid_tile(&visible[idx], idx, sel.is_chosen(idx), style)
+        chooser_grid_tile(&visible[idx], idx, sel.is_chosen(idx), style, &thumbs)
     })
     .spacing(spacing)
     .fit_columns(1, 16)
     .on_band(move |band| Message::BandSelect(id, band.into()))
     .on_step(cursor, move |to, keys| Message::Step(id, to, keys))
     .on_key(move |keystroke| chooser_files_key(id, keystroke));
-    let grid = if s.search_open {
+    let grid = if key.search_open {
         grid
     } else {
         grid.autofocus()
     };
     let grid = match cursor {
-        Some(at) => grid.scroll_into_view(at, at, s.stepped),
+        Some(at) => grid.scroll_into_view(at, at, key.stepped),
         None => grid,
     };
     scroll(Axis::Down, grid.margin(Insets::all(spacing)))
-        .scroll_insets(body_top, 0.0)
+        .scroll_insets(key.body_top, 0.0)
         .expand()
         .into()
+}
+
+fn chooser_grid(
+    s: &ChooserSession,
+    visible: Rc<Vec<FileEntry>>,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
+    multiple: bool,
+    sel_mode: bool,
+    body_top: f32,
+) -> View<Message> {
+    let key = ChooserGridKey {
+        id: s.id,
+        location: s.location.clone(),
+        search_open: s.search_open,
+        visible,
+        selection: Rc::clone(&s.selection),
+        cursor: s.cursor.clone(),
+        stepped: s.stepped,
+        grid_zoom: s.grid_zoom,
+        multiple,
+        sel_mode,
+        body_top,
+        prefs_gen: crate::prefs::generation(),
+        icon_gen: crate::custom_icon::generation(),
+        thumb_gen: s.thumb_gen,
+        thumbnails: thumbnails.clone(),
+        density: meridian_toolkit::density(),
+    };
+    memo(key, render_chooser_grid).expand()
 }
 
 fn chooser_sort_items(s: &ChooserSession) -> Vec<MenuItem<Message>> {
@@ -2584,15 +3009,20 @@ fn chooser_list_cell(
     row_chosen: bool,
     row_idx: usize,
     style: ChooserListStyle,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
 ) -> View<Message> {
     match kind {
         Shown::Name => row![
             ..style.sel_mode.then(|| check(row_chosen)),
             {
-                if style.thumbnails {
+                let thumb = style
+                    .thumbnails
+                    .then(|| thumbnails.thumbnail_for(e))
+                    .flatten();
+                if style.thumbnails && thumb.is_none() {
                     crate::thumbnails::want(e, row_idx);
                 }
-                crate::ui::views::file_icon(e, None, style.icon_size, 4.0)
+                crate::ui::views::file_icon(e, thumb.as_deref(), style.icon_size, 4.0)
                     .align(Align::Center, Align::Center)
             },
             label(e.display_name.clone()).ellipsize_in_middle(),
@@ -2656,47 +3086,89 @@ fn chooser_list_columns(searched: bool) -> (Vec<TableColumn<Message>>, Rc<[Shown
     (cols, kinds.into())
 }
 
-fn chooser_list(
-    s: &ChooserSession,
-    visible: Rc<[FileEntry]>,
-    thumbnails: bool,
+struct ChooserListKey {
+    id: u64,
+    location: Location,
+    searched: bool,
+    search_open: bool,
+    visible: Rc<Vec<FileEntry>>,
+    selection: Rc<Selection>,
+    cursor: Option<PathBuf>,
+    stepped: u64,
+    sort_key: SortKey,
+    sort_reversed: bool,
+    list_zoom: u32,
     multiple: bool,
     sel_mode: bool,
     clock_24h: bool,
     body_top: f32,
-) -> View<Message> {
-    let id = s.id;
-    let cursor = s
+    prefs_gen: u64,
+    icon_gen: u64,
+    thumb_gen: u64,
+    thumbnails: crate::thumbnails::ThumbnailStore,
+    density: meridian_toolkit::Density,
+}
+
+impl PartialEq for ChooserListKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.location == other.location
+            && self.searched == other.searched
+            && self.search_open == other.search_open
+            && Rc::ptr_eq(&self.visible, &other.visible)
+            && Rc::ptr_eq(&self.selection, &other.selection)
+            && self.cursor == other.cursor
+            && self.stepped == other.stepped
+            && self.sort_key == other.sort_key
+            && self.sort_reversed == other.sort_reversed
+            && self.list_zoom == other.list_zoom
+            && self.multiple == other.multiple
+            && self.sel_mode == other.sel_mode
+            && self.clock_24h == other.clock_24h
+            && self.body_top.to_bits() == other.body_top.to_bits()
+            && self.prefs_gen == other.prefs_gen
+            && self.icon_gen == other.icon_gen
+            && self.thumb_gen == other.thumb_gen
+            && self.density == other.density
+    }
+}
+
+fn render_chooser_list(key: &ChooserListKey) -> View<Message> {
+    let id = key.id;
+    let visible = Rc::clone(&key.visible);
+    let cursor = key
         .cursor
         .as_ref()
         .and_then(|c| visible.iter().position(|e| &e.path == c));
     #[expect(clippy::cast_precision_loss, reason = "an icon size")]
-    let icon_size = s.list_zoom.clamp(16, 64) as f32;
-    let (cols, kinds) = chooser_list_columns(s.search_results.is_some());
-    let sel = s.selection.clone();
-    let row_sel = sel.clone();
+    let icon_size = key.list_zoom.clamp(16, 64) as f32;
+    let (cols, kinds) = chooser_list_columns(key.searched);
+    let sel = Rc::clone(&key.selection);
+    let row_sel = Rc::clone(&sel);
     let vis_cell = Rc::clone(&visible);
+    let thumbs = key.thumbnails.clone();
     let sorted_by = |kind| kinds.iter().position(|&k| k == kind).unwrap_or(0);
     let sorted = Some(Sorted {
-        column: match s.sort_key {
+        column: match key.sort_key {
             SortKey::Size => sorted_by(Shown::Size),
             SortKey::Modified => sorted_by(Shown::Modified),
             _ => 0,
         },
-        ascending: !s.sort_reversed,
+        ascending: !key.sort_reversed,
     });
     let sorting = Rc::clone(&kinds);
     let style = ChooserListStyle {
-        sel_mode,
-        thumbnails,
+        sel_mode: key.sel_mode,
+        thumbnails: crate::prefs::thumbnails_for(&key.location),
         icon_size,
-        is_network: s.location == Location::Network,
-        clock_24h,
+        is_network: key.location == Location::Network,
+        clock_24h: key.clock_24h,
     };
+    let multiple = key.multiple;
     let tbl = table(cols, visible.len(), move |row_idx, col_idx| {
         let e = &vis_cell[row_idx];
         let kind = kinds.get(col_idx).copied().unwrap_or(Shown::Name);
-        chooser_list_cell(e, kind, row_sel.is_chosen(row_idx), row_idx, style)
+        chooser_list_cell(e, kind, row_sel.is_chosen(row_idx), row_idx, style, &thumbs)
     })
     .sorted(sorted, move |st| {
         let key = match sorting.get(st.column) {
@@ -2721,26 +3193,82 @@ fn chooser_list(
     .scroll_insets(0.0, 8.0)
     .on_band(move |band| Message::BandSelect(id, band.into()))
     .on_step(cursor, move |to, keys| Message::Step(id, to, keys));
-    let tbl = if s.search_open { tbl } else { tbl.autofocus() };
+    let tbl = if key.search_open {
+        tbl
+    } else {
+        tbl.autofocus()
+    };
     let tbl = match cursor {
-        Some(at) => tbl.scroll_into_view(at, at, s.stepped),
+        Some(at) => tbl.scroll_into_view(at, at, key.stepped),
         None => tbl,
     };
     View::from(tbl)
         .on_key(move |keystroke| chooser_files_key(id, keystroke))
         .margin(Insets {
-            top: body_top,
+            top: key.body_top,
             bottom: 0.0,
             ..Insets::default()
         })
 }
 
-fn chooser_computer_area(
+fn chooser_list(
     s: &ChooserSession,
-    devices: &[DiskDevice],
+    visible: Rc<Vec<FileEntry>>,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
+    multiple: bool,
+    sel_mode: bool,
+    clock_24h: bool,
     body_top: f32,
 ) -> View<Message> {
-    let id = s.id;
+    let key = ChooserListKey {
+        id: s.id,
+        location: s.location.clone(),
+        searched: s.search_results.is_some(),
+        search_open: s.search_open,
+        visible,
+        selection: Rc::clone(&s.selection),
+        cursor: s.cursor.clone(),
+        stepped: s.stepped,
+        sort_key: s.sort_key,
+        sort_reversed: s.sort_reversed,
+        list_zoom: s.list_zoom,
+        multiple,
+        sel_mode,
+        clock_24h,
+        body_top,
+        prefs_gen: crate::prefs::generation(),
+        icon_gen: crate::custom_icon::generation(),
+        thumb_gen: s.thumb_gen,
+        thumbnails: thumbnails.clone(),
+        density: meridian_toolkit::density(),
+    };
+    memo(key, render_chooser_list).expand()
+}
+
+struct ChooserComputerKey {
+    id: u64,
+    list_mode: bool,
+    compact_pane: bool,
+    body_top: f32,
+    devices: Rc<Vec<DiskDevice>>,
+    prefs_gen: u64,
+    density: meridian_toolkit::Density,
+}
+
+impl PartialEq for ChooserComputerKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.list_mode == other.list_mode
+            && self.compact_pane == other.compact_pane
+            && self.body_top.to_bits() == other.body_top.to_bits()
+            && Rc::ptr_eq(&self.devices, &other.devices)
+            && self.prefs_gen == other.prefs_gen
+            && self.density == other.density
+    }
+}
+
+fn render_chooser_computer(key: &ChooserComputerKey) -> View<Message> {
+    let id = key.id;
     let actions = crate::ui::views::ComputerActions {
         activate: Rc::new(move |dev: &DiskDevice| {
             Message::ActivateDevice(id, Box::new(dev.clone()))
@@ -2756,24 +3284,42 @@ fn chooser_computer_area(
         connect_server: Some(Message::OpenConnectServer(id)),
         busy_devices: Rc::default(),
     };
-    let content_width = s
-        .window_size
-        .map(|(w, _)| if s.narrow { w } else { (w - 220.0).max(0.0) });
+    let pane_width = key
+        .compact_pane
+        .then_some(crate::ui::views::COMPUTER_GRID_MIN_WIDTH - 1.0);
     crate::ui::views::computer_page(
-        devices,
-        s.view_mode == ViewMode::List,
-        content_width,
+        key.devices.as_slice(),
+        key.list_mode,
+        pane_width,
         crate::ui::views::PaneChrome {
-            top: body_top,
+            top: key.body_top,
             bottom: 0.0,
         },
         actions,
     )
 }
 
+fn chooser_computer_area(
+    s: &ChooserSession,
+    devices: &Rc<Vec<DiskDevice>>,
+    body_top: f32,
+) -> View<Message> {
+    let key = ChooserComputerKey {
+        id: s.id,
+        list_mode: s.view_mode == ViewMode::List,
+        compact_pane: s.computer_compact(),
+        body_top,
+        devices: Rc::clone(devices),
+        prefs_gen: crate::prefs::generation(),
+        density: meridian_toolkit::density(),
+    };
+    memo(key, render_chooser_computer).expand()
+}
+
 fn chooser_list_area(
     s: &ChooserSession,
-    devices: &[DiskDevice],
+    devices: &Rc<Vec<DiskDevice>>,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
     clock_24h: bool,
     multiple: bool,
     sel_mode: bool,
@@ -2783,8 +3329,7 @@ fn chooser_list_area(
         return chooser_computer_area(s, devices, body_top);
     }
     let id = s.id;
-    let visible: Rc<[FileEntry]> = s.visible_entries().into();
-    let thumbnails = crate::prefs::thumbnails_for(&s.location);
+    let visible = s.visible_entries_rc();
     let placeholder_insets = Insets {
         top: body_top,
         ..Insets::default()
@@ -2942,7 +3487,8 @@ fn chooser_page(s: &ChooserSession, content: View<Message>, makes_folders: bool)
 
 fn chooser_body(
     s: &ChooserSession,
-    devices: &[DiskDevice],
+    devices: &Rc<Vec<DiskDevice>>,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
     clock_24h: bool,
     corner_scale: f32,
 ) -> Body<Message> {
@@ -2995,7 +3541,9 @@ fn chooser_body(
     };
     let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
     let sel_mode = multiple && s.selection_mode;
-    let list_area = chooser_list_area(s, devices, clock_24h, multiple, sel_mode, body_top);
+    let list_area = chooser_list_area(
+        s, devices, thumbnails, clock_24h, multiple, sel_mode, body_top,
+    );
     let content: View<Message> = column![
         ..title_bar,
         ..network_bar,
@@ -3023,6 +3571,12 @@ fn chooser_body(
 impl ChooserSession {
     fn footer_stacked(&self) -> bool {
         self.narrow || self.window_size.is_some_and(|(w, _)| w < 760.0)
+    }
+
+    fn computer_compact(&self) -> bool {
+        self.window_size
+            .map(|(w, _)| if self.narrow { w } else { (w - 220.0).max(0.0) })
+            .is_some_and(|w| w < crate::ui::views::COMPUTER_GRID_MIN_WIDTH)
     }
 }
 
@@ -3349,7 +3903,8 @@ mod tests {
             sender,
             next_id: 1,
             sessions: Vec::new(),
-            devices: Vec::new(),
+            devices: Rc::new(Vec::new()),
+            thumbnails: crate::thumbnails::ThumbnailStore::default(),
             clock_24h: true,
             corner_scale: 1.0,
             _rx_task: None,
@@ -3987,6 +4542,7 @@ mod tests {
         };
         let mut session = build_session(1, req);
         configure(&mut session);
+        session.refresh_visible();
         meridian_toolkit::testing::AppDriver::with_size(900.0, 600.0, |sender| {
             let mut inner = PortalApp::headless(sender, None);
             inner.sessions.push(session);
@@ -4005,9 +4561,9 @@ mod tests {
             session.list_zoom = 20;
             let entry = crate::file_utils::inspect_path(&dir.join("alpha.txt"), false)
                 .expect("inspect alpha");
-            session.entries = vec![entry];
+            session.entries = Rc::new(vec![entry]);
             session
-                .selection
+                .selection_mut()
                 .press(0, meridian_toolkit::Modifiers::default());
         })
     }
@@ -4141,7 +4697,7 @@ mod tests {
             ),
             |session| {
                 session.view_mode = ViewMode::List;
-                session.entries = vec![entry];
+                session.entries = Rc::new(vec![entry]);
             },
         );
         assert!(driver.shows(&crate::prefs::date(&afternoon, true)));
@@ -4236,7 +4792,7 @@ mod tests {
                     .expand()
                     .into()
                 } else {
-                    chooser_sidebar(&session, &[])
+                    chooser_sidebar(&session, &Rc::new(Vec::new()))
                 };
                 Body::sidebar(
                     side.on_placed(move |at| {
@@ -4282,10 +4838,13 @@ mod tests {
         };
         let session = build_session(1, req);
         let home_uri = Location::Path(meridian_dirs::home()).to_uri();
-        let (all_places, _) = chooser_sidebar_places(&session, &|_| false);
-        let (without_home, _) = chooser_sidebar_places(&session, &|key| key == home_uri);
+        let (all_places, _) = chooser_sidebar_places(session.id, &session.location, &|_| false);
+        let (without_home, _) =
+            chooser_sidebar_places(session.id, &session.location, &|key| key == home_uri);
         assert_eq!(without_home.len() + 1, all_places.len());
-        let (hidden_section, _) = chooser_sidebar_places(&session, &|key| key == "section:places");
+        let (hidden_section, _) = chooser_sidebar_places(session.id, &session.location, &|key| {
+            key == "section:places"
+        });
         assert!(hidden_section.is_empty());
 
         let removable = DiskDevice {
@@ -4315,17 +4874,28 @@ mod tests {
             subtitle: None,
         };
         assert_eq!(
-            chooser_sidebar_devices(&session, std::slice::from_ref(&removable), &|_| false).len(),
+            chooser_sidebar_devices(
+                session.id,
+                &session.location,
+                std::slice::from_ref(&removable),
+                &|_| false
+            )
+            .len(),
             1
         );
         assert!(
-            chooser_sidebar_devices(&session, std::slice::from_ref(&removable), &|k| {
-                k == "usb-1"
-            })
+            chooser_sidebar_devices(
+                session.id,
+                &session.location,
+                std::slice::from_ref(&removable),
+                &|k| k == "usb-1"
+            )
             .is_empty()
         );
         assert!(
-            chooser_sidebar_devices(&session, &[removable], &|k| k == "section:devices").is_empty()
+            chooser_sidebar_devices(session.id, &session.location, &[removable], &|k| k
+                == "section:devices")
+            .is_empty()
         );
     }
 
@@ -4342,6 +4912,7 @@ mod tests {
             })
             .collect();
         let first_path = entries[0].path.clone();
+        let entries = Rc::new(entries);
 
         let titled = chooser_driver(
             meridian_toolkit::Density::Default,
@@ -4351,8 +4922,8 @@ mod tests {
             |session| {
                 session.view_mode = ViewMode::Grid;
                 session.grid_zoom = 64;
-                session.entries = entries.clone();
-                session.selection.press(0, Modifiers::default());
+                session.entries = Rc::clone(&entries);
+                session.selection_mut().press(0, Modifiers::default());
             },
         );
         let toolbar_h = meridian_toolkit::toolbar_height(titled.with(|app| app.inner.corner_scale));
@@ -4380,8 +4951,8 @@ mod tests {
                 session.title.clear();
                 session.view_mode = ViewMode::Grid;
                 session.grid_zoom = 64;
-                session.entries = entries.clone();
-                session.selection.press(0, Modifiers::default());
+                session.entries = Rc::clone(&entries);
+                session.selection_mut().press(0, Modifiers::default());
             },
         );
         let spacing = crate::ui::views::grid_spacing();
@@ -4416,7 +4987,7 @@ mod tests {
                 session.view_mode = ViewMode::List;
                 session.list_zoom = 20;
                 session.entries = entries;
-                session.selection.press(0, Modifiers::default());
+                session.selection_mut().press(0, Modifiers::default());
             },
         );
         let row_h = crate::ui::views::list_row_height(20.0);
@@ -4594,6 +5165,7 @@ mod tests {
                 chooser_body(
                     session,
                     &self.0.devices,
+                    &self.0.thumbnails,
                     cx.clock_24h(),
                     cx.style().corner_scale,
                 )
@@ -4623,7 +5195,8 @@ mod tests {
             };
             let mut session = build_session(1, req);
             session.view_mode = mode;
-            session.entries = entries.clone();
+            session.entries = Rc::new(entries.clone());
+            session.refresh_visible();
             let mut driver = meridian_toolkit::testing::AppDriver::with_size(900.0, 600.0, |tx| {
                 let mut inner = PortalApp::headless(tx, None);
                 inner.sessions.push(session);
@@ -4659,5 +5232,292 @@ mod tests {
                 "mode={mode:?}: typing after clicking chooser clear must stay in search field"
             );
         }
+    }
+
+    #[test]
+    fn portal_update_changed_gates_duplicate_devices_empty_thumbnails_and_noop_band() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.png");
+        std::fs::write(&photo, b"\x89PNG\r\n\x1a\n").unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let unrelated = other_dir.path().join("other.png");
+        std::fs::write(&unrelated, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default()
+                    .set_current_folder(crate::portal::file_path(dir.path()))
+                    .set_multiple(true),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let _driver = meridian_toolkit::testing::AppDriver::new(|sender| {
+            let mut app = PortalApp::headless(sender, None);
+            assert!(app.update_changed(Message::Incoming(Arc::new(Mutex::new(Some(req))))));
+
+            let id = app.sessions[0].id;
+            assert_eq!(
+                app.sessions[0].entries.len(),
+                1,
+                "local folder preloads synchronously"
+            );
+            let entries_before = Rc::clone(&app.sessions[0].entries);
+            let visible_before = Rc::clone(&app.sessions[0].visible);
+            let mtime = crate::thumbnails::mtime_of(&app.sessions[0].entries[0]);
+
+            assert!(!app.update_changed(Message::Devices(Vec::new())));
+
+            let thumb_other = other_dir.path().join("thumb-other.png");
+            assert!(!app.update_changed(Message::ThumbnailsReady(vec![(
+                unrelated.clone(),
+                1,
+                thumb_other,
+            )])));
+            assert_eq!(app.sessions[0].thumb_gen, 0);
+
+            let thumb_photo = dir.path().join("thumb-photo.png");
+            assert!(app.update_changed(Message::ThumbnailsReady(vec![(
+                photo.clone(),
+                mtime,
+                thumb_photo.clone(),
+            )])));
+            assert_eq!(app.sessions[0].thumb_gen, 1);
+            assert!(Rc::ptr_eq(&app.sessions[0].entries, &entries_before));
+            assert!(Rc::ptr_eq(&app.sessions[0].visible, &visible_before));
+            assert_eq!(
+                app.thumbnails
+                    .thumbnail_for(&app.sessions[0].entries[0])
+                    .as_deref(),
+                Some(thumb_photo.as_path())
+            );
+
+            let band = BandPick {
+                cells: vec![0],
+                keys: Modifiers::default(),
+                ended: false,
+            };
+            assert!(app.update_changed(Message::BandSelect(id, band.clone())));
+            let sel_after_first = Rc::clone(&app.sessions[0].selection);
+            assert!(!app.update_changed(Message::BandSelect(id, band)));
+            assert!(Rc::ptr_eq(&app.sessions[0].selection, &sel_after_first));
+            app
+        });
+    }
+
+    #[test]
+    fn save_name_typing_preserves_visible_entries_and_selection_rc_identity() {
+        use ashpd::desktop::file_chooser::SaveFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Save(
+                SaveFileOptions::default()
+                    .set_current_folder(crate::portal::file_path(dir.path()))
+                    .set_current_name("draft.txt"),
+            ),
+            title: "Save".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        let (entries_rc, visible_rc, sel_rc) = driver.with(|app| {
+            let s = &app.sessions[0];
+            assert_eq!(s.visible.len(), 1);
+            (
+                Rc::clone(&s.entries),
+                Rc::clone(&s.visible),
+                Rc::clone(&s.selection),
+            )
+        });
+
+        driver.send(Message::SaveNameInput(id, "report-2026.txt".into()));
+        driver.with(|app| {
+            let s = &app.sessions[0];
+            assert_eq!(s.save_name, "report-2026.txt");
+            assert!(Rc::ptr_eq(&s.entries, &entries_rc));
+            assert!(Rc::ptr_eq(&s.visible, &visible_rc));
+            assert!(Rc::ptr_eq(&s.selection, &sel_rc));
+        });
+    }
+
+    #[test]
+    fn chooser_merges_streamed_chunks_in_sorted_order_preserving_selection() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = dir.path().join("alpha.txt");
+        let beta = dir.path().join("beta.txt");
+        let gamma = dir.path().join("gamma.txt");
+        for path in [&alpha, &beta, &gamma] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let e_alpha = crate::file_utils::inspect_path(&alpha, false).unwrap();
+        let e_beta = crate::file_utils::inspect_path(&beta, false).unwrap();
+        let e_gamma = crate::file_utils::inspect_path(&gamma, false).unwrap();
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver =
+            meridian_toolkit::testing::AppDriver::new(|sender| PortalApp::headless(sender, None));
+        driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+        let id = driver.with(|app| app.session_ids()[0]);
+        let gen_id = driver.with(|app| app.sessions[0].load_gen);
+
+        driver.send(Message::FolderChunk(
+            id,
+            gen_id + 1,
+            vec![e_gamma.clone()],
+            false,
+        ));
+        assert_eq!(driver.with(|app| app.sessions[0].entries.len()), 3);
+
+        let mut app_driver = meridian_toolkit::testing::AppDriver::new(|sender| {
+            let mut app = PortalApp::headless(sender, None);
+            let (tx, _rx) = oneshot::channel();
+            let req = Request {
+                kind: Kind::Open(
+                    OpenFileOptions::default()
+                        .set_current_folder(crate::portal::file_path(dir.path())),
+                ),
+                title: "Open".into(),
+                parent: None,
+                reply: tx,
+            };
+            let mut s = build_session(1, req);
+            s.sort_key = SortKey::Name;
+            s.sort_reversed = false;
+            s.load_gen = 7;
+            s.load_listed = false;
+            s.load_sort = (SortKey::Name, false, crate::prefs::folders_first());
+            app.sessions.push(s);
+            app
+        });
+
+        app_driver.send(Message::FolderChunk(1, 7, vec![e_gamma], false));
+        app_driver.send(Message::ItemClick(1, 0, Modifiers::default()));
+        app_driver.send(Message::FolderChunk(1, 7, vec![e_alpha, e_beta], true));
+
+        app_driver.with(|app| {
+            let s = &app.sessions[0];
+            let names: Vec<&str> = s.visible.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["alpha.txt", "beta.txt", "gamma.txt"]);
+            assert_eq!(s.selected_paths(), vec![gamma.clone()]);
+        });
+    }
+
+    #[test]
+    fn chooser_persists_selection_when_reloaded_item_arrives_in_later_chunk() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = dir.path().join("alpha.txt");
+        let beta = dir.path().join("beta.txt");
+        let gamma = dir.path().join("gamma.txt");
+        for path in [&alpha, &beta, &gamma] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let e_alpha = crate::file_utils::inspect_path(&alpha, false).unwrap();
+        let e_beta = crate::file_utils::inspect_path(&beta, false).unwrap();
+        let e_gamma = crate::file_utils::inspect_path(&gamma, false).unwrap();
+
+        let mut app_driver = meridian_toolkit::testing::AppDriver::new(|sender| {
+            let mut app = PortalApp::headless(sender, None);
+            let (tx, _rx) = oneshot::channel();
+            let req = Request {
+                kind: Kind::Open(
+                    OpenFileOptions::default()
+                        .set_current_folder(crate::portal::file_path(dir.path())),
+                ),
+                title: "Open".into(),
+                parent: None,
+                reply: tx,
+            };
+            let mut s = build_session(1, req);
+            s.sort_key = SortKey::Name;
+            s.sort_reversed = false;
+            s.entries = Rc::new(vec![e_alpha.clone(), e_beta.clone(), e_gamma.clone()]);
+            s.refresh_visible();
+            s.select_paths(std::slice::from_ref(&gamma));
+            s.load_gen = 9;
+            s.load_listed = false;
+            s.load_sort = (SortKey::Name, false, crate::prefs::folders_first());
+            app.sessions.push(s);
+            app
+        });
+
+        // Chunk 1 omits `gamma.txt`, temporarily emptying selection; chunk 2 restores it.
+        app_driver.send(Message::FolderChunk(1, 9, vec![e_alpha], false));
+        assert!(app_driver.with(|app| app.sessions[0].selected_paths().is_empty()));
+        app_driver.send(Message::FolderChunk(1, 9, vec![e_beta, e_gamma], true));
+
+        app_driver.with(|app| {
+            let s = &app.sessions[0];
+            assert_eq!(s.selected_paths(), vec![gamma]);
+            assert!(s.pending_select.is_empty());
+        });
+    }
+
+    #[test]
+    fn chooser_preloads_only_on_initial_open_not_navigation() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
+
+        let initial_dir = tempfile::tempdir().unwrap();
+        let next_dir = tempfile::tempdir().unwrap();
+        std::fs::write(initial_dir.path().join("first.txt"), "1").unwrap();
+        std::fs::write(next_dir.path().join("second.txt"), "2").unwrap();
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let req = Request {
+            kind: Kind::Open(
+                OpenFileOptions::default()
+                    .set_current_folder(crate::portal::file_path(initial_dir.path())),
+            ),
+            title: "Open".into(),
+            parent: None,
+            reply: reply_tx,
+        };
+        let mut driver = meridian_toolkit::testing::AppDriver::new(|sender| {
+            let mut app = PortalApp::headless(sender, None);
+            app.update(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
+            assert_eq!(
+                app.sessions[0].entries.len(),
+                1,
+                "initial open preloads local directory synchronously"
+            );
+            let id = app.sessions[0].id;
+            app.update(Message::Navigate(
+                id,
+                Location::Path(next_dir.path().to_path_buf()),
+            ));
+            assert!(
+                !app.sessions[0].load_listed,
+                "subsequent navigation must load asynchronously instead of synchronous preload"
+            );
+            app
+        });
+        driver.run_until("async navigation finishes", |d| {
+            d.with(|app| {
+                let s = &app.sessions[0];
+                s.load_listed && s.entries.iter().any(|e| e.name == "second.txt")
+            })
+        });
     }
 }
