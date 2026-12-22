@@ -7,10 +7,10 @@ pub mod scheme;
 pub mod state;
 pub mod uri;
 
-pub const BUS_NAME: &str = "io.github.meridian_de.Spiral.Vfs1";
-pub const OBJECT_PATH: &str = "/io/github/meridian_de/Spiral/Vfs1";
-pub const MANAGER_INTERFACE: &str = "io.github.meridian_de.Spiral.Vfs1.Manager";
-pub const PROMPT_INTERFACE: &str = "io.github.meridian_de.Spiral.Vfs1.Prompt";
+pub const BUS_NAME: &str = "org.hexmoss.Spiral.Vfs1";
+pub const OBJECT_PATH: &str = "/org/hexmoss/Spiral/Vfs1";
+pub const MANAGER_INTERFACE: &str = "org.hexmoss.Spiral.Vfs1.Manager";
+pub const PROMPT_INTERFACE: &str = "org.hexmoss.Spiral.Vfs1.Prompt";
 
 pub use dbus::{
     AuthScope, DiscoveredEntry, ExportEntry, HostKeyStatus, MountInfo, PromptKind, PromptReply,

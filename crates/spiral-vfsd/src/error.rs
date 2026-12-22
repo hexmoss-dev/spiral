@@ -6,7 +6,7 @@ use thiserror::Error;
 use zbus::names::ErrorName;
 use zbus::{DBusError, fdo};
 
-pub const DEVICE_BUSY_ERROR_NAME: &str = "io.github.meridian_de.Spiral.Vfs1.Error.DeviceBusy";
+pub const DEVICE_BUSY_ERROR_NAME: &str = "org.hexmoss.Spiral.Vfs1.Error.DeviceBusy";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {

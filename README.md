@@ -29,7 +29,7 @@ Fedora 44, 45 and Rawhide, from the Copr project
     sudo dnf install spiral
 
 Fedora packages and offline crate archives are also attached to each
-[release](https://github.com/meridian-de/spiral/releases).
+[release](https://github.com/hexmoss-dev/spiral/releases).
 
 ## Building and installing
 

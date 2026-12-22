@@ -561,8 +561,8 @@ impl SpiralApp {
             .version(VERSION)
             .comments(tr!("about-summary"))
             .developer("sachesi")
-            .website("https://github.com/meridian-de/spiral")
-            .issues("https://github.com/meridian-de/spiral/issues")
+            .website("https://github.com/hexmoss-dev/spiral")
+            .issues("https://github.com/hexmoss-dev/spiral/issues")
             .license("GPL-3.0-or-later")
     }
 
@@ -12485,7 +12485,7 @@ mod tests {
     fn desktop_entry_defines_new_window_action() {
         let entry = fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/data/io.github.meridian_de.spiral.desktop"
+            "/data/org.hexmoss.Spiral.desktop"
         ))
         .expect("read spiral desktop entry");
         assert!(

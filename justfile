@@ -7,7 +7,7 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-app_id := "io.github.meridian_de.spiral"
+app_id := "org.hexmoss.Spiral"
 prefix := env("PREFIX", "/usr/local")
 destdir := env("DESTDIR", "")
 # Distributions without /usr/libexec pass their own, e.g. libexec=/usr/lib/spiral.
@@ -53,7 +53,7 @@ check:
     desktop-file-validate data/{{app_id}}.desktop data/{{app_id}}.Desktop.desktop
     test -s data/autostart/{{app_id}}.Desktop.desktop
     sed 's|@libexecdir@|/usr/libexec|' data/xdg-desktop-portal-spiral.desktop.in > {{check_dir}}/portal.desktop && desktop-file-validate {{check_dir}}/portal.desktop
-    for svc in data/{{app_id}}.FileManager1.service.in data/org.freedesktop.impl.portal.desktop.spiral.service.in data/io.github.meridian_de.Spiral.Vfs1.service.in; do grep -q '^\[D-BUS Service\]$' "$svc" && grep -q '^Exec=' "$svc"; done
+    for svc in data/{{app_id}}.FileManager1.service.in data/org.freedesktop.impl.portal.desktop.spiral.service.in data/org.hexmoss.Spiral.Vfs1.service.in; do grep -q '^\[D-BUS Service\]$' "$svc" && grep -q '^Exec=' "$svc"; done
     appstreamcli validate --no-net data/{{app_id}}.metainfo.xml
 
 # Unit tests.
@@ -84,7 +84,7 @@ install:
     install -Dm644 data/spiral-odf.thumbnailer {{datadir}}/thumbnailers/spiral-odf.thumbnailer
     sed 's|@bindir@|{{prefix}}/bin|' data/{{app_id}}.FileManager1.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/{{app_id}}.FileManager1.service
     sed 's|@libexecdir@|{{libexec}}|' data/org.freedesktop.impl.portal.desktop.spiral.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
-    sed 's|@libexecdir@|{{libexec}}|' data/io.github.meridian_de.Spiral.Vfs1.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/io.github.meridian_de.Spiral.Vfs1.service
+    sed 's|@libexecdir@|{{libexec}}|' data/org.hexmoss.Spiral.Vfs1.service.in | install -Dm644 /dev/stdin {{datadir}}/dbus-1/services/org.hexmoss.Spiral.Vfs1.service
     install -Dm644 data/60-spiral-mtp.rules {{udevdir}}/60-spiral-mtp.rules
     sed 's|@libexecdir@|{{libexec}}|' data/xdg-desktop-portal-spiral.desktop.in | install -Dm644 /dev/stdin {{datadir}}/applications/xdg-desktop-portal-spiral.desktop
     for file in {{translations}}; do install -Dm644 $file {{datadir}}/$file; done
@@ -103,7 +103,7 @@ uninstall:
     for icon in {{action_icons}}; do rm -f {{datadir}}/icons/hicolor/scalable/actions/$icon.svg; done
     rm -f {{datadir}}/xdg-desktop-portal/portals/spiral.portal
     rm -f {{datadir}}/thumbnailers/spiral-odf.thumbnailer
-    rm -f {{datadir}}/dbus-1/services/{{app_id}}.FileManager1.service {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service {{datadir}}/dbus-1/services/io.github.meridian_de.Spiral.Vfs1.service
+    rm -f {{datadir}}/dbus-1/services/{{app_id}}.FileManager1.service {{datadir}}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service {{datadir}}/dbus-1/services/org.hexmoss.Spiral.Vfs1.service
     rm -f {{udevdir}}/60-spiral-mtp.rules
     for file in {{translations}}; do rm -f {{datadir}}/$file; done
     update-desktop-database -q {{datadir}}/applications || true

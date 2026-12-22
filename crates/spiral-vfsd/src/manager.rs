@@ -848,7 +848,7 @@ impl VfsManager {
     }
 }
 
-#[interface(name = "io.github.meridian_de.Spiral.Vfs1.Manager")]
+#[interface(name = "org.hexmoss.Spiral.Vfs1.Manager")]
 impl VfsManager {
     async fn mount(
         &self,

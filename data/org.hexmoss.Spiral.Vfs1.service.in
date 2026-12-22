@@ -1,3 +1,3 @@
 [D-BUS Service]
-Name=io.github.meridian_de.Spiral.Vfs1
+Name=org.hexmoss.Spiral.Vfs1
 Exec=@libexecdir@/spiral-vfsd
