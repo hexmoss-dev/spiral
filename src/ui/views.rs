@@ -682,7 +682,7 @@ fn pane_files(
     let body_area: View<Message> = overlay![
         overlay![main_area.expand()]
             .expand()
-            .transition(Spring::SWIFT, filter_clearance_transition_key(pane))
+            .transition_on_resize(Spring::SWIFT, filter_clearance_transition_key(pane))
             .key(("pane-body", pane.id)),
         ..search_filters,
         ..sel_pill
@@ -4297,6 +4297,110 @@ pub(crate) mod tests {
         pane.search_open = false;
         pane.search_filters_height = None;
         assert_eq!(filter_clearance_transition_key(&pane), closed);
+    }
+
+    #[test]
+    fn resizing_across_filter_wrap_updates_clearance_key_and_tile_position() {
+        use meridian_toolkit::surface::{Component, Surface, WindowOptions, window};
+
+        struct ResizeClearanceProbe {
+            pane: PaneState,
+            cut: Rc<HashSet<String>>,
+            dragging: Rc<HashSet<String>>,
+            busy: Rc<HashMap<String, DeviceOp>>,
+        }
+
+        impl Component for ResizeClearanceProbe {
+            type Message = Message;
+
+            fn update(&mut self, msg: Message) {
+                if let Message::SearchFiltersSized(_, _, height) = msg {
+                    self.pane.search_filters_height = (height > 0.0).then_some(height);
+                }
+            }
+
+            fn view(&self, _: &meridian_toolkit::Context) -> Vec<Surface<Message>> {
+                let marks = FileMarks {
+                    cut: &self.cut,
+                    dragging: &self.dragging,
+                    clock_24h: true,
+                };
+                let body = pane_files(
+                    WindowId(1),
+                    0,
+                    true,
+                    &self.pane,
+                    None,
+                    &[],
+                    &self.busy,
+                    marks,
+                    PaneChrome::default(),
+                );
+                vec![window("probe", WindowOptions::new(), body)]
+            }
+        }
+
+        let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
+        pane.view_mode = ViewMode::Grid;
+        pane.grid_zoom = 64;
+        pane.search_open = true;
+        pane.entries = Rc::new(vec![
+            test_file_entry("alpha.txt"),
+            test_file_entry("beta.txt"),
+        ]);
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let mut selection = Selection::default();
+        selection.press(0, ctrl);
+        selection.press(1, ctrl);
+        pane.selection = Rc::new(selection);
+        let first_path = pane.entries[0].path.clone();
+
+        let mut driver =
+            meridian_toolkit::testing::Driver::with_size(640.0, 320.0, |_| ResizeClearanceProbe {
+                pane,
+                cut: Rc::new(HashSet::new()),
+                dragging: Rc::new(HashSet::new()),
+                busy: Rc::new(HashMap::new()),
+            });
+        let wide_key = driver.with(|p| filter_clearance_transition_key(&p.pane));
+        let wide_tile_y = driver
+            .drawn_background_of_key(&first_path)
+            .expect("first tile drawn at wide width")
+            .rect
+            .y;
+
+        driver.resize(260.0, 320.0);
+        let narrow_key = driver.with(|p| filter_clearance_transition_key(&p.pane));
+        let narrow_height = driver
+            .with(|p| p.pane.search_filters_height)
+            .expect("wrapped search filters reported height");
+        let narrow_tile_y = driver
+            .drawn_background_of_key(&first_path)
+            .expect("first tile drawn at narrow width")
+            .rect
+            .y;
+        assert_ne!(
+            wide_key, narrow_key,
+            "resizing across filter wrap must change the resize transition key"
+        );
+        assert!(
+            narrow_tile_y >= FILTER_BAR_TOP + narrow_height + FILTER_BAR_BOTTOM - 0.5,
+            "wrapped tile y={narrow_tile_y} must clear wrapped filter bar height {narrow_height}"
+        );
+        assert!(
+            narrow_tile_y > wide_tile_y + 10.0,
+            "wrapped filter chips must shift grid content downward (wide={wide_tile_y}, narrow={narrow_tile_y})"
+        );
+
+        driver.resize(640.0, 320.0);
+        assert_eq!(
+            driver.with(|p| filter_clearance_transition_key(&p.pane)),
+            wide_key,
+            "widening back above filter wrap must restore the original clearance key"
+        );
     }
 
     fn density_test_pane() -> PaneState {
