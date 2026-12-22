@@ -1510,6 +1510,7 @@ impl SpiralApp {
     fn load_pane(&mut self, win_id: WindowId, tab_idx: usize, pane_idx: usize) {
         self.folder_reads += 1;
         let read = self.folder_reads;
+        let folders_first = crate::prefs::folders_first();
         let (location, show_hidden, sort_key, sort_reversed, generation, cancel, streamed) = {
             let Some(win) = self.win_mut(win_id) else {
                 return;
@@ -1523,6 +1524,7 @@ impl SpiralApp {
             pane.load_cancel.cancel();
             pane.load_cancel = crate::search::CancelGuard::new();
             pane.load_gen = read;
+            pane.load_sort = (pane.sort_key, pane.sort_reversed, folders_first);
             pane.loading = true;
             pane.listed = false;
             pane.stopped = false;
@@ -1614,11 +1616,19 @@ impl SpiralApp {
                     |batch| {
                         held.extend(batch);
                         if streamed && handed.elapsed() >= LIST_HANDOVER {
-                            let _ = found.send_blocking(std::mem::take(&mut held));
+                            let mut chunk = std::mem::take(&mut held);
+                            file_utils::sort_entries(
+                                &mut chunk,
+                                sort_key,
+                                sort_reversed,
+                                folders_first,
+                            );
+                            let _ = found.send_blocking(chunk);
                             handed = Instant::now();
                         }
                     },
                 );
+                file_utils::sort_entries(&mut held, sort_key, sort_reversed, folders_first);
                 (held, error)
             });
             // A folder read at once comes as one; one taking longer shows
@@ -1790,11 +1800,31 @@ impl SpiralApp {
                     e.thumbnail = Some(thumb.clone());
                 }
             }
-            let pane_entries = Rc::make_mut(&mut p.entries);
-            pane_entries.extend(entries);
-            if p.location.as_path().is_some() {
-                let folders_first = crate::prefs::folders_first();
-                file_utils::sort_entries(pane_entries, p.sort_key, p.sort_reversed, folders_first);
+            if !entries.is_empty() {
+                let pane_entries = Rc::make_mut(&mut p.entries);
+                if p.location.as_path().is_some() {
+                    let current_sort = (p.sort_key, p.sort_reversed, crate::prefs::folders_first());
+                    if p.load_sort != current_sort {
+                        pane_entries.extend(entries);
+                        file_utils::sort_entries(
+                            pane_entries,
+                            current_sort.0,
+                            current_sort.1,
+                            current_sort.2,
+                        );
+                        p.load_sort = current_sort;
+                    } else {
+                        file_utils::merge_sorted_entries(
+                            pane_entries,
+                            entries,
+                            current_sort.0,
+                            current_sort.1,
+                            current_sort.2,
+                        );
+                    }
+                } else {
+                    pane_entries.extend(entries);
+                }
             }
             if !finished {
                 p.relist_tree();
@@ -2340,6 +2370,7 @@ impl SpiralApp {
                 pane.sort_reversed,
                 folders_first,
             );
+            pane.load_sort = (pane.sort_key, pane.sort_reversed, folders_first);
             if let Some(res) = &mut pane.search_results {
                 crate::search::sort_results(
                     Rc::make_mut(res).as_mut_slice(),

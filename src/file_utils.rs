@@ -1024,6 +1024,28 @@ pub(crate) fn apply_permutation<T>(slice: &mut [T], order: &[usize]) {
     }
 }
 
+fn cmp_type_precomputed(
+    a: &FileEntry,
+    a_type: &str,
+    b: &FileEntry,
+    b_type: &str,
+    reversed: bool,
+    folders_first: bool,
+) -> Ordering {
+    if folders_first && a.is_dir != b.is_dir {
+        return if a.is_dir {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let ord = a_type
+        .cmp(b_type)
+        .then_with(|| natural_cmp(&a.display_name, &b.display_name));
+    let ord = if reversed { ord.reverse() } else { ord };
+    ord.then_with(|| a.path.cmp(&b.path))
+}
+
 pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, folders_first: bool) {
     if key != SortKey::Type || entries.len() < 2 {
         entries.sort_unstable_by(|a, b| cmp_entries(a, b, key, reversed, folders_first));
@@ -1032,21 +1054,174 @@ pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reversed: bool, fol
     let types = precompute_type_descriptions(entries);
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_unstable_by(|&ia, &ib| {
-        let (a, b) = (&entries[ia], &entries[ib]);
-        if folders_first && a.is_dir != b.is_dir {
-            return if a.is_dir {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
-        }
-        let ord = types[ia]
-            .cmp(&types[ib])
-            .then_with(|| natural_cmp(&a.display_name, &b.display_name));
-        let ord = if reversed { ord.reverse() } else { ord };
-        ord.then_with(|| a.path.cmp(&b.path))
+        cmp_type_precomputed(
+            &entries[ia],
+            &types[ia],
+            &entries[ib],
+            &types[ib],
+            reversed,
+            folders_first,
+        )
     });
     apply_permutation(entries, &order);
+}
+
+/// Merges `incoming` into an already-sorted `target` in `O(N + B)` time,
+/// avoiding repeated full-list sorts during streaming directory loads.
+pub fn merge_sorted_entries(
+    target: &mut Vec<FileEntry>,
+    incoming: Vec<FileEntry>,
+    key: SortKey,
+    reversed: bool,
+    folders_first: bool,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    if key == SortKey::Type {
+        merge_sorted_by_type(target, incoming, reversed, folders_first);
+    } else {
+        merge_sorted_direct(target, incoming, key, reversed, folders_first);
+    }
+}
+
+fn merge_two_sorted(
+    target: &mut Vec<FileEntry>,
+    suffix: Vec<FileEntry>,
+    incoming: Vec<FileEntry>,
+    mut le: impl FnMut(&FileEntry, usize, &FileEntry, usize) -> bool,
+) {
+    target.reserve(suffix.len() + incoming.len());
+    let (mut si, mut ii) = (0usize, 0usize);
+    let mut suffix_iter = suffix.into_iter();
+    let mut incoming_iter = incoming.into_iter();
+    let mut next_s = suffix_iter.next();
+    let mut next_i = incoming_iter.next();
+    while let (Some(se), Some(ie)) = (next_s.as_ref(), next_i.as_ref()) {
+        if le(se, si, ie, ii) {
+            target.push(next_s.take().expect("checked Some"));
+            si += 1;
+            next_s = suffix_iter.next();
+        } else {
+            target.push(next_i.take().expect("checked Some"));
+            ii += 1;
+            next_i = incoming_iter.next();
+        }
+    }
+    if let Some(se) = next_s {
+        target.push(se);
+        target.extend(suffix_iter);
+    }
+    if let Some(ie) = next_i {
+        target.push(ie);
+        target.extend(incoming_iter);
+    }
+}
+
+fn merge_sorted_direct(
+    target: &mut Vec<FileEntry>,
+    mut incoming: Vec<FileEntry>,
+    key: SortKey,
+    reversed: bool,
+    folders_first: bool,
+) {
+    if !incoming
+        .windows(2)
+        .all(|w| cmp_entries(&w[0], &w[1], key, reversed, folders_first) != Ordering::Greater)
+    {
+        incoming.sort_unstable_by(|a, b| cmp_entries(a, b, key, reversed, folders_first));
+    }
+    if target.is_empty() {
+        *target = incoming;
+        return;
+    }
+    if let Some(last) = target.last()
+        && cmp_entries(last, &incoming[0], key, reversed, folders_first) != Ordering::Greater
+    {
+        target.extend(incoming);
+        return;
+    }
+    let split = target.partition_point(|e| {
+        cmp_entries(e, &incoming[0], key, reversed, folders_first) != Ordering::Greater
+    });
+    let suffix: Vec<FileEntry> = target.drain(split..).collect();
+    merge_two_sorted(target, suffix, incoming, |se, _, ie, _| {
+        cmp_entries(se, ie, key, reversed, folders_first) != Ordering::Greater
+    });
+}
+
+fn merge_sorted_by_type(
+    target: &mut Vec<FileEntry>,
+    mut incoming: Vec<FileEntry>,
+    reversed: bool,
+    folders_first: bool,
+) {
+    let mut incoming_types = precompute_type_descriptions(&incoming);
+    let already_sorted = (1..incoming.len()).all(|i| {
+        cmp_type_precomputed(
+            &incoming[i - 1],
+            &incoming_types[i - 1],
+            &incoming[i],
+            &incoming_types[i],
+            reversed,
+            folders_first,
+        ) != Ordering::Greater
+    });
+    if !already_sorted {
+        let mut order: Vec<usize> = (0..incoming.len()).collect();
+        order.sort_unstable_by(|&ia, &ib| {
+            cmp_type_precomputed(
+                &incoming[ia],
+                &incoming_types[ia],
+                &incoming[ib],
+                &incoming_types[ib],
+                reversed,
+                folders_first,
+            )
+        });
+        apply_permutation(&mut incoming, &order);
+        apply_permutation(&mut incoming_types, &order);
+    }
+    if target.is_empty() {
+        *target = incoming;
+        return;
+    }
+    let first_type = &incoming_types[0];
+    if let Some(last) = target.last()
+        && cmp_type_precomputed(
+            last,
+            &last.type_description(),
+            &incoming[0],
+            first_type,
+            reversed,
+            folders_first,
+        ) != Ordering::Greater
+    {
+        target.extend(incoming);
+        return;
+    }
+    let split = target.partition_point(|e| {
+        cmp_type_precomputed(
+            e,
+            &e.type_description(),
+            &incoming[0],
+            first_type,
+            reversed,
+            folders_first,
+        ) != Ordering::Greater
+    });
+    let suffix: Vec<FileEntry> = target.drain(split..).collect();
+    let suffix_types = precompute_type_descriptions(&suffix);
+    merge_two_sorted(target, suffix, incoming, |se, si, ie, ii| {
+        cmp_type_precomputed(
+            se,
+            &suffix_types[si],
+            ie,
+            &incoming_types[ii],
+            reversed,
+            folders_first,
+        ) != Ordering::Greater
+    });
 }
 
 /// Find an executable in `PATH`.
@@ -1300,5 +1475,77 @@ mod tests {
         assert!(full_date(&afternoon, false).ends_with(", 2:35 PM"));
         assert_eq!(relative_date(&afternoon, true), "14:35");
         assert_eq!(relative_date(&afternoon, false), "2:35 PM");
+    }
+
+    #[test]
+    fn merge_sorted_entries_matches_single_pass_sort_across_all_keys_and_batches() {
+        let make = |name: &str, is_dir: bool, size: u64, mime: &str, sec: i64| FileEntry {
+            path: PathBuf::from(format!("/tmp/merge/{name}")),
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            is_dir,
+            size,
+            mime_type: mime.to_owned(),
+            modified: Some(Timestamp::from_second(sec).unwrap()),
+            trash_deleted: Some(Timestamp::from_second(sec + 5).unwrap()),
+            ..FileEntry::default()
+        };
+        let all = vec![
+            make("file10.txt", false, 300, "text/plain", 500),
+            make("dir_b", true, 0, "inode/directory", 200),
+            make("file2.png", false, 150, "image/png", 900),
+            make("dir_a", true, 0, "inode/directory", 800),
+            make("archive.tar", false, 150, "application/x-tar", 100),
+            make("file1.txt", false, 999, "text/plain", 400),
+            make("notes.md", false, 20, "text/markdown", 700),
+            make("dir_c", true, 0, "inode/directory", 300),
+        ];
+
+        for key in [
+            SortKey::Name,
+            SortKey::Size,
+            SortKey::Type,
+            SortKey::Modified,
+            SortKey::Trashed,
+        ] {
+            for reversed in [false, true] {
+                for folders_first in [false, true] {
+                    let mut expected = all.clone();
+                    sort_entries(&mut expected, key, reversed, folders_first);
+
+                    // Pre-sorted batches (streaming worker path)
+                    let mut streamed = Vec::new();
+                    for chunk in all.chunks(3) {
+                        let mut batch = chunk.to_vec();
+                        sort_entries(&mut batch, key, reversed, folders_first);
+                        merge_sorted_entries(&mut streamed, batch, key, reversed, folders_first);
+                    }
+                    let got_names: Vec<&str> = streamed.iter().map(|e| e.name.as_str()).collect();
+                    let exp_names: Vec<&str> = expected.iter().map(|e| e.name.as_str()).collect();
+                    assert_eq!(
+                        got_names, exp_names,
+                        "pre-sorted merge mismatch for {key:?} rev={reversed} ff={folders_first}"
+                    );
+
+                    // Unsorted incoming batches (fallback path, e.g. mid-stream sort change)
+                    let mut unsorted_merged = Vec::new();
+                    for chunk in all.chunks(3) {
+                        merge_sorted_entries(
+                            &mut unsorted_merged,
+                            chunk.to_vec(),
+                            key,
+                            reversed,
+                            folders_first,
+                        );
+                    }
+                    let unsorted_names: Vec<&str> =
+                        unsorted_merged.iter().map(|e| e.name.as_str()).collect();
+                    assert_eq!(
+                        unsorted_names, exp_names,
+                        "unsorted merge mismatch for {key:?} rev={reversed} ff={folders_first}"
+                    );
+                }
+            }
+        }
     }
 }

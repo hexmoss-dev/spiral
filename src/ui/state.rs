@@ -327,6 +327,8 @@ pub struct PaneState {
     /// Former cursor row index saved across an in-place reload when items move or vanish.
     pub reload_anchor: Option<usize>,
     pub load_gen: u64,
+    /// Sort order `(sort_key, sort_reversed, folders_first)` currently held by `entries`.
+    pub load_sort: (SortKey, bool, bool),
     /// Whether the folder being read has handed over any of it yet: until
     /// then what it showed before stays.
     pub listed: bool,
@@ -450,6 +452,7 @@ impl PaneState {
             navigating: true,
             reload_anchor: None,
             load_gen: 0,
+            load_sort: (sort_key, sort_reversed, crate::prefs::folders_first()),
             listed: false,
             listed_at: None,
             stopped: false,
