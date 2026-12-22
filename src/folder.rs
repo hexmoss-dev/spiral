@@ -28,8 +28,12 @@ pub fn load(
 
     let (mut entries, error) = match location {
         Location::Path(dir) => load_directory(dir, show_hidden, read_tags, count_items),
-        Location::Trash => (crate::trash::list(), None),
+        Location::Trash => {
+            crate::thumbnails::warm_index();
+            (crate::trash::list(), None)
+        }
         Location::Recent => {
+            crate::thumbnails::warm_index();
             let list = crate::recent::list()
                 .into_iter()
                 .filter_map(|item| file_utils::inspect_path(&item.path, read_tags))
@@ -37,6 +41,7 @@ pub fn load(
             (list, None)
         }
         Location::Favorites => {
+            crate::thumbnails::warm_index();
             let list = crate::starred::paths()
                 .into_iter()
                 .filter_map(|p| file_utils::inspect_path(&p, read_tags))
@@ -44,6 +49,7 @@ pub fn load(
             (list, None)
         }
         Location::Tag(tag) => {
+            crate::thumbnails::warm_index();
             let list = crate::tags::files_with_tag(tag)
                 .into_iter()
                 .filter_map(|p| file_utils::inspect_path(&p, read_tags))
@@ -149,6 +155,7 @@ impl DirReadCtx {
             && !entry.is_broken_symlink
             && entry.thumbnail.is_none()
             && self.thumb_checks < INLINE_THUMBNAIL_CHECK_LIMIT
+            && crate::thumbnails::can_thumbnail(&entry.mime_type)
         {
             self.thumb_checks += 1;
             entry.thumbnail = crate::thumbnails::cached_png_for_entry(&entry);

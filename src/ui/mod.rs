@@ -324,7 +324,6 @@ impl SpiralApp {
     }
 
     fn started(sender: Sender<Message>, display: Option<Display>, file_manager: bool) -> Self {
-        crate::sandbox::check();
         let thumbnails = sender.clone();
         crate::thumbnails::serve(Box::new(move |batch| {
             thumbnails.send(Message::ThumbnailsReady(batch));
