@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.25.1
+Version:        0.26.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Tue Dec 22 2026 sachesi <xsachesi@pm.me> - 0.26.0-1
+- Release 0.26.0 against meridian-* 0.7.0 crates
+- Flow folder views beneath the floating toolbar, align file chooser layout, and tint sculpted satin icon with session accent
+- Rank shallow prefix search matches first, preload startup folders, lock desktop card windows, and deduplicate shared mount ids
+
 * Fri Dec 18 2026 sachesi <xsachesi@pm.me> - 0.25.1-1
 - Release 0.25.1 against meridian-drives and meridian-toolkit 0.6.1 crates
 - Restore internal data partitions in sidebar and computer view while keeping internal drives off the desktop
