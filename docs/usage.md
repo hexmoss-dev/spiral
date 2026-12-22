@@ -77,7 +77,7 @@ folder is left out unless its entry has the `x-gvfs-show` option.
 The summary at the top can be turned off with "Summary", under the same switch in
 Preferences.
 
-Under the same switch, "Open New Windows At" makes Computer the place a window opened
+Under the same switch, "Start New Windows At" makes Computer the place a window opened
 without a location starts: Spiral started without a folder, or Ctrl+N. Folders opened from
 other programs still open where they are, and new tabs at the current location. Turned
 off, windows start at Home again. File dialogs start where the program asks, or at Home,
@@ -323,7 +323,8 @@ never does.
 The menu of a file opened that way has "Select", which starts selection mode with that file
 selected. A tap then adds a file to the selection or takes it out again, and a bar under
 the view says what is selected, with Cut, Copy, Move to Trash and the rest of the menu
-behind the last button. Cancel, or taking out the last file, ends it.
+behind the last button. Selection mode stays active even with zero items selected until you
+dismiss it with Cancel, Escape, Ctrl+Shift+S, or the window menu.
 
 When the window is narrow enough for the sidebar to fold away, a finger swiped in from
 the edge brings it out and a swipe back puts it away; a touchpad is left out of this, so
@@ -334,9 +335,10 @@ scrolling sideways never pulls the sidebar out.
 Space shows the selected file without opening an application, and closes the preview
 again; Escape closes it too. It takes one file: with several selected, Space does
 nothing. Pictures and text files are drawn by Spiral itself, and PDFs a page at a time.
-Text is shown as it is, in a monospace font and without colors, with the lines numbered
-down the side. Lines are not wrapped, since source is read the way it was written, and long
-ones scroll sideways. The Left and Right arrows walk through the folder without leaving the
+Text and source files are shown in a read-only monospace view with syntax highlighting
+matching the active light or dark appearance and line numbers down the side. Lines are not
+wrapped, since source is read the way it was written, and long ones scroll sideways. The
+Left and Right arrows walk through the folder without leaving the
 preview, Page Up and Page Down turn the pages of a PDF, and Return hands the file to its
 application. The preview has no close button: it is a preview, and the keys that opened it
 close it again. Video and sound are not played; they show their thumbnail, or their icon

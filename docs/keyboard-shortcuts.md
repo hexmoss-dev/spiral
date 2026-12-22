@@ -34,6 +34,7 @@ Ctrl+? shows this list inside the application.
 | F9 | Sidebar |
 | Ctrl+A | Select all |
 | Ctrl+S | Select the items matching a pattern |
+| Ctrl+Shift+S | Selection mode |
 | Ctrl+Shift+I | Invert the selection |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
 | Ctrl+Shift+C, Ctrl+Shift+X | Copy, move to the other pane |
