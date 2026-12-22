@@ -108,8 +108,11 @@ thread_local! {
     static LIMIT: Cell<usize> = Cell::new(max_parallel());
 }
 
+/// Upper bound on cached MIME subclass verdicts in `ThumbnailerIndex`.
+const MAX_MIME_VERDICTS: usize = 512;
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static THUMBNAILERS: OnceLock<Vec<Thumbnailer>> = OnceLock::new();
+static THUMBNAILERS: OnceLock<ThumbnailerIndex> = OnceLock::new();
 
 /// Has thumbnails found or made from here on told through `told`.
 pub(crate) fn serve(told: Told) {
@@ -139,7 +142,11 @@ pub(crate) fn cached_for_file(path: &Path) -> Option<(u64, u64, Option<PathBuf>)
 /// Returns any valid cached freedesktop thumbnail PNG already on disk for `entry`
 /// without spawning a thumbnailer.
 pub(crate) fn cached_png_for_entry(entry: &FileEntry) -> Option<PathBuf> {
-    if entry.is_dir || entry.is_broken_symlink || entry.thumbnail.is_some() {
+    if entry.is_dir
+        || entry.is_broken_symlink
+        || entry.thumbnail.is_some()
+        || !can_thumbnail(&entry.mime_type)
+    {
         return None;
     }
     let uri = uri_of_path(&entry.path);
@@ -147,6 +154,39 @@ pub(crate) fn cached_png_for_entry(entry: &FileEntry) -> Option<PathBuf> {
         Cached::Png(png) => Some(png),
         Cached::Failed | Cached::Missing => None,
     }
+}
+
+/// Warms the thumbnailer MIME index on a worker thread so main-thread checks
+/// never touch the disk.
+pub(crate) fn warm_index() {
+    let _ = thumbnailer_index();
+}
+
+/// Whether `content_type` has a built-in or installed thumbnailer.
+pub(crate) fn can_thumbnail(content_type: &str) -> bool {
+    is_builtin_thumbnailable(content_type) || thumbnailer_index().supports(content_type)
+}
+
+fn is_bundled_video(content_type: &str) -> bool {
+    matches!(
+        content_type,
+        "video/mp4" | "video/quicktime" | "video/x-m4v"
+    )
+}
+
+fn is_builtin_thumbnailable(content_type: &str) -> bool {
+    is_bundled_video(content_type)
+        || image::ImageFormat::from_mime_type(content_type).is_some_and(|f| f.reading_enabled())
+        || crate::appimage::readable(content_type)
+}
+
+fn may_thumbnail_now(content_type: &str) -> bool {
+    if is_builtin_thumbnailable(content_type) {
+        return true;
+    }
+    THUMBNAILERS
+        .get()
+        .is_none_or(|index| index.supports(content_type))
 }
 
 fn bump_queued_job(q: &mut Queue, key: &Key, at: usize, round: u64, custom_icon: bool) {
@@ -251,7 +291,11 @@ fn flush_ready() {
 /// already in the cache comes as soon as it is found; what has to be made waits for a
 /// thumbnailer, the rows built last first and, among them, the one nearest the top.
 pub(crate) fn want(entry: &FileEntry, at: usize) {
-    if entry.is_dir || entry.is_broken_symlink || entry.thumbnail.is_some() {
+    if entry.is_dir
+        || entry.is_broken_symlink
+        || entry.thumbnail.is_some()
+        || !may_thumbnail_now(&entry.mime_type)
+    {
         return;
     }
     let key = (entry.path.clone(), mtime_of(entry), entry.size);
@@ -343,6 +387,9 @@ fn spawn_cache_probe_job(job: Job) {
     meridian_loop::Task::start(async move {
         let key = job.key.clone();
         let probed = blocking::unblock(move || {
+            if !job.custom_icon && !can_thumbnail(&job.content_type) {
+                return (job, Cached::Failed);
+            }
             let uri = uri_of_path(&job.key.0);
             let cached = cached_thumbnail(&uri, job.key.1);
             (job, cached)
@@ -506,13 +553,33 @@ fn drawn_aside(png: &Path) -> Option<PathBuf> {
     Some(copy)
 }
 
-/// Path in `$XDG_CACHE_HOME/thumbnails/large` where a thumbnail for `uri` lives.
-pub fn cache_path(uri: &str) -> PathBuf {
-    thumbnail_dir("large").join(cache_name(uri))
+struct CacheDirs {
+    root: PathBuf,
+    fail: PathBuf,
+    large: PathBuf,
+    xx_large: PathBuf,
+    x_large: PathBuf,
+    normal: PathBuf,
 }
 
-fn thumbnail_dir(size: &str) -> PathBuf {
-    meridian_dirs::cache_home().join("thumbnails").join(size)
+fn cache_dirs() -> &'static CacheDirs {
+    static DIRS: OnceLock<CacheDirs> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let root = meridian_dirs::cache_home().join("thumbnails");
+        CacheDirs {
+            fail: root.join("fail").join("spiral"),
+            large: root.join("large"),
+            xx_large: root.join("xx-large"),
+            x_large: root.join("x-large"),
+            normal: root.join("normal"),
+            root,
+        }
+    })
+}
+
+/// Path in `$XDG_CACHE_HOME/thumbnails/large` where a thumbnail for `uri` lives.
+pub fn cache_path(uri: &str) -> PathBuf {
+    cache_dirs().large.join(cache_name(uri))
 }
 
 fn cache_name(uri: &str) -> String {
@@ -534,16 +601,21 @@ enum Cached {
 }
 
 fn cached_thumbnail(uri: &str, mtime: u64) -> Cached {
+    let dirs = cache_dirs();
     let name = cache_name(uri);
+    let large = dirs.large.join(&name);
+    if stamped_for(&large, mtime) {
+        return Cached::Png(large);
+    }
     // A file that has already defeated a thumbnailer is not handed to one again on every
     // start. Only Spiral's own notes count: the spec keeps them per program because
     // programs draw with different tools, and a file another program gave up on before a
     // codec was installed is not one this one cannot draw.
-    if stamped_for(&fail_path(&name), mtime) {
+    if stamped_for(&dirs.fail.join(&name), mtime) {
         return Cached::Failed;
     }
-    for size in ["xx-large", "x-large", "large", "normal"] {
-        let png = thumbnail_dir(size).join(&name);
+    for dir in [&dirs.xx_large, &dirs.x_large, &dirs.normal] {
+        let png = dir.join(&name);
         if stamped_for(&png, mtime) {
             return Cached::Png(png);
         }
@@ -567,7 +639,7 @@ fn still(path: &Path, mtime: u64, size: u64) -> bool {
 }
 
 fn fail_path(name: &str) -> PathBuf {
-    thumbnail_dir("fail").join("spiral").join(name)
+    cache_dirs().fail.join(name)
 }
 
 /// Leave a note that this file cannot be drawn, so the next run does not try again. The
@@ -655,24 +727,19 @@ enum Failure {
 /// no other way: decoding in this process would put an untrusted file in front of a
 /// decoder with the whole session behind it.
 fn commands_for(content_type: &str) -> Vec<Vec<String>> {
-    let appimage = crate::appimage::readable(content_type);
-    let mp4_video = matches!(
-        content_type,
-        "video/mp4" | "video/quicktime" | "video/x-m4v"
-    );
-    let own = appimage
-        || mp4_video
-        || image::ImageFormat::from_mime_type(content_type).is_some_and(|f| f.reading_enabled());
-    let helper = own.then(bundled_helper).flatten().map(|helper| {
-        let mut argv = vec![helper.to_string_lossy().into_owned()];
-        if appimage {
-            argv.push("--appimage".into());
-        } else if mp4_video {
-            argv.push("--video".into());
-        }
-        argv.extend(["%i", "%o", "%s"].map(String::from));
-        argv
-    });
+    let helper = is_builtin_thumbnailable(content_type)
+        .then(bundled_helper)
+        .flatten()
+        .map(|helper| {
+            let mut argv = vec![helper.to_string_lossy().into_owned()];
+            if crate::appimage::readable(content_type) {
+                argv.push("--appimage".into());
+            } else if is_bundled_video(content_type) {
+                argv.push("--video".into());
+            }
+            argv.extend(["%i", "%o", "%s"].map(String::from));
+            argv
+        });
     helper
         .into_iter()
         .chain(
@@ -918,7 +985,7 @@ fn expand(arg: &str, codes: &[(char, &str)]) -> String {
 /// way into the thumbnail folders made before: a thumbnail shows what the file it was
 /// made from holds, and the spec has the cache 0700 and its files 0600.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    private_dir_in(&meridian_dirs::cache_home().join("thumbnails"), dir)
+    private_dir_in(&cache_dirs().root, dir)
 }
 
 fn private_dir_in(root: &Path, dir: &Path) -> std::io::Result<()> {
@@ -961,12 +1028,70 @@ struct Thumbnailer {
     mime_types: Vec<String>,
 }
 
+struct ThumbnailerIndex {
+    entries: Vec<Thumbnailer>,
+    exact_mimes: HashSet<String>,
+    unique_mimes: Vec<String>,
+    verdicts: std::sync::Mutex<HashMap<String, bool>>,
+}
+
+impl ThumbnailerIndex {
+    fn from_entries(entries: Vec<Thumbnailer>) -> Self {
+        let mut exact_mimes = HashSet::new();
+        let mut unique_mimes = Vec::new();
+        for entry in &entries {
+            for mime in &entry.mime_types {
+                if exact_mimes.insert(mime.clone()) {
+                    unique_mimes.push(mime.clone());
+                }
+            }
+        }
+        Self {
+            entries,
+            exact_mimes,
+            unique_mimes,
+            verdicts: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn supports(&self, content_type: &str) -> bool {
+        if self.exact_mimes.is_empty() {
+            return false;
+        }
+        if self.exact_mimes.contains(content_type) {
+            return true;
+        }
+        if let Ok(guard) = self.verdicts.lock()
+            && let Some(&matched) = guard.get(content_type)
+        {
+            return matched;
+        }
+        let db = crate::file_utils::mime_db();
+        let matched = self
+            .unique_mimes
+            .iter()
+            .any(|declared| db.is_a(content_type, declared));
+        if let Ok(mut guard) = self.verdicts.lock() {
+            if guard.len() >= MAX_MIME_VERDICTS && !guard.contains_key(content_type) {
+                guard.clear();
+            }
+            guard.insert(content_type.to_owned(), matched);
+        }
+        matched
+    }
+}
+
+fn thumbnailer_index() -> &'static ThumbnailerIndex {
+    THUMBNAILERS
+        .get_or_init(|| ThumbnailerIndex::from_entries(load_thumbnailers(&thumbnailer_dirs())))
+}
+
 /// Every system entry claiming the type, in the order they are tried. Runs on a worker
 /// thread: the entries are read from disk the first time.
 fn thumbnailers_for(content_type: &str) -> Vec<&'static Thumbnailer> {
     let db = crate::file_utils::mime_db();
-    THUMBNAILERS
-        .get_or_init(|| load_thumbnailers(&thumbnailer_dirs()))
+    thumbnailer_index()
+        .entries
         .iter()
         .filter(|t| t.mime_types.iter().any(|m| db.is_a(content_type, m)))
         .collect()
@@ -1372,5 +1497,49 @@ mod tests {
             "cached thumbnail must be delivered even while bubblewrap generation slots are saturated"
         );
         QUEUE.with(|q| *q.borrow_mut() = Queue::default());
+    }
+
+    #[test]
+    fn thumbnailer_index_filters_non_thumbnailable_mimes_and_matches_configured_entries() {
+        let index = ThumbnailerIndex::from_entries(vec![Thumbnailer {
+            argv: vec!["pdf-thumb".into(), "%i".into(), "%o".into()],
+            mime_types: vec!["application/pdf".into(), "application/postscript".into()],
+        }]);
+        assert!(index.supports("application/pdf"));
+        assert!(index.supports("application/postscript"));
+        assert!(!index.supports("text/plain"));
+        assert!(!index.supports("text/x-rust"));
+        assert!(!index.supports("application/json"));
+        assert!(!index.supports("inode/directory"));
+
+        assert!(is_builtin_thumbnailable("image/png"));
+        assert!(is_builtin_thumbnailable("image/jpeg"));
+        assert!(is_builtin_thumbnailable("video/mp4"));
+        assert!(!is_builtin_thumbnailable("text/plain"));
+        assert!(!is_builtin_thumbnailable("application/toml"));
+    }
+
+    #[test]
+    fn want_skips_non_thumbnailable_files_without_queueing_probes() {
+        warm_index();
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("notes.txt");
+        fs::write(&note, b"plain text").unwrap();
+        let entry = crate::file_utils::inspect_path(&note, false).unwrap();
+        assert!(!can_thumbnail(&entry.mime_type));
+
+        QUEUE.with(|q| *q.borrow_mut() = Queue::default());
+        want(&entry, 0);
+        QUEUE.with(|q| {
+            let q = q.borrow();
+            assert!(
+                q.asked.is_empty(),
+                "non-thumbnailable file must not enter asked set"
+            );
+            assert!(
+                q.cache_waiting.is_empty(),
+                "non-thumbnailable file must not enqueue cache probe"
+            );
+        });
     }
 }

@@ -15,26 +15,65 @@ pub(crate) struct Sandbox {
     pub seccomp: std::fs::File,
 }
 
-/// Try the sandbox once at startup and say what is wrong with it if anything is.
-pub fn check() {
-    meridian_loop::Task::start(async {
-        if let Some(trouble) = blocking::unblock(trouble).await {
-            tracing::warn!(
-                "the bubblewrap sandbox does not work here, so thumbnails, previews of \
-                 PDFs and archive operations are turned off: {trouble}"
-            );
-        }
-    })
-    .detach();
-}
-
 enum ProcSupport {
     Mounted,
     Omitted,
-    Failed(String),
+    Failed,
 }
 
 static PROC_SUPPORT: std::sync::OnceLock<ProcSupport> = std::sync::OnceLock::new();
+static BWRAP_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+static SECCOMP_BPF: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+
+const DENIED_SYSCALLS: &[&str] = &[
+    "syslog",
+    "uselib",
+    "acct",
+    "modify_ldt",
+    "quotactl",
+    "add_key",
+    "keyctl",
+    "request_key",
+    "move_pages",
+    "mbind",
+    "get_mempolicy",
+    "set_mempolicy",
+    "migrate_pages",
+    "unshare",
+    "mount",
+    "umount2",
+    "pivot_root",
+    "chroot",
+    "setns",
+    "ptrace",
+    "personality",
+    "perf_event_open",
+    "bpf",
+    "kexec_load",
+    "kexec_file_load",
+    "open_by_handle_at",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "swapon",
+    "swapoff",
+    "sethostname",
+    "setdomainname",
+    "reboot",
+    "vhangup",
+    "userfaultfd",
+    "process_vm_readv",
+    "process_vm_writev",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+];
+
+fn bwrap_path() -> Option<&'static std::path::Path> {
+    BWRAP_PATH
+        .get_or_init(|| find_program_in_path("bwrap"))
+        .as_deref()
+}
 
 fn probe_sandbox() -> &'static ProcSupport {
     PROC_SUPPORT.get_or_init(|| match probe_true(true) {
@@ -43,27 +82,24 @@ fn probe_sandbox() -> &'static ProcSupport {
             if probe_true(false).is_ok() {
                 ProcSupport::Omitted
             } else {
-                ProcSupport::Failed(err)
+                tracing::warn!(
+                    "the bubblewrap sandbox does not work here, so thumbnails, previews of \
+                     PDFs and archive operations are turned off: {err}"
+                );
+                ProcSupport::Failed
             }
         }
     })
 }
 
-fn trouble() -> Option<String> {
-    match probe_sandbox() {
-        ProcSupport::Mounted | ProcSupport::Omitted => None,
-        ProcSupport::Failed(msg) => Some(msg.clone()),
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn available() -> bool {
-    trouble().is_none()
+    !matches!(probe_sandbox(), ProcSupport::Failed)
 }
 
 fn probe_true(with_proc: bool) -> Result<(), String> {
     let Some(sandbox) = build_command("/", with_proc) else {
-        return Err(if find_program_in_path("bwrap").is_none() {
+        return Err(if bwrap_path().is_none() {
             "bwrap (bubblewrap) is not installed".into()
         } else {
             "the seccomp filter could not be built".into()
@@ -83,12 +119,16 @@ fn probe_true(with_proc: bool) -> Result<(), String> {
 }
 
 pub(crate) fn command(program: &str) -> Option<Sandbox> {
-    let with_proc = !matches!(probe_sandbox(), ProcSupport::Omitted);
+    let with_proc = match probe_sandbox() {
+        ProcSupport::Mounted => true,
+        ProcSupport::Omitted => false,
+        ProcSupport::Failed => return None,
+    };
     build_command(program, with_proc)
 }
 
 fn build_command(program: &str, with_proc: bool) -> Option<Sandbox> {
-    let bwrap = find_program_in_path("bwrap")?;
+    let bwrap = bwrap_path()?;
     // A helper that would run without its filter does not run.
     let seccomp = seccomp_filter()?;
     let mut argv = vec![
@@ -163,58 +203,14 @@ fn build_command(program: &str, with_proc: bool) -> Option<Sandbox> {
     Some(Sandbox { argv, seccomp })
 }
 
-/// BPF program denying the syscalls a thumbnailer has no business making, in a memfd that
-/// the child inherits for `bwrap --seccomp`. None when any rule cannot be added: a filter
-/// with holes in it is not handed out.
-fn seccomp_filter() -> Option<std::fs::File> {
+fn compile_seccomp_bpf() -> Option<Vec<u8>> {
     use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall};
+    use std::io::{Read, Seek};
     use std::os::fd::FromRawFd;
 
     let deny = ScmpAction::Errno(libc::EPERM);
     let mut ctx = ScmpFilterContext::new(ScmpAction::Allow).ok()?;
-    for name in [
-        "syslog",
-        "uselib",
-        "acct",
-        "modify_ldt",
-        "quotactl",
-        "add_key",
-        "keyctl",
-        "request_key",
-        "move_pages",
-        "mbind",
-        "get_mempolicy",
-        "set_mempolicy",
-        "migrate_pages",
-        "unshare",
-        "mount",
-        "umount2",
-        "pivot_root",
-        "chroot",
-        "setns",
-        "ptrace",
-        "personality",
-        "perf_event_open",
-        "bpf",
-        "kexec_load",
-        "kexec_file_load",
-        "open_by_handle_at",
-        "init_module",
-        "finit_module",
-        "delete_module",
-        "swapon",
-        "swapoff",
-        "sethostname",
-        "setdomainname",
-        "reboot",
-        "vhangup",
-        "userfaultfd",
-        "process_vm_readv",
-        "process_vm_writev",
-        "io_uring_setup",
-        "io_uring_enter",
-        "io_uring_register",
-    ] {
+    for name in DENIED_SYSCALLS {
         // Names unknown on this architecture are not filtered.
         if let Ok(sc) = ScmpSyscall::from_name(name) {
             ctx.add_rule(deny, sc).ok()?;
@@ -246,15 +242,42 @@ fn seccomp_filter() -> Option<std::fs::File> {
         )
         .ok()?;
     }
+    // SAFETY: static NUL-terminated name and valid flags for memfd_create.
+    let fd = unsafe { libc::memfd_create(c"spiral-seccomp-build".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly created, owned memfd.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    ctx.export_bpf(&mut file).ok()?;
+    file.rewind().ok()?;
+    let mut bpf = Vec::new();
+    file.read_to_end(&mut bpf).ok()?;
+    (!bpf.is_empty()).then_some(bpf)
+}
+
+fn seccomp_bpf() -> Option<&'static [u8]> {
+    SECCOMP_BPF.get_or_init(compile_seccomp_bpf).as_deref()
+}
+
+/// BPF program denying the syscalls a thumbnailer has no business making, in a memfd that
+/// the child inherits for `bwrap --seccomp`. None when any rule cannot be added: a filter
+/// with holes in it is not handed out.
+fn seccomp_filter() -> Option<std::fs::File> {
+    use std::io::{Seek, Write};
+    use std::os::fd::FromRawFd;
+
+    let bpf = seccomp_bpf()?;
     // No MFD_CLOEXEC on purpose: bwrap reads the program through this very fd
     // without losing the posix_spawn fast path; seal the program immutable once written.
+    // SAFETY: static NUL-terminated name and valid flags for memfd_create.
     let fd = unsafe { libc::memfd_create(c"spiral-seccomp".as_ptr(), libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return None;
     }
+    // SAFETY: `fd` is a newly created, owned memfd.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    ctx.export_bpf(&mut file).ok()?;
-    use std::io::Seek;
+    file.write_all(bpf).ok()?;
     file.rewind().ok()?;
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
     // SAFETY: `file` owns a live memfd created with MFD_ALLOW_SEALING.
@@ -497,5 +520,25 @@ mod tests {
         let expected =
             libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
         assert_eq!(seals & expected, expected, "seccomp memfd must be sealed");
+    }
+
+    #[test]
+    fn cached_seccomp_bpf_produces_identical_sealed_memfds() {
+        use std::io::Read;
+
+        let mut first = seccomp_filter().expect("first seccomp memfd");
+        let mut second = seccomp_filter().expect("second seccomp memfd");
+        assert_ne!(
+            first.as_raw_fd(),
+            second.as_raw_fd(),
+            "each spawn needs an independent open file description"
+        );
+        let mut bytes_a = Vec::new();
+        let mut bytes_b = Vec::new();
+        first.read_to_end(&mut bytes_a).unwrap();
+        second.read_to_end(&mut bytes_b).unwrap();
+        assert!(!bytes_a.is_empty());
+        assert_eq!(bytes_a, bytes_b);
+        assert_eq!(Some(bytes_a.as_slice()), seccomp_bpf());
     }
 }
