@@ -265,6 +265,14 @@ pub enum NamedPlace {
 
 static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum number of history entries in `PaneState.left` that retain cached
+/// search result vectors; older entries re-run their query via `search_again`.
+const MAX_LEFT_SEARCH_CACHES: usize = 3;
+
+/// Maximum number of entries retained in a single cached `LeftSearch.results`
+/// vector; larger result sets re-run when revisiting history.
+const MAX_LEFT_SEARCH_ENTRIES: usize = 1000;
+
 #[derive(Debug, Clone)]
 pub struct PaneState {
     pub id: u64,
@@ -294,7 +302,7 @@ pub struct PaneState {
     /// The Columns view's column after the folder being viewed: what the
     /// one folder chosen there holds.
     pub strip_next: Option<StripColumn>,
-    pub expanded_dirs: HashSet<PathBuf>,
+    pub expanded_dirs: Rc<HashSet<PathBuf>>,
     pub expanded_children: HashMap<PathBuf, Vec<FileEntry>>,
     /// The list's rows while a folder is unfolded in it: the entries, each
     /// unfolded folder followed by what it holds. Empty while none is.
@@ -314,7 +322,7 @@ pub struct PaneState {
     /// What was chosen as a band began, which it adds to with Ctrl held.
     pub band_base: Option<Rc<Selection>>,
     /// The widths the list's columns were dragged to, by their keys.
-    pub column_widths: HashMap<&'static str, f32>,
+    pub column_widths: Rc<HashMap<&'static str, f32>>,
     /// The width the list's column being resized had as its drag began.
     pub resized_from: Option<f32>,
     /// The file the keys move from: the one they or a press came to last.
@@ -339,6 +347,9 @@ pub struct PaneState {
     /// Its reading was stopped: what it shows is what had been read, and
     /// changes in the folder leave it be until it is read again.
     pub stopped: bool,
+    /// A filesystem or tag change occurred while this pane sat in an inactive
+    /// tab; reload lazily when the tab becomes active.
+    pub stale: bool,
     /// Bumped whenever arriving thumbnails match an entry displayed by this pane.
     pub thumb_gen: u64,
     /// The thumbnails the folder's files showed before it was read again,
@@ -430,7 +441,7 @@ impl PaneState {
             location_completion: None,
             strip: Vec::new(),
             strip_next: None,
-            expanded_dirs: HashSet::new(),
+            expanded_dirs: Rc::new(HashSet::new()),
             expanded_children: HashMap::new(),
             tree_rows: Rc::new(Vec::new()),
             tree_depths: Rc::new(Vec::new()),
@@ -444,7 +455,7 @@ impl PaneState {
             left: HashMap::new(),
             search_again: false,
             band_base: None,
-            column_widths: HashMap::new(),
+            column_widths: Rc::new(HashMap::new()),
             resized_from: None,
             cursor: None,
             stepped: 0,
@@ -456,6 +467,7 @@ impl PaneState {
             listed: false,
             listed_at: None,
             stopped: false,
+            stale: false,
             load_cancel: CancelGuard::new(),
             thumb_gen: 0,
             carried: HashMap::new(),
@@ -744,14 +756,47 @@ impl PaneState {
 
     /// Keeps what it shows under its place in the history, as it leaves it.
     pub fn leave(&mut self) {
-        let search = self.search_open.then(|| LeftSearch {
-            query: self.search.clone(),
-            results: self.search_results.clone(),
-            finished: !self.searching,
+        let search = self.search_open.then(|| {
+            let keep_results = self
+                .search_results
+                .as_ref()
+                .is_some_and(|results| results.len() <= MAX_LEFT_SEARCH_ENTRIES);
+            LeftSearch {
+                query: self.search.clone(),
+                results: keep_results.then(|| self.search_results.clone()).flatten(),
+                finished: keep_results && !self.searching,
+            }
         });
         let selected = self.selected_paths();
         self.left
             .insert(self.history_pos, Left { search, selected });
+        self.evict_old_left_searches();
+    }
+
+    fn evict_old_left_searches(&mut self) {
+        let mut cached_steps: Vec<(usize, usize)> = self
+            .left
+            .iter()
+            .filter_map(|(&step, left)| {
+                left.search
+                    .as_ref()
+                    .is_some_and(|s| s.results.is_some())
+                    .then_some((step.abs_diff(self.history_pos), step))
+            })
+            .collect();
+        if cached_steps.len() <= MAX_LEFT_SEARCH_CACHES {
+            return;
+        }
+        cached_steps.sort_unstable_by(|a, b| b.cmp(a));
+        let drop_count = cached_steps.len() - MAX_LEFT_SEARCH_CACHES;
+        for (_, step) in cached_steps.into_iter().take(drop_count) {
+            if let Some(left) = self.left.get_mut(&step)
+                && let Some(search) = left.search.as_mut()
+            {
+                search.results = None;
+                search.finished = false;
+            }
+        }
     }
 
     /// Brings back what it showed at its place in the history as it left,
@@ -892,7 +937,9 @@ impl PaneState {
         self.cursor = None;
         self.list_scroll_y = 0.0;
         self.cancel_location_edit();
-        self.expanded_dirs.clear();
+        if !self.expanded_dirs.is_empty() {
+            self.expanded_dirs = Rc::new(HashSet::new());
+        }
         self.expanded_children.clear();
         self.tree_rows = Rc::new(Vec::new());
         self.tree_depths = Rc::new(Vec::new());
@@ -900,6 +947,7 @@ impl PaneState {
         self.navigating = true;
         self.reload_anchor = None;
         self.loading = true;
+        self.stale = false;
         self.error = None;
         if crate::prefs::remember_view()
             && let Some((mode, sort, rev)) = crate::prefs::remembered_view(&self.location.to_uri())
@@ -1760,5 +1808,55 @@ mod tests {
         pane.select_paths(&chosen);
         assert_eq!(pane.selected_paths(), vec![dir.path().join("a.txt")]);
         assert!(pane.selection.is_chosen(2));
+    }
+
+    #[test]
+    fn leave_caps_cached_search_results_by_count_and_size() {
+        let mut pane = PaneState::new(Location::Path(PathBuf::from("/tmp/root")));
+        pane.loading = false;
+
+        // Oversized result set (> MAX_LEFT_SEARCH_ENTRIES) drops cached results
+        // while retaining query so revisiting history re-runs via search_again.
+        pane.search_open = true;
+        pane.search.text = "huge".into();
+        pane.search_results = Some(Rc::new(vec![
+            FileEntry::default();
+            MAX_LEFT_SEARCH_ENTRIES + 1
+        ]));
+        pane.push_location(Location::Path(PathBuf::from("/tmp/step1")));
+        let huge = pane
+            .left
+            .get(&0)
+            .and_then(|l| l.search.as_ref())
+            .expect("step 0 search saved");
+        assert_eq!(huge.query.text, "huge");
+        assert!(huge.results.is_none());
+        assert!(!huge.finished);
+
+        // Saving more than MAX_LEFT_SEARCH_CACHES small searches evicts oldest
+        // cached result vectors while keeping the 3 most recent ones intact.
+        for i in 1..=5 {
+            pane.search_open = true;
+            pane.search.text = format!("q{i}");
+            pane.search_results = Some(Rc::new(vec![FileEntry::default()]));
+            pane.searching = false;
+            pane.push_location(Location::Path(PathBuf::from(format!("/tmp/next{i}"))));
+        }
+        let retained: Vec<usize> = pane
+            .left
+            .iter()
+            .filter_map(|(&step, left)| {
+                left.search
+                    .as_ref()
+                    .is_some_and(|s| s.results.is_some())
+                    .then_some(step)
+            })
+            .collect();
+        assert_eq!(retained.len(), MAX_LEFT_SEARCH_CACHES);
+        assert!(pane.left[&1].search.as_ref().unwrap().results.is_none());
+        assert!(pane.left[&2].search.as_ref().unwrap().results.is_none());
+        assert!(pane.left[&3].search.as_ref().unwrap().results.is_some());
+        assert!(pane.left[&4].search.as_ref().unwrap().results.is_some());
+        assert!(pane.left[&5].search.as_ref().unwrap().results.is_some());
     }
 }

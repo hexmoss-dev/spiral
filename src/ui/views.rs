@@ -230,7 +230,7 @@ fn split_divider(win_id: WindowId, divider_w: f32, top_inset: f32) -> View<Messa
 
 fn split_panes(
     win: &WindowState,
-    devices: &[DiskDevice],
+    devices: &Rc<Vec<DiskDevice>>,
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
     chrome: PaneChrome,
@@ -302,7 +302,7 @@ fn split_panes(
 /// showing the tab strip when more than one tab is open or `tab_drag.taking` is true.
 pub fn build_content(
     win: &WindowState,
-    devices: &[DiskDevice],
+    devices: &Rc<Vec<DiskDevice>>,
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     narrow: bool,
     marks: FileMarks<'_>,
@@ -360,7 +360,7 @@ fn build_pane(
     is_active: bool,
     pane: &PaneState,
     pane_width: Option<f32>,
-    devices: &[DiskDevice],
+    devices: &Rc<Vec<DiskDevice>>,
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
     chrome: PaneChrome,
@@ -403,15 +403,38 @@ fn key_pane_placeholder(
     view.key(pane_focus_key(win_id, pane_idx))
 }
 
-fn pane_computer_view(
+struct ComputerKey {
     win_id: WindowId,
     pane_idx: usize,
-    pane: &PaneState,
-    pane_width: Option<f32>,
-    devices: &[DiskDevice],
-    busy_devices: &Rc<HashMap<String, DeviceOp>>,
-    chrome: PaneChrome,
-) -> View<Message> {
+    list_mode: bool,
+    show_hidden: bool,
+    compact_pane: bool,
+    top_clearance: f32,
+    bottom_clearance: f32,
+    devices: Rc<Vec<DiskDevice>>,
+    busy_devices: Rc<HashMap<String, DeviceOp>>,
+    prefs_gen: u64,
+    density: meridian_toolkit::Density,
+}
+
+impl PartialEq for ComputerKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.win_id == other.win_id
+            && self.pane_idx == other.pane_idx
+            && self.list_mode == other.list_mode
+            && self.show_hidden == other.show_hidden
+            && self.compact_pane == other.compact_pane
+            && self.top_clearance.to_bits() == other.top_clearance.to_bits()
+            && self.bottom_clearance.to_bits() == other.bottom_clearance.to_bits()
+            && Rc::ptr_eq(&self.devices, &other.devices)
+            && Rc::ptr_eq(&self.busy_devices, &other.busy_devices)
+            && self.prefs_gen == other.prefs_gen
+            && self.density == other.density
+    }
+}
+
+fn render_computer_pane(key: &ComputerKey) -> View<Message> {
+    let (win_id, pane_idx) = (key.win_id, key.pane_idx);
     let actions = ComputerActions {
         activate: Rc::new(move |dev: &DiskDevice| {
             in_pane(
@@ -436,7 +459,7 @@ fn pane_computer_view(
             )
         })),
         show_hidden: Some((
-            pane.computer_show_hidden,
+            key.show_hidden,
             in_pane(win_id, pane_idx, Message::ToggleComputerShowHidden(win_id)),
         )),
         on_drop: Some(Rc::new(move |dev: &DiskDevice, ev: DropEvent| {
@@ -449,18 +472,47 @@ fn pane_computer_view(
             pane_idx,
             Message::OpenConnectServer(win_id),
         )),
-        busy_devices: Rc::clone(busy_devices),
+        busy_devices: Rc::clone(&key.busy_devices),
     };
+    let pane_width = key.compact_pane.then_some(COMPUTER_GRID_MIN_WIDTH - 1.0);
     computer_page(
-        devices,
-        pane.computer_list_mode,
+        key.devices.as_slice(),
+        key.list_mode,
         pane_width,
-        chrome,
+        PaneChrome {
+            top: key.top_clearance,
+            bottom: key.bottom_clearance,
+        },
         actions,
     )
     .focusable(true)
     .focus_within()
     .key(pane_focus_key(win_id, pane_idx))
+}
+
+fn pane_computer_view(
+    win_id: WindowId,
+    pane_idx: usize,
+    pane: &PaneState,
+    pane_width: Option<f32>,
+    devices: &Rc<Vec<DiskDevice>>,
+    busy_devices: &Rc<HashMap<String, DeviceOp>>,
+    chrome: PaneChrome,
+) -> View<Message> {
+    let key = ComputerKey {
+        win_id,
+        pane_idx,
+        list_mode: pane.computer_list_mode,
+        show_hidden: pane.computer_show_hidden,
+        compact_pane: pane_width.is_some_and(|w| w < COMPUTER_GRID_MIN_WIDTH),
+        top_clearance: chrome.top,
+        bottom_clearance: chrome.bottom,
+        devices: Rc::clone(devices),
+        busy_devices: Rc::clone(busy_devices),
+        prefs_gen: crate::prefs::generation(),
+        density: meridian_toolkit::density(),
+    };
+    memo(key, render_computer_pane).expand()
 }
 
 fn pane_network_banner(win_id: WindowId, pane_idx: usize, top: f32) -> View<Message> {
@@ -645,7 +697,7 @@ fn pane_files(
     is_active: bool,
     pane: &PaneState,
     pane_width: Option<f32>,
-    devices: &[DiskDevice],
+    devices: &Rc<Vec<DiskDevice>>,
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
     marks: FileMarks<'_>,
     chrome: PaneChrome,
@@ -1596,8 +1648,8 @@ struct ListKey {
     sort_key: SortKey,
     sort_reversed: bool,
     list_zoom: u32,
-    expanded_dirs: HashSet<PathBuf>,
-    column_widths: Vec<(&'static str, f32)>,
+    expanded_dirs: Rc<HashSet<PathBuf>>,
+    column_widths: Rc<HashMap<&'static str, f32>>,
     cursor: Option<PathBuf>,
     stepped: u64,
     cut: Rc<HashSet<String>>,
@@ -1635,13 +1687,8 @@ impl PartialEq for ListKey {
             && self.sort_key == other.sort_key
             && self.sort_reversed == other.sort_reversed
             && self.list_zoom == other.list_zoom
-            && self.expanded_dirs == other.expanded_dirs
-            && self.column_widths.len() == other.column_widths.len()
-            && self
-                .column_widths
-                .iter()
-                .zip(&other.column_widths)
-                .all(|((ak, av), (bk, bv))| ak == bk && av.to_bits() == bv.to_bits())
+            && Rc::ptr_eq(&self.expanded_dirs, &other.expanded_dirs)
+            && Rc::ptr_eq(&self.column_widths, &other.column_widths)
             && self.cursor == other.cursor
             && self.stepped == other.stepped
             && Rc::ptr_eq(&self.cut, &other.cut)
@@ -1662,9 +1709,6 @@ fn build_list(
     marks: FileMarks<'_>,
     chrome: PaneChrome,
 ) -> View<Message> {
-    let mut column_widths: Vec<(&'static str, f32)> =
-        pane.column_widths.iter().map(|(&k, &v)| (k, v)).collect();
-    column_widths.sort_unstable_by_key(|(k, _)| *k);
     let key = ListKey {
         win_id,
         pane_idx,
@@ -1689,8 +1733,8 @@ fn build_list(
         sort_key: pane.sort_key,
         sort_reversed: pane.sort_reversed,
         list_zoom: pane.list_zoom,
-        expanded_dirs: pane.expanded_dirs.clone(),
-        column_widths,
+        expanded_dirs: Rc::clone(&pane.expanded_dirs),
+        column_widths: Rc::clone(&pane.column_widths),
         cursor: pane.cursor.clone(),
         stepped: pane.stepped,
         cut: Rc::clone(marks.cut),
@@ -1727,14 +1771,9 @@ fn build_table_column(
     id: &str,
     title: String,
     width: Option<f32>,
-    saved_widths: &[(&'static str, f32)],
+    saved_widths: &HashMap<&'static str, f32>,
 ) -> (TableColumn<Message>, f32) {
-    let width = width.map(|w| {
-        saved_widths
-            .iter()
-            .find_map(|&(k, saved)| (k == id).then_some(saved))
-            .unwrap_or(w)
-    });
+    let width = width.map(|w| saved_widths.get(id).copied().unwrap_or(w));
     let align = if id == "size" {
         Align::End
     } else {
@@ -1841,7 +1880,7 @@ struct ListCellCtx {
     entries: Rc<Vec<FileEntry>>,
     depths: Option<Rc<Vec<usize>>>,
     unfolds: bool,
-    expanded: HashSet<PathBuf>,
+    expanded: Rc<HashSet<PathBuf>>,
     selection: Rc<Selection>,
     sel_mode: bool,
     thumbnails: bool,
@@ -2178,7 +2217,7 @@ fn render_list(key: &ListKey) -> View<Message> {
         entries: Rc::clone(&entries),
         depths: key.depths.as_ref().map(Rc::clone),
         unfolds: key.unfolds && !key.search_open,
-        expanded: key.expanded_dirs.clone(),
+        expanded: Rc::clone(&key.expanded_dirs),
         selection: Rc::clone(&key.selection),
         sel_mode: key.sel_mode,
         thumbnails: crate::prefs::thumbnails_for(&key.location),
@@ -2251,6 +2290,83 @@ pub(crate) fn strip_end(win_id: WindowId, pane_idx: usize) -> (&'static str, Win
     ("strip-end", win_id, pane_idx)
 }
 
+fn strip_column_eq(a: &StripColumn, b: &StripColumn) -> bool {
+    a.dir == b.dir
+        && match (&a.entries, &b.entries) {
+            (None, None) => true,
+            (Some(ea), Some(eb)) => Rc::ptr_eq(ea, eb),
+            _ => false,
+        }
+}
+
+struct StripKey {
+    win_id: WindowId,
+    pane_idx: usize,
+    pane_id: u64,
+    is_active: bool,
+    location: Location,
+    listed_at: Option<Location>,
+    has_search_results: bool,
+    search_open: bool,
+    filter_clearance: f32,
+    top_clearance: f32,
+    bottom_clearance: f32,
+    entries: Rc<Vec<FileEntry>>,
+    selection: Rc<Selection>,
+    sel_mode: bool,
+    list_zoom: u32,
+    cursor: Option<PathBuf>,
+    stepped: u64,
+    strip: Vec<StripColumn>,
+    strip_next: Option<StripColumn>,
+    cut: Rc<HashSet<String>>,
+    dragging: Rc<HashSet<String>>,
+    prefs_gen: u64,
+    icon_gen: u64,
+    thumb_gen: u64,
+    thumbnails: crate::thumbnails::ThumbnailStore,
+    density: meridian_toolkit::Density,
+}
+
+impl PartialEq for StripKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.win_id == other.win_id
+            && self.pane_idx == other.pane_idx
+            && self.pane_id == other.pane_id
+            && self.is_active == other.is_active
+            && self.location == other.location
+            && self.listed_at == other.listed_at
+            && self.has_search_results == other.has_search_results
+            && self.search_open == other.search_open
+            && self.filter_clearance.to_bits() == other.filter_clearance.to_bits()
+            && self.top_clearance.to_bits() == other.top_clearance.to_bits()
+            && self.bottom_clearance.to_bits() == other.bottom_clearance.to_bits()
+            && Rc::ptr_eq(&self.entries, &other.entries)
+            && Rc::ptr_eq(&self.selection, &other.selection)
+            && self.sel_mode == other.sel_mode
+            && self.list_zoom == other.list_zoom
+            && self.cursor == other.cursor
+            && self.stepped == other.stepped
+            && self.strip.len() == other.strip.len()
+            && self
+                .strip
+                .iter()
+                .zip(&other.strip)
+                .all(|(a, b)| strip_column_eq(a, b))
+            && match (&self.strip_next, &other.strip_next) {
+                (None, None) => true,
+                (Some(a), Some(b)) => strip_column_eq(a, b),
+                _ => false,
+            }
+            && Rc::ptr_eq(&self.cut, &other.cut)
+            && Rc::ptr_eq(&self.dragging, &other.dragging)
+            && self.prefs_gen == other.prefs_gen
+            && self.icon_gen == other.icon_gen
+            && self.thumb_gen == other.thumb_gen
+            && self.density == other.density
+    }
+}
+
 /// The folders on the path to the one being viewed, each a column with
 /// the next folder on the path marked, that folder's own column, and what
 /// the one folder chosen there holds.
@@ -2262,16 +2378,58 @@ fn build_strip(
     marks: FileMarks<'_>,
     chrome: PaneChrome,
 ) -> View<Message> {
-    let icon_size = list_icon_size(pane);
-    let filter_clearance = search_filter_clearance(pane);
-    let here = pane.location.as_path().map(PathBuf::from);
-    let marks_path = pane
+    let key = StripKey {
+        win_id,
+        pane_idx,
+        pane_id: pane.id,
+        is_active,
+        location: pane.location.clone(),
+        listed_at: pane.listed_at.clone(),
+        has_search_results: pane.search_results.is_some(),
+        search_open: pane.search_open,
+        filter_clearance: search_filter_clearance(pane),
+        top_clearance: chrome.top,
+        bottom_clearance: chrome.bottom,
+        entries: pane.visible_entries_rc(),
+        selection: Rc::clone(&pane.selection),
+        sel_mode: pane.selection_mode,
+        list_zoom: pane.list_zoom,
+        cursor: pane.cursor.clone(),
+        stepped: pane.stepped,
+        strip: pane.strip.clone(),
+        strip_next: pane.strip_next.clone(),
+        cut: Rc::clone(marks.cut),
+        dragging: Rc::clone(marks.dragging),
+        prefs_gen: crate::prefs::generation(),
+        icon_gen: crate::custom_icon::generation(),
+        thumb_gen: pane.thumb_gen,
+        thumbnails: marks.thumbnails.clone(),
+        density: meridian_toolkit::density(),
+    };
+    memo(key, render_strip).expand()
+}
+
+fn render_strip(key: &StripKey) -> View<Message> {
+    let (win_id, pane_idx) = (key.win_id, key.pane_idx);
+    let icon_size = key.list_zoom.clamp(16, 64) as f32;
+    let chrome = PaneChrome {
+        top: key.top_clearance,
+        bottom: key.bottom_clearance,
+    };
+    let marks = FileMarks {
+        cut: &key.cut,
+        dragging: &key.dragging,
+        thumbnails: &key.thumbnails,
+        clock_24h: true,
+    };
+    let here = key.location.as_path().map(PathBuf::from);
+    let marks_path = key
         .strip
         .iter()
         .skip(1)
         .map(|column| Some(column.dir.clone()))
         .chain([here]);
-    let mut columns: Vec<View<Message>> = pane
+    let mut columns: Vec<View<Message>> = key
         .strip
         .iter()
         .zip(marks_path)
@@ -2283,15 +2441,13 @@ fn build_strip(
                 mark.as_deref(),
                 icon_size,
                 chrome,
-                filter_clearance,
+                key.filter_clearance,
                 marks,
             )
         })
         .collect();
-    columns.push(here_column(
-        win_id, pane_idx, is_active, pane, marks, chrome,
-    ));
-    columns.extend(pane.strip_next.iter().map(|column| {
+    columns.push(here_column_from_key(key, chrome));
+    columns.extend(key.strip_next.iter().map(|column| {
         strip_column(
             win_id,
             pane_idx,
@@ -2299,7 +2455,7 @@ fn build_strip(
             None,
             icon_size,
             chrome,
-            filter_clearance,
+            key.filter_clearance,
             marks,
         )
     }));
@@ -2333,13 +2489,8 @@ fn build_strip(
             )
         })
         .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-        .key(("strip-scroll", pane.id))
+        .key(("strip-scroll", key.pane_id))
         .into()
-}
-
-/// How large the icons of the list and the Columns view are.
-fn list_icon_size(pane: &PaneState) -> f32 {
-    pane.list_zoom.clamp(16, 64) as f32
 }
 
 /// How tall a row of the Columns view holding an icon `icon_size` large is.
@@ -2677,44 +2828,35 @@ fn here_column_rows(
     .fit_columns(1, 1)
 }
 
-/// The folder being viewed, in the Columns view: chosen from, opened and
-/// dragged from as the grid and the list are. Left goes to the folder it
-/// is in and Right into the one folder chosen.
-fn here_column(
-    win_id: WindowId,
-    pane_idx: usize,
-    is_active: bool,
-    pane: &PaneState,
-    marks: FileMarks<'_>,
-    chrome: PaneChrome,
-) -> View<Message> {
-    let entries = pane.visible_entries_rc();
-    let cursor = pane
+fn here_column_from_key(key: &StripKey, chrome: PaneChrome) -> View<Message> {
+    let (win_id, pane_idx) = (key.win_id, key.pane_idx);
+    let entries = Rc::clone(&key.entries);
+    let cursor = key
         .cursor
         .as_ref()
         .and_then(|cursor| entries.iter().position(|entry| &entry.path == cursor));
-    let out = pane.location.as_path().and_then(|here| {
+    let out = key.location.as_path().and_then(|here| {
         let parent = here.parent()?;
         Some((Location::Path(parent.to_path_buf()), here.to_path_buf()))
     });
-    let into = pane.strip_next.as_ref().map(|column| column.dir.clone());
+    let into = key.strip_next.as_ref().map(|column| column.dir.clone());
     let row_ctx = RowInteractionCtx {
         win_id,
         pane_idx,
         entries: Rc::clone(&entries),
-        selection: Rc::clone(&pane.selection),
-        cut: Rc::clone(marks.cut),
-        dragging: Rc::clone(marks.dragging),
-        thumbnails: marks.thumbnails.clone(),
+        selection: Rc::clone(&key.selection),
+        cut: Rc::clone(&key.cut),
+        dragging: Rc::clone(&key.dragging),
+        thumbnails: key.thumbnails.clone(),
     };
     let rows = here_column_rows(
         row_ctx,
         StripRowStyle {
-            icon_size: list_icon_size(pane),
-            thumbnails: crate::prefs::thumbnails_for(&pane.location),
+            icon_size: key.list_zoom.clamp(16, 64) as f32,
+            thumbnails: crate::prefs::thumbnails_for(&key.location),
             show_tags: crate::prefs::use_tags(),
-            sel_mode: pane.selection_mode,
-            is_network_page: pane.location == Location::Network,
+            sel_mode: key.sel_mode,
+            is_network_page: key.location == Location::Network,
         },
     )
     .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
@@ -2724,26 +2866,26 @@ fn here_column(
     .on_key(move |keystroke| {
         here_column_key(win_id, pane_idx, out.as_ref(), into.as_ref(), keystroke)
     });
-    let rows = if is_active && !pane.search_open {
+    let rows = if key.is_active && !key.search_open {
         rows.autofocus()
     } else {
         rows
     };
     let rows = match cursor {
-        Some(at) => rows.scroll_into_view(at, at, pane.stepped),
+        Some(at) => rows.scroll_into_view(at, at, key.stepped),
         None => rows,
     };
     strip_scroll(
         rows.key(pane_focus_key(win_id, pane_idx)),
         chrome,
-        search_filter_clearance(pane),
+        key.filter_clearance,
     )
     .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
     .key((
         "strip-here",
-        pane.id,
-        pane.listed_at.clone(),
-        pane.search_results.is_some(),
+        key.pane_id,
+        key.listed_at.clone(),
+        key.has_search_results,
     ))
 }
 
@@ -4269,6 +4411,7 @@ pub(crate) mod tests {
         pane.selection = Rc::new(sel);
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
         let thumbnails = crate::thumbnails::ThumbnailStore::default();
+        let devices = Rc::new(Vec::new());
         let busy = Rc::new(HashMap::new());
         let driver = meridian_toolkit::testing::Driver::with_size(480.0, 280.0, |_| StyleProbe {
             choices: meridian_style::Choices::default(),
@@ -4285,7 +4428,7 @@ pub(crate) mod tests {
                     true,
                     &pane,
                     None,
-                    &[],
+                    &devices,
                     &busy,
                     marks,
                     PaneChrome::default(),
@@ -4386,6 +4529,7 @@ pub(crate) mod tests {
 
         struct ResizeClearanceProbe {
             pane: PaneState,
+            devices: Rc<Vec<DiskDevice>>,
             cut: Rc<HashSet<String>>,
             dragging: Rc<HashSet<String>>,
             thumbnails: crate::thumbnails::ThumbnailStore,
@@ -4414,7 +4558,7 @@ pub(crate) mod tests {
                     true,
                     &self.pane,
                     None,
-                    &[],
+                    &self.devices,
                     &self.busy,
                     marks,
                     PaneChrome::default(),
@@ -4444,6 +4588,7 @@ pub(crate) mod tests {
         let mut driver =
             meridian_toolkit::testing::Driver::with_size(640.0, 320.0, |_| ResizeClearanceProbe {
                 pane,
+                devices: Rc::new(Vec::new()),
                 cut: Rc::new(HashSet::new()),
                 dragging: Rc::new(HashSet::new()),
                 thumbnails: crate::thumbnails::ThumbnailStore::default(),
@@ -4624,7 +4769,7 @@ pub(crate) mod tests {
             ],
             "filter-three",
         );
-        let col = here_column(WindowId(1), 0, false, pane, marks, PaneChrome::default());
+        let col = build_strip(WindowId(1), 0, false, pane, marks, PaneChrome::default());
         meridian_toolkit::column![
             one,
             three,
@@ -4796,6 +4941,7 @@ pub(crate) mod tests {
         pane.loading = true;
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
         let thumbnails = crate::thumbnails::ThumbnailStore::default();
+        let devices = Rc::new(Vec::new());
         let busy = Rc::new(HashMap::new());
         let mut driver =
             meridian_toolkit::testing::Driver::with_size(480.0, 320.0, |_| InteractionProbe {
@@ -4812,7 +4958,7 @@ pub(crate) mod tests {
                         true,
                         &pane,
                         Some(240.0),
-                        &[],
+                        &devices,
                         &busy,
                         marks,
                         PaneChrome::default(),
@@ -4858,6 +5004,7 @@ pub(crate) mod tests {
         pane.selection = Rc::new(sel);
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
         let thumbnails = crate::thumbnails::ThumbnailStore::default();
+        let devices = Rc::new(Vec::new());
         let busy = Rc::new(HashMap::new());
         let top_clearance =
             meridian_toolkit::toolbar_height(1.5) + crate::ui::toolbar::tabs_strip_clearance();
@@ -4882,7 +5029,7 @@ pub(crate) mod tests {
                         true,
                         &pane,
                         None,
-                        &[],
+                        &devices,
                         &busy,
                         marks,
                         PaneChrome {
@@ -4928,6 +5075,7 @@ pub(crate) mod tests {
         let win = WindowState::test_window(tab, (800.0, 500.0));
         let (cut, dragging) = (Rc::new(HashSet::new()), Rc::new(HashSet::new()));
         let thumbnails = crate::thumbnails::ThumbnailStore::default();
+        let devices = Rc::new(Vec::new());
         let busy = Rc::new(HashMap::new());
         let top_clearance = meridian_toolkit::toolbar_height(1.5);
         let driver = meridian_toolkit::testing::Driver::with_size(800.0, 500.0, |_| {
@@ -4940,7 +5088,7 @@ pub(crate) mod tests {
                 };
                 split_panes(
                     &win,
-                    &[],
+                    &devices,
                     &busy,
                     marks,
                     PaneChrome {
@@ -4986,6 +5134,7 @@ pub(crate) mod tests {
 
         let cut = Rc::new(HashSet::new());
         let dragging = Rc::new(HashSet::new());
+        let devices = Rc::new(Vec::new());
         let busy = Rc::new(HashMap::new());
 
         for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
@@ -4993,9 +5142,10 @@ pub(crate) mod tests {
             let mut disabled_pane = PaneState::new(Location::Network);
             disabled_pane.view_mode = mode;
             disabled_pane.entries = Rc::new(vec![entry.clone()]);
-            let (cut_d, dragging_d, busy_d, thumbs_d) = (
+            let (cut_d, dragging_d, devices_d, busy_d, thumbs_d) = (
                 Rc::clone(&cut),
                 Rc::clone(&dragging),
+                Rc::clone(&devices),
                 Rc::clone(&busy),
                 thumbnails.clone(),
             );
@@ -5013,7 +5163,7 @@ pub(crate) mod tests {
                         true,
                         &disabled_pane,
                         None,
-                        &[],
+                        &devices_d,
                         &busy_d,
                         marks,
                         PaneChrome::default(),
@@ -5030,9 +5180,10 @@ pub(crate) mod tests {
             let mut enabled_pane = PaneState::new(Location::Path(PathBuf::from("/tmp")));
             enabled_pane.view_mode = mode;
             enabled_pane.entries = Rc::new(vec![entry.clone()]);
-            let (cut_e, dragging_e, busy_e, thumbs_e) = (
+            let (cut_e, dragging_e, devices_e, busy_e, thumbs_e) = (
                 Rc::clone(&cut),
                 Rc::clone(&dragging),
+                Rc::clone(&devices),
                 Rc::clone(&busy),
                 thumbnails.clone(),
             );
@@ -5050,7 +5201,7 @@ pub(crate) mod tests {
                         true,
                         &enabled_pane,
                         None,
-                        &[],
+                        &devices_e,
                         &busy_e,
                         marks,
                         PaneChrome::default(),

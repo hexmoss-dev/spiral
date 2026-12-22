@@ -14,6 +14,7 @@ pub mod vfs_dialogs;
 mod vfs_ops;
 pub mod views;
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::fd::AsFd;
@@ -156,7 +157,51 @@ pub struct SpiralApp {
     _theme_watch: Option<meridian_loop::Source>,
     _vfs_watch_task: Option<meridian_loop::Task>,
     _device_watch: Option<disks::DeviceWatch>,
+    dir_watcher: Option<DirWatcher>,
     discovery_lease: Option<crate::vfs::DiscoveryLease>,
+}
+
+struct DirWatcher {
+    watch: Rc<RefCell<meridian_files::Watch>>,
+    dirs: BTreeSet<PathBuf>,
+    _source: meridian_loop::Source,
+}
+
+impl DirWatcher {
+    fn new(sender: Sender<Message>) -> Option<Self> {
+        let watch = Rc::new(RefCell::new(meridian_files::Watch::new().ok()?));
+        let fd = watch.borrow().as_fd().try_clone_to_owned().ok()?;
+        let watch_for_cb = Rc::clone(&watch);
+        let source = meridian_loop::readable(fd, move || {
+            let changes = watch_for_cb.borrow_mut().changes();
+            for changed in changes {
+                sender.send(Message::DirWatchedChanged(changed));
+            }
+            true
+        })
+        .ok()?;
+        Some(Self {
+            watch,
+            dirs: BTreeSet::new(),
+            _source: source,
+        })
+    }
+
+    fn sync(&mut self, wanted: BTreeSet<PathBuf>) -> (usize, usize) {
+        let mut added = 0;
+        let mut removed = 0;
+        let mut watch = self.watch.borrow_mut();
+        for gone in self.dirs.difference(&wanted) {
+            watch.forget(gone);
+            removed += 1;
+        }
+        for path in wanted.difference(&self.dirs) {
+            let _ = watch.folder(path);
+            added += 1;
+        }
+        self.dirs = wanted;
+        (added, removed)
+    }
 }
 
 /// Entry point for the `spiral` file manager binary.
@@ -443,10 +488,12 @@ impl SpiralApp {
             _theme_watch: theme_watch,
             _vfs_watch_task: Some(vfs_watch_task),
             _device_watch: device_watch,
+            dir_watcher: None,
             discovery_lease: None,
         };
         app.refresh_devices_async();
         app.refresh_trash_async();
+        app.sync_watched_dirs();
         app
     }
 
@@ -505,9 +552,11 @@ impl SpiralApp {
             _theme_watch: None,
             _vfs_watch_task: None,
             _device_watch: None,
+            dir_watcher: None,
             discovery_lease: None,
         };
         app.open_window(start);
+        app.sync_watched_dirs();
         app
     }
 
@@ -945,9 +994,11 @@ impl SpiralApp {
         w.active_tab = to_at;
         if !emptied {
             self.read_again_where_moved(from_win);
+            self.reload_stale_active_tab(from_win);
             self.refresh_details_metadata(from_win);
         }
         self.read_again_where_moved(to_win);
+        self.reload_stale_active_tab(to_win);
         self.refresh_details_metadata(to_win);
         true
     }
@@ -1528,6 +1579,7 @@ impl SpiralApp {
             pane.loading = true;
             pane.listed = false;
             pane.stopped = false;
+            pane.stale = false;
             pane.error = None;
             (
                 pane.location.clone(),
@@ -2011,10 +2063,20 @@ impl SpiralApp {
 
     fn reload_panes_in(&mut self, dirs: &[PathBuf]) {
         self.refresh_trash_async();
+        let _ = self.reload_matching_panes(dirs);
+    }
+
+    /// Reloads matching panes in active tabs and marks matching background-tab
+    /// panes stale for lazy reload on selection. Returns whether any visible
+    /// pane or strip column was reloaded.
+    fn reload_matching_panes(&mut self, dirs: &[PathBuf]) -> bool {
         let mut to_reload = Vec::new();
-        for win in &self.windows {
-            for (ti, tab) in win.tabs.iter().enumerate() {
-                for (pi, pane) in tab.panes.iter().enumerate().filter(|(_, p)| !p.stopped) {
+        for win in &mut self.windows {
+            let active_tab = win.active_tab;
+            let is_desktop = win.kind == WindowKind::Desktop;
+            for (ti, tab) in win.tabs.iter_mut().enumerate() {
+                let tab_active = is_desktop || ti == active_tab;
+                for (pi, pane) in tab.panes.iter_mut().enumerate().filter(|(_, p)| !p.stopped) {
                     let hit = match &pane.location {
                         Location::Path(p) => dirs
                             .iter()
@@ -2029,30 +2091,47 @@ impl SpiralApp {
                         | Location::Remote(_) => false,
                     };
                     if hit {
-                        to_reload.push((win.id, ti, pi));
+                        if tab_active {
+                            to_reload.push((win.id, ti, pi));
+                        } else {
+                            pane.stale = true;
+                        }
                     }
                 }
             }
         }
+        let mut active_changed = !to_reload.is_empty();
         for (wid, ti, pi) in to_reload {
             self.load_pane(wid, ti, pi);
         }
         let mut rereads = Vec::new();
         for win in &mut self.windows {
-            for pane in win.tabs.iter_mut().flat_map(|t| &mut t.panes) {
-                let columns = pane.strip.iter_mut().chain(&mut pane.strip_next);
-                let shows = |c: &&mut StripColumn| {
-                    (dirs.iter()).any(|d| *d == c.dir || d.parent() == Some(c.dir.as_path()))
-                };
-                // A column read again shows what it held until the new read comes.
-                for column in columns.filter(|c| shows(c) && c.entries.is_some()) {
-                    rereads.push((win.id, column.dir.clone(), pane.show_hidden));
+            let active_tab = win.active_tab;
+            let is_desktop = win.kind == WindowKind::Desktop;
+            for (ti, tab) in win.tabs.iter_mut().enumerate() {
+                let tab_active = is_desktop || ti == active_tab;
+                for pane in &mut tab.panes {
+                    let columns = pane.strip.iter_mut().chain(&mut pane.strip_next);
+                    let shows = |c: &&mut StripColumn| {
+                        (dirs.iter()).any(|d| *d == c.dir || d.parent() == Some(c.dir.as_path()))
+                    };
+                    for column in columns.filter(|c| shows(c) && c.entries.is_some()) {
+                        if tab_active {
+                            rereads.push((win.id, column.dir.clone(), pane.show_hidden));
+                        } else {
+                            pane.stale = true;
+                        }
+                    }
                 }
             }
+        }
+        if !rereads.is_empty() {
+            active_changed = true;
         }
         for (wid, dir, hidden) in rereads {
             self.read_strip_column(wid, dir, hidden);
         }
+        active_changed
     }
 
     /// Reads the picture the preview over `wid` shows ahead of drawing it, which then
@@ -2402,11 +2481,19 @@ impl SpiralApp {
         }
     }
 
-    fn watched_dirs(&self) -> Vec<PathBuf> {
+    fn watched_dirs(&self) -> BTreeSet<PathBuf> {
         let mut dirs = BTreeSet::new();
         for win in &self.windows {
-            for tab in &win.tabs {
+            let active_tab = win.active_tab;
+            let is_desktop = win.kind == WindowKind::Desktop;
+            for (ti, tab) in win.tabs.iter().enumerate() {
+                let tab_active = is_desktop || ti == active_tab;
                 for pane in &tab.panes {
+                    // Stale background panes already reload on tab switch, so
+                    // drop their watches to silence background write churn.
+                    if !tab_active && pane.stale {
+                        continue;
+                    }
                     if let Some(p) = pane.location.as_path()
                         && crate::disks::is_local_path(p)
                     {
@@ -2421,7 +2508,20 @@ impl SpiralApp {
                 }
             }
         }
-        dirs.into_iter().collect()
+        dirs
+    }
+
+    fn sync_watched_dirs(&mut self) {
+        let wanted = self.watched_dirs();
+        if wanted.is_empty() && self.dir_watcher.is_none() {
+            return;
+        }
+        if self.dir_watcher.is_none() {
+            self.dir_watcher = DirWatcher::new(self.sender.clone());
+        }
+        if let Some(watcher) = &mut self.dir_watcher {
+            watcher.sync(wanted);
+        }
     }
 
     /// Keeps each pane's Columns view on the path to its folder and on the
@@ -3342,6 +3442,29 @@ impl SpiralApp {
         }
     }
 
+    fn reload_stale_active_tab(&mut self, wid: WindowId) {
+        let Some((tab_idx, stale_panes)) = self.win_mut(wid).map(|w| {
+            let tab_idx = w.active_tab;
+            let mut stale = Vec::new();
+            if let Some(tab) = w.tabs.get_mut(tab_idx) {
+                for (pi, pane) in tab.panes.iter_mut().enumerate() {
+                    if pane.stale {
+                        pane.stale = false;
+                        pane.strip.clear();
+                        pane.strip_next = None;
+                        stale.push(pi);
+                    }
+                }
+            }
+            (tab_idx, stale)
+        }) else {
+            return;
+        };
+        for pi in stale_panes {
+            self.load_pane(wid, tab_idx, pi);
+        }
+    }
+
     fn on_select_tab(&mut self, wid: WindowId, idx: usize) {
         let focus_target = self.win_mut(wid).and_then(|w| {
             if idx >= w.tabs.len() {
@@ -3365,6 +3488,7 @@ impl SpiralApp {
                 Some(Ok(pi))
             }
         });
+        self.reload_stale_active_tab(wid);
         self.refresh_details_metadata(wid);
         match focus_target {
             Some(Ok(pi)) => self.focus_pane_files(wid, pi),
@@ -3389,6 +3513,8 @@ impl SpiralApp {
         });
         if close_win {
             self.close_window(wid);
+        } else {
+            self.reload_stale_active_tab(wid);
         }
     }
 
@@ -3434,7 +3560,9 @@ impl SpiralApp {
         if let Some(tab) = moved {
             let id = self.open_window_holding(tab, WindowKind::Window);
             self.read_again_where_moved(wid);
+            self.reload_stale_active_tab(wid);
             self.read_again_where_moved(id);
+            self.reload_stale_active_tab(id);
         }
     }
 
@@ -3458,6 +3586,7 @@ impl SpiralApp {
                     if let Some(w) = self.win_mut(drag.from.0) {
                         w.active_tab = drag.shown.min(w.tabs.len() - 1);
                     }
+                    self.reload_stale_active_tab(drag.from.0);
                 }
             }
         }
@@ -3500,7 +3629,9 @@ impl SpiralApp {
         if let Some(tab) = moved {
             let id = self.open_window_holding(tab, WindowKind::Window);
             self.read_again_where_moved(wid);
+            self.reload_stale_active_tab(wid);
             self.read_again_where_moved(id);
+            self.reload_stale_active_tab(id);
             self.refresh_details_metadata(wid);
             self.tab_drag = Some(TabDrag {
                 at: (id, 0),
@@ -3522,6 +3653,7 @@ impl SpiralApp {
                 w.active_tab = 0;
             }
         }
+        self.reload_stale_active_tab(wid);
     }
 
     fn on_toggle_split_pane(&mut self, wid: WindowId) {
@@ -4145,11 +4277,11 @@ impl SpiralApp {
     fn on_toggle_tree_dir(&mut self, wid: WindowId, pane_idx: usize, dir: PathBuf) {
         let read = self.win_mut(wid).and_then(|w| {
             let pane = w.tab_mut().panes.get_mut(pane_idx)?;
-            if pane.expanded_dirs.remove(&dir) {
+            if Rc::make_mut(&mut pane.expanded_dirs).remove(&dir) {
                 pane.unfold();
                 return None;
             }
-            pane.expanded_dirs.insert(dir.clone());
+            Rc::make_mut(&mut pane.expanded_dirs).insert(dir.clone());
             Some((pane.show_hidden, pane.sort_key, pane.sort_reversed))
         });
         if let Some((show_hidden, sort_key, sort_reversed)) = read {
@@ -4361,8 +4493,7 @@ impl SpiralApp {
             tab.active_pane = pane_idx;
             let pane = tab.pane_mut();
             let from = *pane.resized_from.get_or_insert(width);
-            pane.column_widths
-                .insert(key, (from + wider).max(COLUMN_LEAST));
+            Rc::make_mut(&mut pane.column_widths).insert(key, (from + wider).max(COLUMN_LEAST));
             if ended {
                 pane.resized_from = None;
             }
@@ -7367,7 +7498,9 @@ impl SpiralApp {
                 if dir == meridian_dirs::home() {
                     self.refresh_user_dirs_async();
                 }
-                self.reload_panes_in(&[dir]);
+                if self.reload_matching_panes(&[dir]) {
+                    self.refresh_trash_async();
+                }
             }
             other => return Some(other),
         }
@@ -8174,10 +8307,6 @@ impl SpiralApp {
             s.followed::<DesktopPrefs>()
                 .map(|_| Message::SettingsReloaded),
         ];
-        let dirs = self.watched_dirs();
-        if !dirs.is_empty() {
-            subs.push(Subscription::new(dirs, watch_dirs));
-        }
         if let Some(notifier) = &self.notifier {
             subs.push(notifier.actions().map(Message::NotificationAction));
         }
@@ -8197,6 +8326,7 @@ impl App for SpiralApp {
         self.sync_discovery_lease();
         self.follow_strips();
         self.keep_desktop_places();
+        self.sync_watched_dirs();
     }
 
     fn update_changed(&mut self, message: Message) -> bool {
@@ -8278,6 +8408,7 @@ impl App for SpiralApp {
                     self.sync_discovery_lease();
                     self.follow_strips();
                     self.keep_desktop_places();
+                    self.sync_watched_dirs();
                     true
                 } else {
                     false
@@ -8296,10 +8427,22 @@ impl App for SpiralApp {
                     self.sync_discovery_lease();
                     self.follow_strips();
                     self.keep_desktop_places();
+                    self.sync_watched_dirs();
                     true
                 } else {
                     false
                 }
+            }
+            Message::DirWatchedChanged(dir) => {
+                if dir == meridian_dirs::home() {
+                    self.refresh_user_dirs_async();
+                }
+                let active_changed = self.reload_matching_panes(&[dir]);
+                if active_changed {
+                    self.refresh_trash_async();
+                }
+                self.sync_watched_dirs();
+                active_changed
             }
             other => {
                 App::update(self, other);
@@ -8703,21 +8846,6 @@ fn pane_matches_thumbnails(
                 .as_deref()
                 .is_some_and(|es| es.iter().any(|e| entry_matches_thumb(e, by_path).is_some()))
     })
-}
-
-fn watch_dirs(paths: Vec<PathBuf>, sender: Sender<Message>) -> Option<meridian_loop::Source> {
-    let mut watch = meridian_files::Watch::new().ok()?;
-    for p in &paths {
-        let _ = watch.folder(p);
-    }
-    let fd = watch.as_fd().try_clone_to_owned().ok()?;
-    meridian_loop::readable(fd, move || {
-        for changed in watch.changes() {
-            sender.send(Message::DirWatchedChanged(changed));
-        }
-        true
-    })
-    .ok()
 }
 
 fn dir_size(dir: &Path) -> (u64, usize) {
@@ -14399,6 +14527,287 @@ mod tests {
         assert!(
             driver.shows(&tr!("properties")),
             "opening details panel must build and show details content"
+        );
+    }
+
+    #[test]
+    fn background_tab_watch_event_defers_reload_until_selected_and_diffs_watches() {
+        let active_dir = tempfile::tempdir().unwrap();
+        let bg_dir = tempfile::tempdir().unwrap();
+        fs::write(active_dir.path().join("stay.txt"), b"stay").unwrap();
+        fs::write(bg_dir.path().join("before.txt"), b"before").unwrap();
+
+        let (mut driver, wid) = driven(bg_dir.path(), &["before.txt"]);
+        driver.send(Message::NewTab(
+            wid,
+            Some(Location::Path(active_dir.path().to_path_buf())),
+        ));
+        driver.run_until("second tab active", |d| {
+            d.with(|app| {
+                app.windows[0].tabs.len() == 2
+                    && app.windows[0].active_tab == 1
+                    && !app.windows[0].pane().loading
+            })
+        });
+
+        let bg_gen_before = driver.with(|app| app.windows[0].tabs[0].panes[0].load_gen);
+        let watcher_fd_before = driver.with(|app| {
+            app.dir_watcher
+                .as_ref()
+                .map(|w| std::os::fd::AsRawFd::as_raw_fd(&w.watch.borrow().as_fd()))
+        });
+        assert!(
+            driver.with(|app| app.watched_dirs().contains(bg_dir.path())),
+            "clean background tab starts watched"
+        );
+
+        // Write a new file into the background tab's folder and deliver a watch event.
+        fs::write(bg_dir.path().join("after.txt"), b"after").unwrap();
+        driver.send(Message::DirWatchedChanged(bg_dir.path().to_path_buf()));
+        driver.with(|app| {
+            let bg_pane = &app.windows[0].tabs[0].panes[0];
+            assert!(
+                bg_pane.stale,
+                "background tab must be marked stale instead of reloading eagerly"
+            );
+            assert_eq!(
+                bg_pane.load_gen, bg_gen_before,
+                "background tab must not spawn a folder load while inactive"
+            );
+            assert!(
+                !app.watched_dirs().contains(bg_dir.path()),
+                "stale background tab drops its watch until selected"
+            );
+            let watcher_fd_after = app
+                .dir_watcher
+                .as_ref()
+                .map(|w| std::os::fd::AsRawFd::as_raw_fd(&w.watch.borrow().as_fd()));
+            assert_eq!(
+                watcher_fd_after, watcher_fd_before,
+                "DirWatcher must diff watches on the same inotify fd instead of recreating it"
+            );
+        });
+
+        // Selecting the stale tab clears stale and reloads the new file.
+        driver.send(Message::SelectTab(wid, 0));
+        driver.run_until("stale background tab reloaded on selection", |d| {
+            d.with(|app| {
+                let pane = app.windows[0].pane();
+                !pane.loading && !pane.stale && pane.entries.iter().any(|e| e.name == "after.txt")
+            })
+        });
+        assert!(
+            driver.with(|app| app.watched_dirs().contains(bg_dir.path())),
+            "reselected tab restores directory watch"
+        );
+    }
+
+    #[test]
+    fn stale_background_tab_reloads_when_promoted_by_close_move_or_drag() {
+        let make_stale_pair = || {
+            let active_dir = tempfile::tempdir().unwrap();
+            let bg_dir = tempfile::tempdir().unwrap();
+            fs::write(active_dir.path().join("stay.txt"), b"stay").unwrap();
+            fs::write(bg_dir.path().join("before.txt"), b"before").unwrap();
+
+            let (mut driver, wid) = driven(bg_dir.path(), &["before.txt"]);
+            driver.send(Message::NewTab(
+                wid,
+                Some(Location::Path(active_dir.path().to_path_buf())),
+            ));
+            driver.run_until("second tab active", |d| {
+                d.with(|app| {
+                    app.windows[0].tabs.len() == 2
+                        && app.windows[0].active_tab == 1
+                        && !app.windows[0].pane().loading
+                })
+            });
+            fs::write(bg_dir.path().join("after.txt"), b"after").unwrap();
+            driver.send(Message::DirWatchedChanged(bg_dir.path().to_path_buf()));
+            assert!(driver.with(|app| app.windows[0].tabs[0].panes[0].stale));
+            (driver, wid, active_dir, bg_dir)
+        };
+
+        // 1. Closing the active tab promotes the stale background tab.
+        {
+            let (mut driver, wid, _active_dir, _bg_dir) = make_stale_pair();
+            driver.send(Message::CloseTab(wid, 1));
+            driver.run_until("close active tab reloads newly active stale tab", |d| {
+                d.with(|app| {
+                    let pane = app.windows[0].pane();
+                    !pane.loading
+                        && !pane.stale
+                        && pane.entries.iter().any(|e| e.name == "after.txt")
+                })
+            });
+        }
+
+        // 2. Closing other tabs around the stale background tab promotes it.
+        {
+            let (mut driver, wid, _active_dir, _bg_dir) = make_stale_pair();
+            driver.send(Message::CloseOtherTabs(wid, 0));
+            driver.run_until("close other tabs reloads kept stale tab", |d| {
+                d.with(|app| {
+                    let pane = app.windows[0].pane();
+                    !pane.loading
+                        && !pane.stale
+                        && pane.entries.iter().any(|e| e.name == "after.txt")
+                })
+            });
+        }
+
+        // 3. Moving the stale background tab to a new window activates it there.
+        {
+            let (mut driver, wid, _active_dir, _bg_dir) = make_stale_pair();
+            driver.send(Message::MoveTabToNewWindow(wid, 0));
+            driver.run_until("moving stale tab to new window reloads it", |d| {
+                d.with(|app| {
+                    app.windows.len() == 2 && {
+                        let pane = app.windows[1].pane();
+                        !pane.loading
+                            && !pane.stale
+                            && pane.entries.iter().any(|e| e.name == "after.txt")
+                    }
+                })
+            });
+        }
+
+        // 4. Moving the active tab to a new window exposes the stale tab in the source window.
+        {
+            let (mut driver, wid, _active_dir, _bg_dir) = make_stale_pair();
+            driver.send(Message::MoveTabToNewWindow(wid, 1));
+            driver.run_until("moving active tab away reloads exposed stale tab", |d| {
+                d.with(|app| {
+                    app.windows.len() == 2 && {
+                        let pane = app.windows[0].pane();
+                        !pane.loading
+                            && !pane.stale
+                            && pane.entries.iter().any(|e| e.name == "after.txt")
+                    }
+                })
+            });
+        }
+
+        // 5. Dragging a stale background tab across windows promotes it in the destination.
+        {
+            let (mut driver, wid, _active_dir, _bg_dir) = make_stale_pair();
+            let other_dir = tempfile::tempdir().unwrap();
+            fs::write(other_dir.path().join("other.txt"), b"other").unwrap();
+            driver.send(Message::NewWindow(Some(Location::Path(
+                other_dir.path().to_path_buf(),
+            ))));
+            driver.run_until("second window ready", |d| {
+                d.with(|app| app.windows.len() == 2 && !app.windows[1].pane().loading)
+            });
+            let other_wid = driver.with(|app| app.windows[1].id);
+            driver.send(Message::DragTab(wid, 0, DragPhase::Began));
+            driver.send(Message::TabOver(other_wid, 0));
+            driver.send(Message::DragTab(wid, 0, DragPhase::Ended));
+            driver.run_until("dragging stale tab across windows reloads it", |d| {
+                d.with(|app| {
+                    let pane = app.win(other_wid).unwrap().pane();
+                    !pane.loading
+                        && !pane.stale
+                        && pane.entries.iter().any(|e| e.name == "after.txt")
+                })
+            });
+        }
+    }
+
+    #[test]
+    fn inactive_columns_tab_watches_strip_columns_and_syncs_after_tab_over() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("child");
+        let leaf = child.join("leaf");
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(child.join("inside.txt"), b"inside").unwrap();
+        fs::write(leaf.join("deep.txt"), b"deep").unwrap();
+        fs::write(other.path().join("other.txt"), b"other").unwrap();
+
+        let (mut driver, wid) = driven(&child, &["inside.txt"]);
+        driver.send(Message::SetViewMode(wid, ViewMode::Columns));
+        driver.run_until("columns strip loaded", |d| {
+            d.with(|app| {
+                let pane = app.windows[0].pane();
+                pane.strip
+                    .iter()
+                    .any(|col| col.dir == root.path() && col.entries.is_some())
+            })
+        });
+        // Select the child folder `leaf` so `strip_next` populates.
+        let leaf_idx = driver.with(|app| {
+            app.windows[0]
+                .pane()
+                .entries
+                .iter()
+                .position(|e| e.path == leaf)
+                .expect("leaf entry")
+        });
+        driver.send(Message::Step(wid, 0, leaf_idx, Modifiers::default()));
+        driver.run_until("strip_next loaded", |d| {
+            d.with(|app| {
+                app.windows[0]
+                    .pane()
+                    .strip_next
+                    .as_ref()
+                    .is_some_and(|col| col.dir == leaf && col.entries.is_some())
+            })
+        });
+
+        // Open a second tab so the Columns tab moves to the background.
+        driver.send(Message::NewTab(
+            wid,
+            Some(Location::Path(other.path().to_path_buf())),
+        ));
+        driver.run_until("second tab active", |d| {
+            d.with(|app| app.windows[0].active_tab == 1 && !app.windows[0].pane().loading)
+        });
+        driver.with(|app| {
+            let watched = app.watched_dirs();
+            assert!(
+                watched.contains(root.path()),
+                "inactive Columns tab must watch parent strip column"
+            );
+            assert!(
+                watched.contains(&leaf),
+                "inactive Columns tab must watch child strip_next column"
+            );
+        });
+
+        // Editing the child column marks the background Columns tab stale and drops its watches.
+        fs::write(leaf.join("added.txt"), b"added").unwrap();
+        driver.send(Message::DirWatchedChanged(leaf.clone()));
+        driver.with(|app| {
+            assert!(app.windows[0].tabs[0].panes[0].stale);
+            assert!(!app.watched_dirs().contains(&leaf));
+        });
+
+        // Dragging the stale Columns tab via TabOver in update_changed reloads and syncs watches.
+        driver.send(Message::NewWindow(Some(Location::Path(
+            other.path().to_path_buf(),
+        ))));
+        driver.run_until("second window ready", |d| {
+            d.with(|app| app.windows.len() == 2 && !app.windows[1].pane().loading)
+        });
+        let other_wid = driver.with(|app| app.windows[1].id);
+        driver.send(Message::DragTab(wid, 0, DragPhase::Began));
+        driver.send(Message::TabOver(other_wid, 0));
+        driver.send(Message::DragTab(wid, 0, DragPhase::Ended));
+        driver.run_until(
+            "TabOver syncs strips and watched dirs after cross-window move",
+            |d| {
+                d.with(|app| {
+                    let pane = app.win(other_wid).unwrap().pane();
+                    !pane.loading
+                        && !pane.stale
+                        && app.watched_dirs().contains(&child)
+                        && app
+                            .dir_watcher
+                            .as_ref()
+                            .is_some_and(|w| w.dirs.contains(&child))
+                })
+            },
         );
     }
 }
