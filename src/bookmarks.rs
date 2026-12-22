@@ -1,7 +1,7 @@
 //! The GTK bookmarks file (`~/.config/gtk-3.0/bookmarks`): `"uri [label]"` per line,
 //! shared with other file managers and file dialogs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use crate::location::Location;
@@ -28,6 +28,12 @@ pub fn path() -> PathBuf {
 
 thread_local! {
     static CACHE: RefCell<Option<Vec<Entry>>> = const { RefCell::new(None) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Revision counter bumped whenever the bookmark list is modified.
+pub fn generation() -> u64 {
+    GENERATION.with(Cell::get)
 }
 
 pub fn load() -> Vec<Entry> {
@@ -71,6 +77,7 @@ fn save(entries: &[Entry]) {
         tracing::warn!("cannot save bookmarks: {e}");
     }
     CACHE.with(|c| c.replace(Some(entries.to_vec())));
+    GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
 fn canonical_bookmark(location: &Location) -> Location {

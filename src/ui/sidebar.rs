@@ -10,7 +10,8 @@ use meridian_style::DISABLED;
 use meridian_toolkit::{
     Align, DragData, DropData, DropEvent, DropPhase, Insets, Scroll, Spring, View, Widget,
     WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, column, empty, icon,
-    icon_button, label, overlay, paint, row, sidebar, sidebar_item, sidebar_title, spinner, swatch,
+    icon_button, label, memo, overlay, paint, row, sidebar, sidebar_item, sidebar_title, spinner,
+    swatch,
 };
 
 use crate::bookmarks;
@@ -296,10 +297,13 @@ fn place_item(ctx: &SidebarCtx<'_>, spec: &PlaceRowSpec) -> View<Message> {
     item
 }
 
-fn places_section(
-    ctx: &SidebarCtx<'_>,
-    trash_full: bool,
-) -> Option<(View<Message>, Vec<View<Message>>)> {
+struct SidebarGroup {
+    key: &'static str,
+    title: View<Message>,
+    items: Vec<View<Message>>,
+}
+
+fn places_section(ctx: &SidebarCtx<'_>, trash_full: bool) -> Option<SidebarGroup> {
     let sec_hidden = ctx.is_hidden("section:places");
     if sec_hidden && !ctx.show_hidden {
         return None;
@@ -320,9 +324,13 @@ fn places_section(
             is_bookmark: false,
             row_hidden,
         };
-        items.push(place_item(ctx, &spec).key(row_key));
+        items.push(place_item(ctx, &spec).animate(Spring::SWIFT).key(row_key));
     }
-    (!items.is_empty()).then(|| (sidebar_title(tr!("places")).key("sec-places"), items))
+    (!items.is_empty()).then(|| SidebarGroup {
+        key: "sec-places",
+        title: sidebar_title(tr!("places")).key("sec-places"),
+        items,
+    })
 }
 
 fn split_bookmark_specs(
@@ -355,7 +363,7 @@ fn split_bookmark_specs(
     (pinned, movable)
 }
 
-fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message>>)> {
+fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<SidebarGroup> {
     let sec_hidden = ctx.is_hidden("section:bookmarks");
     if sec_hidden && !ctx.show_hidden {
         return None;
@@ -385,7 +393,11 @@ fn bookmarks_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Me
         };
         items.push(row);
     }
-    (!items.is_empty()).then(|| (sidebar_title(tr!("bookmarks")).key("sec-bookmarks"), items))
+    (!items.is_empty()).then(|| SidebarGroup {
+        key: "sec-bookmarks",
+        title: sidebar_title(tr!("bookmarks")).key("sec-bookmarks"),
+        items,
+    })
 }
 
 fn lifted_bookmark_slot(
@@ -460,10 +472,7 @@ fn bookmark_movable_row(
         .key(("bm", row_key))
 }
 
-fn devices_section(
-    ctx: &SidebarCtx<'_>,
-    devices: &[DiskDevice],
-) -> Option<(View<Message>, Vec<View<Message>>)> {
+fn devices_section(ctx: &SidebarCtx<'_>, devices: &[DiskDevice]) -> Option<SidebarGroup> {
     let sec_hidden = ctx.is_hidden("section:devices");
     if sec_hidden && !ctx.show_hidden {
         return None;
@@ -486,7 +495,11 @@ fn devices_section(
         let row_key = crate::disks::unique_device_key(&dev.id, &mut seen_keys);
         items.push(device_row(ctx, dev, row_hidden, row_h, &row_key));
     }
-    (!items.is_empty()).then(|| (sidebar_title(tr!("devices")).key("sec-devices"), items))
+    (!items.is_empty()).then(|| SidebarGroup {
+        key: "sec-devices",
+        title: sidebar_title(tr!("devices")).key("sec-devices"),
+        items,
+    })
 }
 
 pub(crate) fn device_symbol(dev: &DiskDevice) -> &'static str {
@@ -622,7 +635,9 @@ fn device_row(
     if dim_row {
         item = item.opacity(DISABLED);
     }
-    item.key(("dev", row_key.to_owned())).into()
+    item.animate(Spring::SWIFT)
+        .key(("dev", row_key.to_owned()))
+        .into()
 }
 
 struct TagRowSpec {
@@ -635,7 +650,7 @@ struct TagRowSpec {
     row_h: f32,
 }
 
-fn tags_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message>>)> {
+fn tags_section(ctx: &SidebarCtx<'_>) -> Option<SidebarGroup> {
     let sec_hidden = ctx.is_hidden("section:tags");
     if sec_hidden && !ctx.show_hidden {
         return None;
@@ -679,7 +694,11 @@ fn tags_section(ctx: &SidebarCtx<'_>) -> Option<(View<Message>, Vec<View<Message
             tag_row(ctx, spec, Rc::clone(&tag_keys))
         })
         .collect();
-    (!items.is_empty()).then(|| (sidebar_title(tr!("tags")).key("sec-tags"), items))
+    (!items.is_empty()).then(|| SidebarGroup {
+        key: "sec-tags",
+        title: sidebar_title(tr!("tags")).key("sec-tags"),
+        items,
+    })
 }
 
 fn tag_row_base(ctx: &SidebarCtx<'_>, spec: &TagRowSpec, chosen: bool) -> View<Message> {
@@ -802,6 +821,74 @@ fn tag_row(ctx: &SidebarCtx<'_>, spec: TagRowSpec, tag_keys: Rc<[String]>) -> Vi
     item.animate(Spring::SWIFT).key(("tag", spec.tag.name))
 }
 
+const SIDEBAR_SPACING: f32 = 4.0;
+const SIDEBAR_SECTIONS: f32 = 11.0;
+
+struct SidebarKey {
+    win_id: WindowId,
+    active_pane: usize,
+    active_loc: Location,
+    show_hidden: bool,
+    trash_full: bool,
+    devices: Rc<Vec<DiskDevice>>,
+    busy_devices: Rc<HashMap<String, DeviceOp>>,
+    drag: Option<SidebarDrag>,
+    prefs_gen: u64,
+    bookmarks_gen: u64,
+    user_dirs_gen: u64,
+    density: meridian_toolkit::Density,
+}
+
+impl PartialEq for SidebarKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.win_id == other.win_id
+            && self.active_pane == other.active_pane
+            && self.active_loc == other.active_loc
+            && self.show_hidden == other.show_hidden
+            && self.trash_full == other.trash_full
+            && Rc::ptr_eq(&self.devices, &other.devices)
+            && Rc::ptr_eq(&self.busy_devices, &other.busy_devices)
+            && self.drag == other.drag
+            && self.prefs_gen == other.prefs_gen
+            && self.bookmarks_gen == other.bookmarks_gen
+            && self.user_dirs_gen == other.user_dirs_gen
+            && self.density == other.density
+    }
+}
+
+fn render_sidebar_sections(key: &SidebarKey) -> View<Message> {
+    let (hidden, use_tags) = crate::prefs::with_views(|v| (v.hidden_places.clone(), v.use_tags));
+    let ctx = SidebarCtx {
+        win_id: key.win_id,
+        active_pane: key.active_pane,
+        active_loc: &key.active_loc,
+        show_hidden: key.show_hidden,
+        hidden: &hidden,
+        drag: key.drag.as_ref(),
+        busy_devices: key.busy_devices.as_ref(),
+        row_h: key.density.metrics().sidebar_row,
+    };
+    let mut sections: Vec<View<Message>> = Vec::new();
+    for group in [
+        places_section(&ctx, key.trash_full),
+        bookmarks_section(&ctx),
+        devices_section(&ctx, key.devices.as_slice()),
+        use_tags.then(|| tags_section(&ctx)).flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        sections.push(
+            column([group.title].into_iter().chain(group.items))
+                .spacing(SIDEBAR_SPACING)
+                .animate(Spring::SWIFT)
+                .key(group.key)
+                .into(),
+        );
+    }
+    column(sections).spacing(SIDEBAR_SECTIONS).into()
+}
+
 fn build_places(
     win: &WindowState,
     devices: &Rc<Vec<DiskDevice>>,
@@ -810,32 +897,22 @@ fn build_places(
     drag: Option<&SidebarDrag>,
 ) -> Scroll<Message> {
     let win_id = win.id;
-    let (hidden, use_tags) = crate::prefs::with_views(|v| (v.hidden_places.clone(), v.use_tags));
-    let ctx = SidebarCtx {
+    let key = SidebarKey {
         win_id,
         active_pane: win.tab().active_pane,
-        active_loc: &win.pane().location,
+        active_loc: win.pane().location.clone(),
         show_hidden: win.sidebar_show_hidden,
-        hidden: &hidden,
-        drag,
-        busy_devices: busy_devices.as_ref(),
-        row_h: meridian_toolkit::density_metrics().sidebar_row,
+        trash_full,
+        devices: Rc::clone(devices),
+        busy_devices: Rc::clone(busy_devices),
+        drag: drag.cloned(),
+        prefs_gen: crate::prefs::generation(),
+        bookmarks_gen: bookmarks::generation(),
+        user_dirs_gen: crate::file_utils::user_dirs_generation(),
+        density: meridian_toolkit::density(),
     };
-    let mut sections: Vec<(View<Message>, Vec<View<Message>>)> = Vec::new();
-    if let Some(sec) = places_section(&ctx, trash_full) {
-        sections.push(sec);
-    }
-    if let Some(sec) = bookmarks_section(&ctx) {
-        sections.push(sec);
-    }
-    if let Some(sec) = devices_section(&ctx, devices.as_slice()) {
-        sections.push(sec);
-    }
-    if use_tags && let Some(sec) = tags_section(&ctx) {
-        sections.push(sec);
-    }
-
-    sidebar(sections)
+    let content = memo(key, render_sidebar_sections);
+    sidebar(std::iter::once((content, Vec::new())))
         .on_secondary_press(move |x, y| Message::OpenSidebarEmptyMenu(win_id, (x, y)))
         .on_drop(move |ev| match ev.phase {
             DropPhase::Over if ev.carried == DragData::Files => Some(Message::Noop),
@@ -1068,5 +1145,48 @@ mod tests {
             before.y,
             after.y
         );
+    }
+
+    #[test]
+    fn sidebar_key_invalidates_on_bookmark_and_location_changes_only() {
+        let win_a = WindowState::test_window(
+            TabState::new(Location::Path(PathBuf::from("/tmp/a"))),
+            (260.0, 500.0),
+        );
+        let win_b = WindowState::test_window(
+            TabState::new(Location::Path(PathBuf::from("/tmp/b"))),
+            (260.0, 500.0),
+        );
+        let devices = Rc::new(vec![sample_device()]);
+        let busy = Rc::new(HashMap::new());
+        let make_key = |win: &WindowState| SidebarKey {
+            win_id: win.id,
+            active_pane: win.tab().active_pane,
+            active_loc: win.pane().location.clone(),
+            show_hidden: win.sidebar_show_hidden,
+            trash_full: false,
+            devices: Rc::clone(&devices),
+            busy_devices: Rc::clone(&busy),
+            drag: None,
+            prefs_gen: crate::prefs::generation(),
+            bookmarks_gen: bookmarks::generation(),
+            user_dirs_gen: crate::file_utils::user_dirs_generation(),
+            density: Density::Default,
+        };
+        let k1 = make_key(&win_a);
+        let k2 = make_key(&win_a);
+        assert!(k1 == k2, "identical sidebar inputs must hit memo");
+        assert!(
+            k1 != make_key(&win_b),
+            "location change must invalidate memo"
+        );
+
+        let loc = Location::Path(PathBuf::from("/tmp/memo-bookmark-test"));
+        bookmarks::add(&loc);
+        assert!(
+            k1 != make_key(&win_a),
+            "bookmark mutation must bump generation and invalidate sidebar memo"
+        );
+        bookmarks::remove(&loc);
     }
 }

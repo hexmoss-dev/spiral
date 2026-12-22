@@ -1661,6 +1661,17 @@ impl SpiralApp {
         .detach();
     }
 
+    fn refresh_user_dirs_async(&self) {
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let changed = blocking::unblock(file_utils::refresh_user_dirs).await;
+            if changed {
+                sender.send(Message::Redraw);
+            }
+        })
+        .detach();
+    }
+
     fn refresh_trash_async(&self) {
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
@@ -2988,9 +2999,14 @@ impl SpiralApp {
             self.trash_full,
             sidebar_drag,
         );
+        let details_view = if win.details_visible {
+            details::build(win, &self.thumbnails, self.clock_24h)
+        } else {
+            meridian_toolkit::empty()
+        };
         window_shortcuts(
             Body::sidebar(sidebar_view, page)
-                .info(details::build(win, &self.thumbnails, self.clock_24h))
+                .info(details_view)
                 .info_open(win.details_visible, Message::ToggleDetails(wid))
                 .menu(self.window_app_menu(win))
                 .on_close(Message::CloseWindow(wid))
@@ -3407,9 +3423,9 @@ impl SpiralApp {
         }
     }
 
-    fn on_tab_over(&mut self, wid: WindowId, before: usize) {
+    fn on_tab_over(&mut self, wid: WindowId, before: usize) -> bool {
         let Some(mut drag) = self.tab_drag else {
-            return;
+            return false;
         };
         let to = if wid == drag.at.0 && before > drag.at.1 {
             before - 1
@@ -3420,6 +3436,9 @@ impl SpiralApp {
             drag.at = (wid, to);
             drag.detached = drag.detached.filter(|&id| self.win(id).is_some());
             self.tab_drag = Some(drag);
+            true
+        } else {
+            false
         }
     }
 
@@ -4244,16 +4263,23 @@ impl SpiralApp {
         }
     }
 
-    fn on_band_select(&mut self, wid: WindowId, pane_idx: usize, band: BandPick) {
+    fn on_band_select(&mut self, wid: WindowId, pane_idx: usize, band: BandPick) -> bool {
+        let mut changed = false;
         if let Some(w) = self.win_mut(wid) {
-            w.context_menu = None;
+            if w.context_menu.take().is_some() {
+                changed = true;
+            }
             let tab = w.tab_mut();
             if tab.active_pane != pane_idx {
                 tab.pane_mut().cancel_location_edit();
+                tab.active_pane = pane_idx;
+                changed = true;
             }
-            tab.active_pane = pane_idx;
             let pane = tab.pane_mut();
-            pane.cancel_location_edit();
+            if pane.location_editing {
+                pane.cancel_location_edit();
+                changed = true;
+            }
             let base = pane
                 .band_base
                 .get_or_insert_with(|| Rc::clone(&pane.selection));
@@ -4267,12 +4293,18 @@ impl SpiralApp {
                 band.keys
             };
             selection.band(band.cells, band_keys);
-            pane.selection = Rc::new(selection);
+            if selection != *pane.selection {
+                pane.selection = Rc::new(selection);
+                changed = true;
+            }
             if band.ended {
                 pane.band_base = None;
             }
         }
-        self.refresh_details_metadata(wid);
+        if changed {
+            self.refresh_details_metadata(wid);
+        }
+        changed
     }
 
     fn on_column_resize(
@@ -5016,7 +5048,12 @@ impl SpiralApp {
         }
     }
 
-    fn on_sidebar_item_over(&mut self, wid: WindowId, section: SidebarSection, before: usize) {
+    fn on_sidebar_item_over(
+        &mut self,
+        wid: WindowId,
+        section: SidebarSection,
+        before: usize,
+    ) -> bool {
         if let Some(drag) = self
             .sidebar_drag
             .as_mut()
@@ -5025,7 +5062,44 @@ impl SpiralApp {
             let to = if before > drag.at { before - 1 } else { before };
             if to != drag.at {
                 drag.at = to;
+                return true;
             }
+        }
+        false
+    }
+
+    fn on_split_sized(&mut self, wid: WindowId, width: f32) -> bool {
+        if let Some(w) = self.win_mut(wid)
+            && (w.tab().split_width - width).abs() > 0.5
+        {
+            w.tab_mut().split_width = width;
+            return true;
+        }
+        false
+    }
+
+    fn on_search_filters_sized(&mut self, wid: WindowId, pane_idx: usize, height: f32) -> bool {
+        if let Some(pane) = self
+            .win_mut(wid)
+            .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+            && height > 0.0
+            && pane
+                .search_filters_height
+                .is_none_or(|prev| (prev - height).abs() > 0.5)
+        {
+            pane.search_filters_height = Some(height);
+            return true;
+        }
+        false
+    }
+
+    fn on_edit_left_out(&mut self, wid: WindowId, out: bool) -> bool {
+        if let Some(w) = self.win_mut(wid) {
+            let changed = w.edit_left_out != out;
+            w.edit_left_out = out;
+            changed
+        } else {
+            false
         }
     }
 
@@ -7141,7 +7215,9 @@ impl SpiralApp {
             Message::MoveTab(wid, index, right) => self.on_move_tab(wid, index, right),
             Message::MoveTabToNewWindow(wid, index) => self.on_move_tab_to_new_window(wid, index),
             Message::DragTab(wid, index, phase) => self.on_drag_tab(wid, index, phase),
-            Message::TabOver(wid, before) => self.on_tab_over(wid, before),
+            Message::TabOver(wid, before) => {
+                let _ = self.on_tab_over(wid, before);
+            }
             Message::DetachTab => self.on_detach_tab(),
             Message::CloseOtherTabs(wid, index) => self.on_close_other_tabs(wid, index),
             Message::CloseActiveTab(wid) => {
@@ -7157,9 +7233,7 @@ impl SpiralApp {
             Message::ToggleSplitPane(wid) => self.on_toggle_split_pane(wid),
             Message::FocusPane(wid, pane_idx) => self.on_focus_pane(wid, pane_idx),
             Message::SplitSized(wid, width) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.tab_mut().split_width = width;
-                }
+                let _ = self.on_split_sized(wid, width);
             }
             Message::DragSplit(wid, drag) => self.on_drag_split(wid, drag),
             other => return Some(other),
@@ -7200,16 +7274,7 @@ impl SpiralApp {
             Message::SearchDateChanged(wid, date) => self.on_search_date_changed(wid, date),
             Message::SearchMatchChanged(wid, mode) => self.on_search_match_changed(wid, mode),
             Message::SearchFiltersSized(wid, pane_idx, height) => {
-                if let Some(pane) = self
-                    .win_mut(wid)
-                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
-                    && height > 0.0
-                    && pane
-                        .search_filters_height
-                        .is_none_or(|prev| (prev - height).abs() > 0.5)
-                {
-                    pane.search_filters_height = Some(height);
-                }
+                let _ = self.on_search_filters_sized(wid, pane_idx, height);
             }
             Message::ClearSearch(wid) => self.on_clear_search(wid),
             Message::FocusSearchResults(wid) => self.on_focus_search_results(wid),
@@ -7259,6 +7324,9 @@ impl SpiralApp {
                 self.on_trash_full_refreshed(full);
             }
             Message::DirWatchedChanged(dir) => {
+                if dir == meridian_dirs::home() {
+                    self.refresh_user_dirs_async();
+                }
                 self.reload_panes_in(&[dir]);
             }
             other => return Some(other),
@@ -7324,7 +7392,9 @@ impl SpiralApp {
             Message::ItemClick(wid, pane_idx, idx, mods) => {
                 self.on_item_click(wid, pane_idx, idx, mods)
             }
-            Message::BandSelect(wid, pane_idx, band) => self.on_band_select(wid, pane_idx, band),
+            Message::BandSelect(wid, pane_idx, band) => {
+                let _ = self.on_band_select(wid, pane_idx, band);
+            }
             Message::ColumnResize(wid, pane_idx, key, width, wider, ended) => {
                 self.on_column_resize(wid, pane_idx, key, width, wider, ended)
             }
@@ -7363,9 +7433,7 @@ impl SpiralApp {
                 self.on_open_computer_tile_menu(wid, device, is_hidden, at)
             }
             Message::EditLeftOut(wid, out) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.edit_left_out = out;
-                }
+                let _ = self.on_edit_left_out(wid, out);
             }
             Message::DismissMenu(wid) => {
                 if let Some(w) = self.win_mut(wid) {
@@ -7479,7 +7547,7 @@ impl SpiralApp {
                 self.on_drag_sidebar_item(wid, section, item, index, phase)
             }
             Message::SidebarItemOver(wid, section, before) => {
-                self.on_sidebar_item_over(wid, section, before)
+                let _ = self.on_sidebar_item_over(wid, section, before);
             }
             Message::DropSidebarItem(wid, section, slot, fallback) => {
                 self.on_drop_sidebar_item(wid, section, slot, fallback)
@@ -7894,7 +7962,10 @@ impl SpiralApp {
             Message::PrefDesktopShowCaptions => {
                 crate::prefs::change_desktop(|d| d.show_captions = !d.show_captions);
             }
-            Message::SettingsReloaded => self.on_settings_reloaded(),
+            Message::SettingsReloaded => {
+                self.on_settings_reloaded();
+                self.refresh_user_dirs_async();
+            }
             other => return Some(other),
         }
         None
@@ -8160,6 +8231,36 @@ impl App for SpiralApp {
             }
             Message::DesktopPlaceFacts(facts) => self.on_desktop_place_facts(facts),
             Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(batch),
+            Message::DragTab(_, _, DragPhase::Moved)
+            | Message::DragSidebarItem(_, _, _, _, DragPhase::Moved) => false,
+            Message::TabOver(wid, before) => {
+                if self.on_tab_over(wid, before) {
+                    self.sync_discovery_lease();
+                    self.follow_strips();
+                    self.keep_desktop_places();
+                    true
+                } else {
+                    false
+                }
+            }
+            Message::SidebarItemOver(wid, section, before) => {
+                self.on_sidebar_item_over(wid, section, before)
+            }
+            Message::SplitSized(wid, width) => self.on_split_sized(wid, width),
+            Message::SearchFiltersSized(wid, pane_idx, height) => {
+                self.on_search_filters_sized(wid, pane_idx, height)
+            }
+            Message::EditLeftOut(wid, out) => self.on_edit_left_out(wid, out),
+            Message::BandSelect(wid, pane_idx, band) => {
+                if self.on_band_select(wid, pane_idx, band) {
+                    self.sync_discovery_lease();
+                    self.follow_strips();
+                    self.keep_desktop_places();
+                    true
+                } else {
+                    false
+                }
+            }
             other => {
                 App::update(self, other);
                 true
@@ -14118,5 +14219,146 @@ mod tests {
             ));
             app
         });
+    }
+
+    #[test]
+    fn noop_drag_band_and_layout_messages_return_false_from_update_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("a.txt");
+        let b_path = dir.path().join("b.txt");
+        fs::write(&a_path, b"a").unwrap();
+        fs::write(&b_path, b"b").unwrap();
+        let entries = vec![
+            file_utils::inspect_path(&a_path, false).unwrap(),
+            file_utils::inspect_path(&b_path, false).unwrap(),
+        ];
+        let root = dir.path().to_path_buf();
+
+        let _driver = meridian_toolkit::testing::Driver::new(move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            let wid = app.windows[0].id;
+            app.windows[0].pane_mut().entries = Rc::new(entries);
+            app.windows[0].pane_mut().loading = false;
+
+            assert!(!App::update_changed(
+                &mut app,
+                Message::DragTab(wid, 0, DragPhase::Moved)
+            ));
+            assert!(!App::update_changed(
+                &mut app,
+                Message::DragSidebarItem(
+                    wid,
+                    SidebarSection::Bookmarks,
+                    "x".into(),
+                    0,
+                    DragPhase::Moved
+                )
+            ));
+            assert!(!App::update_changed(&mut app, Message::TabOver(wid, 0)));
+            assert!(!App::update_changed(
+                &mut app,
+                Message::SidebarItemOver(wid, SidebarSection::Bookmarks, 0)
+            ));
+
+            // First SearchFiltersSized records height and redraws; identical or <=0.5px skips.
+            assert!(App::update_changed(
+                &mut app,
+                Message::SearchFiltersSized(wid, 0, 34.0)
+            ));
+            assert!(!App::update_changed(
+                &mut app,
+                Message::SearchFiltersSized(wid, 0, 34.2)
+            ));
+            assert!(App::update_changed(
+                &mut app,
+                Message::SearchFiltersSized(wid, 0, 68.0)
+            ));
+
+            // SplitSized ignores <=0.5px jitter.
+            assert!(App::update_changed(
+                &mut app,
+                Message::SplitSized(wid, 800.0)
+            ));
+            assert!(!App::update_changed(
+                &mut app,
+                Message::SplitSized(wid, 800.3)
+            ));
+            assert!(App::update_changed(
+                &mut app,
+                Message::SplitSized(wid, 820.0)
+            ));
+
+            // EditLeftOut redraws only on state flip.
+            assert!(!App::update_changed(
+                &mut app,
+                Message::EditLeftOut(wid, false)
+            ));
+            assert!(App::update_changed(
+                &mut app,
+                Message::EditLeftOut(wid, true)
+            ));
+            assert!(!App::update_changed(
+                &mut app,
+                Message::EditLeftOut(wid, true)
+            ));
+
+            // BandSelect skips view rebuilds and Rc reallocation when selected indices match.
+            assert!(App::update_changed(
+                &mut app,
+                Message::BandSelect(
+                    wid,
+                    0,
+                    BandPick {
+                        cells: vec![0],
+                        keys: Modifiers::default(),
+                        ended: false,
+                    },
+                )
+            ));
+            let sel_before = Rc::clone(&app.windows[0].pane().selection);
+            assert!(!App::update_changed(
+                &mut app,
+                Message::BandSelect(
+                    wid,
+                    0,
+                    BandPick {
+                        cells: vec![0],
+                        keys: Modifiers::default(),
+                        ended: false,
+                    },
+                )
+            ));
+            assert!(Rc::ptr_eq(&app.windows[0].pane().selection, &sel_before));
+            assert!(App::update_changed(
+                &mut app,
+                Message::BandSelect(
+                    wid,
+                    0,
+                    BandPick {
+                        cells: vec![0, 1],
+                        keys: Modifiers::default(),
+                        ended: true,
+                    },
+                )
+            ));
+            app
+        });
+    }
+
+    #[test]
+    fn closed_details_panel_skips_building_details_content_until_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, wid) = driven_sized(dir.path(), 2, 1000.0, 600.0);
+        assert!(driver.with(|app| !app.windows[0].details_visible));
+        assert!(
+            !driver.shows(&tr!("properties")),
+            "closed details panel must skip details::build"
+        );
+        driver.send(Message::ToggleDetails(wid));
+        assert!(driver.with(|app| app.windows[0].details_visible));
+        assert!(
+            driver.shows(&tr!("properties")),
+            "opening details panel must build and show details content"
+        );
     }
 }

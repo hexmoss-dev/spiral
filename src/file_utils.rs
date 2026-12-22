@@ -6,6 +6,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,14 +31,10 @@ pub fn mime_db() -> Arc<MimeDb> {
 struct UserDirsCache {
     paths: Option<(PathBuf, PathBuf)>,
     mtime: Option<SystemTime>,
-    checked_at: Option<Instant>,
     folders: [Option<PathBuf>; 8],
     existing: [bool; 8],
     icons: HashMap<PathBuf, &'static str>,
-    generation: u64,
 }
-
-const USER_DIRS_TTL: Duration = Duration::from_secs(2);
 
 const USER_FOLDERS: [user::Folder; 8] = [
     user::Folder::Desktop,
@@ -52,6 +49,7 @@ const USER_FOLDERS: [user::Folder; 8] = [
 
 static USER_DIRS: LazyLock<Mutex<UserDirsCache>> =
     LazyLock::new(|| Mutex::new(UserDirsCache::default()));
+static USER_DIRS_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn folder_slot(folder: user::Folder) -> usize {
     match folder {
@@ -66,10 +64,48 @@ fn folder_slot(folder: user::Folder) -> usize {
     }
 }
 
+fn reload_user_dirs_cache(cache: &mut UserDirsCache, home: PathBuf, cfg: PathBuf) -> bool {
+    let same_paths = cache
+        .paths
+        .as_ref()
+        .is_some_and(|(h, c)| h == &home && c == &cfg);
+    let mut changed = false;
+    let mtime = fs::metadata(&cfg).ok().and_then(|m| m.modified().ok());
+    if !same_paths || cache.mtime != mtime {
+        let mut folders: [Option<PathBuf>; 8] = Default::default();
+        let mut icons = HashMap::with_capacity(9);
+        icons.insert(home.clone(), "user-home");
+        for folder in USER_FOLDERS {
+            let resolved = user::folder(folder);
+            if let Some(ref p) = resolved {
+                icons.entry(p.clone()).or_insert_with(|| folder.icon());
+            }
+            folders[folder_slot(folder)] = resolved;
+        }
+        if cache.folders != folders {
+            changed = true;
+        }
+        cache.paths = Some((home, cfg));
+        cache.mtime = mtime;
+        cache.folders = folders;
+        cache.icons = icons;
+    }
+    for i in 0..8 {
+        let exists = cache.folders[i].as_deref().is_some_and(Path::is_dir);
+        if cache.existing[i] != exists {
+            cache.existing[i] = exists;
+            changed = true;
+        }
+    }
+    if changed {
+        USER_DIRS_GEN.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    changed
+}
+
 fn with_user_dirs<R>(f: impl FnOnce(&UserDirsCache) -> R) -> R {
     let home = meridian_dirs::home();
     let cfg = meridian_dirs::config_home().join("user-dirs.dirs");
-    let now = Instant::now();
     let mut cache = USER_DIRS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -77,50 +113,26 @@ fn with_user_dirs<R>(f: impl FnOnce(&UserDirsCache) -> R) -> R {
         .paths
         .as_ref()
         .is_some_and(|(h, c)| h == &home && c == &cfg);
-    let fresh = same_paths
-        && cache
-            .checked_at
-            .is_some_and(|t| now.saturating_duration_since(t) < USER_DIRS_TTL);
-    if !fresh {
-        let mut changed = false;
-        let mtime = fs::metadata(&cfg).ok().and_then(|m| m.modified().ok());
-        if !same_paths || cache.mtime != mtime {
-            let mut folders: [Option<PathBuf>; 8] = Default::default();
-            let mut icons = HashMap::with_capacity(9);
-            icons.insert(home.clone(), "user-home");
-            for folder in USER_FOLDERS {
-                let resolved = user::folder(folder);
-                if let Some(ref p) = resolved {
-                    icons.entry(p.clone()).or_insert_with(|| folder.icon());
-                }
-                folders[folder_slot(folder)] = resolved;
-            }
-            if cache.folders != folders {
-                changed = true;
-            }
-            cache.paths = Some((home, cfg));
-            cache.mtime = mtime;
-            cache.folders = folders;
-            cache.icons = icons;
-        }
-        for i in 0..8 {
-            let exists = cache.folders[i].as_deref().is_some_and(Path::is_dir);
-            if cache.existing[i] != exists {
-                cache.existing[i] = exists;
-                changed = true;
-            }
-        }
-        if changed {
-            cache.generation = cache.generation.wrapping_add(1);
-        }
-        cache.checked_at = Some(now);
+    if !same_paths {
+        reload_user_dirs_cache(&mut cache, home, cfg);
     }
     f(&cache)
 }
 
+/// Refreshes the cached XDG user directories from disk, returning whether any
+/// folder path or existence state changed.
+pub fn refresh_user_dirs() -> bool {
+    let home = meridian_dirs::home();
+    let cfg = meridian_dirs::config_home().join("user-dirs.dirs");
+    let mut cache = USER_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reload_user_dirs_cache(&mut cache, home, cfg)
+}
+
 /// Revision counter bumped whenever XDG user folders or their existence change.
 pub fn user_dirs_generation() -> u64 {
-    with_user_dirs(|c| c.generation)
+    USER_DIRS_GEN.load(AtomicOrdering::Relaxed)
 }
 
 /// Cached lookup of an XDG user folder that exists on disk.
