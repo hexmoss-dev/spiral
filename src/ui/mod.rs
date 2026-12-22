@@ -1647,15 +1647,24 @@ impl SpiralApp {
         .detach();
     }
 
+    fn has_computer_page_open(&self) -> bool {
+        self.windows.iter().any(|w| {
+            w.tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.location == Location::Computer))
+        })
+    }
+
     pub(super) fn refresh_devices_async(&mut self) {
         self.devices_generation = self.devices_generation.wrapping_add(1);
         if self.display.is_none() {
             return;
         }
         let generation = self.devices_generation;
+        let read_remote_space = self.has_computer_page_open();
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let devs = disks::list_devices_async().await;
+            let devs = disks::list_devices_async(read_remote_space).await;
             sender.send(Message::DevicesRefreshed(generation, devs));
         })
         .detach();
