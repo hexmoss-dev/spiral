@@ -1865,7 +1865,7 @@ fn build_properties(
         if let Some(f) = facts {
             facts_shown.extend(f.rows(clock_24h).into_iter().map(|(k, v)| (k, v, None)));
         }
-        let icon: View<Message> = crate::ui::views::file_icon(entry, 96.0, 8.0);
+        let icon: View<Message> = crate::ui::views::file_icon(entry, None, 96.0, 8.0);
         // A folder's icon is pressed to change it, as a picture.
         let icon: View<Message> = if entry.is_dir {
             overlay![icon.margin(Insets::all(6.0))]

@@ -337,6 +337,8 @@ pub struct PaneState {
     /// Its reading was stopped: what it shows is what had been read, and
     /// changes in the folder leave it be until it is read again.
     pub stopped: bool,
+    /// Bumped whenever arriving thumbnails match an entry displayed by this pane.
+    pub thumb_gen: u64,
     /// The thumbnails the folder's files showed before it was read again,
     /// by path, with the time and size they were made for, for the same
     /// files as they come in.
@@ -452,6 +454,7 @@ impl PaneState {
             listed_at: None,
             stopped: false,
             load_cancel: CancelGuard::new(),
+            thumb_gen: 0,
             carried: HashMap::new(),
             searching: false,
             search_gen: 0,

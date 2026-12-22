@@ -16,14 +16,24 @@ use crate::ui::state::{Message, WindowId, WindowState};
 /// several files is half that.
 const ICON: f32 = 128.0;
 
-pub fn build(win: &WindowState, clock_24h: bool) -> View<Message> {
+pub fn build(
+    win: &WindowState,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
+    clock_24h: bool,
+) -> View<Message> {
     let win_id = win.id;
     let pane = win.pane();
     let selected = pane.selected_entries();
 
     let content: View<Message> = match selected.as_slice() {
         [] => folder_summary(pane),
-        [entry] => single_entry(win_id, entry, win.details_facts.as_deref(), clock_24h),
+        [entry] => single_entry(
+            win_id,
+            entry,
+            thumbnails,
+            win.details_facts.as_deref(),
+            clock_24h,
+        ),
         many => multi_summary(many),
     };
 
@@ -120,12 +130,13 @@ fn multi_summary(entries: &[&FileEntry]) -> View<Message> {
 fn single_entry(
     win_id: WindowId,
     entry: &FileEntry,
+    thumbnails: &crate::thumbnails::ThumbnailStore,
     facts: Option<&crate::metadata::Facts>,
     clock_24h: bool,
 ) -> View<Message> {
     let preview: View<Message> = if entry.is_dir && entry.thumbnail.is_some() {
-        crate::ui::views::file_icon(entry, ICON, 12.0).align(Align::Center, Align::Start)
-    } else if let Some(pictured) = entry.thumbnail.clone().or_else(|| {
+        crate::ui::views::file_icon(entry, None, ICON, 12.0).align(Align::Center, Align::Start)
+    } else if let Some(pictured) = thumbnails.thumbnail_for(entry).or_else(|| {
         (entry.mime_type.starts_with("image/") && entry.size <= crate::prefs::thumbnail_limit())
             .then(|| entry.path.clone())
     }) {

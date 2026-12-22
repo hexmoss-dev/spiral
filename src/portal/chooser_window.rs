@@ -2387,7 +2387,7 @@ fn chooser_grid_tile(
     if style.thumbnails {
         crate::thumbnails::want(entry, idx);
     }
-    let ic: View<Message> = crate::ui::views::file_icon(entry, style.zoom, 8.0);
+    let ic: View<Message> = crate::ui::views::file_icon(entry, None, style.zoom, 8.0);
     let proto = style
         .is_network
         .then_some(entry.protocol_tag.as_deref())
@@ -2575,7 +2575,7 @@ fn chooser_list_cell(
                 if style.thumbnails {
                     crate::thumbnails::want(e, row_idx);
                 }
-                crate::ui::views::file_icon(e, style.icon_size, 4.0)
+                crate::ui::views::file_icon(e, None, style.icon_size, 4.0)
                     .align(Align::Center, Align::Center)
             },
             label(e.display_name.clone()).ellipsize_in_middle(),

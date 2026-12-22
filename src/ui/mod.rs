@@ -126,6 +126,8 @@ pub struct SpiralApp {
     cut: Rc<HashSet<String>>,
     /// The URIs of source files currently carried by an in-flight drag.
     dragging: Rc<HashSet<String>>,
+    /// Side overlay of arriving thumbnails, decoupled from `Rc<Vec<FileEntry>>`.
+    thumbnails: crate::thumbnails::ThumbnailStore,
     /// The window that initiated the active file drag, if any.
     dragging_win: Option<WindowId>,
     /// The desktop's displays and places, when this runs the desktop.
@@ -420,6 +422,7 @@ impl SpiralApp {
             corner_scale: 1.0,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
+            thumbnails: crate::thumbnails::ThumbnailStore::default(),
             dragging_win: None,
             desktop: None,
             preview_generation: 0,
@@ -481,6 +484,7 @@ impl SpiralApp {
             corner_scale: 1.0,
             cut: Rc::new(HashSet::new()),
             dragging: Rc::new(HashSet::new()),
+            thumbnails: crate::thumbnails::ThumbnailStore::default(),
             dragging_win: None,
             desktop: None,
             preview_generation: 0,
@@ -1744,13 +1748,19 @@ impl SpiralApp {
                     p.pending_select = p.selected_paths();
                 }
                 // Files read again as they were keep the thumbnails they showed.
-                p.carried = (Rc::make_mut(&mut p.entries).drain(..))
+                p.carried = p
+                    .entries
+                    .iter()
                     .filter(|e| !e.is_dir)
                     .filter_map(|e| {
-                        let made = (crate::thumbnails::mtime_of(&e), e.size);
-                        Some((e.path, (made.0, made.1, e.thumbnail?)))
+                        let thumb = e.thumbnail.as_ref()?;
+                        Some((
+                            e.path.clone(),
+                            (crate::thumbnails::mtime_of(e), e.size, thumb.clone()),
+                        ))
                     })
                     .collect();
+                p.entries = Rc::new(Vec::new());
                 p.pending_select.clone()
             };
             for e in entries.iter_mut().filter(|e| e.thumbnail.is_none()) {
@@ -2681,7 +2691,8 @@ impl SpiralApp {
         .detach();
     }
 
-    fn open_single_properties(&mut self, wid: WindowId, entry: FileEntry) {
+    fn open_single_properties(&mut self, wid: WindowId, mut entry: FileEntry) {
+        self.thumbnails.attach_to(&mut entry);
         self.props_generation += 1;
         let summary_gen = self.props_generation;
         if let Some(w) = self.win_mut(wid) {
@@ -2878,6 +2889,7 @@ impl SpiralApp {
         let marks = views::FileMarks {
             cut: &self.cut,
             dragging: &self.dragging,
+            thumbnails: &self.thumbnails,
             clock_24h,
         };
         let mut surfaces = self
@@ -2931,6 +2943,7 @@ impl SpiralApp {
         let marks = views::FileMarks {
             cut: &self.cut,
             dragging: &self.dragging,
+            thumbnails: &self.thumbnails,
             clock_24h: self.clock_24h,
         };
         let chrome = views::PaneChrome {
@@ -2977,7 +2990,7 @@ impl SpiralApp {
         );
         window_shortcuts(
             Body::sidebar(sidebar_view, page)
-                .info(details::build(win, self.clock_24h))
+                .info(details::build(win, &self.thumbnails, self.clock_24h))
                 .info_open(win.details_visible, Message::ToggleDetails(wid))
                 .menu(self.window_app_menu(win))
                 .on_close(Message::CloseWindow(wid))
@@ -3892,51 +3905,53 @@ impl SpiralApp {
         }
     }
 
-    fn on_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) {
+    fn on_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) -> bool {
         if batch.is_empty() {
-            return;
+            return false;
         }
+        self.thumbnails.insert_batch(&batch);
         let by_path: HashMap<&Path, (u64, &PathBuf)> = batch
             .iter()
             .map(|(path, modified, thumb)| (path.as_path(), (*modified, thumb)))
             .collect();
-        let matches = |e: &FileEntry| -> Option<&PathBuf> {
-            if e.is_dir {
-                return None;
-            }
-            let &(modified, thumb) = by_path.get(e.path.as_path())?;
-            (crate::thumbnails::mtime_of(e) == modified).then_some(thumb)
-        };
-        let apply_rc = |rc: &mut Rc<Vec<FileEntry>>| {
-            if rc.iter().any(|e| matches(e).is_some()) {
-                for e in Rc::make_mut(rc) {
-                    if let Some(thumb) = matches(e) {
-                        e.thumbnail = Some(thumb.clone());
+        let batch_parents: HashSet<&Path> = batch
+            .iter()
+            .filter_map(|(path, _, _)| path.parent())
+            .collect();
+        let mut visible_changed = false;
+        for w in &mut self.windows {
+            match &mut w.dialog {
+                Some(WindowDialog::Preview(preview)) => {
+                    if let Some(thumb) = entry_matches_thumb(&preview.entry, &by_path) {
+                        preview.entry.thumbnail = Some(thumb.clone());
+                        visible_changed = true;
                     }
                 }
+                Some(WindowDialog::Properties { entry, .. }) => {
+                    if let Some(thumb) = entry_matches_thumb(entry, &by_path) {
+                        entry.thumbnail = Some(thumb.clone());
+                        visible_changed = true;
+                    }
+                }
+                _ => {}
             }
-        };
-        for w in &mut self.windows {
-            for tab in &mut w.tabs {
-                for pane in &mut tab.panes {
-                    apply_rc(&mut pane.entries);
-                    if let Some(results) = &mut pane.search_results {
-                        apply_rc(results);
-                    }
-                    apply_rc(&mut pane.tree_rows);
-                    for e in pane.expanded_children.values_mut().flatten() {
-                        if let Some(thumb) = matches(e) {
-                            e.thumbnail = Some(thumb.clone());
-                        }
-                    }
-                    for column in pane.strip.iter_mut().chain(&mut pane.strip_next) {
-                        if let Some(entries) = &mut column.entries {
-                            apply_rc(entries);
+            let active_tab = w.active_tab;
+            let is_desktop = w.kind == WindowKind::Desktop;
+            let narrow = w.narrow;
+            for (ti, tab) in w.tabs.iter_mut().enumerate() {
+                let tab_visible = is_desktop || ti == active_tab;
+                let active_pane = tab.active_pane;
+                for (pi, pane) in tab.panes.iter_mut().enumerate() {
+                    if pane_matches_thumbnails(pane, &by_path, &batch_parents) {
+                        pane.thumb_gen = pane.thumb_gen.wrapping_add(1);
+                        if tab_visible && (!narrow || pi == active_pane) {
+                            visible_changed = true;
                         }
                     }
                 }
             }
         }
+        visible_changed
     }
 
     fn on_details_facts_ready(&mut self, win: WindowId, path: PathBuf, facts: Option<Arc<Facts>>) {
@@ -5828,7 +5843,7 @@ impl SpiralApp {
             }
             return;
         }
-        let Some(entry) = self
+        let Some(mut entry) = self
             .win(wid)
             .and_then(|w| w.pane().selected_entries().first().copied().cloned())
         else {
@@ -5837,6 +5852,7 @@ impl SpiralApp {
         if entry.is_dir {
             return;
         }
+        self.thumbnails.attach_to(&mut entry);
         self.preview_generation += 1;
         let generation = self.preview_generation;
         if let Some(w) = self.win_mut(wid) {
@@ -5856,6 +5872,7 @@ impl SpiralApp {
     fn on_preview_step(&mut self, wid: WindowId, delta: isize) {
         self.preview_generation += 1;
         let generation = self.preview_generation;
+        let thumbs = self.thumbnails.clone();
         let Some(w) = self.win_mut(wid) else {
             return;
         };
@@ -5863,11 +5880,12 @@ impl SpiralApp {
             return;
         };
         let pane = w.pane();
-        let Some(next) =
+        let Some(mut next) =
             preview::stepped(pane.visible_entries(), &shown.entry.path, delta).cloned()
         else {
             return;
         };
+        thumbs.attach_to(&mut next);
         let path = next.path.clone();
         w.dialog = Some(WindowDialog::Preview(shown.stepped_to(next, generation)));
         let pane = w.pane_mut();
@@ -7227,7 +7245,9 @@ impl SpiralApp {
                 gone,
             } => self.on_search_gone(win, tab, pane, generation, gone),
             Message::Stop(wid) => self.on_stop(wid),
-            Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(batch),
+            Message::ThumbnailsReady(batch) => {
+                let _ = self.on_thumbnails_ready(batch);
+            }
             Message::DetailsFactsReady { win, path, facts } => {
                 self.on_details_facts_ready(win, path, facts)
             }
@@ -8139,6 +8159,7 @@ impl App for SpiralApp {
                 }
             }
             Message::DesktopPlaceFacts(facts) => self.on_desktop_place_facts(facts),
+            Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(batch),
             other => {
                 App::update(self, other);
                 true
@@ -8489,6 +8510,58 @@ pub(crate) fn zoomed(sizes: &[u32], now: u32, inward: bool) -> u32 {
         sizes.iter().rev().find(|&&size| size < now)
     };
     next.copied().unwrap_or(now)
+}
+
+fn entry_matches_thumb<'a>(
+    entry: &FileEntry,
+    by_path: &HashMap<&Path, (u64, &'a PathBuf)>,
+) -> Option<&'a PathBuf> {
+    if entry.is_dir {
+        return None;
+    }
+    let &(modified, thumb) = by_path.get(entry.path.as_path())?;
+    (crate::thumbnails::mtime_of(entry) == modified).then_some(thumb)
+}
+
+fn pane_matches_thumbnails(
+    pane: &PaneState,
+    by_path: &HashMap<&Path, (u64, &PathBuf)>,
+    batch_parents: &HashSet<&Path>,
+) -> bool {
+    let entries_may_match = pane
+        .location
+        .as_path()
+        .is_none_or(|dir| batch_parents.contains(dir));
+    if entries_may_match
+        && pane
+            .entries
+            .iter()
+            .any(|e| entry_matches_thumb(e, by_path).is_some())
+    {
+        return true;
+    }
+    if pane
+        .search_results
+        .as_deref()
+        .is_some_and(|r| r.iter().any(|e| entry_matches_thumb(e, by_path).is_some()))
+    {
+        return true;
+    }
+    if !pane.expanded_dirs.is_empty()
+        && pane
+            .tree_rows
+            .iter()
+            .any(|e| entry_matches_thumb(e, by_path).is_some())
+    {
+        return true;
+    }
+    pane.strip.iter().chain(&pane.strip_next).any(|col| {
+        batch_parents.contains(col.dir.as_path())
+            && col
+                .entries
+                .as_deref()
+                .is_some_and(|es| es.iter().any(|e| entry_matches_thumb(e, by_path).is_some()))
+    })
 }
 
 fn watch_dirs(paths: Vec<PathBuf>, sender: Sender<Message>) -> Option<meridian_loop::Source> {
@@ -13951,5 +14024,99 @@ mod tests {
             ran_off_main.load(Ordering::Relaxed),
             "default app save must execute off the UI thread"
         );
+    }
+
+    #[test]
+    fn thumbnails_ready_updates_visible_pane_without_cloning_entries_rc() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let photo_path = dir.path().join("photo.png");
+        let second_path = dir.path().join("second.png");
+        let other_path = other_dir.path().join("other.png");
+        fs::write(&photo_path, b"img").unwrap();
+        fs::write(&second_path, b"img").unwrap();
+        fs::write(&other_path, b"img").unwrap();
+
+        let entries = vec![
+            file_utils::inspect_path(&photo_path, false).unwrap(),
+            file_utils::inspect_path(&second_path, false).unwrap(),
+        ];
+        let other_entries = vec![file_utils::inspect_path(&other_path, false).unwrap()];
+        let photo_mtime = crate::thumbnails::mtime_of(&entries[0]);
+        let root = dir.path().to_path_buf();
+        let other_root = other_dir.path().to_path_buf();
+        let fake_thumb = dir.path().join("thumb.png");
+        let bg_thumb = dir.path().join("thumb2.png");
+
+        let _driver = meridian_toolkit::testing::Driver::new(move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root.clone()));
+            app.windows[0].pane_mut().entries = Rc::new(entries);
+            app.windows[0].pane_mut().loading = false;
+            let entries_before = Rc::clone(&app.windows[0].pane().entries);
+            let initial_gen = app.windows[0].pane().thumb_gen;
+            assert!(
+                Rc::strong_count(&entries_before) >= 2,
+                "held Rc simulates GridKey/ListKey memo reference"
+            );
+
+            assert!(
+                !App::update_changed(
+                    &mut app,
+                    Message::ThumbnailsReady(vec![(
+                        other_root.join("missing.png"),
+                        1,
+                        fake_thumb.clone(),
+                    )]),
+                ),
+                "unrelated thumbnail batch must return false from update_changed"
+            );
+            assert_eq!(app.windows[0].pane().thumb_gen, initial_gen);
+            assert!(Rc::ptr_eq(&app.windows[0].pane().entries, &entries_before));
+
+            assert!(
+                App::update_changed(
+                    &mut app,
+                    Message::ThumbnailsReady(vec![(
+                        photo_path.clone(),
+                        photo_mtime,
+                        fake_thumb.clone(),
+                    )]),
+                ),
+                "matching visible pane thumbnail batch must return true from update_changed"
+            );
+            assert_eq!(app.windows[0].pane().thumb_gen, initial_gen + 1);
+            assert!(
+                Rc::ptr_eq(&app.windows[0].pane().entries, &entries_before),
+                "on_thumbnails_ready must not clone Rc<Vec<FileEntry>>"
+            );
+            assert_eq!(
+                app.thumbnails
+                    .thumbnail_for(&app.windows[0].pane().entries[0]),
+                Some(fake_thumb.clone())
+            );
+
+            // Switch to a second tab so tab 0 becomes a background tab; batches
+            // for tab 0 bump its thumb_gen without forcing a visible rebuild.
+            let mut second_tab = TabState::new(Location::Path(other_root));
+            second_tab.pane_mut().entries = Rc::new(other_entries);
+            second_tab.pane_mut().loading = false;
+            app.windows[0].tabs.push(second_tab);
+            app.windows[0].active_tab = 1;
+
+            let bg_gen_before = app.windows[0].tabs[0].panes[0].thumb_gen;
+            assert!(
+                !App::update_changed(
+                    &mut app,
+                    Message::ThumbnailsReady(vec![(photo_path, photo_mtime, bg_thumb)]),
+                ),
+                "background-tab-only thumbnail batch must not rebuild visible window"
+            );
+            assert_eq!(app.windows[0].tabs[0].panes[0].thumb_gen, bg_gen_before + 1);
+            assert!(Rc::ptr_eq(
+                &app.windows[0].tabs[0].panes[0].entries,
+                &entries_before
+            ));
+            app
+        });
     }
 }

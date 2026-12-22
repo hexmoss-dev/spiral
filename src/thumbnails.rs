@@ -38,6 +38,76 @@ const WAITING_LIMIT: usize = 512;
 /// again): enough for several screens of a large folder, oldest forgotten first.
 const ANSWERS_KEPT: usize = 4096;
 
+/// Maximum entries kept in the UI-side ready-thumbnail overlay map.
+const OVERLAY_LIMIT: usize = 8192;
+
+/// Coalescing window for newly generated thumbnails so UI grid/list rebuilds
+/// batch smoothly instead of firing every frame.
+const BATCH_COALESCE: Duration = Duration::from_millis(60);
+
+/// UI-thread side store of arriving thumbnails keyed by file path and
+/// `(mtime, thumb_path)`, decoupled from `Rc<Vec<FileEntry>>` so thumbnail
+/// batches never trigger `Rc::make_mut` deep clones of entry vectors.
+#[derive(Debug, Clone, Default)]
+pub struct ThumbnailStore {
+    entries: Rc<RefCell<HashMap<PathBuf, (u64, PathBuf)>>>,
+    order: Rc<RefCell<VecDeque<PathBuf>>>,
+    #[cfg(test)]
+    lookups: Rc<Cell<usize>>,
+}
+
+impl ThumbnailStore {
+    pub(crate) fn insert_batch(&self, batch: &[(PathBuf, u64, PathBuf)]) {
+        let mut entries = self.entries.borrow_mut();
+        let mut order = self.order.borrow_mut();
+        for (path, modified, thumb) in batch {
+            if !entries.contains_key(path) {
+                order.push_back(path.clone());
+            }
+            entries.insert(path.clone(), (*modified, thumb.clone()));
+        }
+        while entries.len() > OVERLAY_LIMIT {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
+    }
+
+    pub(crate) fn thumbnail_for(&self, entry: &FileEntry) -> Option<PathBuf> {
+        #[cfg(test)]
+        self.lookups.set(self.lookups.get() + 1);
+        if entry.is_dir || entry.thumbnail.is_some() {
+            return entry.thumbnail.clone();
+        }
+        let expected = mtime_of(entry);
+        self.entries
+            .borrow()
+            .get(&entry.path)
+            .filter(|(modified, _)| *modified == expected)
+            .map(|(_, thumb)| thumb.clone())
+    }
+
+    pub(crate) fn attach_to(&self, entry: &mut FileEntry) {
+        if !entry.is_dir
+            && entry.thumbnail.is_none()
+            && let Some(thumb) = self.thumbnail_for(entry)
+        {
+            entry.thumbnail = Some(thumb);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_count(&self) -> usize {
+        self.lookups.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_lookup_count(&self) {
+        self.lookups.set(0);
+    }
+}
+
 /// Thumbnailers to run at once. Leaves headroom for the UI, compositor, and
 /// picture loader while scrolling through uncached media folders.
 fn max_parallel() -> usize {
@@ -263,7 +333,7 @@ fn queue_ready(q: &mut Queue, item: (PathBuf, u64, PathBuf), immediate: bool) {
     } else if !q.flush_scheduled {
         q.flush_scheduled = true;
         meridian_loop::Task::start(async {
-            meridian_loop::sleep(Duration::from_millis(16)).await;
+            meridian_loop::sleep(BATCH_COALESCE).await;
             flush_ready();
         })
         .detach();
@@ -1541,5 +1611,40 @@ mod tests {
                 "non-thumbnailable file must not enqueue cache probe"
             );
         });
+    }
+
+    #[test]
+    fn thumbnail_store_validates_mtime_and_preserves_directory_custom_icons() {
+        let store = ThumbnailStore::default();
+        let file_path = PathBuf::from("/tmp/photo.png");
+        let thumb_path = PathBuf::from("/tmp/cache/photo.png");
+        let ts = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+        let mut file = FileEntry {
+            path: file_path.clone(),
+            modified: Some(ts),
+            ..FileEntry::default()
+        };
+        store.insert_batch(&[(file_path.clone(), 1_700_000_000, thumb_path.clone())]);
+        assert_eq!(store.thumbnail_for(&file), Some(thumb_path.clone()));
+
+        // Stale mtime must not match.
+        file.modified = Some(jiff::Timestamp::from_second(1_700_000_001).unwrap());
+        assert_eq!(store.thumbnail_for(&file), None);
+
+        // attach_to fills entry.thumbnail when mtime matches.
+        file.modified = Some(ts);
+        store.attach_to(&mut file);
+        assert_eq!(file.thumbnail, Some(thumb_path));
+
+        // Directory entries always keep their own custom icon and ignore file overlay entries.
+        let custom = PathBuf::from("/tmp/custom.png");
+        let dir = FileEntry {
+            path: file_path,
+            is_dir: true,
+            modified: Some(ts),
+            thumbnail: Some(custom.clone()),
+            ..FileEntry::default()
+        };
+        assert_eq!(store.thumbnail_for(&dir), Some(custom));
     }
 }
