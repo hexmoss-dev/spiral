@@ -1,5 +1,5 @@
 //! Shared modal dialog state and views for connecting to servers and answering
-//! `io.github.meridian_de.Spiral.Vfs1.Prompt` challenges in browser and chooser windows.
+//! `org.hexmoss.Spiral.Vfs1.Prompt` challenges in browser and chooser windows.
 
 use std::sync::{Arc, Mutex};
 

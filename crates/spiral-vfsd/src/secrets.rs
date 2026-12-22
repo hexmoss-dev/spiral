@@ -9,7 +9,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::worker_spawn::PromptedCredentials;
 
-const CREDENTIALS_SCHEMA: &str = "io.github.meridian_de.Spiral.Vfs.Credentials";
+const CREDENTIALS_SCHEMA: &str = "org.hexmoss.Spiral.Vfs.Credentials";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CredentialKey {

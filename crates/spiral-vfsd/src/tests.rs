@@ -950,7 +950,7 @@ fn fusermount_busy_stderr_maps_to_device_busy_dbus_error() {
     let dbus_busy: VfsdDbusError = busy_err.into();
     assert_eq!(
         dbus_busy.name().as_str(),
-        "io.github.meridian_de.Spiral.Vfs1.Error.DeviceBusy"
+        "org.hexmoss.Spiral.Vfs1.Error.DeviceBusy"
     );
 
     let other_err =

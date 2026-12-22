@@ -123,6 +123,6 @@ it.
     sudo just uninstall
     just unset-portal
 
-User data stays: settings in `~/.config/io.github.meridian_de.spiral`, bookmarks in `~/.config/gtk-3.0/bookmarks`, favorites
+User data stays: settings in `~/.config/org.hexmoss.Spiral`, bookmarks in `~/.config/gtk-3.0/bookmarks`, favorites
 in `~/.local/share/spiral/starred`, the tag index in `~/.local/share/spiral/tags`, the tags
 on the files themselves, thumbnails in `~/.cache/thumbnails`.

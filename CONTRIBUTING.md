@@ -1,6 +1,6 @@
 # Contributing
 
-Bugs and ideas go to the [issue tracker](https://github.com/meridian-de/spiral/issues); security
+Bugs and ideas go to the [issue tracker](https://github.com/hexmoss-dev/spiral/issues); security
 problems do not, see [SECURITY.md](SECURITY.md).
 
 Before a change goes in:

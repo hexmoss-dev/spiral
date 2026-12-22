@@ -89,7 +89,7 @@ tools are killed and their working directory deleted.
 
 Running jobs keep the application alive, so closing every window while a copy is going
 does not stop it. Active operations from both the file manager and desktop process are
-reported over `io.github.meridian_de.Transfers` so the dock's Transfers applet can show
+reported over `org.hexmoss.meridian.Transfers` so the dock's Transfers applet can show
 progress and offer inline cancellation or reopening the window. When no dock applet is
 showing transfers, a notification counts the operations still running, and its "Show
 Details" opens the main window where the sidebar footer lists progress; when the last one

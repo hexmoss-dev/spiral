@@ -1,4 +1,4 @@
-//! Session-bus client for `io.github.meridian_de.Transfers`, reporting active
+//! Session-bus client for `org.hexmoss.meridian.Transfers`, reporting active
 //! file operations to the desktop shell's dock applet and forwarding inline
 //! Cancel and Open actions back to Spiral.
 
@@ -17,9 +17,9 @@ use zbus::{MatchRule, MessageStream};
 use crate::ops::job::{JobId, JobSnapshot, JobStatus, MAX_REPORTED_TARGETS};
 use crate::tr;
 
-pub const BUS_NAME: &str = "io.github.meridian_de.Shell";
-pub const OBJECT_PATH: &str = "/io/github/meridian_de/Transfers";
-pub const INTERFACE: &str = "io.github.meridian_de.Transfers";
+pub const BUS_NAME: &str = "org.hexmoss.meridian.Shell";
+pub const OBJECT_PATH: &str = "/org/hexmoss/meridian/Transfers";
+pub const INTERFACE: &str = "org.hexmoss.meridian.Transfers";
 
 /// Minimum spacing between progress-only D-Bus updates for the same job;
 /// state transitions and removals flush immediately.
@@ -238,7 +238,7 @@ impl TestTransfersRx {
     }
 }
 
-/// Starts the background D-Bus client for `io.github.meridian_de.Transfers`.
+/// Starts the background D-Bus client for `org.hexmoss.meridian.Transfers`.
 pub fn start(
     can_open: bool,
     app_id: &'static str,

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.meridian_de.spiral</id>
+  <id>org.hexmoss.Spiral</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Spiral</name>
@@ -31,14 +31,15 @@
       <li xml:lang="ru">Служба org.freedesktop.FileManager1, чтобы браузеры и мессенджеры могли показать файл в его папке</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.meridian_de.spiral.desktop</launchable>
+  <launchable type="desktop-id">org.hexmoss.Spiral.desktop</launchable>
   <replaces>
     <id>io.github.sachesi.spiral</id>
+    <id>io.github.meridian_de.spiral</id>
   </replaces>
-  <url type="homepage">https://github.com/meridian-de/spiral</url>
-  <url type="bugtracker">https://github.com/meridian-de/spiral/issues</url>
-  <url type="vcs-browser">https://github.com/meridian-de/spiral</url>
-  <developer id="io.github.meridian_de">
+  <url type="homepage">https://github.com/hexmoss-dev/spiral</url>
+  <url type="bugtracker">https://github.com/hexmoss-dev/spiral/issues</url>
+  <url type="vcs-browser">https://github.com/hexmoss-dev/spiral</url>
+  <developer id="org.hexmoss">
     <name>sachesi</name>
     <name xml:lang="uk">sachesi</name>
     <name xml:lang="ru">sachesi</name>
@@ -46,31 +47,31 @@
   <content_rating type="oars-1.1"/>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/meridian-de/spiral/v0.26.0/data/screenshots/01-grid-view.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/spiral/v0.26.0/data/screenshots/01-grid-view.png</image>
       <caption>Browse a folder as a grid of thumbnails</caption>
       <caption xml:lang="uk">Перегляд теки сіткою мініатюр</caption>
       <caption xml:lang="ru">Просмотр папки сеткой миниатюр</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/spiral/v0.26.0/data/screenshots/02-details-panel.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/spiral/v0.26.0/data/screenshots/02-details-panel.png</image>
       <caption>Read what a file holds beside the folder it is in</caption>
       <caption xml:lang="uk">Подробиці про файл поруч із текою, у якій він лежить</caption>
       <caption xml:lang="ru">Подробности о файле рядом с папкой, в которой он лежит</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/spiral/v0.26.0/data/screenshots/03-preview.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/spiral/v0.26.0/data/screenshots/03-preview.png</image>
       <caption>Look at a file with the Space key, without opening it</caption>
       <caption xml:lang="uk">Перегляд файла пробілом, не відкриваючи його</caption>
       <caption xml:lang="ru">Просмотр файла по пробелу, не открывая его</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/spiral/v0.26.0/data/screenshots/04-split-view.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/spiral/v0.26.0/data/screenshots/04-split-view.png</image>
       <caption>Keep two folders side by side and drag between them</caption>
       <caption xml:lang="uk">Дві теки поруч, з перетягуванням між ними</caption>
       <caption xml:lang="ru">Две папки рядом, с перетаскиванием между ними</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/spiral/v0.26.0/data/screenshots/05-search.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/spiral/v0.26.0/data/screenshots/05-search.png</image>
       <caption>Search through subfolders and see where each result lives</caption>
       <caption xml:lang="uk">Пошук у вкладених теках із зазначенням, де лежить кожен результат</caption>
       <caption xml:lang="ru">Поиск во вложенных папках с указанием, где лежит каждый результат</caption>

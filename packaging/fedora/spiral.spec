@@ -1,7 +1,7 @@
 # Link against Fedora's shared libopus by dropping opusic-sys's bundled default.
 %bcond system_opus 1
 
-%global app_id io.github.meridian_de.spiral
+%global app_id org.hexmoss.Spiral
 # Line-table debuginfo preserves -debuginfo/-debugsource packages with half the link memory.
 %global rustflags_debuginfo 1
 
@@ -13,7 +13,7 @@ Summary:        File manager of the Meridian desktop
 # Own crates: GPL-3.0-or-later.
 # Statically linked dependency breakdown is installed in LICENSE.dependencies.
 License:        (0BSD OR Apache-2.0 OR MIT) AND Apache-2.0 AND (Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT) AND (Apache-2.0 OR BSD-2-Clause OR MIT) AND (Apache-2.0 OR BSD-3-Clause) AND (Apache-2.0 OR BSD-3-Clause OR MIT) AND (Apache-2.0 OR GPL-2.0-only) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR MIT) AND (Apache-2.0 OR MIT OR Zlib) AND BSD-2-Clause AND BSD-3-Clause AND (BSD-3-Clause OR MIT) AND GPL-3.0-or-later AND ISC AND MIT AND (MIT OR Unlicense) AND Unicode-3.0 AND Unlicense AND Zlib
-URL:            https://github.com/meridian-de/spiral
+URL:            https://github.com/hexmoss-dev/spiral
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/spiral-%{version}.tar.gz
 # Offline vendored crate sources produced for each release tag.
 Source1:        %{url}/releases/download/v%{version}/spiral-%{version}-vendor.tar.xz
@@ -240,8 +240,8 @@ render_template data/%{app_id}.FileManager1.service.in \
   %{buildroot}%{_datadir}/dbus-1/services/%{app_id}.FileManager1.service
 render_template data/org.freedesktop.impl.portal.desktop.spiral.service.in \
   %{buildroot}%{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
-render_template data/io.github.meridian_de.Spiral.Vfs1.service.in \
-  %{buildroot}%{_datadir}/dbus-1/services/io.github.meridian_de.Spiral.Vfs1.service
+render_template data/org.hexmoss.Spiral.Vfs1.service.in \
+  %{buildroot}%{_datadir}/dbus-1/services/org.hexmoss.Spiral.Vfs1.service
 
 install -Dpm 0644 data/60-spiral-mtp.rules \
   %{buildroot}%{_udevrulesdir}/60-spiral-mtp.rules
@@ -309,7 +309,7 @@ done
 %license LICENSE
 %license LICENSE.dependencies
 %{_libexecdir}/spiral-vfsd
-%{_datadir}/dbus-1/services/io.github.meridian_de.Spiral.Vfs1.service
+%{_datadir}/dbus-1/services/org.hexmoss.Spiral.Vfs1.service
 
 %files vfs-smb
 %license LICENSE
