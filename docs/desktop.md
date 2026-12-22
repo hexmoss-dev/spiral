@@ -49,18 +49,18 @@ full follow the desktop shell's glass and tint settings.
 
 ## Arranging
 
-`desktop-arrangement` picks one of three:
+`arrangement` in `desktop.toml` picks one of three:
 
 - `grid`: each icon stays in the cell of the grid it was dropped in. A new file takes
   the first free cell, down the first column, then the next.
-- `auto`: the icons are lined up in the order of `desktop-sort-key` and
-  `desktop-sort-reversed`, and dragging one changes nothing.
+- `auto`: the icons are lined up in the order of `sort-key` and
+  `sort-reversed`, and dragging one changes nothing.
 - `free`: each icon stays where it was dropped.
 
-The first column is at the right edge, or at the left with `desktop-alignment` set to
+The first column is at the right edge, or at the left with `alignment` set to
 `left`; changing it moves every icon over to the other side, as far from it as it was
-from this one. `desktop-icon-size` and `desktop-icon-spacing` set the least size of the
-cells, as do the captions under the names when `desktop-show-captions` is on: the same
+from this one. `icon-size` and `icon-spacing` set the least size of the
+cells, as do the captions under the names when `show-captions` is on: the same
 captions as the file manager's grid, chosen with `captions`. Home, the trash and the drives
 have them too, with what the trash holds and the room left on a drive for the size. The
 cells that fit share out the room left over, so the last column and row are as far from
@@ -89,7 +89,7 @@ Removing the file puts every icon back in order.
 ## Several displays
 
 Each display has a desktop of its own, and each file of the desktop folder is on one of
-them. A new file goes to the main display, chosen with `desktop-main-display` (Main
+them. A new file goes to the main display, chosen with `main-display` (Main
 Display in Preferences, shown while more than one display is connected); until one is
 chosen, the main display is the one at the top left of the layout. When the main display
 has no free cell left, a new file goes to the next display with room, from left to right,
@@ -101,7 +101,7 @@ A display is known again by its make and model, so its icons follow it into anot
 two of the same model are told apart by their ports. While a display is unplugged, its
 icons are shown on the main display, in free cells, and go back to their own display and
 places once it is plugged in again. One moved on the main display meanwhile stays where
-it was put. With `desktop-every-display` off (Icons on Every Display), only the main
+it was put. With `every-display` off (Show on Every Display), only the main
 display has a desktop, and the icons of the others are shown there in the same way.
 
 Which display each icon is on, and the displays seen so far, are kept in

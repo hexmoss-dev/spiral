@@ -40,7 +40,7 @@ The search button, or Ctrl+F, or simply typing, searches the folder on screen an
 "Search in Subfolders" preference has it, the folders below it; the list view says where
 each result lives. Leaving the folder ends the search.
 
-Honoured request options: title, accept label, modal, multiple, directory, filters and
+Honored request options: title, accept label, modal, multiple, directory, filters and
 current filter (glob and MIME), choices (combos become dropdowns, booleans check boxes),
 current name, current file and current folder for saving, and the file list for
 SaveFiles. A current filter that is not in the list is offered after it. Of a current name
@@ -106,10 +106,11 @@ Spiral owns `org.freedesktop.FileManager1` while running and is D-Bus activatabl
 (`spiral --service`), so browsers and chat clients can "Show in folder".
 `ShowFolders` opens a window with a tab per folder, `ShowItems` a window per parent folder
 with the files selected, `ShowItemProperties` the Properties dialog. The startup id is
-ignored. Local files, shares the system has mounted, the trash, recent files and
-`computer:///` are shown; Spiral connects to no server itself, so an address on another
-machine is left out. Started by D-Bus for a call, Spiral shows nothing but the window
-that call asks for, and ends when that window closes.
+ignored. Local files, shares the system has mounted, the trash, recent files,
+`computer:///`, and remote URIs handled by `spiral-vfsd` are shown for `ShowFolders`,
+while `ShowItems` and `ShowItemProperties` operate on local paths. Started by D-Bus for a
+call, Spiral shows nothing but the window that call asks for, and ends when that window
+closes.
 
 The service file is installed as `io.github.meridian_de.spiral.FileManager1.service`, so it
 sits beside the one another file manager installs for the same name instead of replacing
