@@ -758,7 +758,22 @@ pub async fn unmount(id: &str, force: bool) -> Result<(), String> {
 pub async fn list_mounts() -> Result<Vec<MountInfo>, String> {
     let conn = session_connection().await?;
     ensure_daemon(&conn).await?;
-    let proxy = VfsManagerProxy::new(&conn)
+    fetch_mounts(&conn).await
+}
+
+/// Lists active VFS mounts only when `spiral-vfsd` already owns its bus name,
+/// avoiding spawning the daemon at cold start when no remote mounts exist.
+pub async fn list_mounts_if_running() -> Result<Vec<MountInfo>, String> {
+    let conn = session_connection().await?;
+    if !bus_has_owner(&conn).await? {
+        set_cached_mounts(Vec::new());
+        return Ok(Vec::new());
+    }
+    fetch_mounts(&conn).await
+}
+
+async fn fetch_mounts(conn: &zbus::Connection) -> Result<Vec<MountInfo>, String> {
+    let proxy = VfsManagerProxy::new(conn)
         .await
         .map_err(|err| err.to_string())?;
     let mounts = proxy.list_mounts().await.map_err(format_dbus_error)?;
@@ -785,7 +800,22 @@ pub async fn list_exports(
 pub async fn list_discovered() -> Result<Vec<DiscoveredEntry>, String> {
     let conn = session_connection().await?;
     ensure_daemon(&conn).await?;
-    let proxy = VfsManagerProxy::new(&conn)
+    fetch_discovered(&conn).await
+}
+
+/// Lists discovered VFS entries only when `spiral-vfsd` already owns its bus
+/// name, avoiding spawning the daemon at cold start.
+pub async fn list_discovered_if_running() -> Result<Vec<DiscoveredEntry>, String> {
+    let conn = session_connection().await?;
+    if !bus_has_owner(&conn).await? {
+        set_cached_discovered(Vec::new());
+        return Ok(Vec::new());
+    }
+    fetch_discovered(&conn).await
+}
+
+async fn fetch_discovered(conn: &zbus::Connection) -> Result<Vec<DiscoveredEntry>, String> {
+    let proxy = VfsManagerProxy::new(conn)
         .await
         .map_err(|err| err.to_string())?;
     let entries = proxy.list_discovered().await.map_err(format_dbus_error)?;
@@ -880,7 +910,15 @@ pub fn watch_signals(on_event: impl Fn(VfsEvent) + 'static) -> meridian_loop::Ta
 }
 
 async fn subscribe_signals(conn: &zbus::Connection) -> Result<Vec<TaggedStream>, String> {
-    let proxy = zbus::Proxy::new(conn, BUS_NAME, OBJECT_PATH, MANAGER_INTERFACE)
+    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(conn)
+        .destination(BUS_NAME)
+        .map_err(|err| err.to_string())?
+        .path(OBJECT_PATH)
+        .map_err(|err| err.to_string())?
+        .interface(MANAGER_INTERFACE)
+        .map_err(|err| err.to_string())?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
         .await
         .map_err(|err| err.to_string())?;
     let dbus = zbus::fdo::DBusProxy::new(conn)
@@ -930,9 +968,6 @@ fn apply_stream_item(
 
 async fn run_signal_watch(on_event: impl Fn(VfsEvent)) -> Result<(), String> {
     let conn = session_connection().await?;
-    if let Err(err) = ensure_daemon(&conn).await {
-        tracing::debug!("vfs daemon unavailable at startup: {err}");
-    }
     let mut streams = subscribe_signals(&conn).await?;
     let mut pending = CoalescedSignals::default();
     while !streams.is_empty() {

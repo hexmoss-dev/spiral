@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -910,16 +911,24 @@ static LAST_OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
 static LAST_UDISKS: Mutex<Option<(Vec<DiskDevice>, HashSet<PathBuf>)>> = Mutex::new(None);
 
 const WATCH_COALESCE: Duration = Duration::from_millis(80);
+const UDEV_UEVENT_MAGIC: &[u8; 12] = b"libudev\0\xfe\xed\xca\xfe";
+const UDEV_MULTICAST_GROUP: u32 = 1 << 1;
+/// Matches the kernel/udev netlink uevent datagram buffer cap.
+const UEVENT_PACKET_LIMIT: usize = 8192;
+/// Bounds main-loop draining per readable wakeup if uevents burst.
+const MAX_UEVENTS_PER_WAKE: usize = 64;
 
-/// Keeps UDisks2 and `/proc/self/mounts` watchers alive while held.
+/// Keeps UDisks2, `/proc/self/mounts`, and USB hotplug watchers alive while held.
 pub struct DeviceWatch {
     _udisks_task: meridian_loop::Task,
     _coalesce_task: meridian_loop::Task,
     _mounts: Option<meridian_loop::Source>,
+    _usb_hotplug: Option<meridian_loop::Source>,
 }
 
-/// Watches UDisks2 `ObjectManager` (activating `udisksd` on demand) and
-/// `/proc/self/mounts`, coalescing bursts before invoking `on_change`.
+/// Watches UDisks2 `ObjectManager` (activating `udisksd` on demand),
+/// `/proc/self/mounts`, and udev USB hotplug uevents so MTP phones are
+/// discovered on arrival even while `spiral-vfsd` is stopped.
 pub fn watch_devices(on_change: impl Fn() + 'static) -> DeviceWatch {
     let (tx, rx) = async_channel::bounded::<()>(1);
     let udisks_tx = tx.clone();
@@ -950,6 +959,11 @@ pub fn watch_devices(on_change: impl Fn() + 'static) -> DeviceWatch {
             let _ = udisks_tx.try_send(());
         }
     });
+    let usb_tx = tx.clone();
+    let usb_hotplug = open_usb_uevent_socket()
+        .and_then(|sock| watch_usb_uevent_fd(sock, true, usb_tx))
+        .inspect_err(|err| tracing::debug!("USB hotplug watch unavailable: {err}"))
+        .ok();
     let mount_tx = tx;
     let mounts = meridian_files::trash::MountTable::open()
         .and_then(|table| {
@@ -971,21 +985,164 @@ pub fn watch_devices(on_change: impl Fn() + 'static) -> DeviceWatch {
         _udisks_task: udisks_task,
         _coalesce_task: coalesce_task,
         _mounts: mounts,
+        _usb_hotplug: usb_hotplug,
     }
+}
+
+fn open_usb_uevent_socket() -> std::io::Result<OwnedFd> {
+    // SAFETY: fixed netlink socket parameters; negative return turns into an error before wrapping.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::NETLINK_KOBJECT_UEVENT,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a freshly created, valid, non-negative file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: sockaddr_nl is a C POD struct whose all-zero bit pattern is valid.
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    addr.nl_groups = UDEV_MULTICAST_GROUP;
+    // SAFETY: addr is initialized and lives for the duration of bind(2).
+    let rc = unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+fn watch_usb_uevent_fd(
+    sock: OwnedFd,
+    require_udev_multicast: bool,
+    notify: async_channel::Sender<()>,
+) -> std::io::Result<meridian_loop::Source> {
+    let read_fd = sock.try_clone()?;
+    meridian_loop::readable(sock, move || {
+        if drain_usb_uevents(read_fd.as_fd(), require_udev_multicast) {
+            let _ = notify.try_send(());
+        }
+        true
+    })
+    .map_err(|err| std::io::Error::other(err.to_string()))
+}
+
+fn drain_usb_uevents(fd: BorrowedFd<'_>, require_udev_multicast: bool) -> bool {
+    let mut buf = [0u8; UEVENT_PACKET_LIMIT];
+    let mut saw_usb = false;
+    for _ in 0..MAX_UEVENTS_PER_WAKE {
+        // SAFETY: sockaddr_nl is a C POD struct whose all-zero bit pattern is valid.
+        let mut src: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut src_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        // SAFETY: buf and src are valid writable buffers matching the passed lengths.
+        let rc = unsafe {
+            libc::recvfrom(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+                (&raw mut src).cast::<libc::sockaddr>(),
+                &raw mut src_len,
+            )
+        };
+        if rc < 0 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOBUFS) => {
+                    saw_usb = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if require_udev_multicast
+            && (usize::try_from(src_len).unwrap_or(0) < std::mem::size_of::<libc::sockaddr_nl>()
+                || src.nl_groups != UDEV_MULTICAST_GROUP)
+        {
+            continue;
+        }
+        let len = usize::try_from(rc).unwrap_or(0).min(buf.len());
+        if parse_usb_hotplug_uevent(&buf[..len]) {
+            saw_usb = true;
+        }
+    }
+    saw_usb
+}
+
+fn parse_usb_hotplug_uevent(packet: &[u8]) -> bool {
+    if packet.len() < 24 || !packet.starts_with(UDEV_UEVENT_MAGIC) {
+        return false;
+    }
+    let properties_off =
+        u32::from_ne_bytes([packet[16], packet[17], packet[18], packet[19]]) as usize;
+    let properties_len =
+        u32::from_ne_bytes([packet[20], packet[21], packet[22], packet[23]]) as usize;
+    let Some(end) = properties_off.checked_add(properties_len) else {
+        return false;
+    };
+    let Some(props) = packet.get(properties_off..end) else {
+        return false;
+    };
+    let mut is_usb = false;
+    let mut is_hotplug_action = false;
+    for entry in props.split(|&b| b == 0) {
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((key, value)) = text.split_once('=') else {
+            continue;
+        };
+        match key {
+            "SUBSYSTEM" => is_usb = value == "usb",
+            "ACTION" => is_hotplug_action = matches!(value, "add" | "change" | "bind" | "remove"),
+            _ => {}
+        }
+    }
+    is_usb && is_hotplug_action
 }
 
 /// Discover mounted and unmounted disks from `/proc/self/mounts` and UDisks2.
 pub fn list_devices() -> Vec<DiskDevice> {
-    let places = Places::read();
-    let proc_mounts = parse_proc_mounts();
-    list_devices_from(fetch_udisks2_objects(), &proc_mounts, &places, &LAST_UDISKS)
+    list_devices_with_remote_space(true)
 }
 
+fn list_devices_with_remote_space(read_remote_space: bool) -> Vec<DiskDevice> {
+    let places = Places::read();
+    let proc_mounts = parse_proc_mounts();
+    list_devices_from_with_space(
+        fetch_udisks2_objects(),
+        &proc_mounts,
+        &places,
+        &LAST_UDISKS,
+        read_remote_space,
+    )
+}
+
+#[cfg(test)]
 fn list_devices_from(
     fetched: zbus::Result<Objects>,
     proc_mounts: &[ProcMount],
     places: &Places,
     cache: &Mutex<Option<(Vec<DiskDevice>, HashSet<PathBuf>)>>,
+) -> Vec<DiskDevice> {
+    list_devices_from_with_space(fetched, proc_mounts, places, cache, true)
+}
+
+fn list_devices_from_with_space(
+    fetched: zbus::Result<Objects>,
+    proc_mounts: &[ProcMount],
+    places: &Places,
+    cache: &Mutex<Option<(Vec<DiskDevice>, HashSet<PathBuf>)>>,
+    read_remote_space: bool,
 ) -> Vec<DiskDevice> {
     let mut devices = Vec::new();
     let mut seen_mounts = HashSet::new();
@@ -1013,7 +1170,13 @@ fn list_devices_from(
         }
     }
 
-    append_proc_mounts(&mut devices, &mut seen_mounts, proc_mounts, places);
+    append_proc_mounts(
+        &mut devices,
+        &mut seen_mounts,
+        proc_mounts,
+        places,
+        read_remote_space,
+    );
 
     devices.sort_by(|a, b| {
         b.is_system
@@ -1061,6 +1224,7 @@ fn append_proc_mounts(
     seen_mounts: &mut HashSet<PathBuf>,
     proc_mounts: &[ProcMount],
     places: &Places,
+    read_remote_space: bool,
 ) {
     let mut visible = Vec::new();
     let mut source_counts: HashMap<String, usize> = HashMap::new();
@@ -1106,9 +1270,13 @@ fn append_proc_mounts(
                 DeviceGroup::Local => "drive-harddisk".to_owned(),
             }
         };
-        let (free_bytes, total_bytes) = space(&m.mount_point)
-            .map(|(f, t)| (Some(f), Some(t)))
-            .unwrap_or((None, None));
+        let (free_bytes, total_bytes) = if !read_remote_space && group == DeviceGroup::Network {
+            (None, None)
+        } else {
+            space(&m.mount_point)
+                .map(|(f, t)| (Some(f), Some(t)))
+                .unwrap_or((None, None))
+        };
         let id = proc_mount_id(m, is_system, &source_counts, &mut seen_ids);
         devices.push(DiskDevice {
             id,
@@ -1370,16 +1538,88 @@ fn can_user_unmount(m: &ProcMount) -> bool {
         || m.options.split(',').any(|o| o == "user" || o == "users")
 }
 
+static SYSTEM_CONN: Mutex<Option<zbus::blocking::Connection>> = Mutex::new(None);
+
+fn system_blocking_connection() -> zbus::Result<zbus::blocking::Connection> {
+    let mut guard = SYSTEM_CONN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(conn) = guard.as_ref()
+        && !conn.inner().is_closed()
+    {
+        return Ok(conn.clone());
+    }
+    let fresh = zbus::blocking::Connection::system()?;
+    *guard = Some(fresh.clone());
+    Ok(fresh)
+}
+
+fn drop_system_blocking_connection() {
+    let mut guard = SYSTEM_CONN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = None;
+}
+
 fn fetch_udisks2_objects() -> zbus::Result<Objects> {
-    let conn = zbus::blocking::Connection::system()?;
-    let reply = conn.call_method(
-        Some(meridian_drives::UDISKS_SERVICE),
-        meridian_drives::UDISKS_ROOT,
-        Some("org.freedesktop.DBus.ObjectManager"),
-        "GetManagedObjects",
-        &(),
-    )?;
-    reply.body().deserialize()
+    let call = |conn: &zbus::blocking::Connection| -> zbus::Result<Objects> {
+        let reply = conn.call_method(
+            Some(meridian_drives::UDISKS_SERVICE),
+            meridian_drives::UDISKS_ROOT,
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )?;
+        reply.body().deserialize()
+    };
+    let conn = system_blocking_connection()?;
+    match call(&conn) {
+        Ok(objects) => Ok(objects),
+        Err(_) => {
+            drop_system_blocking_connection();
+            let fresh = system_blocking_connection()?;
+            call(&fresh)
+        }
+    }
+}
+
+fn has_connected_mtp_usb() -> bool {
+    has_connected_mtp_usb_in(Path::new("/sys/bus/usb/devices"))
+}
+
+fn has_connected_mtp_usb_in(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.file_name()
+            .is_some_and(|name| name.as_encoded_bytes().contains(&b':'))
+            && is_probable_mtp_sysfs_interface(&path)
+    })
+}
+
+fn is_probable_mtp_sysfs_interface(path: &Path) -> bool {
+    let Ok(class_raw) = fs::read_to_string(path.join("bInterfaceClass")) else {
+        return false;
+    };
+    let Ok(class) = u8::from_str_radix(class_raw.trim(), 16) else {
+        return false;
+    };
+    if class == 0x06 {
+        let sub = fs::read_to_string(path.join("bInterfaceSubClass"))
+            .ok()
+            .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
+        let proto = fs::read_to_string(path.join("bInterfaceProtocol"))
+            .ok()
+            .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
+        if sub == Some(0x01) && proto == Some(0x01) {
+            return true;
+        }
+    }
+    matches!(class, 0x06 | 0xff)
+        && fs::read_to_string(path.join("interface"))
+            .is_ok_and(|label| label.to_ascii_lowercase().contains("mtp"))
 }
 
 fn proc_options<'a>(mount_point: &Path, proc_mounts: &'a [ProcMount]) -> &'a str {
@@ -1757,28 +1997,53 @@ pub(crate) fn merge_vfs_devices(
     devices
 }
 
-/// Enumerate devices asynchronously on a blocking pool thread, including VFS mounts,
-/// discovered unmounted removable MTP devices, and saved network servers.
-pub async fn list_devices_async() -> Vec<DiskDevice> {
+/// Enumerate devices asynchronously, running VFS mount/discovery queries and
+/// local hardware/mount enumeration concurrently without spawning `spiral-vfsd`
+/// unless it is already running or an MTP USB device is attached.
+pub async fn list_devices_async(read_remote_space: bool) -> Vec<DiskDevice> {
     let use_network = crate::prefs::use_network();
     let saved = crate::vfs::saved_servers();
-    let mounts = crate::vfs::list_mounts()
+    let (mounts_res, discovered_res, (local_devices, has_mtp)) = futures_util::future::join3(
+        crate::vfs::list_mounts_if_running(),
+        crate::vfs::list_discovered_if_running(),
+        blocking::unblock(move || {
+            (
+                list_devices_with_remote_space(read_remote_space),
+                has_connected_mtp_usb(),
+            )
+        }),
+    )
+    .await;
+    let mounts = mounts_res.unwrap_or_else(|_| crate::vfs::cached_mounts());
+    let discovered = match discovered_res {
+        Ok(list) if !list.is_empty() || !has_mtp => list,
+        Ok(_) => crate::vfs::list_discovered()
+            .await
+            .unwrap_or_else(|_| crate::vfs::cached_discovered()),
+        Err(_) => crate::vfs::cached_discovered(),
+    };
+    if read_remote_space && !mounts.is_empty() {
+        blocking::unblock(move || {
+            merge_vfs_devices(
+                local_devices,
+                &mounts,
+                &discovered,
+                &saved,
+                use_network,
+                true,
+            )
+        })
         .await
-        .unwrap_or_else(|_| crate::vfs::cached_mounts());
-    let discovered = crate::vfs::list_discovered()
-        .await
-        .unwrap_or_else(|_| crate::vfs::cached_discovered());
-    blocking::unblock(move || {
+    } else {
         merge_vfs_devices(
-            list_devices(),
+            local_devices,
             &mounts,
             &discovered,
             &saved,
             use_network,
-            true,
+            false,
         )
-    })
-    .await
+    }
 }
 
 /// Mount a UDisks2 filesystem object via `meridian-drives`, returning its mount point.
@@ -3084,5 +3349,184 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
         assert_eq!(root.id, "device:/dev/mapper/cryptroot");
         let solo = devices.iter().find(|d| d.name == "Solo").expect("solo");
         assert_eq!(solo.id, "device:/dev/sdb1");
+    }
+
+    #[test]
+    fn has_connected_mtp_usb_matches_still_image_and_vendor_mtp_interfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_connected_mtp_usb_in(dir.path()));
+
+        let storage = dir.path().join("1-1:1.0");
+        fs::create_dir_all(&storage).unwrap();
+        fs::write(storage.join("bInterfaceClass"), "08\n").unwrap();
+        fs::write(storage.join("bInterfaceSubClass"), "06\n").unwrap();
+        fs::write(storage.join("bInterfaceProtocol"), "50\n").unwrap();
+        fs::write(storage.join("interface"), "MTP\n").unwrap();
+        assert!(!has_connected_mtp_usb_in(dir.path()));
+
+        let vendor_other = dir.path().join("1-1:1.1");
+        fs::create_dir_all(&vendor_other).unwrap();
+        fs::write(vendor_other.join("bInterfaceClass"), "ff\n").unwrap();
+        fs::write(vendor_other.join("bInterfaceSubClass"), "42\n").unwrap();
+        fs::write(vendor_other.join("bInterfaceProtocol"), "01\n").unwrap();
+        fs::write(vendor_other.join("interface"), "ADB Interface\n").unwrap();
+        assert!(!has_connected_mtp_usb_in(dir.path()));
+
+        let vendor_mtp = tempfile::tempdir().unwrap();
+        let iface = vendor_mtp.path().join("1-2:1.0");
+        fs::create_dir_all(&iface).unwrap();
+        fs::write(iface.join("bInterfaceClass"), "ff\n").unwrap();
+        fs::write(iface.join("bInterfaceSubClass"), "ff\n").unwrap();
+        fs::write(iface.join("bInterfaceProtocol"), "00\n").unwrap();
+        fs::write(iface.join("interface"), "MTP\n").unwrap();
+        assert!(has_connected_mtp_usb_in(vendor_mtp.path()));
+
+        let imaging_named = tempfile::tempdir().unwrap();
+        let iface = imaging_named.path().join("1-3:1.0");
+        fs::create_dir_all(&iface).unwrap();
+        fs::write(iface.join("bInterfaceClass"), "06\n").unwrap();
+        fs::write(iface.join("bInterfaceSubClass"), "00\n").unwrap();
+        fs::write(iface.join("bInterfaceProtocol"), "00\n").unwrap();
+        fs::write(iface.join("interface"), "Android MTP\n").unwrap();
+        assert!(has_connected_mtp_usb_in(imaging_named.path()));
+
+        let mtp = dir.path().join("1-4:1.0");
+        fs::create_dir_all(&mtp).unwrap();
+        fs::write(mtp.join("bInterfaceClass"), "06\n").unwrap();
+        fs::write(mtp.join("bInterfaceSubClass"), "01\n").unwrap();
+        fs::write(mtp.join("bInterfaceProtocol"), "01\n").unwrap();
+        assert!(has_connected_mtp_usb_in(dir.path()));
+    }
+
+    fn udev_test_packet(props: &[&str]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for prop in props {
+            payload.extend_from_slice(prop.as_bytes());
+            payload.push(0);
+        }
+        let mut packet = Vec::with_capacity(24 + payload.len());
+        packet.extend_from_slice(UDEV_UEVENT_MAGIC);
+        packet.extend_from_slice(&24u32.to_ne_bytes());
+        packet.extend_from_slice(&24u32.to_ne_bytes());
+        packet.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
+        packet.extend_from_slice(&payload);
+        packet
+    }
+
+    #[test]
+    fn parse_usb_hotplug_uevent_accepts_only_valid_usb_hotplug_packets() {
+        assert!(parse_usb_hotplug_uevent(&udev_test_packet(&[
+            "ACTION=add",
+            "SUBSYSTEM=usb",
+            "DEVTYPE=usb_interface",
+        ])));
+        assert!(parse_usb_hotplug_uevent(&udev_test_packet(&[
+            "ACTION=bind",
+            "SUBSYSTEM=usb",
+        ])));
+        assert!(!parse_usb_hotplug_uevent(&udev_test_packet(&[
+            "ACTION=add",
+            "SUBSYSTEM=power_supply",
+        ])));
+        assert!(!parse_usb_hotplug_uevent(b"not-a-udev-packet"));
+
+        let mut overflow = udev_test_packet(&["ACTION=add", "SUBSYSTEM=usb"]);
+        overflow[16..20].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(!parse_usb_hotplug_uevent(&overflow));
+    }
+
+    #[test]
+    fn usb_hotplug_watch_triggers_on_usb_uevent_and_ignores_non_usb() {
+        use std::os::unix::net::UnixDatagram;
+
+        let mut looping = meridian_loop::Loop::new().unwrap();
+        let (rx_sock, tx_sock) = UnixDatagram::pair().unwrap();
+        rx_sock.set_nonblocking(true).unwrap();
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        let _source = watch_usb_uevent_fd(rx_sock.into(), false, tx).unwrap();
+
+        tx_sock
+            .send(&udev_test_packet(&["ACTION=add", "SUBSYSTEM=input"]))
+            .unwrap();
+        let wake = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_flag = std::sync::Arc::clone(&wake);
+        let _drain = meridian_loop::Task::start(async move {
+            meridian_loop::sleep(Duration::from_millis(20)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "non-USB uevent must not trigger refresh"
+            );
+            tx_sock
+                .send(&udev_test_packet(&["ACTION=add", "SUBSYSTEM=usb"]))
+                .unwrap();
+            rx.recv().await.expect("USB uevent must trigger refresh");
+            wake_flag.store(true, std::sync::atomic::Ordering::Release);
+            meridian_loop::quit();
+        });
+        looping.run().unwrap();
+        assert!(wake.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn remote_space_flag_skips_statvfs_on_network_mounts_when_false() {
+        let dir = tempfile::Builder::new()
+            .prefix("spiral-remote-space-")
+            .tempdir()
+            .unwrap();
+        let mount_dir = dir.path().join("share");
+        fs::create_dir_all(&mount_dir).unwrap();
+
+        let managed = spiral_vfs_common::MountInfo {
+            id: "smb-1".into(),
+            uri: "smb://server/share/".into(),
+            mount_path: mount_dir.to_string_lossy().into_owned(),
+            display_name: "share on server".into(),
+            icon_name: "folder-remote-symbolic".into(),
+            protocol_tag: "SMB".into(),
+            is_removable: false,
+            has_xattrs: false,
+            has_random_write: true,
+            can_copy_range: false,
+        };
+        let without_space = merge_vfs_devices(
+            Vec::new(),
+            std::slice::from_ref(&managed),
+            &[],
+            &[],
+            true,
+            false,
+        );
+        assert_eq!(without_space.len(), 1);
+        assert_eq!(without_space[0].free_bytes, None);
+        assert_eq!(without_space[0].total_bytes, None);
+
+        let with_space = merge_vfs_devices(Vec::new(), &[managed], &[], &[], true, true);
+        assert_eq!(with_space.len(), 1);
+        assert!(with_space[0].total_bytes.is_some());
+
+        let proc_mounts = vec![proc_mount(
+            "//server/share",
+            &mount_dir,
+            "cifs",
+            "rw,x-gvfs-show",
+        )];
+        let places = Places {
+            home: dir.path().to_path_buf(),
+            user: Some("ada".into()),
+            fstab: String::new(),
+        };
+        let proc_without = list_devices_from_with_space(
+            Err(zbus::Error::Failure("no udisks".into())),
+            &proc_mounts,
+            &places,
+            &Mutex::new(None),
+            false,
+        );
+        let net_dev = proc_without
+            .iter()
+            .find(|d| d.group == DeviceGroup::Network)
+            .expect("cifs mount");
+        assert_eq!(net_dev.free_bytes, None);
+        assert_eq!(net_dev.total_bytes, None);
     }
 }

@@ -190,6 +190,7 @@ pub enum Message {
     ConfirmReplace(u64),
     DismissReplace(u64),
     Devices(Vec<DiskDevice>),
+    DevicesChanged,
     ActivateDevice(u64, Box<DiskDevice>),
     UnlockPassphrase(u64, Secret),
     ConfirmUnlock(u64),
@@ -248,6 +249,7 @@ pub struct PortalApp {
     _rx_task: Option<meridian_loop::Task>,
     _theme_watch: Option<meridian_loop::Source>,
     _vfs_watch: Option<meridian_loop::Task>,
+    _device_watch: Option<crate::disks::DeviceWatch>,
     discovery_lease: Option<crate::vfs::DiscoveryLease>,
 }
 
@@ -294,6 +296,10 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
             let vfs_watch = crate::vfs::watch_signals(move |event| {
                 vfs_sender.send(Message::VfsEvent(event));
             });
+            let device_sender = sender.clone();
+            let device_watch = crate::disks::watch_devices(move || {
+                device_sender.send(Message::DevicesChanged);
+            });
             PortalApp {
                 display: Some(shown_on),
                 sender,
@@ -305,6 +311,7 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
                 _rx_task: Some(rx_task),
                 _theme_watch: theme_watch,
                 _vfs_watch: Some(vfs_watch),
+                _device_watch: Some(device_watch),
                 discovery_lease: None,
             }
         });
@@ -338,6 +345,7 @@ impl PortalApp {
             _rx_task: rx_task,
             _theme_watch: None,
             _vfs_watch: None,
+            _device_watch: None,
             discovery_lease: None,
         }
     }
@@ -523,9 +531,13 @@ impl PortalApp {
 
     /// Reads hardware mounts, managed VFS mounts, lazy MTP devices, and saved servers.
     fn read_devices(&self) {
+        let read_remote_space = self
+            .sessions
+            .iter()
+            .any(|s| s.location == Location::Computer);
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let devices = crate::disks::list_devices_async().await;
+            let devices = crate::disks::list_devices_async(read_remote_space).await;
             sender.send(Message::Devices(devices));
         })
         .detach();
@@ -1210,6 +1222,11 @@ impl PortalApp {
             Message::ClockFormatChanged(clock_24h) => self.clock_24h = clock_24h,
             Message::CornerScaleChanged(corner_scale) => self.corner_scale = corner_scale,
             Message::Devices(devices) => self.devices = devices,
+            Message::DevicesChanged => {
+                if !self.sessions.is_empty() {
+                    self.read_devices();
+                }
+            }
             Message::Redraw => {}
             Message::ThumbnailsReady(batch) => self.apply_thumbnails_ready(batch),
             Message::ActivateDevice(id, dev) => self.activate_device(id, *dev),
@@ -3338,6 +3355,7 @@ mod tests {
             _rx_task: None,
             _theme_watch: None,
             _vfs_watch: None,
+            _device_watch: None,
             discovery_lease: None,
         });
         driver.send(Message::Incoming(Arc::new(Mutex::new(Some(req)))));
