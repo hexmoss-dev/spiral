@@ -3018,7 +3018,7 @@ fn computer_summary_card<M: Clone + 'static>(devices: &[DiskDevice]) -> View<M> 
 }
 
 /// Minimum pane width where `lazy_grid` with `DEVICE_TILE` and page margins fits cleanly.
-const COMPUTER_GRID_MIN_WIDTH: f32 = DEVICE_TILE.0 + 40.0;
+pub(crate) const COMPUTER_GRID_MIN_WIDTH: f32 = DEVICE_TILE.0 + 40.0;
 
 fn computer_group_heading<M: Clone + 'static>(
     heading: String,
