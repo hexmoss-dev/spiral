@@ -164,22 +164,29 @@ pub struct SpiralApp {
 struct DirWatcher {
     watch: Rc<RefCell<meridian_files::Watch>>,
     dirs: BTreeSet<PathBuf>,
-    _source: meridian_loop::Source,
+    _source: Option<meridian_loop::Source>,
 }
 
 impl DirWatcher {
-    fn new(sender: Sender<Message>) -> Option<Self> {
+    fn new(sender: Option<Sender<Message>>) -> Option<Self> {
         let watch = Rc::new(RefCell::new(meridian_files::Watch::new().ok()?));
-        let fd = watch.borrow().as_fd().try_clone_to_owned().ok()?;
-        let watch_for_cb = Rc::clone(&watch);
-        let source = meridian_loop::readable(fd, move || {
-            let changes = watch_for_cb.borrow_mut().changes();
-            for changed in changes {
-                sender.send(Message::DirWatchedChanged(changed));
+        let source = match sender {
+            Some(tx) => {
+                let fd = watch.borrow().as_fd().try_clone_to_owned().ok()?;
+                let watch_for_cb = Rc::clone(&watch);
+                Some(
+                    meridian_loop::readable(fd, move || {
+                        let changes = watch_for_cb.borrow_mut().changes();
+                        for changed in changes {
+                            tx.send(Message::DirWatchedChanged(changed));
+                        }
+                        true
+                    })
+                    .ok()?,
+                )
             }
-            true
-        })
-        .ok()?;
+            None => None,
+        };
         Some(Self {
             watch,
             dirs: BTreeSet::new(),
@@ -2517,7 +2524,8 @@ impl SpiralApp {
             return;
         }
         if self.dir_watcher.is_none() {
-            self.dir_watcher = DirWatcher::new(self.sender.clone());
+            let sender = self.display.is_some().then(|| self.sender.clone());
+            self.dir_watcher = DirWatcher::new(sender);
         }
         if let Some(watcher) = &mut self.dir_watcher {
             watcher.sync(wanted);
@@ -5683,6 +5691,9 @@ impl SpiralApp {
         let busy_key = dev.busy_key().to_owned();
         self.set_device_busy(busy_key.clone(), disks::DeviceOp::Ejecting);
         self.begin_device_slow_timer(wid, &busy_key, dev.name.clone());
+        if self.display.is_none() {
+            return;
+        }
         let force_target = (!force)
             .then(|| {
                 dev.vfs_mount_id
@@ -5716,6 +5727,9 @@ impl SpiralApp {
         let busy_key = dev.busy_key().to_owned();
         self.set_device_busy(busy_key.clone(), disks::DeviceOp::Locking);
         self.begin_device_slow_timer(wid, &busy_key, dev.name.clone());
+        if self.display.is_none() {
+            return;
+        }
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
             let res = disks::lock_device(&dev, force).await;
@@ -13515,6 +13529,23 @@ mod tests {
             Some(disks::DeviceOp::Ejecting)
         );
 
+        let mut immediate_fail = dev.clone();
+        immediate_fail.id = "smb:immediate-fail".into();
+        immediate_fail.object_path = None;
+        immediate_fail.fs_type = spiral_vfs_common::FSTYPE_SMB.into();
+        driver.send(Message::EjectDevice(wid, Box::new(immediate_fail.clone())));
+        assert_eq!(
+            driver.with(|app| immediate_fail.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::Ejecting)
+        );
+        let mut immediate_lock = immediate_fail;
+        immediate_lock.id = "luks:immediate-fail".into();
+        driver.send(Message::LockDevice(wid, Box::new(immediate_lock.clone())));
+        assert_eq!(
+            driver.with(|app| immediate_lock.busy_op(&app.busy_devices)),
+            Some(disks::DeviceOp::Locking)
+        );
+
         let (_dir2, mut driver2, wid2, dev2, job_id2) = setup_active_usb_transfer();
         driver2.send(Message::QueueDeviceAction(
             wid2,
@@ -14733,6 +14764,7 @@ mod tests {
                 pane.strip
                     .iter()
                     .any(|col| col.dir == root.path() && col.entries.is_some())
+                    && pane.strip.iter().all(|col| col.entries.is_some())
             })
         });
         // Select the child folder `leaf` so `strip_next` populates.
@@ -14763,6 +14795,9 @@ mod tests {
         driver.run_until("second tab active", |d| {
             d.with(|app| app.windows[0].active_tab == 1 && !app.windows[0].pane().loading)
         });
+        let sibling_churn = tempfile::tempdir().unwrap();
+        drop(sibling_churn);
+        driver.send(Message::Noop);
         driver.with(|app| {
             let watched = app.watched_dirs();
             assert!(
