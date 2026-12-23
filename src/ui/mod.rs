@@ -214,7 +214,7 @@ impl DirWatcher {
 /// Entry point for the `spiral` file manager binary.
 pub fn run() -> ExitCode {
     Program::new(APP_ID)
-        .name("Spiral")
+        .name(tr!("files"))
         .about(SpiralApp::about())
         .shortcuts(SpiralApp::shortcut_sections())
         .action("new-window", Message::NewWindow(None))
@@ -616,10 +616,9 @@ impl SpiralApp {
     pub(crate) fn about() -> About {
         About::default()
             .icon(APP_ID)
-            .name("Spiral")
+            .name(tr!("files"))
             .version(VERSION)
             .comments(tr!("about-summary"))
-            .developer("sachesi")
             .website("https://github.com/hexmoss-dev/spiral")
             .issues("https://github.com/hexmoss-dev/spiral/issues")
             .license("GPL-3.0-or-later")
@@ -12470,6 +12469,8 @@ mod tests {
     #[test]
     fn about_and_shortcuts_describe_summary_and_preferences() {
         let about = SpiralApp::about();
+        assert_eq!(about.name, tr!("files"));
+        assert!(about.developer.is_empty());
         assert_eq!(about.comments, tr!("about-summary"));
         let sections = SpiralApp::shortcut_sections();
         let has_prefs = sections.iter().any(|section| {
