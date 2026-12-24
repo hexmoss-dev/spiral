@@ -3125,12 +3125,21 @@ impl SpiralApp {
             chrome,
             tab_drag,
         );
-        let page = toolbar::decorate(
-            Page::new(content).under_toolbar().key("files"),
-            win,
-            &self.jobs,
-            narrow,
-        );
+        let tab = win.tab();
+        let visible_panes = if tab.panes.len() > 1 && !narrow {
+            tab.panes.as_slice()
+        } else {
+            std::slice::from_ref(tab.pane())
+        };
+        let all_panes_have_top_banner = visible_panes.iter().all(|pane| {
+            pane.location == Location::Network
+                || (pane.location == Location::Trash && !pane.entries.is_empty())
+        });
+        let mut raw_page = Page::new(content).under_toolbar().key("files");
+        if all_panes_have_top_banner {
+            raw_page = raw_page.scrolled_past_top(false);
+        }
+        let page = toolbar::decorate(raw_page, win, &self.jobs, narrow);
         let asking = self
             .asking
             .front()
@@ -13919,6 +13928,18 @@ mod tests {
         assert!(filter_pill.y >= toolbar_h + 3.5);
         assert!(search_row.y >= filter_pill.y + filter_pill.height + header_h - 0.5);
         driver.send(Message::ClearSearch(wid));
+
+        driver.scroll_in("item_00.txt", 40.0);
+        let list_scrolled = driver
+            .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+            .expect("list row 0 remains rendered while scrolling under header band")
+            .rect;
+        assert!(
+            list_scrolled.y < toolbar_h + header_h,
+            "scrolled list row 0 y={} must flow under sticky header band ({})",
+            list_scrolled.y,
+            toolbar_h + header_h
+        );
 
         driver.send(Message::SetViewMode(wid, ViewMode::Columns));
         let col_row = driver
