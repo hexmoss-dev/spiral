@@ -15,16 +15,16 @@ default-members = [".", "crates/spiral", "crates/spiral-desktop"]
 resolver = "3"
 
 [workspace.package]
-version = "0.27.1"
+version = "0.27.2"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/hexmoss-dev/spiral"
 
 [workspace.dependencies]
-spiral-core = { path = ".", version = "0.27.1" }
-spiral-vfs-common = { path = "crates/spiral-vfs-common", version = "0.27.1" }
-spiral-vfs-fuse = { path = "crates/spiral-vfs-fuse", version = "0.27.1" }
+spiral-core = { path = ".", version = "0.27.2" }
+spiral-vfs-common = { path = "crates/spiral-vfs-common", version = "0.27.2" }
+spiral-vfs-fuse = { path = "crates/spiral-vfs-fuse", version = "0.27.2" }
 ashpd = { version = "0.13", default-features = false, features = ["backend", "file_chooser", "async-io"] }
 async-channel = "2"
 async-io = "2.6"
@@ -44,20 +44,20 @@ libc = "0.2"
 libseccomp = "0.4"
 md-5 = "0.11"
 mdns-sd = "0.22"
-meridian-canvas = "0.8.2"
-meridian-config = "0.8.2"
-meridian-desktop = "0.8.2"
-meridian-dirs = "0.8.2"
-meridian-drives = "0.8.2"
-meridian-files = "0.8.2"
-meridian-i18n = "0.8.2"
-meridian-icons = "0.8.2"
-meridian-loop = "0.8.2"
-meridian-motion = "0.8.2"
-meridian-picture = "0.8.2"
-meridian-style = "0.8.2"
-meridian-text = "0.8.2"
-meridian-toolkit = { version = "0.8.2", features = ["video"] }
+meridian-canvas = "0.8.3"
+meridian-config = "0.8.3"
+meridian-desktop = "0.8.3"
+meridian-dirs = "0.8.3"
+meridian-drives = "0.8.3"
+meridian-files = "0.8.3"
+meridian-i18n = "0.8.3"
+meridian-icons = "0.8.3"
+meridian-loop = "0.8.3"
+meridian-motion = "0.8.3"
+meridian-picture = "0.8.3"
+meridian-style = "0.8.3"
+meridian-text = "0.8.3"
+meridian-toolkit = { version = "0.8.3", features = ["video"] }
 miniz_oxide = "0.9"
 mtp-rs = "0.43"
 nfs-rs = "0.13"
@@ -151,7 +151,7 @@ zbus.workspace = true
 
 [dev-dependencies]
 fluent-syntax = "0.12"
-meridian-toolkit = { version = "0.8.2", features = ["testing"] }
+meridian-toolkit = { version = "0.8.3", features = ["testing"] }
 tempfile = "3.27"
 
 [profile.dev]
