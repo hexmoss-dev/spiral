@@ -2167,6 +2167,7 @@ fn build_list_table(
     .row_spacing(list_row_spacing())
     .washed()
     .fill_min_width(NAME_LEAST)
+    .top_clearance(key.top_clearance + key.filter_clearance)
     .scroll_insets(0.0, 8.0 + key.bottom_clearance)
     .on_resize(move |resize| {
         let at = resize.column;
@@ -2240,12 +2241,7 @@ fn render_list(key: &ListKey) -> View<Message> {
     };
     let unfolds = key.unfolds;
     let tbl = build_list_table(key, cols, cell_ctx, row_ctx, cursor)
-        .on_key(move |keystroke| list_key_message(win_id, pane_idx, unfolds, keystroke))
-        .margin(Insets {
-            top: key.top_clearance + key.filter_clearance,
-            bottom: 0.0,
-            ..Insets::default()
-        });
+        .on_key(move |keystroke| list_key_message(win_id, pane_idx, unfolds, keystroke));
     overlay![tbl]
         .expand()
         .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))

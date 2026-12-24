@@ -3190,6 +3190,7 @@ fn render_chooser_list(key: &ChooserListKey) -> View<Message> {
     .row_height(crate::ui::views::list_row_height(icon_size))
     .row_spacing(crate::ui::views::list_row_spacing())
     .washed()
+    .top_clearance(key.body_top)
     .scroll_insets(0.0, 8.0)
     .on_band(move |band| Message::BandSelect(id, band.into()))
     .on_step(cursor, move |to, keys| Message::Step(id, to, keys));
@@ -3202,13 +3203,7 @@ fn render_chooser_list(key: &ChooserListKey) -> View<Message> {
         Some(at) => tbl.scroll_into_view(at, at, key.stepped),
         None => tbl,
     };
-    View::from(tbl)
-        .on_key(move |keystroke| chooser_files_key(id, keystroke))
-        .margin(Insets {
-            top: key.body_top,
-            bottom: 0.0,
-            ..Insets::default()
-        })
+    View::from(tbl).on_key(move |keystroke| chooser_files_key(id, keystroke))
 }
 
 fn chooser_list(
@@ -3534,11 +3529,8 @@ fn chooser_body(
             left: 16.0,
         })
     });
-    let body_top = if title_bar.is_some() || network_bar.is_some() {
-        0.0
-    } else {
-        top_clearance
-    };
+    let has_static_top = title_bar.is_some() || network_bar.is_some();
+    let body_top = if has_static_top { 0.0 } else { top_clearance };
     let multiple = matches!(s.mode, Mode::Open { multiple: true, .. });
     let sel_mode = multiple && s.selection_mode;
     let list_area = chooser_list_area(
@@ -3555,7 +3547,10 @@ fn chooser_body(
         chooser_footer(s, sel_mode),
     ]
     .into();
-    let page = chooser_page(s, content, makes_folders);
+    let mut page = chooser_page(s, content, makes_folders);
+    if has_static_top {
+        page = page.scrolled_past_top(false);
+    }
     let mut body = Body::sidebar(chooser_sidebar(s, devices), page);
     let overlays = chooser_overlays(s);
     if !overlays.is_empty() {
