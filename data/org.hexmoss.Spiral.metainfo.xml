@@ -78,6 +78,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.27.1" date="2026-12-24">
+      <description>
+        <p>List views and the file chooser scroll rows beneath a unified floating toolbar and column header band, the details panel keeps its content visible during the closing slide, and Files builds against meridian-toolkit 0.8.2.</p>
+        <p xml:lang="uk">Подання списком і діалог вибору файлів прокручують рядки під єдиною смугою плаваючої панелі інструментів і заголовків стовпців, панель деталей зберігає вміст під час анімації закриття, а «Файли» збираються з meridian-toolkit 0.8.2.</p>
+        <p xml:lang="ru">Режим списка и диалог выбора файлов прокручивают строки под единой полосой плавающей панели инструментов и заголовков столбцов, панель подробностей сохраняет содержимое во время анимации закрытия, а «Файлы» собираются с meridian-toolkit 0.8.2.</p>
+      </description>
+    </release>
     <release version="0.27.0" date="2026-12-24">
       <description>
         <p>Files migrates its application and VFS identifiers to org.hexmoss.Spiral with the localized Files name in the About dialog, sorts streaming folder batches off the UI thread, caches thumbnail MIME probes and sandbox BPF programs, memoizes sidebar and folder views, animates search filter clearance across resizes, and builds against meridian-toolkit 0.8.1.</p>
