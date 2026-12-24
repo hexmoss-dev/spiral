@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.26.0
+Version:        0.27.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Thu Dec 24 2026 sachesi <xsachesi@pm.me> - 0.27.0-1
+- Switch application and VFS identifiers to org.hexmoss.Spiral and show the localized Files name in the About dialog
+- Sort streaming folder batches off-thread, defer vfsd startup, memoize sidebar and portal views, and cache thumbnail MIME probes and sandbox BPF
+- Animate search filter clearance across resizes, keep focus in the search field when clearing, and build against meridian-* 0.8.1
+
 * Tue Dec 22 2026 sachesi <xsachesi@pm.me> - 0.26.0-1
 - Release 0.26.0 against meridian-* 0.7.0 crates
 - Flow folder views beneath the floating toolbar, align file chooser layout, and tint sculpted satin icon with session accent

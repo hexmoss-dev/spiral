@@ -78,6 +78,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.27.0" date="2026-12-24">
+      <description>
+        <p>Files migrates its application and VFS identifiers to org.hexmoss.Spiral with the localized Files name in the About dialog, sorts streaming folder batches off the UI thread, caches thumbnail MIME probes and sandbox BPF programs, memoizes sidebar and folder views, animates search filter clearance across resizes, and builds against meridian-toolkit 0.8.1.</p>
+        <p xml:lang="uk">«Файли» перенесли ідентифікатори програми та VFS на org.hexmoss.Spiral із локалізованою назвою «Файли» у вікні «Про програму», сортують потокові пакети тек поза потоком інтерфейсу, кешують перевірки MIME мініатюр і BPF-фільтри ізоляції, мемоїзують бічну панель і подання тек, анімують відступ фільтра пошуку під час зміни розміру та збираються з meridian-toolkit 0.8.1.</p>
+        <p xml:lang="ru">«Файлы» перенесли идентификаторы приложения и VFS на org.hexmoss.Spiral с локализованным названием «Файлы» в окне «О приложении», сортируют потоковые пакеты папок вне потока интерфейса, кэшируют проверки MIME миниатюр и BPF-фильтры изоляции, мемоизируют боковую панель и представления папок, анимируют отступ фильтра поиска при изменении размера и собираются с meridian-toolkit 0.8.1.</p>
+      </description>
+    </release>
     <release version="0.26.0" date="2026-12-22">
       <description>
         <p>Spiral builds on meridian-toolkit 0.7.0 with folder views scrolling beneath the floating toolbar, a docked sidebar aligned to the top edge, a hairline split-view divider with a bottom active-pane indicator, and floating search filter and selection pills. The file chooser portal shares the same sidebar and toolbar layout and stacks narrow footer buttons cleanly, desktop settings cards lock against unintended resizing, and the sculpted satin application icon follows the session accent color.</p>
