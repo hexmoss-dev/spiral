@@ -15,16 +15,16 @@ default-members = [".", "crates/spiral", "crates/spiral-desktop"]
 resolver = "3"
 
 [workspace.package]
-version = "0.27.0"
+version = "0.27.1"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/hexmoss-dev/spiral"
 
 [workspace.dependencies]
-spiral-core = { path = ".", version = "0.27.0" }
-spiral-vfs-common = { path = "crates/spiral-vfs-common", version = "0.27.0" }
-spiral-vfs-fuse = { path = "crates/spiral-vfs-fuse", version = "0.27.0" }
+spiral-core = { path = ".", version = "0.27.1" }
+spiral-vfs-common = { path = "crates/spiral-vfs-common", version = "0.27.1" }
+spiral-vfs-fuse = { path = "crates/spiral-vfs-fuse", version = "0.27.1" }
 ashpd = { version = "0.13", default-features = false, features = ["backend", "file_chooser", "async-io"] }
 async-channel = "2"
 async-io = "2.6"
