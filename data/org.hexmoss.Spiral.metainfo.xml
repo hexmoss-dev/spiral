@@ -78,6 +78,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.27.2" date="2026-12-24">
+      <description>
+        <p>Files builds against meridian-toolkit 0.8.3.</p>
+        <p xml:lang="uk">«Файли» збираються з meridian-toolkit 0.8.3.</p>
+        <p xml:lang="ru">«Файлы» собираются с meridian-toolkit 0.8.3.</p>
+      </description>
+    </release>
     <release version="0.27.1" date="2026-12-24">
       <description>
         <p>List views and the file chooser scroll rows beneath a unified floating toolbar and column header band, the details panel keeps its content visible during the closing slide, and Files builds against meridian-toolkit 0.8.2.</p>

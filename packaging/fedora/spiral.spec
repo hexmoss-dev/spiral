@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.27.1
+Version:        0.27.2
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,9 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Thu Dec 24 2026 sachesi <xsachesi@pm.me> - 0.27.2-1
+- Build against meridian-* 0.8.3
+
 * Thu Dec 24 2026 sachesi <xsachesi@pm.me> - 0.27.1-1
 - Scroll list views and file chooser rows under a unified floating toolbar and column header band
 - Keep details panel content rendered during the closing slide animation
