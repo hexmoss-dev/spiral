@@ -3146,11 +3146,7 @@ impl SpiralApp {
             self.trash_full,
             sidebar_drag,
         );
-        let details_view = if win.details_visible {
-            details::build(win, &self.thumbnails, self.clock_24h)
-        } else {
-            meridian_toolkit::empty()
-        };
+        let details_view = details::build(win, &self.thumbnails, self.clock_24h);
         window_shortcuts(
             Body::sidebar(sidebar_view, page)
                 .info(details_view)
