@@ -11081,8 +11081,14 @@ mod tests {
         assert!((desktop_choices.glass_tint - 1.0).abs() < f32::EPSILON);
         assert_eq!(
             desktop_choices.scheme,
-            meridian_toolkit::style::Scheme::Dark
+            meridian_toolkit::style::Scheme::Light
         );
+        let solid_session = meridian_toolkit::style::Choices {
+            glass: false,
+            ..session
+        };
+        let solid_desktop = desktop_driver.with(|app| Component::choices(app, solid_session));
+        assert_eq!(solid_desktop.scheme, meridian_toolkit::style::Scheme::Dark);
     }
 
     #[test]
