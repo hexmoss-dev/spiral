@@ -1,5 +1,4 @@
-use super::super::*;
-use super::{chosen, driven, driven_sized, select_first_two};
+use super::*;
 
 #[test]
 fn ending_a_search_chooses_the_folder_holding_the_result() {

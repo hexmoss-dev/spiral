@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 use meridian_desktop::exec::path_of_uri;
@@ -11,8 +12,8 @@ use crate::dbus::file_manager1::FileManager1Request;
 use crate::desktop::positions::Place;
 use crate::entry::{self, FileEntry};
 use crate::location::Location;
-use crate::ui::desktop::Desktop;
-use crate::ui::state::{ContextMenu, DropChoice, Dropped, Message, WindowId};
+use crate::ui::desktop::{self, Desktop};
+use crate::ui::state::{ContextMenu, DragStep, DropChoice, Dropped, Message, WindowId};
 use crate::ui::{DOUBLE_CLICK_MS, SpiralApp, ctrl_held};
 
 impl SpiralApp {
@@ -494,6 +495,178 @@ impl SpiralApp {
             self.open_multi_properties(wid, all);
         } else {
             self.open_properties(wid, Some(Box::new(first)));
+        }
+    }
+
+    /// Moves the desktop's icons of the files named `names`, and optionally
+    /// the places chosen beside them, to where a drag let them go, `at`.
+    fn move_desktop_icons(&mut self, names: Vec<String>, at: (f32, f32), include_specials: bool) {
+        let Some(mut desktop) = self.desktop.take() else {
+            return;
+        };
+        let grabbed = desktop.grabbed.take();
+        if let Some(w) = self.win(desktop.win)
+            && let Some((from, grab)) = grabbed
+            && let Some(to) = desktop.on.clone()
+        {
+            let mut moved: Vec<Place> = names.into_iter().map(Place::File).collect();
+            if include_specials {
+                moved.extend(
+                    (desktop.specials.iter())
+                        .filter(|special| desktop.chosen.contains(&special.id))
+                        .map(|special| Place::Special(special.id.clone())),
+                );
+            }
+            desktop.move_places(w.pane().visible_entries(), &moved, (&from, grab), (&to, at));
+        }
+        self.desktop = Some(desktop);
+    }
+
+    /// A drag over the empty desktop: the icons its band touches are
+    /// chosen, and nothing else, until it is let go.
+    pub(super) fn band_desktop(&mut self, wid: WindowId, drag: DragStep) {
+        use meridian_toolkit::DragPhase;
+        let Some(mut desktop) = self.desktop.take() else {
+            return;
+        };
+        let at = (drag.x, drag.y);
+        match drag.phase {
+            DragPhase::Began => {
+                let adds = drag.keys.control || drag.keys.shift;
+                let kept = match self.win(wid) {
+                    Some(w) if adds => (
+                        w.pane().selection.chosen().collect(),
+                        desktop.chosen.clone(),
+                    ),
+                    _ => (Vec::new(), HashSet::new()),
+                };
+                desktop.band = desktop.on.clone().map(|output| desktop::Band {
+                    output,
+                    from: (drag.x - drag.dx, drag.y - drag.dy),
+                    to: at,
+                    kept,
+                });
+            }
+            DragPhase::Moved => {
+                if let Some(band) = &mut desktop.band {
+                    band.to = at;
+                }
+            }
+            DragPhase::Ended | DragPhase::Refused => desktop.band = None,
+        }
+        let banded = desktop.band.as_ref().zip(self.win(wid)).map(|(band, w)| {
+            let (mut files, places) =
+                desktop.banded(w.pane().visible_entries(), &band.output, band.from, band.to);
+            files.extend(&band.kept.0);
+            let places: HashSet<String> = places.into_iter().chain(band.kept.1.clone()).collect();
+            (files, places)
+        });
+        if let Some((files, places)) = banded {
+            desktop.chosen = places;
+            if let Some(w) = self.win_mut(wid) {
+                w.context_menu = None;
+                let selection = w.pane_mut().selection_mut();
+                selection.clear();
+                for idx in files {
+                    selection.press(idx, ctrl_held());
+                }
+            }
+        }
+        self.desktop = Some(desktop);
+        self.refresh_details_metadata(wid);
+    }
+
+    /// Home, the trash or a drive dragged on the desktop: chosen as it is
+    /// taken up, unless it was, and moved with what is chosen beside it
+    /// as it is let go.
+    pub(super) fn drag_desktop_place(&mut self, wid: WindowId, id: String, drag: DragStep) {
+        use meridian_toolkit::DragPhase;
+        match drag.phase {
+            DragPhase::Began => {
+                self.close_menu(wid);
+                let mut dim_selected_files = false;
+                if let Some(desktop) = &mut self.desktop {
+                    let alone = !desktop.chosen.contains(&id);
+                    if alone {
+                        desktop.chosen = HashSet::from([id]);
+                    } else {
+                        dim_selected_files = true;
+                    }
+                    desktop.dragging_specials = desktop.chosen.clone();
+                    desktop.grabbed =
+                        (desktop.on.clone()).map(|on| (on, (drag.x - drag.dx, drag.y - drag.dy)));
+                    if alone && let Some(w) = self.win_mut(wid) {
+                        w.pane_mut().clear_selection();
+                    }
+                }
+                if dim_selected_files && let Some(w) = self.win(wid) {
+                    let pane = w.pane();
+                    let entries = pane.visible_entries();
+                    let dragged: HashSet<String> = pane
+                        .selection
+                        .chosen()
+                        .filter_map(|i| entries.get(i))
+                        .map(FileEntry::uri)
+                        .collect();
+                    self.dragging_win = Some(wid);
+                    self.dragging = Rc::new(dragged);
+                }
+            }
+            DragPhase::Moved => {}
+            DragPhase::Ended => self.clear_drag_marks(false),
+            DragPhase::Refused => self.clear_drag_marks(true),
+        }
+    }
+
+    /// Moves the desktop's cursor to `place`, choosing it alone, or with
+    /// those chosen already when `extend`.
+    fn desktop_go_to(&mut self, wid: WindowId, place: Place, extend: bool) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if !extend {
+            desktop.chosen.clear();
+        }
+        if let Place::Special(id) = &place {
+            desktop.chosen.insert(id.clone());
+        }
+        let file = match &place {
+            Place::File(name) => Some(name.clone()),
+            Place::Special(_) => None,
+        };
+        desktop.cursor = Some(place);
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+            let pane = w.pane_mut();
+            if !extend {
+                pane.clear_selection();
+            }
+            let at = file.and_then(|name| {
+                let entries = pane.visible_entries();
+                let idx = entries.iter().position(|entry| entry.name == name)?;
+                Some((idx, entries[idx].path.clone()))
+            });
+            if let Some((idx, path)) = at {
+                if !pane.selection.is_chosen(idx) {
+                    pane.selection_mut().press(idx, ctrl_held());
+                }
+                pane.cursor = Some(path);
+            }
+        }
+        self.refresh_details_metadata(wid);
+    }
+
+    /// Keeps where the desktop's icons stand, once its files are read.
+    pub(super) fn keep_desktop_places(&mut self) {
+        let Some(id) = self.desktop.as_ref().map(|desktop| desktop.win) else {
+            return;
+        };
+        let entries = match self.win(id) {
+            Some(w) if !w.pane().loading => w.pane().visible_entries().to_vec(),
+            _ => return,
+        };
+        if let Some(desktop) = &mut self.desktop {
+            desktop.keep_places(&entries);
         }
     }
 }

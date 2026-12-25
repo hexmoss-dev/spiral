@@ -1,5 +1,4 @@
-use super::super::*;
-use super::{chosen, driven};
+use super::*;
 
 #[test]
 fn a_file_chosen_alone_is_drawn_over_the_files_beside_it() {

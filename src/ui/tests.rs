@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) use std::fs;
+pub(super) use std::path::Path;
+
+pub(super) use meridian_desktop::exec::uri_of_path;
+
+pub(super) use crate::entry::{self, FileEntry};
+pub(super) use crate::enums::{SortKey, ViewMode};
+pub(super) use crate::ui::state::{
+    BandPick, ContextMenu, DragStep, DropChoice, NamedPlace, Pasting, SidebarSection,
+    StripMenuTarget, TabState, WindowDialog,
+};
+
 mod desktop;
 mod devices_and_vfs;
 mod dialogs_and_prefs;

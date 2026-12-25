@@ -1,5 +1,5 @@
-use super::super::*;
-use super::{driven, driven_as, test_luks_device};
+use super::super::desktop;
+use super::*;
 use crate::ui::state::{DesktopOutput, Dropped};
 use meridian_toolkit::DropAction;
 
