@@ -84,8 +84,20 @@ fn probe_available() -> bool {
     chosen(&all).is_some()
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum TerminalError {
+    #[error("no terminal emulator installed")]
+    NotInstalled,
+    #[error("{0} has no Exec line")]
+    MissingExec(String),
+    #[error("empty terminal command")]
+    EmptyCommand,
+    #[error(transparent)]
+    Spawn(#[from] std::io::Error),
+}
+
 /// Open a terminal emulator with its working directory set to `dir`.
-pub fn open_in(dir: &Path) -> Result<(), String> {
+pub fn open_in(dir: &Path) -> Result<(), TerminalError> {
     let pref = crate::prefs::general().terminal;
     if !pref.is_empty()
         && !pref.ends_with(".desktop")
@@ -96,28 +108,25 @@ pub fn open_in(dir: &Path) -> Result<(), String> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())?;
+            .spawn()?;
         return Ok(());
     }
     let all = apps::all();
     let Some(term) = chosen(&all) else {
-        return Err("no terminal emulator installed".to_owned());
+        return Err(TerminalError::NotInstalled);
     };
     let Some(argv) = term.commands(&[]).and_then(|mut c| c.drain(..).next()) else {
-        return Err(format!("{} has no Exec line", term.id()));
+        return Err(TerminalError::MissingExec(term.id().to_owned()));
     };
-    let (program, cmd_args) = argv.split_first().ok_or("empty terminal command")?;
+    let (program, cmd_args) = argv.split_first().ok_or(TerminalError::EmptyCommand)?;
     Command::new(program)
         .args(cmd_args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .spawn()?;
+    Ok(())
 }
 
 #[cfg(test)]

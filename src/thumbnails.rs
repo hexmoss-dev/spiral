@@ -1215,25 +1215,43 @@ fn load_thumbnailers(dirs: &[PathBuf]) -> Vec<Thumbnailer> {
     out
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ThumbnailError {
+    #[error(transparent)]
+    Image(#[from] image::ImageError),
+    #[error("{0}")]
+    Video(String),
+    #[error("invalid video poster frame dimensions")]
+    InvalidPosterDimensions,
+}
+
 /// Helper-side image thumbnailing with EXIF orientation applied (no GLib/gdk-pixbuf).
-pub fn render_image_thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
+pub fn render_image_thumbnail(
+    input: &Path,
+    output: &Path,
+    size: u32,
+) -> Result<(), ThumbnailError> {
     let size = size.clamp(16, 1024);
     let orientation = read_exif_orientation(input);
-    let img = image::open(input).map_err(|e| e.to_string())?;
+    let img = image::open(input)?;
     let oriented = apply_orientation(img, orientation);
     let scaled = oriented.thumbnail(size, size);
-    scaled
-        .save_with_format(output, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())
+    scaled.save_with_format(output, image::ImageFormat::Png)?;
+    Ok(())
 }
 
 /// Helper-side MP4 video poster thumbnailing with `tkhd` rotation applied.
-pub fn render_video_thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
+pub fn render_video_thumbnail(
+    input: &Path,
+    output: &Path,
+    size: u32,
+) -> Result<(), ThumbnailError> {
     use meridian_toolkit::Transform;
     let size = size.clamp(16, 1024);
-    let poster = meridian_toolkit::video::extract_poster(input).map_err(|e| e.to_string())?;
+    let poster = meridian_toolkit::video::extract_poster(input)
+        .map_err(|e| ThumbnailError::Video(e.to_string()))?;
     let rgba = image::RgbaImage::from_raw(poster.width, poster.height, poster.rgba)
-        .ok_or_else(|| "invalid video poster frame dimensions".to_owned())?;
+        .ok_or(ThumbnailError::InvalidPosterDimensions)?;
     let img = image::DynamicImage::ImageRgba8(rgba);
     let oriented = match poster.transform {
         Transform::Normal => img,
@@ -1247,17 +1265,20 @@ pub fn render_video_thumbnail(input: &Path, output: &Path, size: u32) -> Result<
     };
     oriented
         .thumbnail(size, size)
-        .save_with_format(output, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())
+        .save_with_format(output, image::ImageFormat::Png)?;
+    Ok(())
 }
 
 /// Helper-side full image decode to PNG (for Space preview fallback).
-pub fn decode_image_to_png(input: &Path, output: &Path, orientation: u32) -> Result<(), String> {
-    let img = image::open(input).map_err(|e| e.to_string())?;
+pub fn decode_image_to_png(
+    input: &Path,
+    output: &Path,
+    orientation: u32,
+) -> Result<(), ThumbnailError> {
+    let img = image::open(input)?;
     let oriented = apply_orientation(img, orientation);
-    oriented
-        .save_with_format(output, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())
+    oriented.save_with_format(output, image::ImageFormat::Png)?;
+    Ok(())
 }
 
 pub(crate) fn read_exif_orientation(path: &Path) -> u32 {

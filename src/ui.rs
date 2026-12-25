@@ -2152,7 +2152,7 @@ impl SpiralApp {
         }
         if entry.is_executable {
             if let Err(e) = crate::launch::run_program(&entry.path) {
-                self.toast(win_id, e, None);
+                self.toast(win_id, e.to_string(), None);
             }
         } else if let Some(w) = self.win_mut(win_id) {
             let runs = crate::launch::launcher_command(&entry.path);
@@ -4565,7 +4565,7 @@ impl SpiralApp {
         if let Some(dir) = target
             && let Err(e) = crate::terminal::open_in(&dir)
         {
-            self.toast(wid, e, None);
+            self.toast(wid, e.to_string(), None);
         }
     }
 
@@ -5180,7 +5180,12 @@ impl SpiralApp {
         .detach();
     }
 
-    fn on_device_mounted(&mut self, wid: WindowId, busy_key: String, res: Result<PathBuf, String>) {
+    fn on_device_mounted(
+        &mut self,
+        wid: WindowId,
+        busy_key: String,
+        res: Result<PathBuf, disks::MountError>,
+    ) {
         let target = self.device_mount_targets.remove(&busy_key);
         self.clear_device_busy(&[busy_key]);
         self.refresh_devices_async();
@@ -5207,7 +5212,7 @@ impl SpiralApp {
                     self.navigate_pane(wid, pi, Location::Path(mp));
                 }
             }
-            Err(e) => self.toast(wid, e, None),
+            Err(e) => self.toast(wid, e.to_string(), None),
         }
     }
 
@@ -5235,14 +5240,14 @@ impl SpiralApp {
         wid: WindowId,
         object_path: String,
         open: bool,
-        res: Result<PathBuf, String>,
+        res: Result<PathBuf, disks::MountError>,
     ) {
         self.clear_device_busy(&[object_path]);
         self.refresh_devices_async();
         match res {
             Ok(mp) if open => desktop::open_in_files(&Location::Path(mp)),
             Ok(_) => {}
-            Err(e) => self.toast(wid, e, None),
+            Err(e) => self.toast(wid, e.to_string(), None),
         }
     }
 

@@ -31,6 +31,39 @@ const NETWORK_PROTOCOL_TAGS: [&str; 5] = ["SMB", "NFS", "SFTP", "DAV", "DAVS"];
 
 pub type PromptHandler = Rc<dyn Fn(PromptRequest) -> oneshot::Receiver<PromptReply>>;
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VfsError {
+    #[error("{0}")]
+    Bus(String),
+    #[error("failed to start {}: {detail}", binary.display())]
+    SpawnDaemon { binary: PathBuf, detail: String },
+    #[error("{}", tr!("vfs-service-unavailable"))]
+    ServiceUnavailable,
+    #[error("{0}")]
+    Method(String),
+}
+
+impl From<zbus::Error> for VfsError {
+    fn from(err: zbus::Error) -> Self {
+        match err {
+            zbus::Error::MethodError(_, Some(detail), _) => Self::Method(detail),
+            other => Self::Bus(other.to_string()),
+        }
+    }
+}
+
+impl From<zbus::names::Error> for VfsError {
+    fn from(err: zbus::names::Error) -> Self {
+        Self::Bus(err.to_string())
+    }
+}
+
+impl From<zbus::zvariant::Error> for VfsError {
+    fn from(err: zbus::zvariant::Error) -> Self {
+        Self::Bus(err.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VfsEvent {
     MountsChanged,
@@ -85,13 +118,11 @@ fn cached_open_session() -> Option<zbus::Connection> {
     guard.clone()
 }
 
-async fn session_connection() -> Result<zbus::Connection, String> {
+async fn session_connection() -> Result<zbus::Connection, VfsError> {
     if let Some(conn) = cached_open_session() {
         return Ok(conn);
     }
-    let fresh = zbus::Connection::session()
-        .await
-        .map_err(|err| err.to_string())?;
+    let fresh = zbus::Connection::session().await?;
     let mut guard = SESSION_CONN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -554,15 +585,13 @@ fn schedule_discovery_reconcile() {
     .detach();
 }
 
-async fn bus_has_owner(conn: &zbus::Connection) -> Result<bool, String> {
-    let bus_name = BusName::try_from(BUS_NAME).map_err(|err| err.to_string())?;
-    let dbus = zbus::fdo::DBusProxy::new(conn)
-        .await
-        .map_err(|err| err.to_string())?;
+async fn bus_has_owner(conn: &zbus::Connection) -> Result<bool, VfsError> {
+    let bus_name = BusName::try_from(BUS_NAME)?;
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
     Ok(dbus.name_has_owner(bus_name).await.unwrap_or(false))
 }
 
-async fn apply_discovery(enable: bool) -> Result<(), String> {
+async fn apply_discovery(enable: bool) -> Result<(), VfsError> {
     let conn = if enable {
         let conn = session_connection().await?;
         ensure_daemon(&conn).await?;
@@ -576,15 +605,13 @@ async fn apply_discovery(enable: bool) -> Result<(), String> {
         }
         conn
     };
-    let proxy = VfsManagerProxy::new(&conn)
-        .await
-        .map_err(|err| err.to_string())?;
-    let call = if enable {
-        proxy.start_discovery().await
+    let proxy = VfsManagerProxy::new(&conn).await?;
+    if enable {
+        proxy.start_discovery().await?;
     } else {
-        proxy.stop_discovery().await
-    };
-    call.map_err(format_dbus_error)
+        proxy.stop_discovery().await?;
+    }
+    Ok(())
 }
 
 fn find_daemon_binary() -> PathBuf {
@@ -614,7 +641,7 @@ fn find_daemon_binary() -> PathBuf {
     PathBuf::from("spiral-vfsd")
 }
 
-fn spawn_daemon_detached() -> Result<(), String> {
+fn spawn_daemon_detached() -> Result<(), VfsError> {
     let binary = find_daemon_binary();
     Command::new(&binary)
         .stdin(Stdio::null())
@@ -623,14 +650,15 @@ fn spawn_daemon_detached() -> Result<(), String> {
         .process_group(0)
         .spawn()
         .map(drop)
-        .map_err(|err| format!("failed to start {}: {err}", binary.display()))
+        .map_err(|err| VfsError::SpawnDaemon {
+            binary,
+            detail: err.to_string(),
+        })
 }
 
-async fn ensure_daemon(conn: &zbus::Connection) -> Result<String, String> {
-    let bus_name = BusName::try_from(BUS_NAME).map_err(|err| err.to_string())?;
-    let dbus = zbus::fdo::DBusProxy::new(conn)
-        .await
-        .map_err(|err| err.to_string())?;
+async fn ensure_daemon(conn: &zbus::Connection) -> Result<String, VfsError> {
+    let bus_name = BusName::try_from(BUS_NAME)?;
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
     if let Ok(owner) = dbus.get_name_owner(bus_name.clone()).await {
         return Ok(owner.to_string());
     }
@@ -642,8 +670,7 @@ async fn ensure_daemon(conn: &zbus::Connection) -> Result<String, String> {
     }
     let changes = dbus
         .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
-        .await
-        .map_err(|err| err.to_string())?;
+        .await?;
     spawn_daemon_detached()?;
     if let Ok(owner) = dbus.get_name_owner(bus_name.clone()).await {
         return Ok(owner.to_string());
@@ -655,12 +682,12 @@ async fn wait_for_daemon_owner(
     dbus: &zbus::fdo::DBusProxy<'_>,
     bus_name: BusName<'_>,
     mut changes: zbus::fdo::NameOwnerChangedStream,
-) -> Result<String, String> {
+) -> Result<String, VfsError> {
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(tr!("vfs-service-unavailable"));
+            return Err(VfsError::ServiceUnavailable);
         }
         let next_change = std::pin::pin!(changes.next());
         let timer = std::pin::pin!(meridian_loop::sleep(remaining));
@@ -677,7 +704,7 @@ async fn wait_for_daemon_owner(
                     .get_name_owner(bus_name)
                     .await
                     .map(|owner| owner.to_string())
-                    .map_err(|_| tr!("vfs-service-unavailable"));
+                    .map_err(|_| VfsError::ServiceUnavailable);
             }
         }
     }
@@ -688,14 +715,14 @@ async fn with_prompt_object<T, F, Fut>(
     allowed_sender: String,
     handler: PromptHandler,
     call: F,
-) -> Result<T, String>
+) -> Result<T, VfsError>
 where
     F: FnOnce(OwnedObjectPath) -> Fut,
     Fut: std::future::Future<Output = Result<T, zbus::Error>>,
 {
     let seq = PROMPT_SEQ.fetch_add(1, Ordering::Relaxed);
     let raw = format!("{OBJECT_PATH}/Prompt/{}/{seq}", std::process::id());
-    let path = OwnedObjectPath::try_from(raw).map_err(|err| err.to_string())?;
+    let path = OwnedObjectPath::try_from(raw)?;
     let (req_tx, req_rx) =
         async_channel::unbounded::<(PromptRequest, oneshot::Sender<PromptReply>)>();
     let _relay = meridian_loop::Task::start(async move {
@@ -711,24 +738,19 @@ where
         allowed_sender,
         requests: req_tx,
     };
-    conn.object_server()
-        .at(&path, endpoint)
-        .await
-        .map_err(|err| err.to_string())?;
+    conn.object_server().at(&path, endpoint).await?;
     let outcome = call(path.clone()).await;
     let _ = conn
         .object_server()
         .remove::<PromptEndpoint, _>(&path)
         .await;
-    outcome.map_err(format_dbus_error)
+    outcome.map_err(VfsError::from)
 }
 
-pub async fn mount(uri: &str, prompt_handler: PromptHandler) -> Result<MountInfo, String> {
+pub async fn mount(uri: &str, prompt_handler: PromptHandler) -> Result<MountInfo, VfsError> {
     let conn = session_connection().await?;
     let owner = ensure_daemon(&conn).await?;
-    let proxy = VfsManagerProxy::new(&conn)
-        .await
-        .map_err(|err| err.to_string())?;
+    let proxy = VfsManagerProxy::new(&conn).await?;
     let info = with_prompt_object(&conn, owner, prompt_handler, |prompt_path| {
         let proxy = &proxy;
         async move { proxy.mount(uri, BTreeMap::new(), prompt_path).await }
@@ -742,20 +764,18 @@ pub async fn mount(uri: &str, prompt_handler: PromptHandler) -> Result<MountInfo
     Ok(info)
 }
 
-pub async fn unmount(id: &str, force: bool) -> Result<(), String> {
+pub async fn unmount(id: &str, force: bool) -> Result<(), VfsError> {
     let conn = session_connection().await?;
     ensure_daemon(&conn).await?;
-    let proxy = VfsManagerProxy::new(&conn)
-        .await
-        .map_err(|err| err.to_string())?;
-    proxy.unmount(id, force).await.map_err(format_dbus_error)?;
+    let proxy = VfsManagerProxy::new(&conn).await?;
+    proxy.unmount(id, force).await?;
     let mut mounts = cached_mounts();
     mounts.retain(|existing| existing.id != id);
     set_cached_mounts(mounts);
     Ok(())
 }
 
-pub async fn list_mounts() -> Result<Vec<MountInfo>, String> {
+pub async fn list_mounts() -> Result<Vec<MountInfo>, VfsError> {
     let conn = session_connection().await?;
     ensure_daemon(&conn).await?;
     fetch_mounts(&conn).await
@@ -763,7 +783,7 @@ pub async fn list_mounts() -> Result<Vec<MountInfo>, String> {
 
 /// Lists active VFS mounts only when `spiral-vfsd` already owns its bus name,
 /// avoiding spawning the daemon at cold start when no remote mounts exist.
-pub async fn list_mounts_if_running() -> Result<Vec<MountInfo>, String> {
+pub async fn list_mounts_if_running() -> Result<Vec<MountInfo>, VfsError> {
     let conn = session_connection().await?;
     if !bus_has_owner(&conn).await? {
         set_cached_mounts(Vec::new());
@@ -772,11 +792,9 @@ pub async fn list_mounts_if_running() -> Result<Vec<MountInfo>, String> {
     fetch_mounts(&conn).await
 }
 
-async fn fetch_mounts(conn: &zbus::Connection) -> Result<Vec<MountInfo>, String> {
-    let proxy = VfsManagerProxy::new(conn)
-        .await
-        .map_err(|err| err.to_string())?;
-    let mounts = proxy.list_mounts().await.map_err(format_dbus_error)?;
+async fn fetch_mounts(conn: &zbus::Connection) -> Result<Vec<MountInfo>, VfsError> {
+    let proxy = VfsManagerProxy::new(conn).await?;
+    let mounts = proxy.list_mounts().await?;
     set_cached_mounts(mounts.clone());
     Ok(mounts)
 }
@@ -784,12 +802,10 @@ async fn fetch_mounts(conn: &zbus::Connection) -> Result<Vec<MountInfo>, String>
 pub async fn list_exports(
     uri: &str,
     prompt_handler: PromptHandler,
-) -> Result<Vec<ExportEntry>, String> {
+) -> Result<Vec<ExportEntry>, VfsError> {
     let conn = session_connection().await?;
     let owner = ensure_daemon(&conn).await?;
-    let proxy = VfsManagerProxy::new(&conn)
-        .await
-        .map_err(|err| err.to_string())?;
+    let proxy = VfsManagerProxy::new(&conn).await?;
     with_prompt_object(&conn, owner, prompt_handler, |prompt_path| {
         let proxy = &proxy;
         async move { proxy.list_exports(uri, prompt_path).await }
@@ -797,7 +813,7 @@ pub async fn list_exports(
     .await
 }
 
-pub async fn list_discovered() -> Result<Vec<DiscoveredEntry>, String> {
+pub async fn list_discovered() -> Result<Vec<DiscoveredEntry>, VfsError> {
     let conn = session_connection().await?;
     ensure_daemon(&conn).await?;
     fetch_discovered(&conn).await
@@ -805,7 +821,7 @@ pub async fn list_discovered() -> Result<Vec<DiscoveredEntry>, String> {
 
 /// Lists discovered VFS entries only when `spiral-vfsd` already owns its bus
 /// name, avoiding spawning the daemon at cold start.
-pub async fn list_discovered_if_running() -> Result<Vec<DiscoveredEntry>, String> {
+pub async fn list_discovered_if_running() -> Result<Vec<DiscoveredEntry>, VfsError> {
     let conn = session_connection().await?;
     if !bus_has_owner(&conn).await? {
         set_cached_discovered(Vec::new());
@@ -814,27 +830,21 @@ pub async fn list_discovered_if_running() -> Result<Vec<DiscoveredEntry>, String
     fetch_discovered(&conn).await
 }
 
-async fn fetch_discovered(conn: &zbus::Connection) -> Result<Vec<DiscoveredEntry>, String> {
-    let proxy = VfsManagerProxy::new(conn)
-        .await
-        .map_err(|err| err.to_string())?;
-    let entries = proxy.list_discovered().await.map_err(format_dbus_error)?;
+async fn fetch_discovered(conn: &zbus::Connection) -> Result<Vec<DiscoveredEntry>, VfsError> {
+    let proxy = VfsManagerProxy::new(conn).await?;
+    let entries = proxy.list_discovered().await?;
     set_cached_discovered(entries.clone());
     Ok(entries)
 }
 
-pub async fn forget_credentials(uri: &str) -> Result<(), String> {
+pub async fn forget_credentials(uri: &str) -> Result<(), VfsError> {
     let conn = session_connection().await?;
     if !bus_has_owner(&conn).await? {
         return Ok(());
     }
-    let proxy = VfsManagerProxy::new(&conn)
-        .await
-        .map_err(|err| err.to_string())?;
-    proxy
-        .forget_credentials(uri)
-        .await
-        .map_err(format_dbus_error)
+    let proxy = VfsManagerProxy::new(&conn).await?;
+    proxy.forget_credentials(uri).await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -909,46 +919,28 @@ pub fn watch_signals(on_event: impl Fn(VfsEvent) + 'static) -> meridian_loop::Ta
     })
 }
 
-async fn subscribe_signals(conn: &zbus::Connection) -> Result<Vec<TaggedStream>, String> {
+async fn subscribe_signals(conn: &zbus::Connection) -> Result<Vec<TaggedStream>, VfsError> {
     let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(conn)
-        .destination(BUS_NAME)
-        .map_err(|err| err.to_string())?
-        .path(OBJECT_PATH)
-        .map_err(|err| err.to_string())?
-        .interface(MANAGER_INTERFACE)
-        .map_err(|err| err.to_string())?
+        .destination(BUS_NAME)?
+        .path(OBJECT_PATH)?
+        .interface(MANAGER_INTERFACE)?
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
-        .await
-        .map_err(|err| err.to_string())?;
-    let dbus = zbus::fdo::DBusProxy::new(conn)
-        .await
-        .map_err(|err| err.to_string())?;
-    let changed = proxy.receive_signal("Changed").await;
-    let lost = proxy.receive_signal("MountLost").await;
-    let discovery = proxy.receive_signal("DiscoveryChanged").await;
+        .await?;
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let changed = proxy.receive_signal("Changed").await?;
+    let lost = proxy.receive_signal("MountLost").await?;
+    let discovery = proxy.receive_signal("DiscoveryChanged").await?;
     let owner = dbus
         .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
-        .await;
+        .await?;
     Ok(vec![
-        (
-            SignalKind::Changed,
-            changed.map_err(|e| e.to_string())?.boxed_local(),
-        ),
-        (
-            SignalKind::MountLost,
-            lost.map_err(|e| e.to_string())?.boxed_local(),
-        ),
-        (
-            SignalKind::DiscoveryChanged,
-            discovery.map_err(|e| e.to_string())?.boxed_local(),
-        ),
+        (SignalKind::Changed, changed.boxed_local()),
+        (SignalKind::MountLost, lost.boxed_local()),
+        (SignalKind::DiscoveryChanged, discovery.boxed_local()),
         (
             SignalKind::OwnerChanged,
-            owner
-                .map_err(|e| e.to_string())?
-                .map(|sig| sig.message().clone())
-                .boxed_local(),
+            owner.map(|sig| sig.message().clone()).boxed_local(),
         ),
     ])
 }
@@ -966,7 +958,7 @@ fn apply_stream_item(
     }
 }
 
-async fn run_signal_watch(on_event: impl Fn(VfsEvent)) -> Result<(), String> {
+async fn run_signal_watch(on_event: impl Fn(VfsEvent)) -> Result<(), VfsError> {
     let conn = session_connection().await?;
     let mut streams = subscribe_signals(&conn).await?;
     let mut pending = CoalescedSignals::default();
@@ -992,13 +984,6 @@ async fn run_signal_watch(on_event: impl Fn(VfsEvent)) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn format_dbus_error(err: zbus::Error) -> String {
-    match err {
-        zbus::Error::MethodError(_, Some(detail), _) => detail,
-        other => other.to_string(),
-    }
 }
 
 #[cfg(test)]

@@ -99,10 +99,28 @@ pub enum UnmountOutcome {
     UnmountedSiblingsRemain,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MountError {
+    #[error("invalid UDisks2 object path: {0}")]
+    InvalidObjectPath(String),
+    #[error("{0}")]
+    Drive(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UnmountError {
+    #[error("{}", format_busy_holders(.holders))]
     Busy { holders: Vec<String> },
+    #[error("{0}")]
     Failed(String),
+}
+
+fn format_busy_holders(holders: &[String]) -> String {
+    if holders.is_empty() {
+        tr!("drive-busy-generic")
+    } else {
+        format!("{} {}", tr!("drive-busy-apps"), holders.join(", "))
+    }
 }
 
 impl DiskDevice {
@@ -2055,9 +2073,9 @@ pub async fn list_devices_async(read_remote_space: bool) -> Vec<DiskDevice> {
 }
 
 /// Mount a UDisks2 filesystem object via `meridian-drives`, returning its mount point.
-pub async fn mount_device(object_path: &str) -> Result<PathBuf, String> {
+pub async fn mount_device(object_path: &str) -> Result<PathBuf, MountError> {
     let object_path = OwnedObjectPath::try_from(object_path.to_owned())
-        .map_err(|err| format!("invalid UDisks2 object path: {err}"))?;
+        .map_err(|err| MountError::InvalidObjectPath(err.to_string()))?;
     let volume = ExternalVolume {
         object_path,
         device: PathBuf::new(),
@@ -2077,7 +2095,7 @@ pub async fn mount_device(object_path: &str) -> Result<PathBuf, String> {
     };
     meridian_drives::mount(&volume)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| MountError::Drive(err.to_string()))
 }
 
 fn resolve_holder_names(pids: Vec<u32>) -> Vec<String> {
@@ -2111,7 +2129,7 @@ fn sync_before_unmount(mount_point: &Path, force: bool) {
     }
 }
 
-fn managed_unmount_target(device: &DiskDevice) -> Option<Result<String, String>> {
+fn managed_unmount_target(device: &DiskDevice) -> Option<Result<String, UnmountError>> {
     if let Some(mount_id) = &device.vfs_mount_id {
         return Some(Ok(mount_id.clone()));
     }
@@ -2122,7 +2140,7 @@ fn managed_unmount_target(device: &DiskDevice) -> Option<Result<String, String>>
     Some(
         crate::vfs::cached_mount_for_path(mp)
             .map(|mount| mount.id)
-            .ok_or_else(|| tr!("vfs-service-unavailable")),
+            .ok_or_else(|| UnmountError::Failed(tr!("vfs-service-unavailable"))),
     )
 }
 
@@ -2134,11 +2152,11 @@ pub async fn unmount_device(
     force: bool,
 ) -> Result<UnmountOutcome, UnmountError> {
     if let Some(target) = managed_unmount_target(device) {
-        let mount_id = target.map_err(UnmountError::Failed)?;
+        let mount_id = target?;
         return crate::vfs::unmount(&mount_id, force)
             .await
             .map(|()| UnmountOutcome::Ejected)
-            .map_err(UnmountError::Failed);
+            .map_err(|err| UnmountError::Failed(err.to_string()));
     }
     if let Some(mp) = device.mount_point.clone() {
         let dev_snapshot = device.clone();
@@ -2229,9 +2247,9 @@ async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, Unmount
 pub async fn unlock_and_mount_device(
     object_path: &str,
     passphrase: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, MountError> {
     let object_path = OwnedObjectPath::try_from(object_path.to_owned())
-        .map_err(|err| format!("invalid UDisks2 object path: {err}"))?;
+        .map_err(|err| MountError::InvalidObjectPath(err.to_string()))?;
     let volume = ExternalVolume {
         object_path: object_path.clone(),
         device: PathBuf::new(),
@@ -2251,7 +2269,7 @@ pub async fn unlock_and_mount_device(
     };
     meridian_drives::unlock_and_mount(&volume, passphrase)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| MountError::Drive(err.to_string()))
 }
 
 #[cfg(test)]

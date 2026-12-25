@@ -574,7 +574,7 @@ impl SpiralApp {
         if let Err(e) = launch::mark_executable(path) {
             self.toast(wid, e.to_string(), None);
         } else if let Err(e) = launch::run_program(path) {
-            self.toast(wid, e, None);
+            self.toast(wid, e.to_string(), None);
         }
     }
 
