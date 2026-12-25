@@ -27,10 +27,8 @@ use tracing_subscriber::EnvFilter;
 use zbus::connection::Builder;
 
 use crate::discovery::DiscoveryHub;
-use crate::manager::{
-    ActivitySnapshot, RuntimePaths, Supervisor, VfsManager, emit_discovery_changed,
-    watch_name_owners,
-};
+use crate::manager::dbus::{VfsManager, emit_discovery_changed, watch_name_owners};
+use crate::manager::{ActivitySnapshot, RuntimePaths, Supervisor};
 use crate::usb_mtp::run_usb_mtp_monitor;
 
 const IDLE_SHUTDOWN_TIMEOUT: Duration = Duration::from_mins(1);

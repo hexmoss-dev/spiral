@@ -25,7 +25,7 @@ use crate::handle::{
     HANDLE_TAG_V3, HANDLE_TAG_V4, HandleTable, NFS4_FHSIZE, decode_v4_handle, encode_tagged_handle,
     encode_v4_handle, fh_to_remote_id, remote_id_to_fh,
 };
-use crate::nfs4::build_v4_mount_url;
+use crate::nfs4::connect::build_v4_mount_url;
 use crate::nfs4_state::{INITIAL_MOUNT_GEN, Nfs4HandleTable};
 use crate::types::TransferLimits;
 
