@@ -430,7 +430,9 @@ fn undo_for(kind: &JobKind, out: &Outcome) -> Option<JobKind> {
                 files,
             })
         }
-        JobKind::Delete { .. } | JobKind::SetPermissions { .. } => None,
+        JobKind::Delete { .. } | JobKind::EmptyTrash { .. } | JobKind::SetPermissions { .. } => {
+            None
+        }
     }
 }
 
@@ -451,6 +453,11 @@ pub fn changed_folders(kind: &JobKind, out: &Outcome) -> Vec<PathBuf> {
     }
     match kind {
         JobKind::Delete { files } => files.iter().for_each(|f| parent_of(f)),
+        JobKind::EmptyTrash {
+            folders: Some(roots),
+        } => roots
+            .iter()
+            .for_each(|root| folders.push(root.join("files"))),
         JobKind::Unfold { folder, .. } => parent_of(folder),
         JobKind::SetPermissions { folder, .. } => {
             parent_of(folder);

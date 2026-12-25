@@ -303,6 +303,46 @@ fn deleting_from_the_trash_takes_its_note_and_leaves_lookalikes_alone() {
 }
 
 #[test]
+fn empty_trash_job_enumerates_and_deletes_regular_and_hidden_items_off_thread() {
+    let s = tempfile::tempdir().unwrap();
+    let trash = s.path().join("Trash");
+    let files_dir = trash.join("files");
+    let info_dir = trash.join("info");
+    fs::create_dir_all(files_dir.join("nested")).unwrap();
+    fs::create_dir_all(&info_dir).unwrap();
+    let visible = files_dir.join("note.txt");
+    let hidden = files_dir.join(".hidden");
+    let nested_file = files_dir.join("nested/deep.txt");
+    fs::write(&visible, "hello").unwrap();
+    fs::write(&hidden, "secret").unwrap();
+    fs::write(&nested_file, "deep").unwrap();
+    fs::write(info_dir.join("note.txt.trashinfo"), "[Trash Info]").unwrap();
+    fs::write(info_dir.join(".hidden.trashinfo"), "[Trash Info]").unwrap();
+    fs::write(info_dir.join("nested.trashinfo"), "[Trash Info]").unwrap();
+
+    let mut jobs = Jobs::new();
+    let ended = jobs.run(JobKind::EmptyTrash {
+        folders: Some(vec![trash.clone()]),
+    });
+    assert!(!ended.undoable);
+    assert_eq!(ended.status, JobStatus::Done);
+    assert_eq!(ended.outcome.deleted.len(), 3);
+    assert!(!visible.exists());
+    assert!(!hidden.exists());
+    assert!(!files_dir.join("nested").exists());
+    assert!(!info_dir.join("note.txt.trashinfo").exists());
+    assert!(!info_dir.join(".hidden.trashinfo").exists());
+    assert!(!info_dir.join("nested.trashinfo").exists());
+
+    // Running again on an already-empty trash completes cleanly with nothing deleted.
+    let second = jobs.run(JobKind::EmptyTrash {
+        folders: Some(vec![trash]),
+    });
+    assert_eq!(second.status, JobStatus::Done);
+    assert_eq!(second.outcome.deleted, Vec::<PathBuf>::new());
+}
+
+#[test]
 fn a_batch_can_swap_two_names_and_undo_the_swap() {
     let s = tempfile::tempdir().unwrap();
     fs::write(s.path().join("a.txt"), "a").unwrap();

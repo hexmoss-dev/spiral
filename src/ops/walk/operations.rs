@@ -232,6 +232,20 @@ impl Run {
         Ok(())
     }
 
+    pub(super) fn empty_trash(&mut self, folders: Option<&[PathBuf]>) -> Res<()> {
+        let roots = folders.map_or_else(crate::trash::folders, <[PathBuf]>::to_vec);
+        let files: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|trash| fs::read_dir(trash.join("files")).ok())
+            .flat_map(|read| read.flatten().map(|item| item.path()))
+            .collect();
+        if !files.is_empty() {
+            let gone = self.delete_all(&files)?;
+            self.outcome.deleted.extend(gone);
+        }
+        Ok(())
+    }
+
     /// Deletes every one of `files` with all they hold, counted first so there is a
     /// total to show: those gone afterwards. Unlinking a file takes the same time whatever
     /// it holds, so this one goes by items, not bytes.
