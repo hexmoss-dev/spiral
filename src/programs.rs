@@ -18,7 +18,7 @@ pub fn file_manager() -> ExitCode {
     crate::ui::run()
 }
 
-/// The FileChooser portal backend: serves `org.freedesktop.impl.portal.desktop.spiral` and
+/// The `FileChooser` portal backend: serves `org.freedesktop.impl.portal.desktop.spiral` and
 /// shows Spiral's chooser window for each request.
 pub fn portal() -> ExitCode {
     let (tx, rx) = async_channel::unbounded();
@@ -79,7 +79,7 @@ impl futures_util::task::Spawn for RequestThreads {
     }
 }
 
-/// Helper run inside the bubblewrap sandbox for thumbnails, metadata probing, and AppImage icons.
+/// Helper run inside the bubblewrap sandbox for thumbnails, metadata probing, and `AppImage` icons.
 pub fn thumbnailer() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if let [_, flag, kind, input] = args.as_slice()

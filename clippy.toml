@@ -1,0 +1,3 @@
+# Names of tools and specifications read as words in docs.
+doc-valid-idents = ["NVMe", "UDisks", "UDisks2", ".."]
+allow-unwrap-in-tests = true

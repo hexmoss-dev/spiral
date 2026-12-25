@@ -137,10 +137,7 @@ impl VfsPromptState {
                 AuthScope::Forget,
                 *status == HostKeyStatus::Unknown,
             ),
-            PromptRequest::TlsCertificate { .. } => {
-                (String::new(), String::new(), AuthScope::Forget, false)
-            }
-            PromptRequest::DeviceTrust { .. } => {
+            PromptRequest::TlsCertificate { .. } | PromptRequest::DeviceTrust { .. } => {
                 (String::new(), String::new(), AuthScope::Forget, false)
             }
         };

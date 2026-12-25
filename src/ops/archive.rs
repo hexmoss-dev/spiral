@@ -196,16 +196,17 @@ pub fn stem(file_name: &str) -> &str {
 
 /// A name in `dir` not taken yet: `name`, then `name (2)`, `name (3)`, …
 fn unique_name(dir: &Path, name: &str, ext: &str) -> String {
-    (1..)
-        .map(|n| {
-            if n == 1 {
-                format!("{name}{ext}")
-            } else {
-                format!("{name} ({n}){ext}")
-            }
-        })
-        .find(|candidate| fs::symlink_metadata(dir.join(candidate)).is_err())
-        .unwrap_or_else(|| format!("{name}{ext}"))
+    for n in 1u32.. {
+        let candidate = if n == 1 {
+            format!("{name}{ext}")
+        } else {
+            format!("{name} ({n}){ext}")
+        };
+        if fs::symlink_metadata(dir.join(&candidate)).is_err() {
+            return candidate;
+        }
+    }
+    format!("{name}{ext}")
 }
 
 /// A folder the tool works in, removed with whatever is left in it once it goes.
@@ -219,7 +220,7 @@ impl WorkDir {
             let path = dest.join(format!("{prefix}{}-{seq}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
         }
@@ -421,7 +422,6 @@ fn tar_filter(mime: &str) -> Option<&'static [&'static str]> {
 
 /// Whether a tool's output line says the archive wanted a password it did not get.
 fn wants_password(line: &str) -> bool {
-    let trimmed = line.trim_start().to_lowercase();
     const PROGRESS_PREFIXES: &[&str] = &[
         "inflating:",
         "extracting:",
@@ -432,12 +432,6 @@ fn wants_password(line: &str) -> bool {
         "adding:",
         "testing:",
     ];
-    if PROGRESS_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-    {
-        return false;
-    }
     const PASSWORD_PHRASES: &[&str] = &[
         "incorrect password",
         "wrong password",
@@ -452,6 +446,13 @@ fn wants_password(line: &str) -> bool {
         "cannot open encrypted",
         "data error in encrypted",
     ];
+    let trimmed = line.trim_start().to_lowercase();
+    if PROGRESS_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return false;
+    }
     PASSWORD_PHRASES.iter().any(|p| trimmed.contains(p))
 }
 
@@ -519,105 +520,7 @@ pub(super) fn extract(job: &mut Run, archives: &[PathBuf], dest: &Path) -> Resul
     let mut before = 0u64;
     for (at, (archive, &size)) in archives.iter().zip(&sizes).enumerate() {
         job.check()?;
-        let mime = crate::file_utils::mime_db().guess_file(archive);
-        let tools = extractors(&mime);
-        let Some((tool, exe)) = tools.iter().find_map(|t| t.path().map(|p| (*t, p))) else {
-            return Err(no_tool(archive, tools));
-        };
-        job.set_detail(Some(tr!("extracting-name", name = name(archive))));
-        // tar reads the archive on its standard input, a file of ours, and where that file
-        // stands is how far tar is.
-        let filter = (tool == Tool::Tar).then(|| tar_filter(&mime)).flatten();
-        let work = WorkDir::create(dest, EXTRACT_WORK).map_err(|e| Fail::Failed(describe(&e)))?;
-        let file_name = name(archive);
-        let input = PathBuf::from("/tmp/in").join(&file_name);
-        let out = PathBuf::from("/tmp/out");
-        let exe = exe.to_string_lossy().into_owned();
-        let (input_s, out_s) = (
-            input.to_string_lossy().into_owned(),
-            out.to_string_lossy().into_owned(),
-        );
-        let mut password: Option<Secret> = None;
-        loop {
-            let reading = match filter {
-                Some(_) => Some(File::open(archive).map_err(|e| Fail::Failed(describe(&e)))?),
-                None => None,
-            };
-            let handed = match &reading {
-                Some(file) => Some(file.try_clone().map_err(|e| Fail::Failed(describe(&e)))?),
-                None => None,
-            };
-            let pass = password.as_ref().map(Secret::as_str);
-            let cmd = Command {
-                argv: extract_argv(tool, &exe, (&input_s, &out_s), filter, pass),
-                binds: vec![
-                    (archive.clone(), input.clone(), false),
-                    (work.0.clone(), out.clone(), true),
-                ],
-                cwd: out.clone(),
-                // 7-Zip asks for the password when it finds the archive wants one, and
-                // reads it here; an empty one fails at once, as on the command line.
-                stdin: (tool == Tool::SevenZip).then(|| format!("{}\n", pass.unwrap_or(""))),
-                input: handed,
-            };
-            let mut encrypted = false;
-            // What the tool says of itself and how much of the archive it has read, the
-            // further of the two, never backwards and never past the archive.
-            let advance = |job: &mut Run, at: u64| {
-                let at = at.min(before + size);
-                if at > job.bytes_done {
-                    job.bytes_done = at;
-                    job.report(false);
-                }
-            };
-            let result = {
-                let mut progress = |job: &mut Run, line: &str| {
-                    encrypted |= wants_password(line);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        clippy::cast_precision_loss,
-                        reason = "a share of the archive's size"
-                    )]
-                    let at =
-                        percent(line).map(|p| before + (size as f64 * p.min(100.0) / 100.0) as u64);
-                    at.inspect(|&at| advance(job, at)).is_some()
-                };
-                // What a tool has read is only asked of those that say nothing
-                // themselves: 7-Zip reads a block ahead of what it has unpacked, and the
-                // bar would be there before the files are.
-                let mut read = |job: &mut Run, n: u64| {
-                    let read = match reading.as_ref() {
-                        Some(mut file) => file.stream_position().unwrap_or(0),
-                        None if tool == Tool::SevenZip => 0,
-                        None => n,
-                    };
-                    advance(job, before + read);
-                };
-                run_tool(job, cmd, &mut progress, &mut read)
-            };
-            match result {
-                Ok(()) => break,
-                Err(Fail::Failed(_)) if encrypted => {}
-                Err(e) => return Err(e),
-            }
-            // A wrong password can leave empty or garbled files behind.
-            fs::remove_dir_all(&work.0)
-                .and_then(|()| fs::create_dir(&work.0))
-                .map_err(|e| Fail::Failed(describe(&e)))?;
-            // The next attempt starts this archive over, and so does the bar.
-            job.bytes_done = before;
-            let asked = archive.clone();
-            let exposed_to = takes_password_in_arguments(tool).then(|| tool.hint());
-            let answer = job.ask(|reply| Question::Password {
-                archive: asked,
-                exposed_to,
-                reply,
-            });
-            job.set_detail(Some(tr!("extracting-name", name = name(archive))));
-            password = Some(answer.flatten().ok_or(Fail::Cancelled)?);
-        }
-        let created = place(&work.0, dest, &file_name).map_err(|e| Fail::Failed(describe(&e)))?;
+        let created = extract_one(job, archive, dest, before, size)?;
         job.outcome.created.push(created);
         job.files_done = at as u64 + 1;
         before += size;
@@ -628,12 +531,112 @@ pub(super) fn extract(job: &mut Run, archives: &[PathBuf], dest: &Path) -> Resul
     Ok(())
 }
 
+fn extract_one(
+    job: &mut Run,
+    archive: &Path,
+    dest: &Path,
+    before: u64,
+    size: u64,
+) -> Result<PathBuf, Fail> {
+    let mime = crate::file_utils::mime_db().guess_file(archive);
+    let tools = extractors(&mime);
+    let Some((tool, exe)) = tools.iter().find_map(|t| t.path().map(|p| (*t, p))) else {
+        return Err(no_tool(archive, tools));
+    };
+    job.set_detail(Some(tr!("extracting-name", name = name(archive))));
+    // tar reads the archive on its standard input, a file of ours, and where that file
+    // stands is how far tar is.
+    let filter = (tool == Tool::Tar).then(|| tar_filter(&mime)).flatten();
+    let work = WorkDir::create(dest, EXTRACT_WORK).map_err(|e| Fail::Failed(describe(&e)))?;
+    let file_name = name(archive);
+    let input = PathBuf::from("/tmp/in").join(&file_name);
+    let out = PathBuf::from("/tmp/out");
+    let exe = exe.to_string_lossy().into_owned();
+    let (input_s, out_s) = (
+        input.to_string_lossy().into_owned(),
+        out.to_string_lossy().into_owned(),
+    );
+    let mut password: Option<Secret> = None;
+    loop {
+        let reading = match filter {
+            Some(_) => Some(File::open(archive).map_err(|e| Fail::Failed(describe(&e)))?),
+            None => None,
+        };
+        let handed = match &reading {
+            Some(file) => Some(file.try_clone().map_err(|e| Fail::Failed(describe(&e)))?),
+            None => None,
+        };
+        let pass = password.as_ref().map(Secret::as_str);
+        let cmd = Command {
+            argv: extract_argv(tool, &exe, (&input_s, &out_s), filter, pass),
+            binds: vec![
+                (archive.to_path_buf(), input.clone(), false),
+                (work.0.clone(), out.clone(), true),
+            ],
+            cwd: out.clone(),
+            // 7-Zip asks for the password when it finds the archive wants one, and
+            // reads it here; an empty one fails at once, as on the command line.
+            stdin: (tool == Tool::SevenZip).then(|| format!("{}\n", pass.unwrap_or(""))),
+            input: handed,
+        };
+        let mut encrypted = false;
+        let advance = |job: &mut Run, at: u64| {
+            let at = at.min(before + size);
+            if at > job.bytes_done {
+                job.bytes_done = at;
+                job.report(false);
+            }
+        };
+        let result = {
+            let mut progress = |job: &mut Run, line: &str| {
+                encrypted |= wants_password(line);
+                let at =
+                    percent(line).map(|p| before + (size as f64 * p.min(100.0) / 100.0) as u64);
+                at.inspect(|&at| advance(job, at)).is_some()
+            };
+            // What a tool has read is only asked of those that say nothing
+            // themselves: 7-Zip reads a block ahead of what it has unpacked, and the
+            // bar would be there before the files are.
+            let mut read = |job: &mut Run, n: u64| {
+                let read = match reading.as_ref() {
+                    Some(mut file) => file.stream_position().unwrap_or(0),
+                    None if tool == Tool::SevenZip => 0,
+                    None => n,
+                };
+                advance(job, before + read);
+            };
+            run_tool(job, cmd, &mut progress, &mut read)
+        };
+        match result {
+            Ok(()) => break,
+            Err(Fail::Failed(_)) if encrypted => {}
+            Err(e) => return Err(e),
+        }
+        // A wrong password can leave empty or garbled files behind.
+        fs::remove_dir_all(&work.0)
+            .and_then(|()| fs::create_dir(&work.0))
+            .map_err(|e| Fail::Failed(describe(&e)))?;
+        // The next attempt starts this archive over, and so does the bar.
+        job.bytes_done = before;
+        let asked = archive.to_path_buf();
+        let exposed_to = takes_password_in_arguments(tool).then(|| tool.hint());
+        let answer = job.ask(|reply| Question::Password {
+            archive: asked,
+            exposed_to,
+            reply,
+        });
+        job.set_detail(Some(tr!("extracting-name", name = name(archive))));
+        password = Some(answer.flatten().ok_or(Fail::Cancelled)?);
+    }
+    place(&work.0, dest, &file_name).map_err(|e| Fail::Failed(describe(&e)))
+}
+
 fn move_unique(from: &Path, dest: &Path, base: &str, ext: &str) -> std::io::Result<PathBuf> {
     for _ in 0..64 {
         let target = dest.join(unique_name(dest, base, ext));
         match crate::ops::walk::rename_noreplace(from, &target) {
             Ok(()) => return Ok(target),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
     }
@@ -771,68 +774,37 @@ fn unique_rel_path(candidate: PathBuf, used: &mut std::collections::HashSet<Path
     }
 }
 
-/// Packs `files` into `dest/file_name`, encrypted with `password` where there is one.
-pub(super) fn compress(
-    job: &mut Run,
-    files: &[PathBuf],
-    dest: &Path,
-    file_name: &str,
-    password: Option<&Secret>,
-) -> Result<(), Fail> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let ext = &file_name[stem(file_name).len()..];
+fn pick_compressor(ext: &str, password: Option<&Secret>) -> Result<(Tool, PathBuf), Fail> {
     let seven = Tool::SevenZip.path();
-    let (tool, exe) = match ext {
+    match ext {
         // With a password 7-Zip comes first: it encrypts zips with AES, zip itself only
         // knows the old PKWARE scheme.
         ".zip" => match (Tool::Zip.path(), &seven) {
-            (Some(p), _) if password.is_none() => (Tool::Zip, p),
-            (_, Some(p)) => (Tool::SevenZip, p.clone()),
-            (Some(p), None) => (Tool::Zip, p),
-            (None, None) => {
-                return Err(Fail::Failed(tr!("creating-zip-archives-needs-zip-or")));
-            }
+            (Some(p), _) if password.is_none() => Ok((Tool::Zip, p)),
+            (_, Some(p)) => Ok((Tool::SevenZip, p.clone())),
+            (Some(p), None) => Ok((Tool::Zip, p)),
+            (None, None) => Err(Fail::Failed(tr!("creating-zip-archives-needs-zip-or"))),
         },
-        ".7z" => match seven {
-            Some(p) => (Tool::SevenZip, p),
-            None => {
-                return Err(Fail::Failed(tr!("n-7-zip-is-required-to-create-7z")));
-            }
-        },
-        _ => match Tool::Tar.path() {
-            Some(p) => (Tool::Tar, p),
-            None => {
-                return Err(Fail::Failed(tr!("tar-is-required-to-create-tar")));
-            }
-        },
-    };
-    job.set_detail(Some(tr!("compressing")));
-    let entries = archive_entry_paths(files);
-    if entries.is_empty() {
-        return Ok(());
+        ".7z" => seven
+            .map(|p| (Tool::SevenZip, p))
+            .ok_or_else(|| Fail::Failed(tr!("n-7-zip-is-required-to-create-7z"))),
+        _ => Tool::Tar
+            .path()
+            .map(|p| (Tool::Tar, p))
+            .ok_or_else(|| Fail::Failed(tr!("tar-is-required-to-create-tar"))),
     }
-    let mut sizes_of = HashMap::new();
-    for (file, rel) in &entries {
-        sizes(file, rel.to_string_lossy().into_owned(), &mut sizes_of);
-    }
-    let total: u64 = match tool {
-        Tool::Tar => sizes_of.values().map(|size| in_tar(*size)).sum(),
-        _ => sizes_of.values().sum(),
-    };
-    job.bytes_total = total;
-    job.note_dest_dir(dest);
-    job.set_detail(None);
-    job.start_clock();
+}
 
-    let work = WorkDir::create(dest, COMPRESS_WORK).map_err(|e| Fail::Failed(describe(&e)))?;
-    let archive_stem = stem(file_name);
-    let archive_ext = &file_name[archive_stem.len()..];
-    let final_name = unique_name(dest, archive_stem, archive_ext);
+fn build_compress_command(
+    tool: Tool,
+    exe: String,
+    ext: &str,
+    out: String,
+    password: Option<&Secret>,
+    entries: &[(PathBuf, PathBuf)],
+    work_dir: &Path,
+) -> Command {
     let (src_root, out_dir) = (PathBuf::from("/tmp/src"), PathBuf::from("/tmp/out"));
-    let out = out_dir.join(&final_name).to_string_lossy().into_owned();
-    let exe = exe.to_string_lossy().into_owned();
     let mut argv: Vec<String> = match (tool, ext) {
         (Tool::Zip, _) => vec![exe, "-r".into(), "-y".into()],
         (Tool::SevenZip, ".zip") => vec![
@@ -872,8 +844,8 @@ pub(super) fn compress(
         .iter()
         .map(|(src, rel)| (src.clone(), src_root.join(rel), false))
         .collect();
-    binds.push((work.0.clone(), out_dir, true));
-    let cmd = Command {
+    binds.push((work_dir.to_path_buf(), out_dir, true));
+    Command {
         argv,
         binds,
         cwd: src_root,
@@ -881,7 +853,57 @@ pub(super) fn compress(
             .filter(|_| tool == Tool::SevenZip)
             .map(|pass| format!("{}\n", pass.as_str())),
         input: None,
+    }
+}
+
+/// Packs `files` into `dest/file_name`, encrypted with `password` where there is one.
+pub(super) fn compress(
+    job: &mut Run,
+    files: &[PathBuf],
+    dest: &Path,
+    file_name: &str,
+    password: Option<&Secret>,
+) -> Result<(), Fail> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let ext = &file_name[stem(file_name).len()..];
+    let (tool, exe) = pick_compressor(ext, password)?;
+    job.set_detail(Some(tr!("compressing")));
+    let entries = archive_entry_paths(files);
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut sizes_of = HashMap::new();
+    for (file, rel) in &entries {
+        sizes(file, rel.to_string_lossy().into_owned(), &mut sizes_of);
+    }
+    let total: u64 = match tool {
+        Tool::Tar => sizes_of.values().map(|size| in_tar(*size)).sum(),
+        _ => sizes_of.values().sum(),
     };
+    job.bytes_total = total;
+    job.note_dest_dir(dest);
+    job.set_detail(None);
+    job.start_clock();
+
+    let work = WorkDir::create(dest, COMPRESS_WORK).map_err(|e| Fail::Failed(describe(&e)))?;
+    let archive_stem = stem(file_name);
+    let archive_ext = &file_name[archive_stem.len()..];
+    let final_name = unique_name(dest, archive_stem, archive_ext);
+    let out = PathBuf::from("/tmp/out")
+        .join(&final_name)
+        .to_string_lossy()
+        .into_owned();
+    let cmd = build_compress_command(
+        tool,
+        exe.to_string_lossy().into_owned(),
+        ext,
+        out,
+        password,
+        &entries,
+        &work.0,
+    );
     // What a tool says of itself and what it has read of the sources, the further of the
     // two, never backwards and never past what there is to pack.
     let advance = |job: &mut Run, at: u64| {
@@ -896,12 +918,6 @@ pub(super) fn compress(
     // a/b (deflated 3%)"), which the size table turns into bytes.
     let mut packed = 0u64;
     let mut progress = |job: &mut Run, line: &str| {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "a share of the total"
-        )]
         let at = match tool {
             Tool::SevenZip => percent(line).map(|p| (total as f64 * p / 100.0) as u64),
             Tool::Tar => checkpoint(line).map(|records| records.saturating_mul(RECORD)),

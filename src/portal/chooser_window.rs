@@ -111,7 +111,7 @@ struct ChooserSession {
     error: Option<String>,
     last_click: Option<(usize, Instant)>,
     reply: Arc<Mutex<Option<oneshot::Sender<ashpd::backend::Result<SelectedFiles>>>>>,
-    _cancel_watch: Option<meridian_loop::Task>,
+    cancel_watch: Option<meridian_loop::Task>,
     window_size: Option<(f32, f32)>,
     narrow: bool,
     edit_left_out: bool,
@@ -533,44 +533,17 @@ impl PortalApp {
                 self.start_remote_mount(id, generation, remote_uri, false);
             }
             Location::Path(dir) => {
-                let read_tags = crate::prefs::use_tags();
-                let count_items = crate::prefs::counts_for(&Location::Path(dir.clone()));
-                meridian_loop::Task::start(async move {
-                    let (found, arrived) = async_channel::bounded::<Vec<FileEntry>>(4);
-                    let read = blocking::unblock(move || {
-                        let mut held = Vec::new();
-                        let mut handed = Instant::now();
-                        let _ = crate::folder::read_directory(
-                            &dir,
-                            show_hidden,
-                            read_tags,
-                            count_items,
-                            &cancel,
-                            |batch| {
-                                held.extend(batch);
-                                if handed.elapsed() >= CHOOSER_HANDOVER {
-                                    let mut chunk = std::mem::take(&mut held);
-                                    crate::file_utils::sort_entries(
-                                        &mut chunk,
-                                        sort,
-                                        rev,
-                                        folders_first,
-                                    );
-                                    let _ = found.send_blocking(chunk);
-                                    handed = Instant::now();
-                                }
-                            },
-                        );
-                        crate::file_utils::sort_entries(&mut held, sort, rev, folders_first);
-                        held
-                    });
-                    while let Ok(chunk) = arrived.recv().await {
-                        sender.send(Message::FolderChunk(id, generation, chunk, false));
-                    }
-                    let rest = read.await;
-                    sender.send(Message::FolderChunk(id, generation, rest, true));
-                })
-                .detach();
+                spawn_path_loader(
+                    sender,
+                    id,
+                    generation,
+                    dir,
+                    show_hidden,
+                    sort,
+                    rev,
+                    folders_first,
+                    cancel,
+                );
             }
             other => {
                 meridian_loop::Task::start(async move {
@@ -667,7 +640,7 @@ impl PortalApp {
         }
     }
 
-    fn accept_incoming(&mut self, slot: Arc<Mutex<Option<Request>>>) {
+    fn accept_incoming(&mut self, slot: &Arc<Mutex<Option<Request>>>) {
         let Some(req) = slot.lock().ok().and_then(|mut g| g.take()) else {
             return;
         };
@@ -675,7 +648,7 @@ impl PortalApp {
         let id = self.next_id;
         self.next_id += 1;
         let mut sess = build_session(id, req);
-        sess._cancel_watch = Some(watch_reply_cancellation(
+        sess.cancel_watch = Some(watch_reply_cancellation(
             id,
             Arc::clone(&sess.reply),
             self.sender.clone(),
@@ -696,11 +669,11 @@ impl PortalApp {
         }
     }
 
-    fn apply_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) -> bool {
+    fn apply_thumbnails_ready(&mut self, batch: &[(PathBuf, u64, PathBuf)]) -> bool {
         if batch.is_empty() {
             return false;
         }
-        self.thumbnails.insert_batch(&batch);
+        self.thumbnails.insert_batch(batch);
         let by_path: HashMap<&Path, (u64, &PathBuf)> = batch
             .iter()
             .map(|(path, modified, thumb)| (path.as_path(), (*modified, thumb)))
@@ -709,7 +682,7 @@ impl PortalApp {
             .iter()
             .filter_map(|(path, _, _)| path.parent())
             .collect();
-        let matches = |e: &FileEntry| -> Option<&PathBuf> {
+        let lookup = |e: &FileEntry| -> Option<&PathBuf> {
             if e.is_dir {
                 return None;
             }
@@ -719,7 +692,7 @@ impl PortalApp {
         let mut changed = false;
         for s in &mut self.sessions {
             if let Some(preview) = &mut s.preview
-                && let Some(thumb) = matches(&preview.entry)
+                && let Some(thumb) = lookup(&preview.entry)
             {
                 preview.entry.thumbnail = Some(thumb.clone());
                 changed = true;
@@ -728,10 +701,10 @@ impl PortalApp {
                 .location
                 .as_path()
                 .is_none_or(|dir| batch_parents.contains(dir));
-            let matched = (entries_may_match && s.entries.iter().any(|e| matches(e).is_some()))
+            let matched = (entries_may_match && s.entries.iter().any(|e| lookup(e).is_some()))
                 || s.search_results
                     .as_deref()
-                    .is_some_and(|r| r.iter().any(|e| matches(e).is_some()));
+                    .is_some_and(|r| r.iter().any(|e| lookup(e).is_some()));
             if matched {
                 s.thumb_gen = s.thumb_gen.wrapping_add(1);
                 changed = true;
@@ -1041,7 +1014,7 @@ impl PortalApp {
             };
             s.selection_mut().press(idx, click_keys);
             if matches!(s.mode, Mode::Save) && !entry.is_dir {
-                s.save_name = entry.display_name.clone();
+                s.save_name.clone_from(&entry.display_name);
             }
             if is_double && !s.selection_mode {
                 if let Some(target) = entry.target_location() {
@@ -1092,7 +1065,7 @@ impl PortalApp {
             s.selection_mut().press(to, step_keys);
         }
         if matches!(s.mode, Mode::Save) && !entry.is_dir {
-            s.save_name = entry.display_name.clone();
+            s.save_name.clone_from(&entry.display_name);
         }
     }
 
@@ -1115,11 +1088,11 @@ impl PortalApp {
         } else if let Some(&first) = band.cells.first() {
             let mut next = (*s.selection).clone();
             next.press(first, Modifiers::default());
-            if next != *s.selection {
+            if next == *s.selection {
+                false
+            } else {
                 s.selection = Rc::new(next);
                 true
-            } else {
-                false
             }
         } else {
             false
@@ -1309,7 +1282,15 @@ impl PortalApp {
             if !chunk.is_empty() {
                 let current_sort = (s.sort_key, s.sort_reversed, crate::prefs::folders_first());
                 let target = Rc::make_mut(&mut s.entries);
-                if s.load_sort != current_sort {
+                if s.load_sort == current_sort {
+                    crate::file_utils::merge_sorted_entries(
+                        target,
+                        chunk,
+                        current_sort.0,
+                        current_sort.1,
+                        current_sort.2,
+                    );
+                } else {
                     target.extend(chunk);
                     crate::file_utils::sort_entries(
                         target,
@@ -1318,14 +1299,6 @@ impl PortalApp {
                         current_sort.2,
                     );
                     s.load_sort = current_sort;
-                } else {
-                    crate::file_utils::merge_sorted_entries(
-                        target,
-                        chunk,
-                        current_sort.0,
-                        current_sort.1,
-                        current_sort.2,
-                    );
                 }
             }
             s.refresh_visible();
@@ -1446,7 +1419,7 @@ impl PortalApp {
 
     fn update_session(&mut self, message: Message) -> Option<Message> {
         match message {
-            Message::Incoming(slot) => self.accept_incoming(slot),
+            Message::Incoming(slot) => self.accept_incoming(&slot),
             Message::ClockFormatChanged(clock_24h) => self.clock_24h = clock_24h,
             Message::CornerScaleChanged(corner_scale) => self.corner_scale = corner_scale,
             Message::Devices(devices) => {
@@ -1461,7 +1434,7 @@ impl PortalApp {
             }
             Message::Redraw => {}
             Message::ThumbnailsReady(batch) => {
-                let _ = self.apply_thumbnails_ready(batch);
+                let _ = self.apply_thumbnails_ready(&batch);
             }
             Message::ActivateDevice(id, dev) => self.activate_device(id, *dev),
             Message::DeviceMounted(id, mounted) => self.finish_device_mount(id, mounted),
@@ -1765,7 +1738,7 @@ impl PortalApp {
                 }
             },
             Message::VfsMounted(id, generation, target, from_connect, outcome) => {
-                self.finish_vfs_mount(id, generation, target, from_connect, outcome);
+                self.finish_vfs_mount(id, generation, &target, from_connect, outcome);
             }
             other => return Some(other),
         }
@@ -1776,14 +1749,14 @@ impl PortalApp {
         &mut self,
         id: u64,
         generation: u64,
-        target: spiral_vfs_common::RemoteUri,
+        target: &spiral_vfs_common::RemoteUri,
         from_connect: bool,
         outcome: Result<spiral_vfs_common::MountInfo, String>,
     ) {
         self.read_devices();
         match outcome {
             Ok(info) => {
-                let dest = crate::vfs::mount_for_uri_in(&target, std::slice::from_ref(&info))
+                let dest = crate::vfs::mount_for_uri_in(target, std::slice::from_ref(&info))
                     .map_or_else(|| PathBuf::from(&info.mount_path), |(_, path)| path);
                 if from_connect {
                     if let Some(s) = self.session_mut(id) {
@@ -2036,7 +2009,7 @@ impl App for PortalApp {
             return false;
         }
         if let Message::ThumbnailsReady(batch) = message {
-            return self.apply_thumbnails_ready(batch);
+            return self.apply_thumbnails_ready(&batch);
         }
         if let Message::BandSelect(id, band) = message {
             return self.band_select(id, band);
@@ -2317,95 +2290,139 @@ fn unescape_mnemonic(label: &str) -> String {
     out
 }
 
-fn build_session(id: u64, req: Request) -> ChooserSession {
-    let vp = crate::prefs::views();
-    let parent = req.parent.as_ref().and_then(|p| match p {
-        WindowIdentifierType::Wayland(handle) => Some(handle.clone()),
-        _ => None,
-    });
-    let (mode, accept_label, modal, mut filters, current_filter, choices, start, save_name) =
-        match req.kind {
-            Kind::Open(o) => (
-                Mode::Open {
-                    multiple: o.multiple().unwrap_or(false),
-                    directory: o.directory().unwrap_or(false),
+#[expect(
+    clippy::too_many_arguments,
+    reason = "async directory loader parameters"
+)]
+fn spawn_path_loader(
+    sender: Sender<Message>,
+    id: u64,
+    generation: u64,
+    dir: PathBuf,
+    show_hidden: bool,
+    sort: SortKey,
+    rev: bool,
+    folders_first: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let read_tags = crate::prefs::use_tags();
+    let count_items = crate::prefs::counts_for(&Location::Path(dir.clone()));
+    meridian_loop::Task::start(async move {
+        let (found, arrived) = async_channel::bounded::<Vec<FileEntry>>(4);
+        let read = blocking::unblock(move || {
+            let mut held = Vec::new();
+            let mut handed = Instant::now();
+            let _ = crate::folder::read_directory(
+                &dir,
+                show_hidden,
+                read_tags,
+                count_items,
+                &cancel,
+                |batch| {
+                    held.extend(batch);
+                    if handed.elapsed() >= CHOOSER_HANDOVER {
+                        let mut chunk = std::mem::take(&mut held);
+                        crate::file_utils::sort_entries(&mut chunk, sort, rev, folders_first);
+                        let _ = found.send_blocking(chunk);
+                        handed = Instant::now();
+                    }
                 },
-                o.accept_label().map(str::to_owned),
-                o.modal().unwrap_or(true),
-                o.filters().to_vec(),
-                o.current_filter().cloned(),
-                o.choices().to_vec(),
-                o.current_folder()
-                    .and_then(|p| safe_portal_path(p.as_ref())),
-                String::new(),
-            ),
-            Kind::Save(o) => {
-                let safe_file = o.current_file().and_then(|f| safe_portal_path(f.as_ref()));
-                let start = safe_file
-                    .as_deref()
-                    .and_then(|f| f.parent().map(Path::to_path_buf))
-                    .or_else(|| {
-                        o.current_folder()
-                            .and_then(|p| safe_portal_path(p.as_ref()))
-                    });
-                let name = o
-                    .current_name()
-                    .filter(|n| valid_single_name(n))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        safe_file
-                            .as_deref()
-                            .and_then(|f| f.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .filter(|n| valid_single_name(n))
-                    })
-                    .unwrap_or_default();
-                (
-                    Mode::Save,
-                    o.accept_label().map(str::to_owned),
-                    o.modal().unwrap_or(true),
-                    o.filters().to_vec(),
-                    o.current_filter().cloned(),
-                    o.choices().to_vec(),
-                    start,
-                    name,
-                )
+            );
+            crate::file_utils::sort_entries(&mut held, sort, rev, folders_first);
+            held
+        });
+        while let Ok(chunk) = arrived.recv().await {
+            sender.send(Message::FolderChunk(id, generation, chunk, false));
+        }
+        let rest = read.await;
+        sender.send(Message::FolderChunk(id, generation, rest, true));
+    })
+    .detach();
+}
+
+struct RequestParts {
+    mode: Mode,
+    accept_label: Option<String>,
+    modal: bool,
+    filters: Vec<FileFilter>,
+    current_filter: Option<FileFilter>,
+    choices: Vec<Choice>,
+    start: Option<PathBuf>,
+    save_name: String,
+}
+
+fn unpack_request_kind(kind: Kind) -> RequestParts {
+    match kind {
+        Kind::Open(o) => RequestParts {
+            mode: Mode::Open {
+                multiple: o.multiple().unwrap_or(false),
+                directory: o.directory().unwrap_or(false),
+            },
+            accept_label: o.accept_label().map(str::to_owned),
+            modal: o.modal().unwrap_or(true),
+            filters: o.filters().to_vec(),
+            current_filter: o.current_filter().cloned(),
+            choices: o.choices().to_vec(),
+            start: o
+                .current_folder()
+                .and_then(|p| safe_portal_path(p.as_ref())),
+            save_name: String::new(),
+        },
+        Kind::Save(o) => {
+            let safe_file = o.current_file().and_then(|f| safe_portal_path(f.as_ref()));
+            let start = safe_file
+                .as_deref()
+                .and_then(|f| f.parent().map(Path::to_path_buf))
+                .or_else(|| {
+                    o.current_folder()
+                        .and_then(|p| safe_portal_path(p.as_ref()))
+                });
+            let save_name = o
+                .current_name()
+                .filter(|n| valid_single_name(n))
+                .map(str::to_owned)
+                .or_else(|| {
+                    safe_file
+                        .as_deref()
+                        .and_then(|f| f.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| valid_single_name(n))
+                })
+                .unwrap_or_default();
+            RequestParts {
+                mode: Mode::Save,
+                accept_label: o.accept_label().map(str::to_owned),
+                modal: o.modal().unwrap_or(true),
+                filters: o.filters().to_vec(),
+                current_filter: o.current_filter().cloned(),
+                choices: o.choices().to_vec(),
+                start,
+                save_name,
             }
-            Kind::SaveFiles(o) => (
-                Mode::SaveFiles(
-                    o.files()
-                        .iter()
-                        .filter_map(|f| safe_save_file_name(f.as_ref()).map(PathBuf::from))
-                        .collect(),
-                ),
-                o.accept_label().map(str::to_owned),
-                o.modal().unwrap_or(true),
-                Vec::new(),
-                None,
-                o.choices().to_vec(),
-                o.current_folder()
-                    .and_then(|p| safe_portal_path(p.as_ref())),
-                String::new(),
+        }
+        Kind::SaveFiles(o) => RequestParts {
+            mode: Mode::SaveFiles(
+                o.files()
+                    .iter()
+                    .filter_map(|f| safe_save_file_name(f.as_ref()).map(PathBuf::from))
+                    .collect(),
             ),
-        };
-
-    if let Some(cur) = &current_filter
-        && !filters.contains(cur)
-    {
-        filters.push(cur.clone());
+            accept_label: o.accept_label().map(str::to_owned),
+            modal: o.modal().unwrap_or(true),
+            filters: Vec::new(),
+            current_filter: None,
+            choices: o.choices().to_vec(),
+            start: o
+                .current_folder()
+                .and_then(|p| safe_portal_path(p.as_ref())),
+            save_name: String::new(),
+        },
     }
-    let active_filter = current_filter
-        .as_ref()
-        .and_then(|cur| filters.iter().position(|f| f == cur))
-        .unwrap_or(0);
+}
 
-    let start_dir = start
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(meridian_dirs::home);
-    let start_loc = Location::Path(start_dir);
-
+fn initial_choice_values(choices: &[Choice]) -> HashMap<String, String> {
     let mut choice_values = HashMap::new();
-    for c in &choices {
+    for c in choices {
         let initial = c.initial_selection();
         let value = if c.pairs().is_empty() {
             if initial == "true" { "true" } else { "false" }.to_owned()
@@ -2419,8 +2436,22 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
         };
         choice_values.insert(c.id().to_owned(), value);
     }
+    choice_values
+}
 
-    let accept = accept_label
+fn resolve_filters(filters: &mut Vec<FileFilter>, current_filter: Option<&FileFilter>) -> usize {
+    if let Some(cur) = current_filter
+        && !filters.contains(cur)
+    {
+        filters.push(cur.clone());
+    }
+    current_filter
+        .and_then(|cur| filters.iter().position(|f| f == cur))
+        .unwrap_or(0)
+}
+
+fn resolve_accept_label(accept_label: Option<String>, mode: &Mode) -> String {
+    accept_label
         .map(|s| unescape_mnemonic(&s))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| match mode {
@@ -2429,7 +2460,33 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
             } => tr!("choose"),
             Mode::Open { .. } => tr!("open"),
             Mode::Save | Mode::SaveFiles(_) => tr!("save"),
-        });
+        })
+}
+
+fn build_session(id: u64, req: Request) -> ChooserSession {
+    let vp = crate::prefs::views();
+    let parent = req.parent.as_ref().and_then(|p| match p {
+        WindowIdentifierType::Wayland(handle) => Some(handle.clone()),
+        WindowIdentifierType::X11(_) => None,
+    });
+    let RequestParts {
+        mode,
+        accept_label,
+        modal,
+        mut filters,
+        current_filter,
+        choices,
+        start,
+        save_name,
+    } = unpack_request_kind(req.kind);
+
+    let active_filter = resolve_filters(&mut filters, current_filter.as_ref());
+    let start_dir = start
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(meridian_dirs::home);
+    let start_loc = Location::Path(start_dir);
+    let choice_values = initial_choice_values(&choices);
+    let accept = resolve_accept_label(accept_label, &mode);
 
     ChooserSession {
         id,
@@ -2496,7 +2553,7 @@ fn build_session(id: u64, req: Request) -> ChooserSession {
         unlock: None,
         last_click: None,
         reply: Arc::new(Mutex::new(Some(req.reply))),
-        _cancel_watch: None,
+        cancel_watch: None,
     }
 }
 
@@ -3290,7 +3347,7 @@ fn render_chooser_computer(key: &ChooserComputerKey) -> View<Message> {
             top: key.body_top,
             bottom: 0.0,
         },
-        actions,
+        &actions,
     )
 }
 
@@ -4748,8 +4805,7 @@ mod tests {
         assert!(flag3.load(Ordering::Relaxed));
     }
 
-    #[test]
-    fn chooser_sidebar_matches_bare_scroll_alignment_and_respects_hidden_places() {
+    fn probe_sidebar_y(bare: bool) -> f32 {
         use ashpd::desktop::file_chooser::OpenFileOptions;
         use meridian_toolkit::Placed;
         use std::cell::Cell;
@@ -4799,29 +4855,23 @@ mod tests {
             }
         }
 
-        let bare_placed = Rc::new(Cell::new(None));
-        let bare_slot = Rc::clone(&bare_placed);
-        let _bare =
-            meridian_toolkit::testing::AppDriver::with_size(900.0, 300.0, move |_| SidebarProbe {
-                bare: true,
-                placed: bare_slot,
-            });
+        let placed = Rc::new(Cell::new(None));
+        let slot = Rc::clone(&placed);
+        let _driver = meridian_toolkit::testing::AppDriver::with_size(900.0, 300.0, move |_| {
+            SidebarProbe { bare, placed: slot }
+        });
+        placed.get().expect("sidebar placed").y
+    }
 
-        let chooser_placed = Rc::new(Cell::new(None));
-        let chooser_slot = Rc::clone(&chooser_placed);
-        let _chooser =
-            meridian_toolkit::testing::AppDriver::with_size(900.0, 300.0, move |_| SidebarProbe {
-                bare: false,
-                placed: chooser_slot,
-            });
+    #[test]
+    fn chooser_sidebar_matches_bare_scroll_alignment_and_respects_hidden_places() {
+        use ashpd::desktop::file_chooser::OpenFileOptions;
 
-        let bare_at = bare_placed.get().expect("bare sidebar placed");
-        let chooser_at = chooser_placed.get().expect("chooser sidebar placed");
+        let bare_y = probe_sidebar_y(true);
+        let chooser_y = probe_sidebar_y(false);
         assert!(
-            (chooser_at.y - bare_at.y).abs() < 0.5,
-            "chooser sidebar y={} must match bare sidebar Scroll y={}",
-            chooser_at.y,
-            bare_at.y
+            (chooser_y - bare_y).abs() < 0.5,
+            "chooser sidebar y={chooser_y} must match bare sidebar Scroll y={bare_y}"
         );
 
         let (reply_tx, _reply_rx) = oneshot::channel();
@@ -5466,7 +5516,7 @@ mod tests {
         app_driver.with(|app| {
             let s = &app.sessions[0];
             assert_eq!(s.selected_paths(), vec![gamma]);
-            assert!(s.pending_select.is_empty());
+            assert_eq!(s.pending_select, Vec::<PathBuf>::new());
         });
     }
 

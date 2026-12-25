@@ -105,7 +105,7 @@ impl Positions {
             return self.read(&shared_group(size));
         }
         if let Some(area) = sizes(false)
-            .filter(|area| area.x == size.x && area.y <= size.y)
+            .filter(|area| area.x.total_cmp(&size.x).is_eq() && area.y <= size.y)
             .min_by(|a, b| a.y.total_cmp(&b.y))
         {
             return in_cells(self.read(&group_name(area)));

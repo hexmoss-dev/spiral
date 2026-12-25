@@ -261,7 +261,6 @@ impl FileEntry {
 
     pub fn caption(&self, kind: &str, clock_24h: bool) -> Option<String> {
         match kind {
-            "none" | "" => None,
             "size" => {
                 if self.is_dir {
                     self.item_count.map(format_item_count)
@@ -283,7 +282,7 @@ impl FileEntry {
     }
 
     /// Whether this file is a local program that can be launched on click
-    /// (AppImage, ELF executable, or Type=Application `.desktop` entry).
+    /// (`AppImage`, ELF executable, or `Type=Application` `.desktop` entry).
     pub fn is_launchable_program(&self) -> bool {
         if self.is_dir || self.is_broken_symlink || !crate::disks::is_local_path(&self.path) {
             return false;
@@ -402,10 +401,10 @@ fn inspect_path_inner(
         None => resolve_path_meta(path)?,
     };
     let is_dir = !is_broken_symlink && meta.is_dir();
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let is_hidden = name.starts_with('.');
     let mode = meta.permissions().mode();
     let is_executable = !is_dir && (mode & 0o111) != 0;
@@ -802,6 +801,7 @@ pub fn username(uid: u32) -> Option<String> {
         let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
         let mut buf = vec![0u8; size];
         let mut result = std::ptr::null_mut();
+        #[expect(unsafe_code, reason = "getpwuid_r is only reached through libc")]
         // SAFETY: libc::getpwuid_r writes into our stack-allocated passwd and buffer.
         let rc = unsafe {
             libc::getpwuid_r(
@@ -809,7 +809,7 @@ pub fn username(uid: u32) -> Option<String> {
                 pwd.as_mut_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
-                &mut result,
+                &raw mut result,
             )
         };
         if rc == libc::ERANGE && size < ID_LOOKUP_MAX_BUF {
@@ -819,11 +819,13 @@ pub fn username(uid: u32) -> Option<String> {
         if rc != 0 || result.is_null() {
             break None;
         }
+        #[expect(unsafe_code, reason = "reading passwd initialized by getpwuid_r")]
         // SAFETY: rc == 0 and result is non-null, so pwd is initialized and pw_name lives in buf.
         let pwd = unsafe { pwd.assume_init() };
         if pwd.pw_name.is_null() {
             break None;
         }
+        #[expect(unsafe_code, reason = "reading pw_name C string from getpwuid_r")]
         // SAFETY: pw_name is a valid NUL-terminated C string inside buf.
         break Some(
             unsafe { CStr::from_ptr(pwd.pw_name) }
@@ -851,6 +853,7 @@ pub fn groupname(gid: u32) -> Option<String> {
         let mut grp = std::mem::MaybeUninit::<libc::group>::zeroed();
         let mut buf = vec![0u8; size];
         let mut result = std::ptr::null_mut();
+        #[expect(unsafe_code, reason = "getgrgid_r is only reached through libc")]
         // SAFETY: libc::getgrgid_r writes into our stack-allocated group and buffer.
         let rc = unsafe {
             libc::getgrgid_r(
@@ -858,7 +861,7 @@ pub fn groupname(gid: u32) -> Option<String> {
                 grp.as_mut_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
-                &mut result,
+                &raw mut result,
             )
         };
         if rc == libc::ERANGE && size < ID_LOOKUP_MAX_BUF {
@@ -868,11 +871,13 @@ pub fn groupname(gid: u32) -> Option<String> {
         if rc != 0 || result.is_null() {
             break None;
         }
+        #[expect(unsafe_code, reason = "reading group initialized by getgrgid_r")]
         // SAFETY: rc == 0 and result is non-null, so grp is initialized and gr_name lives in buf.
         let grp = unsafe { grp.assume_init() };
         if grp.gr_name.is_null() {
             break None;
         }
+        #[expect(unsafe_code, reason = "reading gr_name C string from getgrgid_r")]
         // SAFETY: gr_name is a valid NUL-terminated C string inside buf.
         break Some(
             unsafe { CStr::from_ptr(grp.gr_name) }

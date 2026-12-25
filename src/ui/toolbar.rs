@@ -194,10 +194,10 @@ fn selection_mode_actions(win_id: WindowId, pane: &PaneState) -> Vec<PillAction<
 fn decorate_selection_mode(
     mut page: Page<Message>,
     win_id: WindowId,
-    pane: &PaneState,
+    active_pane: &PaneState,
 ) -> Page<Message> {
-    let count = pane.selection.len() as u32;
-    let actions = selection_mode_actions(win_id, pane);
+    let count = active_pane.selection.len() as u32;
+    let actions = selection_mode_actions(win_id, active_pane);
     page = page
         .title(tr!("count-selected", count = count))
         .action(button(tr!("select-all")).on_press(Message::SelectAll(win_id)))
@@ -219,11 +219,11 @@ fn decorate_selection_mode(
 fn toolbar_leading(
     page: Page<Message>,
     win_id: WindowId,
-    pane: &PaneState,
+    active_pane: &PaneState,
     narrow: bool,
     has_parent: bool,
 ) -> Page<Message> {
-    let can_back = pane.can_go_back() || pane.search_open;
+    let can_back = active_pane.can_go_back() || active_pane.search_open;
     let back_btn = icon_button("go-previous-symbolic", tr!("back"))
         .enabled(can_back)
         .on_press_maybe(can_back.then_some(Message::GoBack(win_id)));
@@ -231,8 +231,12 @@ fn toolbar_leading(
         return page.leading(back_btn);
     }
     let fwd_btn = icon_button("go-next-symbolic", tr!("forward"))
-        .enabled(pane.can_go_forward())
-        .on_press_maybe(pane.can_go_forward().then_some(Message::GoForward(win_id)));
+        .enabled(active_pane.can_go_forward())
+        .on_press_maybe(
+            active_pane
+                .can_go_forward()
+                .then_some(Message::GoForward(win_id)),
+        );
     let up_btn = icon_button("go-up-symbolic", tr!("parent-folder"))
         .enabled(has_parent)
         .on_press_maybe(has_parent.then_some(Message::GoUp(win_id)));
@@ -319,22 +323,25 @@ fn toolbar_actions(
     narrow: bool,
 ) -> Page<Message> {
     let win_id = win.id;
-    let pane = win.pane();
-    if pane.location != Location::Computer {
+    let active_pane = win.pane();
+    if active_pane.location != Location::Computer {
         let search_btn = icon_button("system-search-symbolic", tr!("search"))
-            .active(pane.search_open)
+            .active(active_pane.search_open)
             .on_press(Message::ToggleSearch(win_id));
         page = page.action(search_btn);
     }
     if !narrow {
-        let (view_icon, view_label) = if pane.location == Location::Computer {
-            if pane.computer_list_mode {
+        let (view_icon, view_label) = if active_pane.location == Location::Computer {
+            if active_pane.computer_list_mode {
                 ("view-grid-symbolic", tr!("card-view"))
             } else {
                 ("view-list-symbolic", tr!("list-view"))
             }
         } else {
-            (pane.view_mode.next().icon(), pane.view_mode.next().label())
+            (
+                active_pane.view_mode.next().icon(),
+                active_pane.view_mode.next().label(),
+            )
         };
         page = page
             .action(icon_button(view_icon, view_label).on_press(Message::CycleViewMode(win_id)));
@@ -501,16 +508,13 @@ pub fn decorate(
     narrow: bool,
 ) -> Page<Message> {
     let win_id = win.id;
-    let pane = win.pane();
-    if pane.selection_mode {
-        return decorate_selection_mode(page, win_id, pane);
+    let active_pane = win.pane();
+    if active_pane.selection_mode {
+        return decorate_selection_mode(page, win_id, active_pane);
     }
-    let has_parent = pane.location.parent().is_some();
-    let page = toolbar_leading(page, win_id, pane, narrow, has_parent).middle(toolbar_middle(
-        win_id,
-        win.tab().active_pane,
-        pane,
-    ));
+    let has_parent = active_pane.location.parent().is_some();
+    let page = toolbar_leading(page, win_id, active_pane, narrow, has_parent)
+        .middle(toolbar_middle(win_id, win.tab().active_pane, active_pane));
     toolbar_actions(page, win, jobs, narrow).menu(toolbar_page_menu(win, narrow, has_parent))
 }
 
@@ -534,8 +538,7 @@ pub fn tabs_strip(
             let loc = &tab.pane().location;
             let tip = loc
                 .as_path()
-                .map(crate::file_utils::folder_shown)
-                .unwrap_or_else(|| loc.display_name());
+                .map_or_else(|| loc.display_name(), crate::file_utils::folder_shown);
             TabItem::new(tab.title())
                 .key(tab.id)
                 .leading(icon(loc.symbolic_icon_name(), 14.0).align(Align::Center, Align::Center))
@@ -554,7 +557,7 @@ pub fn tabs_strip(
         if count <= 1 {
             return Message::Noop;
         }
-        let step = if dy != 0.0 { dy } else { dx };
+        let step = if dy == 0.0 { dx } else { dy };
         if step > 0.0 {
             Message::SelectTab(win_id, (active + 1) % count)
         } else if step < 0.0 {

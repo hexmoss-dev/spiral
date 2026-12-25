@@ -149,7 +149,7 @@ fn listing_sorting_reversed_and_folders_first() {
         let pane = app.windows()[0].pane();
         let types: Vec<String> = pane.visible_entries()[2..]
             .iter()
-            .map(|e| e.type_description())
+            .map(spiral_core::file_utils::FileEntry::type_description)
             .collect();
         pane.sort_key == SortKey::Type
             && !pane.sort_reversed
@@ -931,7 +931,7 @@ fn search_keyboard_focus_navigation_and_exit_paths() {
 
     driver.send(Message::PrefRecursiveSearch(Scope::Never));
     wait_search_done(&mut driver);
-    assert!(visible_names(&driver).is_empty());
+    assert_eq!(visible_names(&driver), Vec::<String>::new());
 
     driver.send(Message::PrefRecursiveSearch(Scope::Local));
     wait_search_done(&mut driver);
@@ -1665,17 +1665,15 @@ fn split_pane_shortcuts_f6_transfer_and_window_wide_tab_inheritance() {
     );
 }
 
-#[test]
-fn split_pane_computer_and_inactive_pane_controls_target_clicked_pane() {
-    use spiral_core::disks::{DeviceGroup, DiskDevice};
-
-    let ws = TestWorkspace::new();
-    let left = ws.create_dir("left");
-    let usb = ws.create_dir("usb_mount");
-    ws.write_file("left/doc.txt", b"doc");
-    ws.write_file("usb_mount/on_usb.txt", b"usb");
-
-    let make_dev = |id: &str, name: &str, mp: PathBuf| DiskDevice {
+fn make_computer_disk(
+    id: &str,
+    name: &str,
+    mp: PathBuf,
+    group: spiral_core::disks::DeviceGroup,
+    is_system: bool,
+) -> spiral_core::disks::DiskDevice {
+    let removable = group == spiral_core::disks::DeviceGroup::Removable;
+    spiral_core::disks::DiskDevice {
         id: id.to_owned(),
         object_path: None,
         drive_path: None,
@@ -1683,24 +1681,139 @@ fn split_pane_computer_and_inactive_pane_controls_target_clicked_pane() {
         name: name.to_owned(),
         mount_point: Some(mp),
         device_path: Some(format!("/dev/{id}")),
-        fs_type: "ext4".to_owned(),
-        icon_name: "drive-removable-media".to_owned(),
-        group: DeviceGroup::Removable,
-        is_system: false,
+        fs_type: if removable { "ext4" } else { "btrfs" }.to_owned(),
+        icon_name: if removable {
+            "drive-removable-media"
+        } else {
+            "drive-harddisk"
+        }
+        .to_owned(),
+        group,
+        is_system,
         is_mounted: true,
         is_encrypted: false,
-        can_eject: true,
+        can_eject: removable,
         ejectable: false,
         can_power_off: false,
         has_active_siblings: false,
         protocol_tag: None,
-        free_bytes: Some(4 << 30),
-        total_bytes: Some(8 << 30),
+        free_bytes: Some(if removable { 4 << 30 } else { 114 << 30 }),
+        total_bytes: Some(if removable { 8 << 30 } else { 252 << 30 }),
         vfs_mount_id: None,
         remote_uri: None,
         is_saved_server: false,
         subtitle: None,
-    };
+    }
+}
+
+fn assert_inactive_pane_drop_sort_and_filter(
+    driver: &mut AppDriver<SpiralApp>,
+    wid: WindowId,
+    ws: &TestWorkspace,
+    left: &Path,
+    usb: PathBuf,
+) {
+    // Drag-and-drop onto a folder in Pane 1, list column header sort in inactive Pane 1,
+    // and search filter pill clicked inside inactive Pane 1 all target Pane 1 without touching Pane 0.
+    let drop_sub = ws.create_dir("usb_mount/inbox");
+    driver.send(Message::Navigate(wid, 1, Location::Path(usb)));
+    driver.run_until("Pane 1 loaded usb_mount", |d| {
+        d.with(|app| !app.windows()[0].tab().panes[1].loading)
+    });
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.send(Message::FocusPane(wid, 0));
+    driver.send(Message::SetViewMode(wid, ViewMode::List));
+    driver.drop_files("inbox", &[&uri_of_path(&left.join("doc.txt"))]);
+    driver.run_until("drop menu shown on split-pane folder", |d| {
+        d.shows(&tr!("copy-here"))
+    });
+    driver.press(&tr!("copy-here"));
+    wait_jobs_idle(driver);
+    assert!(drop_sub.join("doc.txt").exists());
+
+    assert!(!driver.with(|app| app.windows()[0].tab().panes[0].sort_reversed));
+    assert!(!driver.with(|app| app.windows()[0].tab().panes[1].sort_reversed));
+    driver.press_nth(&tr!("name"), 1);
+    assert_eq!(
+        driver.with(|app| {
+            let tab = app.windows()[0].tab();
+            (
+                tab.active_pane,
+                tab.panes[0].sort_reversed,
+                tab.panes[1].sort_reversed,
+            )
+        }),
+        (1, false, true),
+        "clicking a list sort header in inactive Pane 1 must activate and sort Pane 1 only"
+    );
+
+    driver.send(Message::ToggleSearch(wid));
+    driver.send(Message::FocusPane(wid, 0));
+    driver.press_key("filter-kind");
+    driver.press(&tr!("folders"));
+    assert_eq!(
+        driver.with(|app| {
+            let tab = app.windows()[0].tab();
+            (
+                tab.active_pane,
+                tab.panes[0].search.kind,
+                tab.panes[1].search.kind,
+            )
+        }),
+        (1, SearchKind::Any, SearchKind::Folders),
+        "clicking a search filter in inactive Pane 1 must activate and filter Pane 1 only"
+    );
+}
+
+fn assert_computer_tile_menu_and_drop(
+    driver: &mut AppDriver<SpiralApp>,
+    wid: WindowId,
+    left: &Path,
+    usb: &Path,
+    sys_vol_mp: &Path,
+) {
+    // Computer tile context menu offers Open in New Tab and Open in New Window for mounted drives,
+    // and dropping a file from Pane 0 onto a mounted drive tile on Computer transfers it there.
+    let thumb_dev = make_computer_disk(
+        "thumb-usb",
+        "Thumb Drive",
+        usb.to_path_buf(),
+        spiral_core::disks::DeviceGroup::Removable,
+        false,
+    );
+    driver.send(Message::OpenComputerTileMenu(
+        wid,
+        Box::new(thumb_dev),
+        false,
+        (200.0, 200.0),
+    ));
+    assert!(
+        driver.shows(&tr!("open-in-new-tab")) && driver.shows(&tr!("open-in-new-window")),
+        "mounted drive menu on Computer must offer Open in New Tab and Open in New Window"
+    );
+    driver.send(Message::DismissMenu(wid));
+
+    driver.drop_files("System Workspace", &[&uri_of_path(&left.join("doc.txt"))]);
+    driver.run_until("drop menu shown on Computer drive tile", |d| {
+        d.shows(&tr!("copy-here"))
+    });
+    driver.press(&tr!("copy-here"));
+    wait_jobs_idle(driver);
+    assert!(
+        sys_vol_mp.join("doc.txt").exists(),
+        "dropping onto a mounted Computer drive tile in split pane must transfer the file"
+    );
+}
+
+#[test]
+fn split_pane_computer_and_inactive_pane_controls_target_clicked_pane() {
+    use spiral_core::disks::DeviceGroup;
+
+    let ws = TestWorkspace::new();
+    let left = ws.create_dir("left");
+    let usb = ws.create_dir("usb_mount");
+    ws.write_file("left/doc.txt", b"doc");
+    ws.write_file("usb_mount/on_usb.txt", b"usb");
 
     let (mut driver, wid) = spawn_browser(&left);
     spiral_core::prefs::set_hidden_on_computer("hidden-usb", true);
@@ -1711,16 +1824,32 @@ fn split_pane_computer_and_inactive_pane_controls_target_clicked_pane() {
     driver.send(Message::SetViewMode(wid, ViewMode::Columns));
     driver.send(Message::Navigate(wid, 1, Location::Computer));
     let dev_gen = driver.with(SpiralApp::devices_generation);
-    let mut sys_vol = make_dev("sys-vol", "System Workspace", ws.create_dir("sys_vol"));
-    sys_vol.group = DeviceGroup::Local;
-    sys_vol.is_system = true;
+    let sys_vol = make_computer_disk(
+        "sys-vol",
+        "System Workspace",
+        ws.create_dir("sys_vol"),
+        DeviceGroup::Local,
+        true,
+    );
     let sys_vol_mp = sys_vol.mount_point.clone().unwrap();
     driver.send(Message::DevicesRefreshed(
         dev_gen,
         vec![
             sys_vol,
-            make_dev("thumb-usb", "Thumb Drive", usb.clone()),
-            make_dev("hidden-usb", "Hidden Vault", ws.create_dir("hidden_mp")),
+            make_computer_disk(
+                "thumb-usb",
+                "Thumb Drive",
+                usb.clone(),
+                DeviceGroup::Removable,
+                false,
+            ),
+            make_computer_disk(
+                "hidden-usb",
+                "Hidden Vault",
+                ws.create_dir("hidden_mp"),
+                DeviceGroup::Removable,
+                false,
+            ),
         ],
     ));
     driver.send(Message::CycleViewMode(wid));
@@ -1767,83 +1896,8 @@ fn split_pane_computer_and_inactive_pane_controls_target_clicked_pane() {
         p1.location == Location::Computer && p1.computer_list_mode
     }));
 
-    // Computer tile context menu offers Open in New Tab and Open in New Window for mounted drives,
-    // and dropping a file from Pane 0 onto a mounted drive tile on Computer transfers it there.
-    let thumb_dev = make_dev("thumb-usb", "Thumb Drive", usb.clone());
-    driver.send(Message::OpenComputerTileMenu(
-        wid,
-        Box::new(thumb_dev),
-        false,
-        (200.0, 200.0),
-    ));
-    assert!(
-        driver.shows(&tr!("open-in-new-tab")) && driver.shows(&tr!("open-in-new-window")),
-        "mounted drive menu on Computer must offer Open in New Tab and Open in New Window"
-    );
-    driver.send(Message::DismissMenu(wid));
-
-    driver.drop_files("System Workspace", &[&uri_of_path(&left.join("doc.txt"))]);
-    driver.run_until("drop menu shown on Computer drive tile", |d| {
-        d.shows(&tr!("copy-here"))
-    });
-    driver.press(&tr!("copy-here"));
-    wait_jobs_idle(&mut driver);
-    assert!(
-        sys_vol_mp.join("doc.txt").exists(),
-        "dropping onto a mounted Computer drive tile in split pane must transfer the file"
-    );
-
-    // Drag-and-drop onto a folder in Pane 1, list column header sort in inactive Pane 1,
-    // and search filter pill clicked inside inactive Pane 1 all target Pane 1 without touching Pane 0.
-    let drop_sub = ws.create_dir("usb_mount/inbox");
-    driver.send(Message::Navigate(wid, 1, Location::Path(usb)));
-    driver.run_until("Pane 1 loaded usb_mount", |d| {
-        d.with(|app| !app.windows()[0].tab().panes[1].loading)
-    });
-    driver.send(Message::SetViewMode(wid, ViewMode::List));
-    driver.send(Message::FocusPane(wid, 0));
-    driver.send(Message::SetViewMode(wid, ViewMode::List));
-    driver.drop_files("inbox", &[&uri_of_path(&left.join("doc.txt"))]);
-    driver.run_until("drop menu shown on split-pane folder", |d| {
-        d.shows(&tr!("copy-here"))
-    });
-    driver.press(&tr!("copy-here"));
-    wait_jobs_idle(&mut driver);
-    assert!(drop_sub.join("doc.txt").exists());
-
-    assert!(!driver.with(|app| app.windows()[0].tab().panes[0].sort_reversed));
-    assert!(!driver.with(|app| app.windows()[0].tab().panes[1].sort_reversed));
-    driver.press_nth(&tr!("name"), 1);
-    assert_eq!(
-        driver.with(|app| {
-            let tab = app.windows()[0].tab();
-            (
-                tab.active_pane,
-                tab.panes[0].sort_reversed,
-                tab.panes[1].sort_reversed,
-            )
-        }),
-        (1, false, true),
-        "clicking a list sort header in inactive Pane 1 must activate and sort Pane 1 only"
-    );
-
-    driver.send(Message::ToggleSearch(wid));
-    driver.send(Message::FocusPane(wid, 0));
-    driver.press_key("filter-kind");
-    driver.press(&tr!("folders"));
-    assert_eq!(
-        driver.with(|app| {
-            let tab = app.windows()[0].tab();
-            (
-                tab.active_pane,
-                tab.panes[0].search.kind,
-                tab.panes[1].search.kind,
-            )
-        }),
-        (1, SearchKind::Any, SearchKind::Folders),
-        "clicking a search filter in inactive Pane 1 must activate and filter Pane 1 only"
-    );
-
+    assert_computer_tile_menu_and_drop(&mut driver, wid, &left, &usb, &sys_vol_mp);
+    assert_inactive_pane_drop_sort_and_filter(&mut driver, wid, &ws, &left, usb);
     spiral_core::prefs::set_hidden_on_computer("hidden-usb", false);
 }
 
@@ -2133,7 +2187,7 @@ fn selection_mode_toggles_without_opening_across_views_and_guards_empty_bulk_act
         driver.send(Message::ItemClick(wid, 0, folder_idx, Modifiers::default()));
         driver.send(Message::ItemClick(wid, 0, note_idx, Modifiers::default()));
         driver.send(Message::ItemClick(wid, 0, note_idx, Modifiers::default()));
-        assert!(driver.opened().is_empty());
+        assert_eq!(driver.opened(), [] as [&str; 0]);
         assert_eq!(
             driver.with(|app| app.windows()[0].pane().location.clone()),
             root_loc
@@ -2341,49 +2395,88 @@ fn selection_mode_preserves_multi_selection_on_context_menu_arrows_and_shift() {
     assert_eq!(selected_indices(&driver), vec![a, b, c, d]);
 }
 
+fn assert_computer_split_bounds(
+    driver: &AppDriver<SpiralApp>,
+    left_side: bool,
+    width: f32,
+    check_summary: bool,
+) {
+    let indicator = driver
+        .drawn_background_of_key("active-pane-indicator")
+        .expect("active Computer split pane indicator drawn")
+        .rect;
+    let divider = driver
+        .drawn_background_of_key("split-divider-line")
+        .expect("split divider line drawn")
+        .rect;
+    let pane_left = indicator.x - 16.0;
+    let pane_right = indicator.x + indicator.width + 16.0;
+    if left_side {
+        assert!(
+            pane_left >= 0.0 && pane_right <= divider.x + 0.5,
+            "left Computer split pane overflowed window ([{pane_left}, {pane_right}], divider={divider:?})"
+        );
+    } else {
+        assert!(
+            pane_left >= divider.x - 0.5 && pane_right <= width + 0.5,
+            "width={width}: right split pane overflowed window ([{pane_left}, {pane_right}], divider={divider:?})"
+        );
+    }
+    if check_summary {
+        let summary_rect = driver
+            .drawn_background_of_key("computer-summary")
+            .expect("computer summary drawn in split pane")
+            .rect;
+        assert!(
+            summary_rect.x >= pane_left - 0.5
+                && summary_rect.x + summary_rect.width <= pane_right + 0.5,
+            "width={width}: summary card overflowed split pane (summary={summary_rect:?}, pane=[{pane_left}, {pane_right}])"
+        );
+    }
+    let disk_rect = driver
+        .drawn_background_of_key(("disk", "data-1".to_owned()))
+        .expect("device tile drawn in split pane")
+        .rect;
+    assert!(
+        disk_rect.x >= pane_left - 0.5 && disk_rect.x + disk_rect.width <= pane_right + 0.5,
+        "width={width}: device card overflowed split pane (disk={disk_rect:?}, pane=[{pane_left}, {pane_right}])"
+    );
+}
+
 #[test]
 fn split_pane_computer_fits_within_window_across_narrow_split_widths() {
-    use spiral_core::disks::{DeviceGroup, DiskDevice};
+    use spiral_core::disks::DeviceGroup;
 
     let ws = TestWorkspace::new();
     let left = ws.create_dir("left");
     ws.write_file("left/doc.txt", b"doc");
-
-    let make_dev = |id: &str, name: &str, mp: PathBuf, sys: bool| DiskDevice {
-        id: id.to_owned(),
-        object_path: None,
-        drive_path: None,
-        encrypted_path: None,
-        name: name.to_owned(),
-        mount_point: Some(mp),
-        device_path: Some(format!("/dev/{id}")),
-        fs_type: "btrfs".to_owned(),
-        icon_name: "drive-harddisk".to_owned(),
-        group: DeviceGroup::Local,
-        is_system: sys,
-        is_mounted: true,
-        is_encrypted: false,
-        can_eject: false,
-        ejectable: false,
-        can_power_off: false,
-        has_active_siblings: false,
-        protocol_tag: None,
-        free_bytes: Some(114 << 30),
-        total_bytes: Some(252 << 30),
-        vfs_mount_id: None,
-        remote_uri: None,
-        is_saved_server: false,
-        subtitle: None,
-    };
 
     let (mut driver, wid) = spawn_browser(&left);
     let dev_gen = driver.with(SpiralApp::devices_generation);
     driver.send(Message::DevicesRefreshed(
         dev_gen,
         vec![
-            make_dev("sys-vol", "System", ws.create_dir("sys"), true),
-            make_dev("data-1", "projects", ws.create_dir("projects"), false),
-            make_dev("data-2", "TEMP", ws.create_dir("temp"), false),
+            make_computer_disk(
+                "sys-vol",
+                "System",
+                ws.create_dir("sys"),
+                DeviceGroup::Local,
+                true,
+            ),
+            make_computer_disk(
+                "data-1",
+                "projects",
+                ws.create_dir("projects"),
+                DeviceGroup::Local,
+                false,
+            ),
+            make_computer_disk(
+                "data-2",
+                "TEMP",
+                ws.create_dir("temp"),
+                DeviceGroup::Local,
+                false,
+            ),
         ],
     ));
     driver.send(Message::ToggleSplitPane(wid));
@@ -2394,37 +2487,7 @@ fn split_pane_computer_fits_within_window_across_narrow_split_widths() {
         driver.run_until("split pane resized", |d| {
             d.with(|app| app.windows()[0].window_size == Some((width, 720.0)))
         });
-        let indicator = driver
-            .drawn_background_of_key("active-pane-indicator")
-            .expect("active Computer split pane indicator drawn")
-            .rect;
-        let divider = driver
-            .drawn_background_of_key("split-divider-line")
-            .expect("split divider line drawn")
-            .rect;
-        let pane_left = indicator.x - 16.0;
-        let pane_right = indicator.x + indicator.width + 16.0;
-        assert!(
-            pane_left >= divider.x - 0.5 && pane_right <= width + 0.5,
-            "width={width}: right split pane overflowed window ([{pane_left}, {pane_right}], divider={divider:?})"
-        );
-        let summary_rect = driver
-            .drawn_background_of_key("computer-summary")
-            .expect("computer summary drawn in split pane")
-            .rect;
-        assert!(
-            summary_rect.x >= pane_left - 0.5
-                && summary_rect.x + summary_rect.width <= pane_right + 0.5,
-            "width={width}: summary card overflowed split pane (summary={summary_rect:?}, pane=[{pane_left}, {pane_right}])"
-        );
-        let disk_rect = driver
-            .drawn_background_of_key(("disk", "data-1".to_owned()))
-            .expect("device tile drawn in split pane")
-            .rect;
-        assert!(
-            disk_rect.x >= pane_left - 0.5 && disk_rect.x + disk_rect.width <= pane_right + 0.5,
-            "width={width}: device card overflowed split pane (disk={disk_rect:?}, pane=[{pane_left}, {pane_right}])"
-        );
+        assert_computer_split_bounds(&driver, false, width, true);
     }
 
     // Putting Computer in Pane 0 also stays bounded inside the left split pane.
@@ -2435,29 +2498,7 @@ fn split_pane_computer_fits_within_window_across_narrow_split_widths() {
     driver.run_until("left Computer split pane resized", |d| {
         d.with(|app| app.windows()[0].window_size == Some((760.0, 720.0)))
     });
-    let left_indicator = driver
-        .drawn_background_of_key("active-pane-indicator")
-        .expect("active left Computer split pane indicator drawn")
-        .rect;
-    let divider = driver
-        .drawn_background_of_key("split-divider-line")
-        .expect("split divider line drawn")
-        .rect;
-    let left_pane_left = left_indicator.x - 16.0;
-    let left_pane_right = left_indicator.x + left_indicator.width + 16.0;
-    let left_disk = driver
-        .drawn_background_of_key(("disk", "data-1".to_owned()))
-        .expect("left pane device card drawn")
-        .rect;
-    assert!(
-        left_pane_left >= 0.0 && left_pane_right <= divider.x + 0.5,
-        "left Computer split pane overflowed window ([{left_pane_left}, {left_pane_right}], divider={divider:?})"
-    );
-    assert!(
-        left_disk.x >= left_pane_left - 0.5
-            && left_disk.x + left_disk.width <= left_pane_right + 0.5,
-        "left pane device card overflowed split pane (disk={left_disk:?}, pane=[{left_pane_left}, {left_pane_right}])"
-    );
+    assert_computer_split_bounds(&driver, true, 760.0, false);
 }
 
 #[test]

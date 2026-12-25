@@ -93,6 +93,35 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 zeroize = { version = "1.8", features = ["derive"] }
 zvariant = "5"
 
+[workspace.lints.rust]
+# Denied so the libc/FFI and sandbox modules can document why they need it.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+# Applications: #[must_use] on every getter says nothing the type does not.
+must_use_candidate = "allow"
+# Internal workspace crates do not document error and panic sections on every pub fn.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# Pixel and layout arithmetic converts between integer and float all the time.
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# Colors read best as 0xRRGGBB.
+unreadable_literal = "allow"
+# Flags mirror what settings, D-Bus properties and protocol events report, one by one.
+struct_excessive_bools = "allow"
+# Fields are named for what they hold, as the protocols name their states.
+struct_field_names = "allow"
+
 [package]
 name = "spiral-core"
 version.workspace = true
@@ -154,6 +183,9 @@ zbus.workspace = true
 fluent-syntax = "0.12"
 meridian-toolkit = { version = "0.8.3", features = ["testing"] }
 tempfile = "3.27"
+
+[lints]
+workspace = true
 
 [profile.dev]
 debug = "line-tables-only"

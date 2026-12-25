@@ -1,6 +1,6 @@
 //! What a picture says: its size, from the header where it can, and its EXIF.
 
-use super::*;
+use super::Path;
 
 pub(super) fn probe_image(path: &Path, raw: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
@@ -10,7 +10,7 @@ pub(super) fn probe_image(path: &Path, raw: bool) -> Vec<(&'static str, String)>
     let field = |number: u16| {
         blocks
             .iter()
-            .flat_map(|e| e.fields())
+            .flat_map(exif::Exif::fields)
             .find(|f| {
                 f.tag.number() == number
                     && f.tag.context() != exif::Context::Gps
@@ -27,8 +27,8 @@ pub(super) fn probe_image(path: &Path, raw: bool) -> Vec<(&'static str, String)>
     };
     let number = |tag| {
         match field(tag) {
-            Some(exif::Value::Rational(v)) => v.first().map(|r| r.to_f64()),
-            Some(exif::Value::SRational(v)) => v.first().map(|r| r.to_f64()),
+            Some(exif::Value::Rational(v)) => v.first().map(exif::Rational::to_f64),
+            Some(exif::Value::SRational(v)) => v.first().map(exif::SRational::to_f64),
             Some(v) => v.get_uint(0).map(f64::from),
             None => None,
         }
@@ -324,9 +324,10 @@ pub(super) fn iso8601(date: &exif::DateTime) -> String {
         date.year, date.month, date.day, date.hour, date.minute, date.second
     );
     if let Some(offset) = date.offset {
+        use std::fmt::Write;
         let sign = if offset < 0 { '-' } else { '+' };
         let minutes = offset.unsigned_abs();
-        out.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
+        let _ = write!(out, "{sign}{:02}:{:02}", minutes / 60, minutes % 60);
     }
     out
 }

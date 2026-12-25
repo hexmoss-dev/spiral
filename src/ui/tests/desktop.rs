@@ -3,12 +3,14 @@ use super::{driven, driven_as, test_luks_device};
 use crate::ui::state::{DesktopOutput, Dropped};
 use meridian_toolkit::DropAction;
 
-#[test]
-fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let kept = state.path().to_path_buf();
-    let (mut driver, wid) = driven_as(dir.path(), &["a"], move |app| {
+fn desktop_driver(
+    dir: &Path,
+    kept: &Path,
+    files: &[&str],
+    configure: impl FnOnce(&mut SpiralApp) + 'static,
+) -> (meridian_toolkit::testing::Driver<SpiralApp>, WindowId) {
+    let kept = kept.to_path_buf();
+    driven_as(dir, files, move |app| {
         app.windows[0].kind = WindowKind::Desktop;
         let output = DesktopOutput {
             name: "HEADLESS-1".to_owned(),
@@ -18,69 +20,71 @@ fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own(
             width: 1280,
             height: 800,
         };
-        let mut desktop = desktop::Desktop::new(
+        app.desktop = Some(desktop::Desktop::new(
             app.windows[0].id,
             vec![output],
             crate::desktop::displays::Displays::open(&kept.join("displays")),
             crate::desktop::positions::Positions::open(&kept.join("positions")),
-        );
-        let place = |id: &str, location| crate::desktop::specials::SpecialItem {
-            id: id.to_owned(),
-            label: id.to_owned(),
-            icon_name: String::new(),
-            location: Some(location),
-            dimmed: false,
-            locked: false,
-            removable: false,
-            spinning: false,
-            device_id: None,
-        };
-        desktop.specials = vec![
-            place("home", Location::home()),
-            place("trash", Location::Trash),
-        ];
-        app.desktop = Some(desktop);
+        ));
+        configure(app);
+    })
+}
+
+fn desktop_on(message: Message) -> Message {
+    Message::DesktopOn("HEADLESS-1".to_owned(), Box::new(message))
+}
+
+fn desktop_chosen_files(driver: &mut meridian_toolkit::testing::Driver<SpiralApp>) -> Vec<usize> {
+    driver.with(|app| app.windows[0].pane().selection.chosen().collect())
+}
+
+fn desktop_chosen_places(driver: &mut meridian_toolkit::testing::Driver<SpiralApp>) -> Vec<String> {
+    let mut chosen: Vec<String> = driver.with(|app| {
+        app.desktop
+            .as_ref()
+            .unwrap()
+            .chosen
+            .iter()
+            .cloned()
+            .collect()
     });
-    let on = |message| Message::DesktopOn("HEADLESS-1".to_owned(), Box::new(message));
-    let chosen = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| -> Vec<usize> {
-        driver.with(|app| app.windows[0].pane().selection.chosen().collect())
-    };
-    let places = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>| {
-        let mut chosen: Vec<String> = driver.with(|app| {
-            app.desktop
-                .as_ref()
-                .unwrap()
-                .chosen
-                .iter()
-                .cloned()
-                .collect()
-        });
-        chosen.sort();
-        chosen
-    };
+    chosen.sort();
+    chosen
+}
+
+fn assert_desktop_place_selection_and_menus(
+    driver: &mut meridian_toolkit::testing::Driver<SpiralApp>,
+    wid: WindowId,
+    dir: &Path,
+) {
     let ctrl = Modifiers {
         control: true,
         ..Modifiers::default()
     };
 
-    driver.send(on(Message::ItemClick(wid, 0, 0, Modifiers::default())));
+    driver.send(desktop_on(Message::ItemClick(
+        wid,
+        0,
+        0,
+        Modifiers::default(),
+    )));
     driver.send(Message::DesktopSpecialClick(
         wid,
         "home".to_owned(),
         Modifiers::default(),
     ));
-    assert_eq!(places(&mut driver), ["home"]);
+    assert_eq!(desktop_chosen_places(driver), ["home"]);
     assert_eq!(
-        chosen(&mut driver),
+        desktop_chosen_files(driver),
         Vec::<usize>::new(),
         "a place pressed alone"
     );
     driver.send(Message::DesktopSpecialClick(wid, "trash".to_owned(), ctrl));
     driver.send(Message::DesktopSpecialClick(wid, "home".to_owned(), ctrl));
-    assert_eq!(places(&mut driver), ["trash"]);
-    driver.send(on(Message::ItemClick(wid, 0, 0, ctrl)));
+    assert_eq!(desktop_chosen_places(driver), ["trash"]);
+    driver.send(desktop_on(Message::ItemClick(wid, 0, 0, ctrl)));
     assert_eq!(
-        (places(&mut driver), chosen(&mut driver)),
+        (desktop_chosen_places(driver), desktop_chosen_files(driver)),
         (vec!["trash".to_owned()], vec![0])
     );
 
@@ -91,12 +95,17 @@ fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own(
     ));
     let menu = driver.with(|app| app.windows[0].context_menu.clone());
     assert!(
-        matches!(menu, Some(ContextMenu::Item { ref paths, .. }) if paths == &[dir.path().join("a")]),
+        matches!(menu, Some(ContextMenu::Item { ref paths, .. }) if paths == &[dir.join("a")]),
         "the files' menu while files are chosen too: {menu:?}"
     );
-    driver.send(on(Message::ItemClick(wid, 0, 0, Modifiers::default())));
+    driver.send(desktop_on(Message::ItemClick(
+        wid,
+        0,
+        0,
+        Modifiers::default(),
+    )));
     assert_eq!(
-        places(&mut driver),
+        desktop_chosen_places(driver),
         Vec::<String>::new(),
         "a file pressed alone"
     );
@@ -110,15 +119,25 @@ fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own(
         matches!(menu, Some(ContextMenu::DesktopPlace { ref special, .. }) if special.id == "trash"),
         "{menu:?}"
     );
-    assert_eq!(chosen(&mut driver), Vec::<usize>::new());
+    assert_eq!(desktop_chosen_files(driver), Vec::<usize>::new());
+}
 
-    driver.send(on(Message::SelectAll(wid)));
+fn assert_desktop_place_stepping_and_band(
+    driver: &mut meridian_toolkit::testing::Driver<SpiralApp>,
+    wid: WindowId,
+) {
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+
+    driver.send(desktop_on(Message::SelectAll(wid)));
     assert_eq!(
-        (places(&mut driver), chosen(&mut driver)),
+        (desktop_chosen_places(driver), desktop_chosen_files(driver)),
         (vec!["home".to_owned(), "trash".to_owned()], vec![0])
     );
-    driver.send(on(Message::ClearSelection(wid)));
-    assert_eq!(places(&mut driver), Vec::<String>::new());
+    driver.send(desktop_on(Message::ClearSelection(wid)));
+    assert_eq!(desktop_chosen_places(driver), Vec::<String>::new());
 
     driver.send(Message::DesktopSpecialClick(
         wid,
@@ -126,24 +145,28 @@ fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own(
         Modifiers::default(),
     ));
     driver.send(Message::DesktopStep(wid, (0.0, 1.0), false));
-    assert_eq!(places(&mut driver), ["trash"], "the icon under it");
+    assert_eq!(
+        desktop_chosen_places(driver),
+        ["trash"],
+        "the icon under it"
+    );
     driver.send(Message::DesktopStep(wid, (0.0, 1.0), true));
     assert_eq!(
-        (places(&mut driver), chosen(&mut driver)),
+        (desktop_chosen_places(driver), desktop_chosen_files(driver)),
         (vec!["trash".to_owned()], vec![0]),
         "Shift adds the next"
     );
     driver.send(Message::DesktopStep(wid, (0.0, 1.0), false));
-    assert_eq!(chosen(&mut driver), [0], "none further down");
-    driver.send(on(Message::ClearSelection(wid)));
+    assert_eq!(desktop_chosen_files(driver), [0], "none further down");
+    driver.send(desktop_on(Message::ClearSelection(wid)));
     driver.send(Message::DesktopType(wid, "A".to_owned()));
     assert_eq!(
-        (places(&mut driver), chosen(&mut driver)),
+        (desktop_chosen_places(driver), desktop_chosen_files(driver)),
         (Vec::<String>::new(), vec![0])
     );
 
     let band = |phase, keys| {
-        on(Message::DesktopBand(
+        desktop_on(Message::DesktopBand(
             wid,
             DragStep {
                 phase,
@@ -160,7 +183,7 @@ fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own(
     driver.send(band(meridian_toolkit::DragPhase::Began, ctrl));
     driver.send(band(meridian_toolkit::DragPhase::Ended, ctrl));
     assert_eq!(
-        (places(&mut driver), chosen(&mut driver)),
+        (desktop_chosen_places(driver), desktop_chosen_files(driver)),
         (vec!["trash".to_owned()], vec![0]),
         "kept with Ctrl"
     );
@@ -169,15 +192,100 @@ fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own(
         Modifiers::default(),
     ));
     assert_eq!(
-        (places(&mut driver), chosen(&mut driver)),
+        (desktop_chosen_places(driver), desktop_chosen_files(driver)),
         (Vec::<String>::new(), Vec::new()),
         "replaced without"
     );
+}
 
-    let saved = || fs::read_to_string(state.path().join("positions")).unwrap_or_default();
+fn assert_desktop_file_and_mixed_drag(
+    driver: &mut meridian_toolkit::testing::Driver<SpiralApp>,
+    wid: WindowId,
+    dir: &Path,
+    positions_path: &Path,
+) {
+    // Dragging an unselected desktop file while "trash" is selected must not move "trash".
+    let before_file_drag = fs::read_to_string(positions_path).unwrap_or_default();
+    let file_a = dir.join("a");
+    let file_uri = uri_of_path(&file_a);
+    driver.send(desktop_on(Message::DragBegan(
+        wid,
+        (100.0, 320.0),
+        Rc::from([file_uri.clone()]),
+    )));
+    driver.send(desktop_on(Message::DropFiles(Box::new(Dropped {
+        win: wid,
+        dest: Location::Path(dir.to_path_buf()),
+        uris: vec![file_uri.clone()],
+        action: DropAction::Move,
+        at: (460.0, 320.0),
+    }))));
+    let after_file_drag = fs::read_to_string(positions_path).unwrap_or_default();
+    let trash_line = |text: &str| {
+        text.lines()
+            .find(|line| line.contains("trash"))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        trash_line(&after_file_drag),
+        trash_line(&before_file_drag),
+        "dragging an unselected desktop file must not move chosen special icons"
+    );
+
+    // Mixed file + special selection dims both files and specials while dragging
+    // and clears both sets cleanly on refusal.
+    driver.send(desktop_on(Message::SelectAll(wid)));
+    driver.send(desktop_on(Message::DragBegan(
+        wid,
+        (40.0, 40.0),
+        Rc::from([file_uri.clone()]),
+    )));
+    assert!(driver.with(|app| {
+        let desktop = app.desktop.as_ref().unwrap();
+        app.dragging_uris().contains(&file_uri)
+            && desktop.dragging_specials.contains("home")
+            && desktop.dragging_specials.contains("trash")
+            && desktop.grabbed.is_some()
+    }));
+    driver.send(desktop_on(Message::DragEnded(wid, true)));
+    assert!(driver.with(|app| {
+        let desktop = app.desktop.as_ref().unwrap();
+        app.dragging_uris().is_empty()
+            && desktop.dragging_specials.is_empty()
+            && desktop.grabbed.is_none()
+    }));
+}
+
+#[test]
+fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (mut driver, wid) = desktop_driver(dir.path(), state.path(), &["a"], |app| {
+        let place = |id: &str, location| crate::desktop::specials::SpecialItem {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            icon_name: String::new(),
+            location: Some(location),
+            dimmed: false,
+            locked: false,
+            removable: false,
+            spinning: false,
+            device_id: None,
+        };
+        app.desktop.as_mut().unwrap().specials = vec![
+            place("home", Location::home()),
+            place("trash", Location::Trash),
+        ];
+    });
+
+    assert_desktop_place_selection_and_menus(&mut driver, wid, dir.path());
+    assert_desktop_place_stepping_and_band(&mut driver, wid);
+
+    let positions_path = state.path().join("positions");
+    let saved = || fs::read_to_string(&positions_path).unwrap_or_default();
     let before = saved();
     let drag = |phase, (x, y)| {
-        on(Message::DesktopPlaceDrag(
+        desktop_on(Message::DesktopPlaceDrag(
             wid,
             "trash".to_owned(),
             DragStep {
@@ -207,65 +315,16 @@ fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own(
         "a drag ending off the desktop moves nothing"
     );
     driver.send(drag(meridian_toolkit::DragPhase::Began, began));
-    driver.send(on(Message::DesktopPlacesDropped(wid, (60.0, 60.0))));
+    driver.send(desktop_on(Message::DesktopPlacesDropped(wid, (60.0, 60.0))));
     driver.send(drag(meridian_toolkit::DragPhase::Ended, (60.0, 60.0)));
-    assert_eq!(places(&mut driver), ["trash"]);
+    assert_eq!(desktop_chosen_places(&mut driver), ["trash"]);
     assert!(
         saved() != before && saved().contains("trash"),
         "let go on the desktop: {}",
         saved()
     );
 
-    // Dragging an unselected desktop file while "trash" is selected must not move "trash".
-    let before_file_drag = saved();
-    let file_a = dir.path().join("a");
-    let file_uri = uri_of_path(&file_a);
-    driver.send(on(Message::DragBegan(
-        wid,
-        (100.0, 320.0),
-        Rc::from([file_uri.clone()]),
-    )));
-    driver.send(on(Message::DropFiles(Box::new(Dropped {
-        win: wid,
-        dest: Location::Path(dir.path().to_path_buf()),
-        uris: vec![file_uri.clone()],
-        action: DropAction::Move,
-        at: (460.0, 320.0),
-    }))));
-    let after_file_drag = saved();
-    let trash_line = |text: &str| {
-        text.lines()
-            .find(|line| line.contains("trash"))
-            .map(str::to_owned)
-    };
-    assert_eq!(
-        trash_line(&after_file_drag),
-        trash_line(&before_file_drag),
-        "dragging an unselected desktop file must not move chosen special icons"
-    );
-
-    // Mixed file + special selection dims both files and specials while dragging
-    // and clears both sets cleanly on refusal.
-    driver.send(on(Message::SelectAll(wid)));
-    driver.send(on(Message::DragBegan(
-        wid,
-        (40.0, 40.0),
-        Rc::from([file_uri.clone()]),
-    )));
-    assert!(driver.with(|app| {
-        let desktop = app.desktop.as_ref().unwrap();
-        app.dragging_uris().contains(&file_uri)
-            && desktop.dragging_specials.contains("home")
-            && desktop.dragging_specials.contains("trash")
-            && desktop.grabbed.is_some()
-    }));
-    driver.send(on(Message::DragEnded(wid, true)));
-    assert!(driver.with(|app| {
-        let desktop = app.desktop.as_ref().unwrap();
-        app.dragging_uris().is_empty()
-            && desktop.dragging_specials.is_empty()
-            && desktop.grabbed.is_none()
-    }));
+    assert_desktop_file_and_mixed_drag(&mut driver, wid, dir.path(), &positions_path);
 }
 
 #[test]
@@ -529,30 +588,8 @@ fn desktop_parts_returns_titled_cards_and_overlay_toast() {
     assert!(driver.with(|app| app.desktop.as_ref().and_then(|d| d.preview_size).is_none()));
 }
 
-#[test]
-fn desktop_specials_sync_from_devices_and_drive_menu_always_shows_actions() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let kept = state.path().to_path_buf();
-    let (mut driver, wid) = driven_as(dir.path(), &["note.txt"], move |app| {
-        app.windows[0].kind = WindowKind::Desktop;
-        let output = DesktopOutput {
-            name: "HEADLESS-1".to_owned(),
-            description: String::new(),
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 800,
-        };
-        app.desktop = Some(desktop::Desktop::new(
-            app.windows[0].id,
-            vec![output],
-            crate::desktop::displays::Displays::open(&kept.join("displays")),
-            crate::desktop::positions::Positions::open(&kept.join("positions")),
-        ));
-    });
-
-    let make = |id: &str, mounted: bool, encrypted: bool, siblings: bool| DiskDevice {
+fn sample_usb_device(id: &str, mounted: bool, encrypted: bool, siblings: bool) -> DiskDevice {
+    DiskDevice {
         id: id.to_owned(),
         object_path: Some(format!("/org/freedesktop/UDisks2/block_devices/{id}")),
         drive_path: Some("/org/freedesktop/UDisks2/drives/usb".to_owned()),
@@ -577,12 +614,19 @@ fn desktop_specials_sync_from_devices_and_drive_menu_always_shows_actions() {
         remote_uri: None,
         is_saved_server: false,
         subtitle: None,
-    };
+    }
+}
 
-    let usb_mounted = make("usb1", true, false, false);
-    let usb_siblings = make("usb2", true, false, true);
-    let usb_unmounted = make("usb3", false, false, false);
-    let usb_locked = make("luks1", false, true, false);
+#[test]
+fn desktop_specials_sync_from_devices_and_drive_menu_always_shows_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (mut driver, wid) = desktop_driver(dir.path(), state.path(), &["note.txt"], |_| {});
+
+    let usb_mounted = sample_usb_device("usb1", true, false, false);
+    let usb_siblings = sample_usb_device("usb2", true, false, true);
+    let usb_unmounted = sample_usb_device("usb3", false, false, false);
+    let usb_locked = sample_usb_device("luks1", false, true, false);
     let generation = driver.with(|app| app.devices_generation);
     driver.send(Message::DevicesRefreshed(
         generation,
@@ -663,41 +707,28 @@ fn desktop_specials_sync_from_devices_and_drive_menu_always_shows_actions() {
 fn desktop_window_renders_named_lock_toast_and_tracks_busy_spinner() {
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let state_dir = state.path().to_path_buf();
     let locked_dev = test_luks_device("Vault", false, true, false);
     let obj_path = locked_dev.object_path.clone().unwrap();
     let dev_clone = locked_dev.clone();
 
-    let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
-        app.windows[0].kind = WindowKind::Desktop;
+    let (mut driver, wid) = desktop_driver(dir.path(), state.path(), &[], move |app| {
         app.devices = Rc::new(vec![dev_clone]);
-        app.desktop = Some(desktop::Desktop::new(
-            app.windows[0].id,
-            vec![DesktopOutput {
-                name: "HEADLESS-1".to_owned(),
-                description: String::new(),
-                x: 0,
-                y: 0,
-                width: 1280,
-                height: 800,
-            }],
-            crate::desktop::displays::Displays::open(&state_dir.join("displays")),
-            crate::desktop::positions::Positions::open(&state_dir.join("positions")),
-        ));
         app.sync_desktop_specials();
     });
 
-    driver.with(|app| {
-        let special = app
-            .desktop
-            .as_ref()
-            .unwrap()
-            .specials
-            .iter()
-            .find(|item| item.label == "Vault")
-            .expect("Vault desktop icon");
-        assert!(!special.spinning);
-    });
+    let vault_spinning = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        driver.with(|app| {
+            app.desktop
+                .as_ref()
+                .unwrap()
+                .specials
+                .iter()
+                .find(|item| item.label == "Vault")
+                .expect("Vault desktop icon")
+                .spinning
+        })
+    };
+    assert!(!vault_spinning(&driver));
 
     // Locking emits a visibly rendered overlay toast on WindowKind::Desktop.
     let unlocked_dev = test_luks_device("Vault", true, false, false);
@@ -728,39 +759,14 @@ fn desktop_window_renders_named_lock_toast_and_tracks_busy_spinner() {
     });
 
     // Verify desktop spinner flag is rendered when busy and cleared on completion.
-    let state_dir2 = state.path().to_path_buf();
     let dev_clone2 = locked_dev.clone();
     let obj_clone = obj_path.clone();
     drop(driver);
-    let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
-        app.windows[0].kind = WindowKind::Desktop;
+    let (mut driver, wid) = desktop_driver(dir.path(), state.path(), &[], move |app| {
         app.devices = Rc::new(vec![dev_clone2]);
-        app.desktop = Some(desktop::Desktop::new(
-            app.windows[0].id,
-            vec![DesktopOutput {
-                name: "HEADLESS-1".to_owned(),
-                description: String::new(),
-                x: 0,
-                y: 0,
-                width: 1280,
-                height: 800,
-            }],
-            crate::desktop::displays::Displays::open(&state_dir2.join("displays")),
-            crate::desktop::positions::Positions::open(&state_dir2.join("positions")),
-        ));
         app.set_device_busy(obj_clone, disks::DeviceOp::Mounting);
     });
-    driver.with(|app| {
-        let special = app
-            .desktop
-            .as_ref()
-            .unwrap()
-            .specials
-            .iter()
-            .find(|item| item.label == "Vault")
-            .expect("Vault desktop icon");
-        assert!(special.spinning);
-    });
+    assert!(vault_spinning(&driver));
 
     driver.send(Message::DesktopDeviceMounted(
         wid,
@@ -768,18 +774,8 @@ fn desktop_window_renders_named_lock_toast_and_tracks_busy_spinner() {
         false,
         Err("mount failed".into()),
     ));
-    driver.with(|app| {
-        assert!(!app.busy_devices.contains_key(&obj_path));
-        let special = app
-            .desktop
-            .as_ref()
-            .unwrap()
-            .specials
-            .iter()
-            .find(|item| item.label == "Vault")
-            .expect("Vault desktop icon");
-        assert!(!special.spinning);
-    });
+    assert!(!driver.with(|app| app.busy_devices.contains_key(&obj_path)));
+    assert!(!vault_spinning(&driver));
     assert!(driver.shows("mount failed"));
 }
 

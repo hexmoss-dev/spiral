@@ -2,6 +2,7 @@
 //! and external drives derived directly from the live `devices` list.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 use crate::disks::{DeviceGroup, DeviceOp, DiskDevice};
 use crate::location::Location;
@@ -66,10 +67,10 @@ impl SpecialItem {
     }
 }
 
-pub fn from_devices(
+pub fn from_devices<S: BuildHasher>(
     devices: &[DiskDevice],
     trash_full: bool,
-    busy: &HashMap<String, DeviceOp>,
+    busy: &HashMap<String, DeviceOp, S>,
 ) -> Vec<SpecialItem> {
     from_devices_with_prefs_and_busy(devices, trash_full, &crate::prefs::desktop(), busy)
 }
@@ -80,14 +81,19 @@ pub fn from_devices_with_prefs(
     trash_full: bool,
     prefs: &DesktopPrefs,
 ) -> Vec<SpecialItem> {
-    from_devices_with_prefs_and_busy(devices, trash_full, prefs, &HashMap::new())
+    from_devices_with_prefs_and_busy(
+        devices,
+        trash_full,
+        prefs,
+        &HashMap::<String, DeviceOp>::new(),
+    )
 }
 
-pub fn from_devices_with_prefs_and_busy(
+pub fn from_devices_with_prefs_and_busy<S: BuildHasher>(
     devices: &[DiskDevice],
     trash_full: bool,
     prefs: &DesktopPrefs,
-    busy: &HashMap<String, DeviceOp>,
+    busy: &HashMap<String, DeviceOp, S>,
 ) -> Vec<SpecialItem> {
     let mut items = Vec::new();
     if prefs.show_home {

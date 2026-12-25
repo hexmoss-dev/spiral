@@ -300,7 +300,7 @@ fn split_panes(
 
 /// Build the main content area of a window (floating tab strip + single or split panes),
 /// showing the tab strip when more than one tab is open or `tab_drag.taking` is true.
-pub fn build_content(
+pub(crate) fn build_content(
     win: &WindowState,
     devices: &Rc<Vec<DiskDevice>>,
     busy_devices: &Rc<HashMap<String, DeviceOp>>,
@@ -483,7 +483,7 @@ fn render_computer_pane(key: &ComputerKey) -> View<Message> {
             top: key.top_clearance,
             bottom: key.bottom_clearance,
         },
-        actions,
+        &actions,
     )
     .focusable(true)
     .focus_within()
@@ -1216,23 +1216,7 @@ impl GridTiles {
         self.tile_with_drag_preview(idx, None)
     }
 
-    /// The tile of the file at `idx`, using `custom_pile` for its multi-item
-    /// drag preview when chosen.
-    pub(crate) fn tile_with_drag_preview(
-        &self,
-        idx: usize,
-        custom_pile: Option<DragPreviewFn>,
-    ) -> View<Message> {
-        let Some(entry) = self.entries.get(idx) else {
-            return empty();
-        };
-        let (win_id, pane_idx, zoom) = (self.win_id, self.pane_idx, self.zoom);
-        let (cell_w, cell_h) = self.cell;
-        let chosen = self.selection.is_chosen(idx);
-        let thumb = view_thumbnail(entry, idx, self.thumbnails, &self.thumbnail_store);
-        let icon_area =
-            file_icon(entry, thumb.as_deref(), zoom, 8.0).align(Align::Center, Align::Center);
-
+    fn tile_badges(&self, entry: &FileEntry, chosen: bool) -> Vec<View<Message>> {
         let mut badges: Vec<View<Message>> = Vec::new();
         if entry.is_starred {
             badges.push(
@@ -1258,36 +1242,18 @@ impl GridTiles {
                     .margin(Insets::all(2.0)),
             );
         }
+        badges
+    }
 
-        let icon_box = overlay![icon_area, ..badges]
-            .min_size(zoom, zoom)
-            .max_width(zoom)
-            .max_height(zoom);
-        let icon_box = tile_icon_row(icon_box.into(), entry, self.show_tags);
-
-        let tile_pad = grid_tile_padding();
-        let text_width = cell_w - 2.0 * tile_pad;
-        let alone = self.alone == Some(idx);
-        let truncates = may_truncate(&entry.display_name, text_width);
-        let overflowing = self.on_wallpaper && alone && truncates;
-        let (wp_ink, wp_shadow) = wallpaper_ink(self.wallpaper_light);
-        let name_lbl = label(entry.display_name.clone());
-        let name_lbl = if alone {
-            name_lbl.wrap()
-        } else {
-            name_lbl.ellipsize_in_middle().max_lines(2)
-        }
-        .centered()
-        .max_text_width(text_width);
-        let name_lbl = if self.on_wallpaper && !overflowing {
-            name_lbl.color(wp_ink).drop_shadow(wp_shadow)
-        } else {
-            name_lbl
-        }
-        .align(Align::Center, Align::Start);
-
-        let cap_views: Vec<View<Message>> = self
-            .captions
+    fn tile_captions(
+        &self,
+        entry: &FileEntry,
+        text_width: f32,
+        overflowing: bool,
+        wp_ink: [f32; 4],
+        wp_shadow: meridian_canvas::DropShadow,
+    ) -> Vec<View<Message>> {
+        self.captions
             .iter()
             .filter_map(|cap| entry.caption(cap, self.clock_24h))
             .map(|text| {
@@ -1303,12 +1269,40 @@ impl GridTiles {
                 };
                 caption.align(Align::Center, Align::Start).into()
             })
-            .collect();
+            .collect()
+    }
 
-        let inner = column![icon_box, name_lbl, ..cap_views]
-            .spacing(4.0)
-            .margin(Insets::all(tile_pad));
+    fn tile_name_label(
+        &self,
+        entry: &FileEntry,
+        alone: bool,
+        text_width: f32,
+        overflowing: bool,
+        wp_ink: [f32; 4],
+        wp_shadow: meridian_canvas::DropShadow,
+    ) -> View<Message> {
+        let name_lbl = label(entry.display_name.clone());
+        let name_lbl = if alone {
+            name_lbl.wrap()
+        } else {
+            name_lbl.ellipsize_in_middle().max_lines(2)
+        }
+        .centered()
+        .max_text_width(text_width);
+        let name_lbl = if self.on_wallpaper && !overflowing {
+            name_lbl.color(wp_ink).drop_shadow(wp_shadow)
+        } else {
+            name_lbl
+        };
+        name_lbl.align(Align::Center, Align::Start).into()
+    }
 
+    fn tile_drag_preview(
+        &self,
+        idx: usize,
+        chosen: bool,
+        custom_pile: Option<DragPreviewFn>,
+    ) -> impl Fn(&DragPreview) -> View<Message> + 'static {
         let gathered = if chosen && !self.selection.is_empty() {
             self.selection.len()
         } else {
@@ -1317,11 +1311,7 @@ impl GridTiles {
         let drag_entries = Rc::clone(&self.entries);
         let drag_selection = Rc::clone(&self.selection);
         let drag_thumbs = self.thumbnail_store.clone();
-        let event_entries = Rc::clone(&self.entries);
-        let event_selection = Rc::clone(&self.selection);
-        let carry_entries = Rc::clone(&self.entries);
-        let carry_selection = Rc::clone(&self.selection);
-        let drag_icon = move |preview: &DragPreview| -> View<Message> {
+        move |preview: &DragPreview| -> View<Message> {
             if chosen && let Some(custom) = &custom_pile {
                 custom(preview)
             } else {
@@ -1334,7 +1324,52 @@ impl GridTiles {
                     gathered,
                 )
             }
+        }
+    }
+
+    /// The tile of the file at `idx`, using `custom_pile` for its multi-item
+    /// drag preview when chosen.
+    pub(crate) fn tile_with_drag_preview(
+        &self,
+        idx: usize,
+        custom_pile: Option<DragPreviewFn>,
+    ) -> View<Message> {
+        let Some(entry) = self.entries.get(idx) else {
+            return empty();
         };
+        let (win_id, pane_idx, zoom) = (self.win_id, self.pane_idx, self.zoom);
+        let (cell_w, cell_h) = self.cell;
+        let chosen = self.selection.is_chosen(idx);
+        let thumb = view_thumbnail(entry, idx, self.thumbnails, &self.thumbnail_store);
+        let icon_area =
+            file_icon(entry, thumb.as_deref(), zoom, 8.0).align(Align::Center, Align::Center);
+        let badges = self.tile_badges(entry, chosen);
+
+        let icon_box = overlay![icon_area, ..badges]
+            .min_size(zoom, zoom)
+            .max_width(zoom)
+            .max_height(zoom);
+        let icon_box = tile_icon_row(icon_box.into(), entry, self.show_tags);
+
+        let tile_pad = grid_tile_padding();
+        let text_width = cell_w - 2.0 * tile_pad;
+        let alone = self.alone == Some(idx);
+        let truncates = may_truncate(&entry.display_name, text_width);
+        let overflowing = self.on_wallpaper && alone && truncates;
+        let (wp_ink, wp_shadow) = wallpaper_ink(self.wallpaper_light);
+        let name_lbl =
+            self.tile_name_label(entry, alone, text_width, overflowing, wp_ink, wp_shadow);
+        let cap_views = self.tile_captions(entry, text_width, overflowing, wp_ink, wp_shadow);
+
+        let inner = column![icon_box, name_lbl, ..cap_views]
+            .spacing(4.0)
+            .margin(Insets::all(tile_pad));
+
+        let event_entries = Rc::clone(&self.entries);
+        let event_selection = Rc::clone(&self.selection);
+        let carry_entries = Rc::clone(&self.entries);
+        let carry_selection = Rc::clone(&self.selection);
+        let drag_icon = self.tile_drag_preview(idx, chosen, custom_pile);
         let base = overlay![inner]
             .min_size(grid_tile_min_width(zoom), 0.0)
             .radius(12.0)
@@ -2608,6 +2643,130 @@ fn strip_scroll(
 
 /// A folder beside the one being viewed: a press on a folder in it goes
 /// there, and on a file goes to the folder it is in and chooses it.
+struct StripColumnRowCtx {
+    win_id: WindowId,
+    pane_idx: usize,
+    dir: PathBuf,
+    entries: Rc<Vec<FileEntry>>,
+    marked: Option<usize>,
+    style: StripRowStyle,
+    cut: Rc<HashSet<String>>,
+    dragging: Rc<HashSet<String>>,
+    thumbnail_store: crate::thumbnails::ThumbnailStore,
+}
+
+impl StripColumnRowCtx {
+    fn drag_preview(&self, at: usize) -> impl Fn(&DragPreview) -> View<Message> + 'static {
+        let drag_entries = Rc::clone(&self.entries);
+        let drag_thumbs = self.thumbnail_store.clone();
+        let show_thumbnails = self.style.thumbnails;
+        move |preview| {
+            drag_entries.get(at).map_or_else(empty, |e| {
+                let thumb = show_thumbnails
+                    .then(|| drag_thumbs.thumbnail_for(e))
+                    .flatten();
+                drag::single_card(
+                    file_icon(
+                        e,
+                        thumb.as_deref(),
+                        drag::CARD_ICON_SIDE,
+                        drag::CARD_ICON_RADIUS,
+                    ),
+                    preview,
+                )
+            })
+        }
+    }
+
+    fn row(&self, at: usize) -> View<Message> {
+        let Some(entry) = self.entries.get(at) else {
+            return empty();
+        };
+        let win_id = self.win_id;
+        let pane_idx = self.pane_idx;
+        let chosen = self.marked == Some(at);
+        let pressed = if entry.is_dir {
+            Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()))
+        } else {
+            Message::NavigateChoosing(
+                win_id,
+                pane_idx,
+                Location::Path(self.dir.clone()),
+                entry.path.clone(),
+            )
+        };
+        let event_entries = Rc::clone(&self.entries);
+        let carry_entries = Rc::clone(&self.entries);
+        let menu_dir = self.dir.clone();
+        let menu_path = entry.path.clone();
+        let finger_dir = self.dir.clone();
+        let finger_path = entry.path.clone();
+        let row = washed_tile(
+            strip_row(entry, at, chosen, self.style, &self.thumbnail_store).selected(chosen),
+            chosen,
+        )
+        .on_press(pressed)
+        .on_secondary_press(move |x, y| {
+            Message::OpenStripMenu(Box::new(StripMenuTarget {
+                win: win_id,
+                pane: pane_idx,
+                dir: menu_dir.clone(),
+                item: Some(menu_path.clone()),
+                at: (x, y),
+                by_finger: false,
+            }))
+        })
+        .on_finger_menu(move |x, y| {
+            Message::OpenStripMenu(Box::new(StripMenuTarget {
+                win: win_id,
+                pane: pane_idx,
+                dir: finger_dir.clone(),
+                item: Some(finger_path.clone()),
+                at: (x, y),
+                by_finger: true,
+            }))
+        })
+        .on_drag(move |drag| {
+            file_drag_event_lazy(win_id, &drag, || {
+                event_entries
+                    .get(at)
+                    .map(FileEntry::uri)
+                    .into_iter()
+                    .collect()
+            })
+        });
+        let mut row = attach_draggable_files(
+            row,
+            move || {
+                carry_entries
+                    .get(at)
+                    .map(FileEntry::uri)
+                    .into_iter()
+                    .collect()
+            },
+            self.drag_preview(at),
+        )
+        .accessible_name(entry.display_name.clone());
+        if entry.is_dir {
+            let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
+            row = row.on_middle_press(Message::NewTab(
+                win_id,
+                Some(Location::Path(entry.path.clone())),
+            ));
+            row = drop_highlight(takes_files(
+                row,
+                win_id,
+                Location::Path(entry.path.clone()),
+                Some(opens),
+            ));
+        }
+        if let Some(opacity) = entry_opacity(&self.cut, &self.dragging, entry) {
+            row = row.opacity(opacity);
+        }
+        row.key(entry.path.clone())
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "column builder forwards window, pane, icon, chrome, and file marks"
@@ -2625,133 +2784,30 @@ fn strip_column(
     let entries: Rc<Vec<FileEntry>> = column
         .entries
         .as_ref()
-        .map(Rc::clone)
-        .unwrap_or_else(|| Rc::new(Vec::new()));
+        .map_or_else(|| Rc::new(Vec::new()), Rc::clone);
     let marked = mark.and_then(|mark| entries.iter().position(|entry| entry.path == mark));
     let dir = column.dir.clone();
-    let thumbnails = crate::prefs::thumbnails_for(&Location::Path(dir.clone()));
-    let show_tags = crate::prefs::use_tags();
-    let cut = Rc::clone(marks.cut);
-    let dragging = Rc::clone(marks.dragging);
-    let thumbnail_store = marks.thumbnails.clone();
-    let rows = lazy_grid(
-        1,
-        entries.len(),
-        (0.0, strip_row_height(icon_size)),
-        move |at| {
-            let Some(entry) = entries.get(at) else {
-                return empty();
-            };
-            let chosen = marked == Some(at);
-            let pressed = if entry.is_dir {
-                Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()))
-            } else {
-                Message::NavigateChoosing(
-                    win_id,
-                    pane_idx,
-                    Location::Path(dir.clone()),
-                    entry.path.clone(),
-                )
-            };
-            let drag_entries = Rc::clone(&entries);
-            let drag_thumbs = thumbnail_store.clone();
-            let event_entries = Rc::clone(&entries);
-            let carry_entries = Rc::clone(&entries);
-            let menu_dir = dir.clone();
-            let menu_path = entry.path.clone();
-            let finger_dir = dir.clone();
-            let finger_path = entry.path.clone();
-            let style = StripRowStyle {
-                icon_size,
-                thumbnails,
-                show_tags,
-                sel_mode: false,
-                is_network_page: false,
-            };
-            let row = washed_tile(
-                strip_row(entry, at, chosen, style, &thumbnail_store).selected(chosen),
-                chosen,
-            )
-            .on_press(pressed)
-            .on_secondary_press(move |x, y| {
-                Message::OpenStripMenu(Box::new(StripMenuTarget {
-                    win: win_id,
-                    pane: pane_idx,
-                    dir: menu_dir.clone(),
-                    item: Some(menu_path.clone()),
-                    at: (x, y),
-                    by_finger: false,
-                }))
-            })
-            .on_finger_menu(move |x, y| {
-                Message::OpenStripMenu(Box::new(StripMenuTarget {
-                    win: win_id,
-                    pane: pane_idx,
-                    dir: finger_dir.clone(),
-                    item: Some(finger_path.clone()),
-                    at: (x, y),
-                    by_finger: true,
-                }))
-            })
-            .on_drag(move |drag| {
-                file_drag_event_lazy(win_id, &drag, || {
-                    event_entries
-                        .get(at)
-                        .map(FileEntry::uri)
-                        .into_iter()
-                        .collect()
-                })
-            });
-            let mut row = attach_draggable_files(
-                row,
-                move || {
-                    carry_entries
-                        .get(at)
-                        .map(FileEntry::uri)
-                        .into_iter()
-                        .collect()
-                },
-                move |preview| {
-                    drag_entries
-                        .get(at)
-                        .map(|e| {
-                            let thumb = style
-                                .thumbnails
-                                .then(|| drag_thumbs.thumbnail_for(e))
-                                .flatten();
-                            drag::single_card(
-                                file_icon(
-                                    e,
-                                    thumb.as_deref(),
-                                    drag::CARD_ICON_SIDE,
-                                    drag::CARD_ICON_RADIUS,
-                                ),
-                                preview,
-                            )
-                        })
-                        .unwrap_or_else(empty)
-                },
-            )
-            .accessible_name(entry.display_name.clone());
-            if entry.is_dir {
-                let opens = Message::Navigate(win_id, pane_idx, Location::Path(entry.path.clone()));
-                row = row.on_middle_press(Message::NewTab(
-                    win_id,
-                    Some(Location::Path(entry.path.clone())),
-                ));
-                row = drop_highlight(takes_files(
-                    row,
-                    win_id,
-                    Location::Path(entry.path.clone()),
-                    Some(opens),
-                ));
-            }
-            if let Some(opacity) = entry_opacity(&cut, &dragging, entry) {
-                row = row.opacity(opacity);
-            }
-            row.key(entry.path.clone())
+    let count = entries.len();
+    let row_ctx = StripColumnRowCtx {
+        win_id,
+        pane_idx,
+        dir: dir.clone(),
+        entries,
+        marked,
+        style: StripRowStyle {
+            icon_size,
+            thumbnails: crate::prefs::thumbnails_for(&Location::Path(dir)),
+            show_tags: crate::prefs::use_tags(),
+            sel_mode: false,
+            is_network_page: false,
         },
-    )
+        cut: Rc::clone(marks.cut),
+        dragging: Rc::clone(marks.dragging),
+        thumbnail_store: marks.thumbnails.clone(),
+    };
+    let rows = lazy_grid(1, count, (0.0, strip_row_height(icon_size)), move |at| {
+        row_ctx.row(at)
+    })
     .spacing(2.0)
     .fit_columns(1, 1);
     let rows = match marked {
@@ -3065,7 +3121,7 @@ fn computer_group_body<M: Clone + 'static>(
 }
 
 fn computer_group_section<M: Clone + 'static>(
-    group: DeviceGroup,
+    group: &DeviceGroup,
     heading: String,
     devices: &[DiskDevice],
     hidden: &[String],
@@ -3080,9 +3136,9 @@ fn computer_group_section<M: Clone + 'static>(
     let is_hidden = |id: &str| hidden.iter().any(|h| h == id);
     let group_devs: Vec<&DiskDevice> = devices
         .iter()
-        .filter(|d| d.group == group && (!is_hidden(&d.id) || show_hidden))
+        .filter(|d| d.group == *group && (!is_hidden(&d.id) || show_hidden))
         .collect();
-    let connect_btn = (group == DeviceGroup::Network)
+    let connect_btn = (*group == DeviceGroup::Network)
         .then(|| actions.connect_server.clone())
         .flatten()
         .map(|msg| {
@@ -3139,7 +3195,7 @@ pub(crate) fn computer_page<M: Clone + 'static>(
     list_mode: bool,
     pane_width: Option<f32>,
     chrome: PaneChrome,
-    actions: ComputerActions<M>,
+    actions: &ComputerActions<M>,
 ) -> View<M> {
     let hidden = crate::prefs::hidden_on_computer();
     let compact_pane = pane_width.is_some_and(|w| w < COMPUTER_GRID_MIN_WIDTH);
@@ -3158,18 +3214,18 @@ pub(crate) fn computer_page<M: Clone + 'static>(
             continue;
         }
         if let Some(section) = computer_group_section(
-            group,
+            &group,
             heading,
             devices,
             &hidden,
             list_mode,
             compact_pane,
-            &actions,
+            actions,
         ) {
             sections_views.push(section);
         }
     }
-    if let Some(toggle) = computer_hidden_toggle(&actions, hidden.len()) {
+    if let Some(toggle) = computer_hidden_toggle(actions, hidden.len()) {
         sections_views.push(toggle);
     }
     if sections_views.is_empty() {
@@ -3198,21 +3254,8 @@ pub(crate) fn computer_page<M: Clone + 'static>(
 /// name: up to four in a row, and a lone one in a row as wide as the page.
 const DEVICE_TILE: (f32, f32) = (304.0, 76.0);
 
-fn device_tile<M: Clone + 'static>(
-    actions: &ComputerActions<M>,
-    dev: &DiskDevice,
-    is_hidden: bool,
-    list_mode: bool,
-    fill_width: bool,
-    tile_key: &str,
-) -> View<M> {
-    let icon_name = if dev.is_encrypted && !dev.is_mounted {
-        "changes-prevent-symbolic"
-    } else {
-        &dev.icon_name
-    };
-    let busy_op = dev.busy_op(&actions.busy_devices);
-    let usage = if let Some(status) = busy_op.and_then(DeviceOp::status_label) {
+fn device_usage(dev: &DiskDevice, busy_op: Option<DeviceOp>) -> Option<(Option<f32>, String)> {
+    if let Some(status) = busy_op.and_then(DeviceOp::status_label) {
         Some((None, status))
     } else if let (true, Some(frac), Some(free), Some(total)) = (
         dev.is_mounted,
@@ -3234,7 +3277,24 @@ fn device_tile<M: Clone + 'static>(
         Some((None, tr!("not-mounted-click-to-mount")))
     } else {
         dev.subtitle.as_ref().map(|sub| (None, sub.clone()))
+    }
+}
+
+fn device_tile<M: Clone + 'static>(
+    actions: &ComputerActions<M>,
+    dev: &DiskDevice,
+    is_hidden: bool,
+    list_mode: bool,
+    fill_width: bool,
+    tile_key: &str,
+) -> View<M> {
+    let icon_name = if dev.is_encrypted && !dev.is_mounted {
+        "changes-prevent-symbolic"
+    } else {
+        &dev.icon_name
     };
+    let busy_op = dev.busy_op(&actions.busy_devices);
+    let usage = device_usage(dev, busy_op);
 
     let spinning = busy_op.is_some_and(DeviceOp::shows_spinner);
     let eject_label = if dev.group == DeviceGroup::Network {
@@ -4181,11 +4241,11 @@ pub(crate) mod tests {
         assert!(approx_color(selected_rest.color, style.accent.soft));
         assert!(driver.drawn_background_of_key(&beta_path).is_none());
 
-        let sel_cx = selected_rest.rect.x + selected_rest.rect.width / 2.0;
-        let sel_cy = selected_rest.rect.y + selected_rest.rect.height / 2.0;
-        let unsel_cx = selected_rest.rect.x + selected_rest.rect.width + 52.0;
+        let selected_x = selected_rest.rect.x + selected_rest.rect.width / 2.0;
+        let selected_y = selected_rest.rect.y + selected_rest.rect.height / 2.0;
+        let unselected_x = selected_rest.rect.x + selected_rest.rect.width + 52.0;
 
-        driver.pointer_move(unsel_cx, sel_cy);
+        driver.pointer_move(unselected_x, selected_y);
         let unsel_hover = driver
             .drawn_background_of_key(&beta_path)
             .expect("hovered unselected grid tile has background fill");
@@ -4194,7 +4254,7 @@ pub(crate) mod tests {
             meridian_style::alpha(style.accent.soft, 0.5)
         ));
 
-        driver.pointer_move(sel_cx, sel_cy);
+        driver.pointer_move(selected_x, selected_y);
         let sel_hover = driver
             .drawn_background_of_key(&alpha_path)
             .expect("hovered selected grid tile has background fill");
@@ -4202,7 +4262,7 @@ pub(crate) mod tests {
         assert!(approx_color(sel_hover.color, expected_sel_hover));
         assert!(!approx_color(sel_hover.color, unsel_hover.color));
 
-        driver.pointer_down(sel_cx, sel_cy);
+        driver.pointer_down(selected_x, selected_y);
         let sel_pressed = driver
             .drawn_background_of_key(&alpha_path)
             .expect("pressed selected grid tile has background fill");
@@ -4872,7 +4932,7 @@ pub(crate) mod tests {
                 connect_server: None,
                 busy_devices: Rc::default(),
             };
-            computer_page(&devs, false, pane_width, PaneChrome::default(), actions)
+            computer_page(&devs, false, pane_width, PaneChrome::default(), &actions)
         };
 
         for split_w in [240.0_f32, 440.0_f32] {

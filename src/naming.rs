@@ -55,6 +55,7 @@ pub fn validate(
 
 pub fn name_max(dir: &Path) -> Option<usize> {
     let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    #[expect(unsafe_code, reason = "pathconf is only reached through libc")]
     // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
     let max = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_NAME_MAX) };
     usize::try_from(max).ok()
@@ -144,7 +145,11 @@ mod tests {
 
     #[test]
     fn a_folder_for_several_files_is_named_after_what_they_share() {
-        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let names = |n: &[&str]| {
+            n.iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             common_name(&names(&["Trip 2024 - 01.jpg", "Trip 2024 - 02.jpg"])),
             "Trip 2024"

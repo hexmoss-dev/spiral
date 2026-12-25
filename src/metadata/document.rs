@@ -1,7 +1,7 @@
 //! What a PDF, an office document or an e-book says: its pages, title and author, read
 //! from the parts of the file that hold them.
 
-use super::*;
+use super::Path;
 
 /// What `pdfinfo` from poppler, run here inside the sandbox, says of a PDF. Without it, as
 /// for the preview, nothing.
@@ -52,7 +52,7 @@ pub(super) fn probe_pdf(path: &Path) -> Vec<(&'static str, String)> {
 }
 
 /// The title, the author and the counts an office document or an e-book keeps in the zip
-/// it is: `meta.xml` in OpenDocument, `docProps/` in Office Open XML, the package file an
+/// it is: `meta.xml` in `OpenDocument`, `docProps/` in Office Open XML, the package file an
 /// EPUB points to.
 pub(super) fn probe_document(path: &Path) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
@@ -163,8 +163,8 @@ impl Zip {
         if &header[..4] != b"PK\x03\x04" {
             return None;
         }
-        let skip = u16::from_le_bytes([header[26], header[27]]) as i64
-            + u16::from_le_bytes([header[28], header[29]]) as i64;
+        let skip = i64::from(u16::from_le_bytes([header[26], header[27]]))
+            + i64::from(u16::from_le_bytes([header[28], header[29]]));
         self.file.seek(SeekFrom::Current(skip)).ok()?;
         let mut data = vec![0; compressed as usize];
         self.file.read_exact(&mut data).ok()?;
@@ -199,10 +199,8 @@ pub(super) fn attribute(xml: &str, name: &str, attr: &str) -> Option<String> {
     while let Some(at) = rest.find(attr) {
         let before = rest[..at].chars().next_back();
         let after = &rest[at + attr.len()..];
-        if matches!(
-            before,
-            Some(':') | Some(' ') | Some('\t') | Some('\n') | Some('\r')
-        ) && let Some(quote) = after.strip_prefix('=').and_then(|a| a.chars().next())
+        if matches!(before, Some(':' | ' ' | '\t' | '\n' | '\r'))
+            && let Some(quote) = after.strip_prefix('=').and_then(|a| a.chars().next())
             && (quote == '"' || quote == '\'')
         {
             let value = &after[2..];
@@ -252,15 +250,12 @@ pub(super) fn unescape(text: &str) -> String {
                 .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
                 .and_then(char::from_u32),
         };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+        if let Some(c) = decoded {
+            out.push(c);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);

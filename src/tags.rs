@@ -217,7 +217,11 @@ fn with_trashed<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R {
 }
 
 fn save_index(list: &Lines) {
-    let text: String = list.to_vec().iter().map(|s| format!("{s}\n")).collect();
+    use std::fmt::Write;
+    let mut text = String::new();
+    for line in list.to_vec() {
+        let _ = writeln!(text, "{line}");
+    }
     let p = index_path();
     let _ = p.parent().map(std::fs::create_dir_all);
     if let Err(e) = std::fs::write(&p, text) {
@@ -237,6 +241,7 @@ pub(crate) fn read_xattr_unchecked(path: &Path) -> Vec<String> {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return Vec::new();
     };
+    #[expect(unsafe_code, reason = "getxattr is only reached through libc")]
     // SAFETY: cpath and XATTR_NAME_C are valid NUL-terminated C strings.
     let len = unsafe {
         libc::getxattr(
@@ -250,6 +255,7 @@ pub(crate) fn read_xattr_unchecked(path: &Path) -> Vec<String> {
         return Vec::new();
     }
     let mut buf = vec![0u8; len as usize];
+    #[expect(unsafe_code, reason = "getxattr is only reached through libc")]
     // SAFETY: buf has capacity `len` bytes.
     let read = unsafe {
         libc::getxattr(
@@ -279,6 +285,7 @@ pub fn write_xattr(path: &Path, tags: &[String]) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
     let cname = CString::new(XATTR_NAME).expect("static xattr name");
     if tags.is_empty() {
+        #[expect(unsafe_code, reason = "removexattr is only reached through libc")]
         // SAFETY: valid C strings.
         let rc = unsafe { libc::removexattr(cpath.as_ptr(), cname.as_ptr()) };
         if rc != 0 {
@@ -290,6 +297,7 @@ pub fn write_xattr(path: &Path, tags: &[String]) -> std::io::Result<()> {
         return Ok(());
     }
     let value = tags.join(",");
+    #[expect(unsafe_code, reason = "setxattr is only reached through libc")]
     // SAFETY: valid C strings and value slice.
     let rc = unsafe {
         libc::setxattr(

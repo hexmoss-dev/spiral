@@ -142,16 +142,35 @@ pub struct SpiralApp {
     tab_drag: Option<TabDrag>,
     /// The sidebar bookmark or tag row dragged, while it is.
     sidebar_drag: Option<SidebarDrag>,
-    _fm1_task: Option<meridian_loop::Task>,
-    _fm1_rx_task: Option<meridian_loop::Task>,
-    _transfers_task: Option<meridian_loop::Task>,
-    _transfers_rx_task: Option<meridian_loop::Task>,
-    _jobs_rx_task: Option<meridian_loop::Task>,
-    _theme_watch: Option<meridian_loop::Source>,
-    _vfs_watch_task: Option<meridian_loop::Task>,
-    _device_watch: Option<disks::DeviceWatch>,
+    background_watches: BackgroundWatches,
+    jobs_rx_task: Option<meridian_loop::Task>,
     dir_watcher: Option<DirWatcher>,
     discovery_lease: Option<crate::vfs::DiscoveryLease>,
+}
+
+#[derive(Default)]
+#[expect(
+    dead_code,
+    reason = "RAII handles held for Drop to keep background tasks and watches alive"
+)]
+struct BackgroundWatches {
+    fm1_task: Option<meridian_loop::Task>,
+    fm1_rx_task: Option<meridian_loop::Task>,
+    transfers_task: Option<meridian_loop::Task>,
+    transfers_rx_task: Option<meridian_loop::Task>,
+    theme_watch: Option<meridian_loop::Source>,
+    vfs_watch_task: Option<meridian_loop::Task>,
+    device_watch: Option<disks::DeviceWatch>,
+}
+
+struct DirLoadSpec {
+    dir: PathBuf,
+    show_hidden: bool,
+    sort_key: SortKey,
+    sort_reversed: bool,
+    folders_first: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    streamed: bool,
 }
 
 struct DirWatcher {
@@ -280,7 +299,7 @@ impl SpiralApp {
         desktop
             .chosen
             .retain(|id| specials.iter().any(|item| &item.id == id));
-        desktop.specials = specials.clone();
+        desktop.specials.clone_from(&specials);
         if !refresh_facts {
             return;
         }
@@ -370,6 +389,60 @@ impl SpiralApp {
         true
     }
 
+    fn default_fields(sender: Sender<Message>, display: Option<Display>, jobs: JobManager) -> Self {
+        Self {
+            sender,
+            display,
+            next_win_id: 1,
+            windows: Vec::new(),
+            active_window: None,
+            pending_launch: None,
+            devices: Rc::new(Vec::new()),
+            busy_devices: Rc::new(HashMap::new()),
+            pending_device_actions: HashMap::new(),
+            device_mount_targets: HashMap::new(),
+            device_op_tokens: HashMap::new(),
+            next_device_op_token: 0,
+            device_slow_timers: HashMap::new(),
+            device_slow_notified: HashMap::new(),
+            trash_full: false,
+            jobs,
+            asking: VecDeque::new(),
+            job_windows: HashMap::new(),
+            job_timer: None,
+            notifier: None,
+            quitting: false,
+            quit_timer: None,
+            running_notice_count: None,
+            pending_bg_notifies: 0,
+            transfers: None,
+            transfers_shown: false,
+            quit_flushing: false,
+            quit_requested: false,
+            clock_24h: true,
+            corner_scale: 1.0,
+            cut: Rc::new(HashSet::new()),
+            dragging: Rc::new(HashSet::new()),
+            thumbnails: crate::thumbnails::ThumbnailStore::default(),
+            dragging_win: None,
+            desktop: None,
+            preview_generation: 0,
+            props_generation: 0,
+            props_open_gen: 0,
+            drop_check_gen: 0,
+            folder_chooser_gen: 0,
+            devices_generation: 0,
+            next_toast_id: 0,
+            folder_reads: 0,
+            tab_drag: None,
+            sidebar_drag: None,
+            background_watches: BackgroundWatches::default(),
+            jobs_rx_task: None,
+            dir_watcher: None,
+            discovery_lease: None,
+        }
+    }
+
     fn started(sender: Sender<Message>, display: Option<Display>, file_manager: bool) -> Self {
         let thumbnails = sender.clone();
         crate::thumbnails::serve(Box::new(move |batch| {
@@ -384,8 +457,6 @@ impl SpiralApp {
             theme_sender.send(Message::Redraw);
         });
         let jobs = JobManager::new();
-        let devices = Rc::new(Vec::new());
-
         let jobs_rx = jobs.receiver();
         let jobs_sender = sender.clone();
         let jobs_rx_task = meridian_loop::Task::start(async move {
@@ -434,62 +505,18 @@ impl SpiralApp {
         } else {
             (None, None, None)
         };
-        let mut app = Self {
-            sender,
-            display,
-            next_win_id: 1,
-            windows: Vec::new(),
-            active_window: None,
-            pending_launch: None,
-            devices,
-            busy_devices: Rc::new(HashMap::new()),
-            pending_device_actions: HashMap::new(),
-            device_mount_targets: HashMap::new(),
-            device_op_tokens: HashMap::new(),
-            next_device_op_token: 0,
-            device_slow_timers: HashMap::new(),
-            device_slow_notified: HashMap::new(),
-            trash_full: false,
-            jobs,
-            asking: VecDeque::new(),
-            job_windows: HashMap::new(),
-            job_timer: None,
-            notifier,
-            quitting: false,
-            quit_timer: None,
-            running_notice_count: None,
-            pending_bg_notifies: 0,
-            transfers,
-            transfers_shown: false,
-            quit_flushing: false,
-            quit_requested: false,
-            clock_24h: true,
-            corner_scale: 1.0,
-            cut: Rc::new(HashSet::new()),
-            dragging: Rc::new(HashSet::new()),
-            thumbnails: crate::thumbnails::ThumbnailStore::default(),
-            dragging_win: None,
-            desktop: None,
-            preview_generation: 0,
-            props_generation: 0,
-            props_open_gen: 0,
-            drop_check_gen: 0,
-            folder_chooser_gen: 0,
-            devices_generation: 0,
-            next_toast_id: 0,
-            folder_reads: 0,
-            tab_drag: None,
-            sidebar_drag: None,
-            _fm1_task: fm1_task,
-            _fm1_rx_task: fm1_rx_task,
-            _transfers_task: transfers_task,
-            _transfers_rx_task: transfers_rx_task,
-            _jobs_rx_task: Some(jobs_rx_task),
-            _theme_watch: theme_watch,
-            _vfs_watch_task: Some(vfs_watch_task),
-            _device_watch: device_watch,
-            dir_watcher: None,
-            discovery_lease: None,
+        let mut app = Self::default_fields(sender, display, jobs);
+        app.notifier = notifier;
+        app.transfers = transfers;
+        app.jobs_rx_task = Some(jobs_rx_task);
+        app.background_watches = BackgroundWatches {
+            fm1_task,
+            fm1_rx_task,
+            transfers_task,
+            transfers_rx_task,
+            theme_watch,
+            vfs_watch_task: Some(vfs_watch_task),
+            device_watch,
         };
         app.refresh_devices_async();
         app.refresh_trash_async();
@@ -498,63 +525,7 @@ impl SpiralApp {
     }
 
     fn bare(sender: Sender<Message>, start: Location) -> Self {
-        let mut app = Self {
-            sender,
-            display: None,
-            next_win_id: 1,
-            windows: Vec::new(),
-            active_window: None,
-            pending_launch: None,
-            devices: Rc::new(Vec::new()),
-            busy_devices: Rc::new(HashMap::new()),
-            pending_device_actions: HashMap::new(),
-            device_mount_targets: HashMap::new(),
-            device_op_tokens: HashMap::new(),
-            next_device_op_token: 0,
-            device_slow_timers: HashMap::new(),
-            device_slow_notified: HashMap::new(),
-            trash_full: false,
-            jobs: JobManager::new(),
-            asking: VecDeque::new(),
-            job_windows: HashMap::new(),
-            job_timer: None,
-            notifier: None,
-            quitting: false,
-            quit_timer: None,
-            running_notice_count: None,
-            pending_bg_notifies: 0,
-            transfers: None,
-            transfers_shown: false,
-            quit_flushing: false,
-            quit_requested: false,
-            clock_24h: true,
-            corner_scale: 1.0,
-            cut: Rc::new(HashSet::new()),
-            dragging: Rc::new(HashSet::new()),
-            thumbnails: crate::thumbnails::ThumbnailStore::default(),
-            dragging_win: None,
-            desktop: None,
-            preview_generation: 0,
-            props_generation: 0,
-            props_open_gen: 0,
-            drop_check_gen: 0,
-            folder_chooser_gen: 0,
-            devices_generation: 0,
-            next_toast_id: 0,
-            folder_reads: 0,
-            tab_drag: None,
-            sidebar_drag: None,
-            _fm1_task: None,
-            _fm1_rx_task: None,
-            _transfers_task: None,
-            _transfers_rx_task: None,
-            _jobs_rx_task: None,
-            _theme_watch: None,
-            _vfs_watch_task: None,
-            _device_watch: None,
-            dir_watcher: None,
-            discovery_lease: None,
-        };
+        let mut app = Self::default_fields(sender, None, JobManager::new());
         app.open_window(start);
         app.sync_watched_dirs();
         app
@@ -570,7 +541,7 @@ impl SpiralApp {
     pub fn headless(sender: Sender<Message>, start: Location) -> Self {
         let mut app = Self::bare(sender.clone(), start);
         let jobs_rx = app.jobs.receiver();
-        app._jobs_rx_task = Some(meridian_loop::Task::start(async move {
+        app.jobs_rx_task = Some(meridian_loop::Task::start(async move {
             while let Ok(ev) = jobs_rx.recv().await {
                 sender.send(Message::JobEventReceived(Arc::new(Mutex::new(Some(ev)))));
             }
@@ -1273,38 +1244,47 @@ impl SpiralApp {
 
     /// Tags made, coloured, renamed and removed, and put on files or taken off them.
     fn tags_message(&mut self, message: Message) {
-        match message {
-            Message::TagFiles(wid, paths, name, on) => {
-                if let Some(w) = self.win_mut(wid) {
-                    w.context_menu = None;
-                }
-                let offered: Vec<String> = crate::tags::all().into_iter().map(|t| t.name).collect();
-                let sender = self.sender.clone();
-                meridian_loop::Task::start(async move {
-                    let tagging = blocking::unblock(move || {
-                        crate::tags::write_tag(&paths, &name, on, &offered)
-                    })
+        if let Some(message) = self.tags_color_message(message) {
+            self.tags_manage_message(message);
+        }
+    }
+
+    fn on_tag_files(&mut self, wid: WindowId, paths: Vec<PathBuf>, name: String, on: bool) {
+        if let Some(w) = self.win_mut(wid) {
+            w.context_menu = None;
+        }
+        let offered: Vec<String> = crate::tags::all().into_iter().map(|t| t.name).collect();
+        let sender = self.sender.clone();
+        meridian_loop::Task::start(async move {
+            let tagging =
+                blocking::unblock(move || crate::tags::write_tag(&paths, &name, on, &offered))
                     .await;
-                    sender.send(Message::Tagged(wid, Box::new(tagging)));
-                })
-                .detach();
-            }
-            Message::Tagged(wid, tagging) => {
-                crate::tags::note_tagging(&tagging);
-                if let Some(failed) = &tagging.failed {
-                    let name = failed
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    self.toast(wid, tr!("could-not-tag-name", name = name), None);
-                }
-                let dirs: Vec<PathBuf> = tagging
-                    .done
-                    .iter()
-                    .filter_map(|(p, ..)| p.parent().map(Path::to_path_buf))
-                    .collect();
-                self.reload_panes_in(&dirs);
-            }
+            sender.send(Message::Tagged(wid, Box::new(tagging)));
+        })
+        .detach();
+    }
+
+    fn on_tagged(&mut self, wid: WindowId, tagging: &crate::tags::Tagging) {
+        crate::tags::note_tagging(tagging);
+        if let Some(failed) = &tagging.failed {
+            let name = failed
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.toast(wid, tr!("could-not-tag-name", name = name), None);
+        }
+        let dirs: Vec<PathBuf> = tagging
+            .done
+            .iter()
+            .filter_map(|(p, ..)| p.parent().map(Path::to_path_buf))
+            .collect();
+        self.reload_panes_in(&dirs);
+    }
+
+    fn tags_color_message(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::TagFiles(wid, paths, name, on) => self.on_tag_files(wid, paths, name, on),
+            Message::Tagged(wid, tagging) => self.on_tagged(wid, &tagging),
             Message::SetTagColour(wid, tag, color) => {
                 crate::tags::set_color(&tag, &color);
                 if let Some(w) = self.win_mut(wid) {
@@ -1335,19 +1315,20 @@ impl SpiralApp {
                 }
             }
             Message::TagColourInput(wid, typed) => {
-                if let Some(w) = self.win_mut(wid) {
-                    match &mut w.dialog {
-                        Some(WindowDialog::TagColour { text, .. }) => *text = typed,
-                        Some(WindowDialog::NewTag {
+                if let Some(w) = self.win_mut(wid)
+                    && let Some(
+                        WindowDialog::TagColour { text, .. }
+                        | WindowDialog::NewTag {
                             custom: Some(text), ..
-                        }) => *text = typed,
-                        _ => {}
-                    }
+                        },
+                    ) = &mut w.dialog
+                {
+                    *text = typed;
                 }
             }
             Message::TagColourPicked(wid, picked) => {
                 let picked = meridian_toolkit::hex(picked);
-                let Some(w) = self.win_mut(wid) else { return };
+                let w = self.win_mut(wid)?;
                 match &mut w.dialog {
                     Some(WindowDialog::NewTag { color, custom, .. }) => {
                         *color = picked;
@@ -1370,6 +1351,51 @@ impl SpiralApp {
                     }
                 }
             }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn on_retagged(&mut self, old: String, new: Option<String>) {
+        crate::tags::retagged(&old, new.as_deref());
+        if let Some(new) = new {
+            let (old, new) = (Location::Tag(old), Location::Tag(new));
+            for pane in self
+                .windows
+                .iter_mut()
+                .flat_map(|w| &mut w.tabs)
+                .flat_map(|t| &mut t.panes)
+            {
+                for location in std::iter::once(&mut pane.location).chain(&mut pane.history) {
+                    if *location == old {
+                        location.clone_from(&new);
+                    }
+                }
+            }
+        }
+        self.reload_panes_in(&[]);
+    }
+
+    fn on_confirm_rename_place(&mut self, wid: WindowId) {
+        let Some(w) = self.win_mut(wid) else { return };
+        let Some(WindowDialog::RenamePlace { place, name }) = w.dialog.take() else {
+            return;
+        };
+        let name = name.trim().to_owned();
+        match place {
+            NamedPlace::Bookmark(location) => {
+                crate::bookmarks::set_label(&location, (!name.is_empty()).then_some(name));
+            }
+            NamedPlace::Tag(old) => {
+                if name != old && crate::tags::valid_name(&name) && !crate::tags::exists(&name) {
+                    self.retag(old, Some(name));
+                }
+            }
+        }
+    }
+
+    fn tags_manage_message(&mut self, message: Message) {
+        match message {
             Message::OpenNewTag(wid) => {
                 if let Some(w) = self.win_mut(wid) {
                     w.context_menu = None;
@@ -1427,26 +1453,7 @@ impl SpiralApp {
                 };
                 self.retag(name, None);
             }
-            Message::Retagged(old, new) => {
-                crate::tags::retagged(&old, new.as_deref());
-                if let Some(new) = new {
-                    let (old, new) = (Location::Tag(old), Location::Tag(new));
-                    for pane in self
-                        .windows
-                        .iter_mut()
-                        .flat_map(|w| &mut w.tabs)
-                        .flat_map(|t| &mut t.panes)
-                    {
-                        for location in std::iter::once(&mut pane.location).chain(&mut pane.history)
-                        {
-                            if *location == old {
-                                location.clone_from(&new);
-                            }
-                        }
-                    }
-                }
-                self.reload_panes_in(&[]);
-            }
+            Message::Retagged(old, new) => self.on_retagged(old, new),
             Message::OpenRenamePlace(wid, place) => {
                 let name = match &place {
                     NamedPlace::Tag(tag) => tag.clone(),
@@ -1468,26 +1475,7 @@ impl SpiralApp {
                     *name = typed;
                 }
             }
-            Message::ConfirmRenamePlace(wid) => {
-                let Some(w) = self.win_mut(wid) else { return };
-                let Some(WindowDialog::RenamePlace { place, name }) = w.dialog.take() else {
-                    return;
-                };
-                let name = name.trim().to_owned();
-                match place {
-                    NamedPlace::Bookmark(location) => {
-                        crate::bookmarks::set_label(&location, (!name.is_empty()).then_some(name));
-                    }
-                    NamedPlace::Tag(old) => {
-                        if name != old
-                            && crate::tags::valid_name(&name)
-                            && !crate::tags::exists(&name)
-                        {
-                            self.retag(old, Some(name));
-                        }
-                    }
-                }
-            }
+            Message::ConfirmRenamePlace(wid) => self.on_confirm_rename_place(wid),
             _ => {}
         }
     }
@@ -1508,80 +1496,48 @@ impl SpiralApp {
         .detach();
     }
 
-    fn load_pane(&mut self, win_id: WindowId, tab_idx: usize, pane_idx: usize) {
-        self.folder_reads += 1;
-        let read = self.folder_reads;
-        let folders_first = crate::prefs::folders_first();
-        let (location, show_hidden, sort_key, sort_reversed, generation, cancel, streamed) = {
-            let Some(win) = self.win_mut(win_id) else {
-                return;
-            };
-            let Some(tab) = win.tabs.get_mut(tab_idx) else {
-                return;
-            };
-            let Some(pane) = tab.panes.get_mut(pane_idx) else {
-                return;
-            };
-            pane.load_cancel.cancel();
-            pane.load_cancel = crate::search::CancelGuard::new();
-            pane.load_gen = read;
-            pane.load_sort = (pane.sort_key, pane.sort_reversed, folders_first);
-            pane.loading = true;
-            pane.listed = false;
-            pane.stopped = false;
-            pane.stale = false;
-            pane.error = None;
-            (
-                pane.location.clone(),
-                pane.show_hidden,
-                pane.sort_key,
-                pane.sort_reversed,
-                pane.load_gen,
-                pane.load_cancel.flag(),
-                // The folder shown read again stays as it is until it is in.
-                pane.listed_at.as_ref() != Some(&pane.location),
-            )
-        };
-
-        if location == Location::Computer {
-            self.refresh_devices_async();
-            let mut should_focus = false;
-            if let Some(win) = self.win_mut(win_id) {
-                let active = win.active_tab == tab_idx && win.tab().active_pane == pane_idx;
-                let can_focus = win.kind == WindowKind::Window
-                    && win.dialog.is_none()
-                    && win.context_menu.is_none();
-                if let Some(pane) = win
-                    .tabs
-                    .get_mut(tab_idx)
-                    .and_then(|t| t.panes.get_mut(pane_idx))
-                {
-                    let was_navigating = std::mem::take(&mut pane.navigating);
-                    pane.loading = false;
-                    Rc::make_mut(&mut pane.entries).clear();
-                    pane.listed_at = Some(Location::Computer);
-                    should_focus = active && can_focus && was_navigating;
-                }
+    fn load_computer_pane(&mut self, win_id: WindowId, tab_idx: usize, pane_idx: usize) {
+        self.refresh_devices_async();
+        let mut should_focus = false;
+        if let Some(win) = self.win_mut(win_id) {
+            let active = win.active_tab == tab_idx && win.tab().active_pane == pane_idx;
+            let can_focus = win.kind == WindowKind::Window
+                && win.dialog.is_none()
+                && win.context_menu.is_none();
+            if let Some(pane) = win
+                .tabs
+                .get_mut(tab_idx)
+                .and_then(|t| t.panes.get_mut(pane_idx))
+            {
+                let was_navigating = std::mem::take(&mut pane.navigating);
+                pane.loading = false;
+                Rc::make_mut(&mut pane.entries).clear();
+                pane.listed_at = Some(Location::Computer);
+                should_focus = active && can_focus && was_navigating;
             }
-            if should_focus {
-                self.focus_pane_files(win_id, pane_idx);
-            }
-            return;
         }
-        if location == Location::Network {
-            self.load_network_pane(win_id, tab_idx, pane_idx);
-            return;
+        if should_focus {
+            self.focus_pane_files(win_id, pane_idx);
         }
-        if let Location::RemoteHost(host_uri) = location {
-            self.load_remote_host_pane(win_id, tab_idx, pane_idx, generation, host_uri);
-            return;
-        }
-        if let Location::Remote(remote_uri) = location {
-            self.load_remote_pane(win_id, tab_idx, pane_idx, generation, remote_uri);
-            return;
-        }
+    }
 
-        let sender = self.sender.clone();
+    fn spawn_pane_dir_loader(
+        sender: Sender<Message>,
+        win_id: WindowId,
+        tab_idx: usize,
+        pane_idx: usize,
+        generation: u64,
+        spec: DirLoadSpec,
+    ) {
+        let DirLoadSpec {
+            dir,
+            show_hidden,
+            sort_key,
+            sort_reversed,
+            folders_first,
+            cancel,
+            streamed,
+        } = spec;
         let loaded = move |entries, error, finished| Message::FolderLoaded {
             win: win_id,
             tab: tab_idx,
@@ -1591,19 +1547,8 @@ impl SpiralApp {
             error,
             finished,
         };
-        let Some(dir) = location.as_path().map(Path::to_path_buf) else {
-            meridian_loop::Task::start(async move {
-                let listing = blocking::unblock(move || {
-                    crate::folder::load(&location, show_hidden, sort_key, sort_reversed)
-                })
-                .await;
-                sender.send(loaded(listing.entries, listing.error, true));
-            })
-            .detach();
-            return;
-        };
         let read_tags = crate::prefs::use_tags();
-        let count_items = crate::prefs::counts_for(&location);
+        let count_items = crate::prefs::counts_for(&Location::Path(dir.clone()));
         meridian_loop::Task::start(async move {
             let (found, arrived) = async_channel::bounded::<Vec<FileEntry>>(4);
             let read = blocking::unblock(move || {
@@ -1655,6 +1600,96 @@ impl SpiralApp {
             }
             let (rest, error) = read.await;
             sender.send(loaded(rest, error, true));
+        })
+        .detach();
+    }
+
+    fn load_pane(&mut self, win_id: WindowId, tab_idx: usize, pane_idx: usize) {
+        self.folder_reads += 1;
+        let read = self.folder_reads;
+        let folders_first = crate::prefs::folders_first();
+        let (location, show_hidden, sort_key, sort_reversed, generation, cancel, streamed) = {
+            let Some(win) = self.win_mut(win_id) else {
+                return;
+            };
+            let Some(tab) = win.tabs.get_mut(tab_idx) else {
+                return;
+            };
+            let Some(pane) = tab.panes.get_mut(pane_idx) else {
+                return;
+            };
+            pane.load_cancel.cancel();
+            pane.load_cancel = crate::search::CancelGuard::new();
+            pane.load_gen = read;
+            pane.load_sort = (pane.sort_key, pane.sort_reversed, folders_first);
+            pane.loading = true;
+            pane.listed = false;
+            pane.stopped = false;
+            pane.stale = false;
+            pane.error = None;
+            (
+                pane.location.clone(),
+                pane.show_hidden,
+                pane.sort_key,
+                pane.sort_reversed,
+                pane.load_gen,
+                pane.load_cancel.flag(),
+                // The folder shown read again stays as it is until it is in.
+                pane.listed_at.as_ref() != Some(&pane.location),
+            )
+        };
+
+        if location == Location::Computer {
+            self.load_computer_pane(win_id, tab_idx, pane_idx);
+            return;
+        }
+        if location == Location::Network {
+            self.load_network_pane(win_id, tab_idx, pane_idx);
+            return;
+        }
+        if let Location::RemoteHost(host_uri) = location {
+            self.load_remote_host_pane(win_id, tab_idx, pane_idx, generation, host_uri);
+            return;
+        }
+        if let Location::Remote(remote_uri) = location {
+            self.load_remote_pane(win_id, tab_idx, pane_idx, generation, remote_uri);
+            return;
+        }
+
+        let sender = self.sender.clone();
+        if let Some(dir) = location.as_path().map(Path::to_path_buf) {
+            Self::spawn_pane_dir_loader(
+                sender,
+                win_id,
+                tab_idx,
+                pane_idx,
+                generation,
+                DirLoadSpec {
+                    dir,
+                    show_hidden,
+                    sort_key,
+                    sort_reversed,
+                    folders_first,
+                    cancel,
+                    streamed,
+                },
+            );
+            return;
+        }
+        meridian_loop::Task::start(async move {
+            let listing = blocking::unblock(move || {
+                crate::folder::load(&location, show_hidden, sort_key, sort_reversed)
+            })
+            .await;
+            sender.send(Message::FolderLoaded {
+                win: win_id,
+                tab: tab_idx,
+                pane: pane_idx,
+                generation,
+                entries: listing.entries,
+                error: listing.error,
+                finished: true,
+            });
         })
         .detach();
     }
@@ -1744,6 +1779,78 @@ impl SpiralApp {
         .detach();
     }
 
+    fn begin_folder_listing(p: &mut PaneState) -> Vec<PathBuf> {
+        if p.listed {
+            let mut wanted = p.selected_paths();
+            wanted.extend(p.pending_select.iter().cloned());
+            return wanted;
+        }
+        let same_folder = p.listed_at.as_ref() == Some(&p.location);
+        p.reload_anchor = same_folder
+            .then(|| {
+                let anchor = p.cursor.as_ref().or_else(|| p.pending_select.first());
+                anchor.and_then(|path| p.entries.iter().position(|e| &e.path == path))
+            })
+            .flatten();
+        p.listed = true;
+        p.listed_at = Some(p.location.clone());
+        if p.pending_select.is_empty() {
+            p.pending_select = p.selected_paths();
+        }
+        // Files read again as they were keep the thumbnails they showed.
+        p.carried = p
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .filter_map(|e| {
+                let thumb = e.thumbnail.as_ref()?;
+                Some((
+                    e.path.clone(),
+                    (crate::thumbnails::mtime_of(e), e.size, thumb.clone()),
+                ))
+            })
+            .collect();
+        p.entries = Rc::new(Vec::new());
+        p.pending_select.clone()
+    }
+
+    fn append_loaded_entries(p: &mut PaneState, mut entries: Vec<FileEntry>) {
+        for e in entries.iter_mut().filter(|e| e.thumbnail.is_none()) {
+            if let Some((mtime, size, thumb)) = p.carried.get(&e.path)
+                && (*mtime, *size) == (crate::thumbnails::mtime_of(e), e.size)
+            {
+                e.thumbnail = Some(thumb.clone());
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let pane_entries = Rc::make_mut(&mut p.entries);
+        if p.location.as_path().is_some() {
+            let current_sort = (p.sort_key, p.sort_reversed, crate::prefs::folders_first());
+            if p.load_sort == current_sort {
+                file_utils::merge_sorted_entries(
+                    pane_entries,
+                    entries,
+                    current_sort.0,
+                    current_sort.1,
+                    current_sort.2,
+                );
+            } else {
+                pane_entries.extend(entries);
+                file_utils::sort_entries(
+                    pane_entries,
+                    current_sort.0,
+                    current_sort.1,
+                    current_sort.2,
+                );
+                p.load_sort = current_sort;
+            }
+        } else {
+            pane_entries.extend(entries);
+        }
+    }
+
     /// What a pane's folder read handed over, when it is still the reading
     /// the pane waits for.
     #[expect(clippy::too_many_arguments, reason = "the message's fields")]
@@ -1753,7 +1860,7 @@ impl SpiralApp {
         tab: usize,
         pane: usize,
         generation: u64,
-        mut entries: Vec<FileEntry>,
+        entries: Vec<FileEntry>,
         error: Option<String>,
         finished: bool,
     ) {
@@ -1762,72 +1869,8 @@ impl SpiralApp {
             if p.load_gen != generation || !p.loading {
                 return None;
             }
-            let wanted = if p.listed {
-                let mut wanted = p.selected_paths();
-                wanted.extend(p.pending_select.iter().cloned());
-                wanted
-            } else {
-                let same_folder = p.listed_at.as_ref() == Some(&p.location);
-                p.reload_anchor = same_folder
-                    .then(|| {
-                        let anchor = p.cursor.as_ref().or_else(|| p.pending_select.first());
-                        anchor.and_then(|path| p.entries.iter().position(|e| &e.path == path))
-                    })
-                    .flatten();
-                p.listed = true;
-                p.listed_at = Some(p.location.clone());
-                if p.pending_select.is_empty() {
-                    p.pending_select = p.selected_paths();
-                }
-                // Files read again as they were keep the thumbnails they showed.
-                p.carried = p
-                    .entries
-                    .iter()
-                    .filter(|e| !e.is_dir)
-                    .filter_map(|e| {
-                        let thumb = e.thumbnail.as_ref()?;
-                        Some((
-                            e.path.clone(),
-                            (crate::thumbnails::mtime_of(e), e.size, thumb.clone()),
-                        ))
-                    })
-                    .collect();
-                p.entries = Rc::new(Vec::new());
-                p.pending_select.clone()
-            };
-            for e in entries.iter_mut().filter(|e| e.thumbnail.is_none()) {
-                if let Some((mtime, size, thumb)) = p.carried.get(&e.path)
-                    && (*mtime, *size) == (crate::thumbnails::mtime_of(e), e.size)
-                {
-                    e.thumbnail = Some(thumb.clone());
-                }
-            }
-            if !entries.is_empty() {
-                let pane_entries = Rc::make_mut(&mut p.entries);
-                if p.location.as_path().is_some() {
-                    let current_sort = (p.sort_key, p.sort_reversed, crate::prefs::folders_first());
-                    if p.load_sort != current_sort {
-                        pane_entries.extend(entries);
-                        file_utils::sort_entries(
-                            pane_entries,
-                            current_sort.0,
-                            current_sort.1,
-                            current_sort.2,
-                        );
-                        p.load_sort = current_sort;
-                    } else {
-                        file_utils::merge_sorted_entries(
-                            pane_entries,
-                            entries,
-                            current_sort.0,
-                            current_sort.1,
-                            current_sort.2,
-                        );
-                    }
-                } else {
-                    pane_entries.extend(entries);
-                }
-            }
+            let wanted = Self::begin_folder_listing(p);
+            Self::append_loaded_entries(p, entries);
             if !finished {
                 p.relist_tree();
                 p.select_read(&wanted);
@@ -2320,7 +2363,7 @@ impl SpiralApp {
         let (needs_nav, cached) = self
             .win(target.win)
             .and_then(|w| w.tab().panes.get(target.pane))
-            .map(|pane| {
+            .map_or((false, None), |pane| {
                 let cached = pane
                     .strip
                     .iter()
@@ -2328,8 +2371,7 @@ impl SpiralApp {
                     .find(|col| col.dir == target.dir)
                     .and_then(|col| col.entries.clone());
                 (pane.location != loc, cached)
-            })
-            .unwrap_or((false, None));
+            });
         if needs_nav {
             self.navigate_pane(target.win, target.pane, loc);
         }
@@ -2820,8 +2862,7 @@ impl SpiralApp {
     fn on_new_tab(&mut self, wid: WindowId, loc: Option<Location>) {
         let target = loc.unwrap_or_else(|| {
             self.win(wid)
-                .map(|w| w.pane().location.clone())
-                .unwrap_or_else(Self::default_start_location)
+                .map_or_else(Self::default_start_location, |w| w.pane().location.clone())
         });
         let (target, select) = launch::split_file_target(target);
         self.new_tab_with_select(wid, target, select.into_iter().collect());
@@ -2943,7 +2984,7 @@ impl SpiralApp {
         }
     }
 
-    fn on_copy_location(&mut self, wid: WindowId, location: Location) {
+    fn on_copy_location(&mut self, wid: WindowId, location: &Location) {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
@@ -3336,7 +3377,7 @@ impl SpiralApp {
         }
     }
 
-    fn on_location_completed(&mut self, wid: WindowId, typed: String, suffix: String) {
+    fn on_location_completed(&mut self, wid: WindowId, typed: &str, suffix: String) {
         if let Some(w) = self.win_mut(wid) {
             let pane = w.pane_mut();
             if pane.location_editing && pane.location_input == typed {
@@ -3485,7 +3526,7 @@ impl SpiralApp {
         tab: usize,
         pane: usize,
         generation: u64,
-        gone: Vec<PathBuf>,
+        gone: &[PathBuf],
     ) {
         if let Some(p) = self
             .win_mut(win)
@@ -3521,11 +3562,11 @@ impl SpiralApp {
         }
     }
 
-    fn on_thumbnails_ready(&mut self, batch: Vec<(PathBuf, u64, PathBuf)>) -> bool {
+    fn on_thumbnails_ready(&mut self, batch: &[(PathBuf, u64, PathBuf)]) -> bool {
         if batch.is_empty() {
             return false;
         }
-        self.thumbnails.insert_batch(&batch);
+        self.thumbnails.insert_batch(batch);
         let by_path: HashMap<&Path, (u64, &PathBuf)> = batch
             .iter()
             .map(|(path, modified, thumb)| (path.as_path(), (*modified, thumb)))
@@ -3570,10 +3611,10 @@ impl SpiralApp {
         visible_changed
     }
 
-    fn on_details_facts_ready(&mut self, win: WindowId, path: PathBuf, facts: Option<Arc<Facts>>) {
+    fn on_details_facts_ready(&mut self, win: WindowId, path: &Path, facts: Option<Arc<Facts>>) {
         if let Some(w) = self.win_mut(win) {
-            if w.details_path.as_ref() == Some(&path) {
-                w.details_facts = facts.clone();
+            if w.details_path.as_deref() == Some(path) {
+                w.details_facts.clone_from(&facts);
             }
             if let Some(WindowDialog::Properties {
                 entry, facts: slot, ..
@@ -3787,7 +3828,7 @@ impl SpiralApp {
         }
     }
 
-    fn on_strip_loaded(&mut self, win: WindowId, dir: PathBuf, entries: Vec<FileEntry>) {
+    fn on_strip_loaded(&mut self, win: WindowId, dir: &Path, entries: Vec<FileEntry>) {
         if let Some(w) = self.win_mut(win) {
             let shared = Rc::new(entries);
             let panes = w.tabs.iter_mut().flat_map(|t| &mut t.panes);
@@ -3977,7 +4018,7 @@ impl SpiralApp {
         self.refresh_details_metadata(wid);
     }
 
-    fn on_type_to_search(&mut self, wid: WindowId, typed: String) {
+    fn on_type_to_search(&mut self, wid: WindowId, typed: &str) {
         let Some(w) = self.win_mut(wid) else {
             return;
         };
@@ -3987,7 +4028,7 @@ impl SpiralApp {
         }
         pane.cancel_location_edit();
         pane.search_open = true;
-        pane.search.text.push_str(&typed);
+        pane.search.text.push_str(typed);
         self.sender.focus_typing(toolbar::search_bar_key(wid));
         self.trigger_search(wid, false);
     }
@@ -4222,7 +4263,7 @@ impl SpiralApp {
         &mut self,
         wid: WindowId,
         pasting: Pasting,
-        clip: meridian_toolkit::ClipboardFiles,
+        clip: &meridian_toolkit::ClipboardFiles,
     ) {
         let Some(here) = self
             .win(wid)
@@ -4367,8 +4408,8 @@ impl SpiralApp {
         }
     }
 
-    fn on_set_starred(&mut self, wid: WindowId, paths: Vec<PathBuf>, starred: bool) {
-        for path in &paths {
+    fn on_set_starred(&mut self, wid: WindowId, paths: &[PathBuf], starred: bool) {
+        for path in paths {
             crate::starred::set_starred(path, starred);
         }
         if let Some(w) = self.win_mut(wid) {
@@ -4420,20 +4461,17 @@ impl SpiralApp {
     }
 
     fn on_trash_selected(&mut self, wid: WindowId) {
-        let (in_trash, paths) = self
-            .win_mut(wid)
-            .map(|w| {
-                w.context_menu = None;
-                let pane = w.pane();
-                if matches!(
-                    pane.location,
-                    Location::Computer | Location::Network | Location::RemoteHost(_)
-                ) {
-                    return (false, Vec::new());
-                }
-                (pane.location == Location::Trash, pane.selected_paths())
-            })
-            .unwrap_or((false, Vec::new()));
+        let (in_trash, paths) = self.win_mut(wid).map_or((false, Vec::new()), |w| {
+            w.context_menu = None;
+            let pane = w.pane();
+            if matches!(
+                pane.location,
+                Location::Computer | Location::Network | Location::RemoteHost(_)
+            ) {
+                return (false, Vec::new());
+            }
+            (pane.location == Location::Trash, pane.selected_paths())
+        });
         if paths.is_empty() {
             return;
         }
@@ -4545,15 +4583,15 @@ impl SpiralApp {
         }
     }
 
-    fn on_toggle_star(&mut self, wid: WindowId, path: PathBuf) {
-        let now_starred = crate::starred::toggle(&path);
+    fn on_toggle_star(&mut self, wid: WindowId, path: &Path) {
+        let now_starred = crate::starred::toggle(path);
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
         for w in &mut self.windows {
             for tab in &mut w.tabs {
                 for pane in &mut tab.panes {
-                    mark_starred(pane, |p| p == path.as_path(), now_starred);
+                    mark_starred(pane, |p| p == path, now_starred);
                 }
             }
         }
@@ -4612,8 +4650,8 @@ impl SpiralApp {
         }
     }
 
-    fn on_add_bookmark(&mut self, wid: WindowId, loc: Location) {
-        crate::bookmarks::add(&loc);
+    fn on_add_bookmark(&mut self, wid: WindowId, loc: &Location) {
+        crate::bookmarks::add(loc);
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
@@ -4741,8 +4779,8 @@ impl SpiralApp {
         .detach();
     }
 
-    fn on_remove_bookmark(&mut self, wid: WindowId, loc: Location) {
-        crate::bookmarks::remove(&loc);
+    fn on_remove_bookmark(&mut self, wid: WindowId, loc: &Location) {
+        crate::bookmarks::remove(loc);
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
@@ -4806,8 +4844,8 @@ impl SpiralApp {
         self.drop_as(wid, dest, sources, choice);
     }
 
-    fn on_hide_sidebar_place(&mut self, wid: WindowId, key: String, hide: bool) {
-        crate::prefs::set_place_hidden(&key, hide);
+    fn on_hide_sidebar_place(&mut self, wid: WindowId, key: &str, hide: bool) {
+        crate::prefs::set_place_hidden(key, hide);
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
@@ -4820,8 +4858,8 @@ impl SpiralApp {
         }
     }
 
-    fn on_hide_computer_place(&mut self, wid: WindowId, key: String, hide: bool) {
-        crate::prefs::set_hidden_on_computer(&key, hide);
+    fn on_hide_computer_place(&mut self, wid: WindowId, key: &str, hide: bool) {
+        crate::prefs::set_hidden_on_computer(key, hide);
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
@@ -4935,8 +4973,9 @@ impl SpiralApp {
             return;
         }
         self.device_slow_timers.remove(&busy_key);
-        self.device_slow_notified.insert(busy_key, name.clone());
-        self.toast(wid, tr!("drive-writing-data", name = name.as_str()), None);
+        let notice = tr!("drive-writing-data", name = name.as_str());
+        self.device_slow_notified.insert(busy_key, name);
+        self.toast(wid, notice, None);
     }
 
     fn run_device_action(
@@ -5045,7 +5084,7 @@ impl SpiralApp {
         let aborted = !pending.cancel_requested && ended.status != crate::ops::JobStatus::Done;
         if aborted {
             let pending = self.pending_device_actions.remove(key)?;
-            return Some(self.abort_pending_device_action(key, pending, ended.failure.as_deref()));
+            return Some(self.abort_pending_device_action(key, &pending, ended.failure.as_deref()));
         }
         if !self.jobs.active_jobs_on(&mounts).is_empty() {
             return None;
@@ -5066,7 +5105,7 @@ impl SpiralApp {
     fn abort_pending_device_action(
         &mut self,
         key: &str,
-        pending: PendingDeviceAction,
+        pending: &PendingDeviceAction,
         failure: Option<&str>,
     ) -> WindowId {
         self.clear_device_busy(&[key.to_owned()]);
@@ -5385,7 +5424,7 @@ impl SpiralApp {
             }
             Message::ShowOperations => self.on_show_operations(None),
             Message::NewWindow(loc) => self.on_new_window(loc),
-            Message::OpenArguments(args) => self.on_open_arguments(args),
+            Message::OpenArguments(args) => self.on_open_arguments(&args),
             Message::OpenTargets(targets) => self.on_open_targets(targets),
             Message::NewTab(wid, loc) => self.on_new_tab(wid, loc),
             Message::OpenTabOverview(wid) => self.on_open_tab_overview(wid),
@@ -5401,7 +5440,7 @@ impl SpiralApp {
                     w.context_menu = Some(ContextMenu::Crumb { at, location });
                 }
             }
-            Message::CopyLocation(wid, location) => self.on_copy_location(wid, location),
+            Message::CopyLocation(wid, location) => self.on_copy_location(wid, &location),
             other => return Some(other),
         }
         None
@@ -5461,7 +5500,7 @@ impl SpiralApp {
             Message::StartEditLocation(wid) => self.on_start_edit_location(wid),
             Message::EditLocationInput(wid, text) => self.on_edit_location_input(wid, text),
             Message::LocationCompleted(wid, typed, suffix) => {
-                self.on_location_completed(wid, typed, suffix)
+                self.on_location_completed(wid, &typed, suffix);
             }
             Message::SubmitLocation(wid) => self.on_submit_location(wid),
             Message::CancelEditLocation(wid) => self.on_cancel_edit_location(wid),
@@ -5505,13 +5544,13 @@ impl SpiralApp {
                 pane,
                 generation,
                 gone,
-            } => self.on_search_gone(win, tab, pane, generation, gone),
+            } => self.on_search_gone(win, tab, pane, generation, &gone),
             Message::Stop(wid) => self.on_stop(wid),
             Message::ThumbnailsReady(batch) => {
-                let _ = self.on_thumbnails_ready(batch);
+                let _ = self.on_thumbnails_ready(&batch);
             }
             Message::DetailsFactsReady { win, path, facts } => {
-                self.on_details_facts_ready(win, path, facts)
+                self.on_details_facts_ready(win, &path, facts);
             }
             Message::DevicesChanged => self.refresh_devices_async(),
             Message::DevicesRefreshed(generation, devs) => {
@@ -5568,18 +5607,18 @@ impl SpiralApp {
     fn route_tree_and_columns(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::ToggleTreeDir(wid, pane_idx, dir) => {
-                self.on_toggle_tree_dir(wid, pane_idx, dir)
+                self.on_toggle_tree_dir(wid, pane_idx, dir);
             }
             Message::UnfoldAtCursor(wid, pane_idx, unfold) => {
-                self.on_unfold_at_cursor(wid, pane_idx, unfold)
+                self.on_unfold_at_cursor(wid, pane_idx, unfold);
             }
             Message::TreeDirLoaded(wid, pane_idx, dir, entries) => {
-                self.on_tree_dir_loaded(wid, pane_idx, dir, entries)
+                self.on_tree_dir_loaded(wid, pane_idx, dir, entries);
             }
             Message::NavigateChoosing(wid, pane_idx, location, path) => {
-                self.on_navigate_choosing(wid, pane_idx, location, path)
+                self.on_navigate_choosing(wid, pane_idx, location, path);
             }
-            Message::StripLoaded { win, dir, entries } => self.on_strip_loaded(win, dir, entries),
+            Message::StripLoaded { win, dir, entries } => self.on_strip_loaded(win, &dir, entries),
             Message::StripNextDue(wid, dir) => self.on_strip_next_due(wid, dir),
             other => return Some(other),
         }
@@ -5589,17 +5628,17 @@ impl SpiralApp {
     fn route_selection(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::ItemClick(wid, pane_idx, idx, mods) => {
-                self.on_item_click(wid, pane_idx, idx, mods)
+                self.on_item_click(wid, pane_idx, idx, mods);
             }
             Message::BandSelect(wid, pane_idx, band) => {
                 let _ = self.on_band_select(wid, pane_idx, band);
             }
             Message::ColumnResize(wid, pane_idx, key, width, wider, ended) => {
-                self.on_column_resize(wid, pane_idx, key, width, wider, ended)
+                self.on_column_resize(wid, pane_idx, key, width, wider, ended);
             }
             Message::Step(wid, pane_idx, to, keys) => self.on_step(wid, pane_idx, to, keys),
             Message::ToggleCursor(wid) => self.on_toggle_cursor(wid),
-            Message::TypeToSearch(wid, typed) => self.on_type_to_search(wid, typed),
+            Message::TypeToSearch(wid, typed) => self.on_type_to_search(wid, &typed),
             Message::ItemActivate(wid, pane_idx, idx) => self.on_item_activate(wid, pane_idx, idx),
             Message::SelectAll(wid) => self.on_select_all(wid),
             Message::InvertSelection(wid) => self.on_invert_selection(wid),
@@ -5616,7 +5655,7 @@ impl SpiralApp {
         match message {
             Message::OpenSelected(wid) => self.on_open_selected(wid),
             Message::OpenItemMenu(wid, pane_idx, idx, at, by_finger) => {
-                self.on_open_item_menu(wid, pane_idx, idx, at, by_finger)
+                self.on_open_item_menu(wid, pane_idx, idx, at, by_finger);
             }
             Message::OpenBgMenu(wid, pane_idx, at) => self.on_open_bg_menu(wid, pane_idx, at),
             Message::OpenStripMenu(target) => {
@@ -5629,7 +5668,7 @@ impl SpiralApp {
                 }
             }
             Message::OpenComputerTileMenu(wid, device, is_hidden, at) => {
-                self.on_open_computer_tile_menu(wid, device, is_hidden, at)
+                self.on_open_computer_tile_menu(wid, device, is_hidden, at);
             }
             Message::EditLeftOut(wid, out) => {
                 let _ = self.on_edit_left_out(wid, out);
@@ -5652,13 +5691,13 @@ impl SpiralApp {
             Message::PasteInto(wid, folder) => self.read_clipboard(wid, Pasting::Into(folder)),
             Message::PasteLinks(wid) => self.read_clipboard(wid, Pasting::Links),
             Message::ClipboardFilesReady(wid, pasting, Some(clip)) => {
-                self.on_clipboard_files_ready_some(wid, pasting, clip)
+                self.on_clipboard_files_ready_some(wid, pasting, &clip);
             }
             Message::ClipboardFilesReady(wid, pasting, None) => {
-                self.on_clipboard_files_ready_none(wid, pasting)
+                self.on_clipboard_files_ready_none(wid, pasting);
             }
             Message::ClipboardImageReady(wid, parent, image) => {
-                self.on_clipboard_image_ready(wid, parent, image)
+                self.on_clipboard_image_ready(wid, parent, image);
             }
             Message::ClipboardFilesLost => {
                 if !self.cut.is_empty() {
@@ -5666,7 +5705,7 @@ impl SpiralApp {
                 }
             }
             Message::TransferToOtherPane(wid, is_move) => {
-                self.on_transfer_to_other_pane(wid, is_move)
+                self.on_transfer_to_other_pane(wid, is_move);
             }
             other => return Some(other),
         }
@@ -5679,7 +5718,7 @@ impl SpiralApp {
             Message::OpenInNewWindows(wid) => self.open_selected_folders(wid, true),
             Message::OpenItemLocation(wid, new_tab) => self.on_open_item_location(wid, new_tab),
             Message::RunSelected(wid) => self.on_run_selected(wid),
-            Message::SetStarred(wid, paths, starred) => self.on_set_starred(wid, paths, starred),
+            Message::SetStarred(wid, paths, starred) => self.on_set_starred(wid, &paths, starred),
             Message::OpenNewFolderWithSelection(wid) => self.on_open_new_folder_with_selection(wid),
             other => return Some(other),
         }
@@ -5700,7 +5739,7 @@ impl SpiralApp {
             Message::ConfirmEmptyTrash(wid) => self.on_confirm_empty_trash(wid),
             Message::CreateLink(wid) => self.on_create_link(wid),
             Message::OpenTerminal(wid, dir) => self.on_open_terminal(wid, dir),
-            Message::ToggleStar(wid, path) => self.on_toggle_star(wid, path),
+            Message::ToggleStar(wid, path) => self.on_toggle_star(wid, &path),
             other => return Some(other),
         }
         None
@@ -5735,7 +5774,7 @@ impl SpiralApp {
 
     fn route_sidebar_and_bookmarks(&mut self, message: Message) -> Option<Message> {
         match message {
-            Message::AddBookmark(wid, loc) => self.on_add_bookmark(wid, loc),
+            Message::AddBookmark(wid, loc) => self.on_add_bookmark(wid, &loc),
             Message::MoveBookmark(moved, anchor, after) => {
                 crate::bookmarks::move_to(&moved, Some((&anchor, after)));
             }
@@ -5743,24 +5782,24 @@ impl SpiralApp {
                 crate::tags::move_to(&moved, Some((&anchor, after)));
             }
             Message::DragSidebarItem(wid, section, item, index, phase) => {
-                self.on_drag_sidebar_item(wid, section, item, index, phase)
+                self.on_drag_sidebar_item(wid, section, item, index, phase);
             }
             Message::SidebarItemOver(wid, section, before) => {
                 let _ = self.on_sidebar_item_over(wid, section, before);
             }
             Message::DropSidebarItem(wid, section, slot, fallback) => {
-                self.on_drop_sidebar_item(wid, section, slot, fallback)
+                self.on_drop_sidebar_item(wid, section, slot, fallback);
             }
             Message::BookmarkFolders(wid, paths) => self.on_bookmark_folders(wid, paths),
-            Message::RemoveBookmark(wid, loc) => self.on_remove_bookmark(wid, loc),
+            Message::RemoveBookmark(wid, loc) => self.on_remove_bookmark(wid, &loc),
             Message::ExtractSelected(wid) => self.on_extract_selected(wid),
             Message::RunDropIn(wid, entry, paths) => self.on_run_drop_in(wid, *entry, paths),
             Message::CreateFromTemplate(wid, template) => {
-                self.on_create_from_template(wid, template)
+                self.on_create_from_template(wid, template);
             }
             Message::DropFiles(dropped) => self.apply_drop_files(*dropped),
             Message::DropAs(wid, dest, sources, choice) => {
-                self.on_drop_as(wid, dest, sources, choice)
+                self.on_drop_as(wid, dest, sources, choice);
             }
             Message::Undo(wid) => self.undo(wid),
             Message::Redo(wid) => self.redo(wid),
@@ -5771,10 +5810,12 @@ impl SpiralApp {
 
     fn route_devices_and_prefs_dialog(&mut self, message: Message) -> Option<Message> {
         match message {
-            Message::HideSidebarPlace(wid, key, hide) => self.on_hide_sidebar_place(wid, key, hide),
+            Message::HideSidebarPlace(wid, key, hide) => {
+                self.on_hide_sidebar_place(wid, &key, hide);
+            }
             Message::ToggleSidebarShowHidden(wid) => self.on_toggle_sidebar_show_hidden(wid),
             Message::HideComputerPlace(wid, key, hide) => {
-                self.on_hide_computer_place(wid, key, hide)
+                self.on_hide_computer_place(wid, &key, hide);
             }
             Message::ToggleComputerShowHidden(wid) => {
                 if let Some(w) = self.win_mut(wid) {
@@ -5787,34 +5828,34 @@ impl SpiralApp {
             Message::LockDevice(wid, dev) => self.lock_device(wid, *dev, false),
             Message::ForceLockDevice(wid, dev) => self.lock_device(wid, *dev, true),
             Message::QueueDeviceAction(wid, dev, action) => {
-                self.queue_device_action(wid, *dev, action)
+                self.queue_device_action(wid, *dev, action);
             }
             Message::CancelTransfersAndDeviceAction(wid, dev, action) => {
-                self.cancel_transfers_and_device_action(wid, *dev, action)
+                self.cancel_transfers_and_device_action(wid, *dev, action);
             }
             Message::DeviceOpSlow(wid, busy_key, token, name) => {
-                self.on_device_op_slow(wid, busy_key, token, name)
+                self.on_device_op_slow(wid, busy_key, token, name);
             }
             Message::DeviceMounted(wid, busy_key, res) => {
-                self.on_device_mounted(wid, busy_key, res)
+                self.on_device_mounted(wid, busy_key, res);
             }
             Message::DesktopDeviceMounted(wid, object_path, open, res) => {
-                self.on_desktop_device_mounted(wid, object_path, open, res)
+                self.on_desktop_device_mounted(wid, object_path, open, res);
             }
             Message::DeviceLocked(wid, device, forced, res) => {
-                self.on_device_locked(wid, device, forced, res)
+                self.on_device_locked(wid, device, forced, res);
             }
             Message::DeviceUnmounted(wid, busy_key, force_target, device, res) => {
-                self.on_device_unmounted_with_force(wid, busy_key, force_target, device, res)
+                self.on_device_unmounted_with_force(wid, busy_key, force_target, device, res);
             }
             Message::ForceDisconnect(wid, mount_id, _name) => {
-                self.on_force_disconnect(wid, mount_id)
+                self.on_force_disconnect(wid, mount_id);
             }
-            Message::ForgetServer(wid, uri) => self.on_forget_server(wid, uri),
+            Message::ForgetServer(wid, uri) => self.on_forget_server(wid, &uri),
             Message::OpenConnectServer(wid) => self.on_open_connect_server(wid),
             Message::ConnectServerAction(wid, action) => self.on_connect_server_action(wid, action),
             Message::VfsPromptRequested(wid, request, reply) => {
-                self.on_vfs_prompt_requested(wid, *request, reply)
+                self.on_vfs_prompt_requested(wid, *request, &reply);
             }
             Message::VfsPromptAction(wid, action) => self.on_vfs_prompt_action(wid, action),
             Message::VfsMounted {
@@ -5825,7 +5866,7 @@ impl SpiralApp {
                 target,
                 from_connect,
                 outcome,
-            } => self.on_vfs_mounted(win, tab, pane, generation, target, from_connect, outcome),
+            } => self.on_vfs_mounted(win, tab, pane, generation, &target, from_connect, outcome),
             Message::VfsDiscoveredRefreshed(entries) => self.on_vfs_discovered_refreshed(entries),
             Message::VfsEventReceived(event) => self.on_vfs_event(event),
             Message::OpenPreferences(wid) => self.handle(Message::OpenPreferencesAt(wid, 0)),
@@ -5852,14 +5893,14 @@ impl SpiralApp {
             }
             Message::SetPropertiesPage(wid, page) => self.on_set_properties_page(wid, page),
             Message::PropertiesDiskReady(wid, path, facts) => {
-                self.on_properties_disk_ready(wid, path, facts)
+                self.on_properties_disk_ready(wid, &path, facts);
             }
-            Message::OpenInDisks(device) => self.on_open_in_disks(device),
+            Message::OpenInDisks(device) => Self::on_open_in_disks(&device),
             Message::PropertiesSummaryReady(wid, generation, bytes, count) => {
-                self.on_properties_summary_ready(wid, generation, bytes, count)
+                self.on_properties_summary_ready(wid, generation, bytes, count);
             }
             Message::RevealFromProperties(wid, dir, select) => {
-                self.on_reveal_from_properties(wid, dir, select)
+                self.on_reveal_from_properties(wid, dir, select);
             }
             other => return Some(other),
         }
@@ -5869,16 +5910,16 @@ impl SpiralApp {
     fn route_permissions(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::ToggleExecutableBit(wid, path) => self.on_toggle_executable_bit(wid, path),
-            Message::ModeApplied(wid, path, mode, ok) => self.on_mode_applied(wid, path, mode, ok),
+            Message::ModeApplied(wid, path, mode, ok) => self.on_mode_applied(wid, &path, mode, ok),
             Message::FolderModeRefreshed(folder, mode) => {
-                self.on_folder_mode_refreshed(folder, mode)
+                self.on_folder_mode_refreshed(&folder, mode);
             }
             Message::SetAccessLevel(wid, shift, level) => {
-                self.on_set_access_level(wid, shift, level)
+                self.on_set_access_level(wid, shift, level);
             }
             Message::OpenEnclosedAccess(wid) => self.on_open_enclosed_access(wid),
             Message::SetEnclosedAccess(wid, folders, class, choice) => {
-                self.on_set_enclosed_access(wid, folders, class, choice)
+                self.on_set_enclosed_access(wid, folders, class, choice);
             }
             Message::DismissEnclosedAccess(wid) => self.on_dismiss_enclosed_access(wid),
             Message::ConfirmEnclosedAccess(wid) => self.on_confirm_enclosed_access(wid),
@@ -5902,7 +5943,7 @@ impl SpiralApp {
                 win,
                 generation,
                 path,
-            } => self.on_preview_picture_read(win, generation, path),
+            } => self.on_preview_picture_read(win, generation, &path),
             Message::PreviewOpen(wid) => self.on_preview_open(wid),
             other => return Some(other),
         }
@@ -5925,7 +5966,7 @@ impl SpiralApp {
             Message::PreviewPan(wid, drag) => self.on_preview_pan(wid, drag),
             Message::PreviewVideo(wid, event) => self.on_preview_video(wid, event),
             Message::PreviewVideoTick(wid, generation) => {
-                self.on_preview_video_tick(wid, generation)
+                self.on_preview_video_tick(wid, generation);
             }
             other => return Some(other),
         }
@@ -5984,7 +6025,7 @@ impl SpiralApp {
                 generation,
                 dir,
                 entries,
-            } => self.on_folder_chooser_loaded(win, generation, dir, entries),
+            } => self.on_folder_chooser_loaded(win, generation, &dir, entries),
             Message::FolderChooserSelect(wid, idx) => self.on_folder_chooser_select(wid, idx),
             Message::ConfirmFolderChooser(wid) => self.on_confirm_folder_chooser(wid),
             other => return Some(other),
@@ -6001,7 +6042,7 @@ impl SpiralApp {
             Message::OpenWithChoose(wid, id) => self.on_open_with_choose(wid, id),
             Message::OpenWithPick(wid, app) => self.on_open_with_pick(wid, *app),
             Message::ConfirmTrustExecutable(wid, path) => {
-                self.on_confirm_trust_executable(wid, path)
+                self.on_confirm_trust_executable(wid, &path);
             }
             Message::UnlockPassphrase(wid, secret) => self.on_unlock_passphrase(wid, secret),
             Message::ConfirmUnlock(wid) => self.on_confirm_unlock(wid),
@@ -6013,9 +6054,9 @@ impl SpiralApp {
     fn route_view_dialogs(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::OpenVisibleColumns(wid) => self.on_open_visible_columns(wid),
-            Message::ToggleColumn(key) => self.on_toggle_column(key),
+            Message::ToggleColumn(key) => Self::on_toggle_column(key),
             Message::OpenCaptions(wid) => self.on_open_captions(wid),
-            Message::SetCaption(line, key) => self.on_set_caption(line, key),
+            Message::SetCaption(line, key) => Self::on_set_caption(line, key),
             Message::OpenSelectPattern(wid) => self.on_open_select_pattern(wid),
             Message::SelectPatternInput(wid, p) => self.on_select_pattern_input(wid, p),
             Message::ConfirmSelectPattern(wid) => self.on_confirm_select_pattern(wid),
@@ -6086,14 +6127,14 @@ impl SpiralApp {
                 crate::prefs::change_general(|g| g.thumbnail_limit = mb.clamp(1.0, 500.0) as u32);
             }
             Message::PrefAskOnDrop => {
-                crate::prefs::change_general(|g| g.ask_on_drop = !g.ask_on_drop)
+                crate::prefs::change_general(|g| g.ask_on_drop = !g.ask_on_drop);
             }
             other => return Some(other),
         }
         None
     }
 
-    fn route_menu_preferences(&mut self, message: Message) -> Option<Message> {
+    fn route_menu_preferences(message: Message) -> Option<Message> {
         match message {
             Message::PrefShowDeletePerm => {
                 crate::prefs::change_general(|g| {
@@ -6180,7 +6221,7 @@ impl SpiralApp {
             Message::DesktopPlaceFacts(facts) => {
                 self.on_desktop_place_facts(facts);
             }
-            Message::DesktopOn(output, message) => self.dispatch_desktop_on(output, *message),
+            Message::DesktopOn(output, message) => self.dispatch_desktop_on(&output, *message),
             Message::DragBegan(wid, _, uris) => {
                 self.close_menu(wid);
                 self.dragging_win = Some(wid);
@@ -6191,9 +6232,9 @@ impl SpiralApp {
             Message::DesktopPlacesDropped(wid, at) => self.on_desktop_places_dropped(wid, at),
             Message::DesktopBand(wid, drag) => self.band_desktop(wid, drag),
             Message::DesktopStep(wid, step, extend) => self.on_desktop_step(wid, step, extend),
-            Message::DesktopType(wid, text) => self.on_desktop_type(wid, text),
+            Message::DesktopType(wid, text) => self.on_desktop_type(wid, &text),
             Message::DesktopSpecialClick(wid, id, keys) => {
-                self.on_desktop_special_click(wid, id, keys)
+                self.on_desktop_special_click(wid, id, keys);
             }
             other => return Some(other),
         }
@@ -6205,7 +6246,7 @@ impl SpiralApp {
             Message::DesktopSpecialMenu(wid, id, at) => self.on_desktop_special_menu(wid, id, at),
             Message::DesktopOpenSpecial(wid, id) => self.activate_desktop_special(wid, &id),
             Message::DesktopMountDevice(wid, dev, open) => {
-                self.mount_desktop_device(wid, *dev, open)
+                self.mount_desktop_device(wid, *dev, open);
             }
             Message::SetDesktopArrangement(wid, arrangement) => {
                 self.close_menu(wid);
@@ -6227,7 +6268,7 @@ impl SpiralApp {
             }
             Message::QuestionName(name) => self.edit_question(|asking| asking.rename = name),
             Message::QuestionApplyAll => {
-                self.edit_question(|asking| asking.apply_all = !asking.apply_all)
+                self.edit_question(|asking| asking.apply_all = !asking.apply_all);
             }
             Message::QuestionPassword(password) => {
                 self.edit_question(|asking| asking.password = password);
@@ -6299,7 +6340,7 @@ impl SpiralApp {
 
     fn route_settings_and_desktop_messages(&mut self, message: Message) -> Option<Message> {
         let message = self.route_general_preferences(message)?;
-        let message = self.route_menu_preferences(message)?;
+        let message = Self::route_menu_preferences(message)?;
         let message = self.route_desktop_preferences(message)?;
         let message = self.route_desktop_events(message)?;
         let message = self.route_desktop_menus_and_jobs(message)?;
@@ -6338,6 +6379,39 @@ impl SpiralApp {
         }
         subs
     }
+    fn sync_after_change(&mut self) {
+        self.sync_discovery_lease();
+        self.follow_strips();
+        self.keep_desktop_places();
+        self.sync_watched_dirs();
+    }
+
+    fn update_desktop_on(&mut self, output: String, inner: Message) -> bool {
+        match inner {
+            Message::Noop => false,
+            Message::DesktopPlaceDrag(_, _, drag)
+                if drag.phase == meridian_toolkit::DragPhase::Moved =>
+            {
+                false
+            }
+            other => {
+                App::update(self, Message::DesktopOn(output, Box::new(other)));
+                true
+            }
+        }
+    }
+
+    fn update_dir_watched(&mut self, dir: PathBuf) -> bool {
+        if dir == meridian_dirs::home() {
+            self.refresh_user_dirs_async();
+        }
+        let active_changed = self.reload_matching_panes(&[dir]);
+        if active_changed {
+            self.refresh_trash_async();
+        }
+        self.sync_watched_dirs();
+        active_changed
+    }
 }
 
 impl App for SpiralApp {
@@ -6349,32 +6423,20 @@ impl App for SpiralApp {
 
     fn update(&mut self, message: Message) {
         self.handle(message);
-        self.sync_discovery_lease();
-        self.follow_strips();
-        self.keep_desktop_places();
-        self.sync_watched_dirs();
+        self.sync_after_change();
     }
 
     fn update_changed(&mut self, message: Message) -> bool {
         match message {
-            Message::Noop => false,
-            Message::DesktopOn(output, inner) => match *inner {
-                Message::Noop => false,
-                Message::DesktopPlaceDrag(_, _, drag)
-                    if drag.phase == meridian_toolkit::DragPhase::Moved =>
-                {
-                    false
-                }
-                other => {
-                    App::update(self, Message::DesktopOn(output, Box::new(other)));
-                    true
-                }
-            },
+            Message::Noop
+            | Message::DragTab(_, _, DragPhase::Moved)
+            | Message::DragSidebarItem(_, _, _, _, DragPhase::Moved) => false,
             Message::DesktopPlaceDrag(_, _, drag)
                 if drag.phase == meridian_toolkit::DragPhase::Moved =>
             {
                 false
             }
+            Message::DesktopOn(output, inner) => self.update_desktop_on(output, *inner),
             Message::DesktopBehind(output, light) => self
                 .desktop
                 .as_mut()
@@ -6410,35 +6472,27 @@ impl App for SpiralApp {
                 false
             }
             Message::DevicesRefreshed(generation, devs) => {
-                if self.on_devices_refreshed(generation, devs) {
+                let changed = self.on_devices_refreshed(generation, devs);
+                if changed {
                     self.keep_desktop_places();
-                    true
-                } else {
-                    false
                 }
+                changed
             }
             Message::TrashFullRefreshed(full) => {
-                if self.on_trash_full_refreshed(full) {
+                let changed = self.on_trash_full_refreshed(full);
+                if changed {
                     self.keep_desktop_places();
-                    true
-                } else {
-                    false
                 }
+                changed
             }
             Message::DesktopPlaceFacts(facts) => self.on_desktop_place_facts(facts),
-            Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(batch),
-            Message::DragTab(_, _, DragPhase::Moved)
-            | Message::DragSidebarItem(_, _, _, _, DragPhase::Moved) => false,
+            Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(&batch),
             Message::TabOver(wid, before) => {
-                if self.on_tab_over(wid, before) {
-                    self.sync_discovery_lease();
-                    self.follow_strips();
-                    self.keep_desktop_places();
-                    self.sync_watched_dirs();
-                    true
-                } else {
-                    false
+                let changed = self.on_tab_over(wid, before);
+                if changed {
+                    self.sync_after_change();
                 }
+                changed
             }
             Message::SidebarItemOver(wid, section, before) => {
                 self.on_sidebar_item_over(wid, section, before)
@@ -6449,27 +6503,13 @@ impl App for SpiralApp {
             }
             Message::EditLeftOut(wid, out) => self.on_edit_left_out(wid, out),
             Message::BandSelect(wid, pane_idx, band) => {
-                if self.on_band_select(wid, pane_idx, band) {
-                    self.sync_discovery_lease();
-                    self.follow_strips();
-                    self.keep_desktop_places();
-                    self.sync_watched_dirs();
-                    true
-                } else {
-                    false
+                let changed = self.on_band_select(wid, pane_idx, band);
+                if changed {
+                    self.sync_after_change();
                 }
+                changed
             }
-            Message::DirWatchedChanged(dir) => {
-                if dir == meridian_dirs::home() {
-                    self.refresh_user_dirs_async();
-                }
-                let active_changed = self.reload_matching_panes(&[dir]);
-                if active_changed {
-                    self.refresh_trash_async();
-                }
-                self.sync_watched_dirs();
-                active_changed
-            }
+            Message::DirWatchedChanged(dir) => self.update_dir_watched(dir),
             other => {
                 App::update(self, other);
                 true

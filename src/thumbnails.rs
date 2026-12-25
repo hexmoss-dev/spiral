@@ -1,6 +1,6 @@
 //! Freedesktop thumbnails: reused from `~/.cache/thumbnails` while they carry the time
 //! their file was last written, otherwise made by the bundled helper (pictures it decodes,
-//! AppImages) or the system's `.thumbnailer` entries, a few at a time and the rows shown
+//! `AppImages`) or the system's `.thumbnailer` entries, a few at a time and the rows shown
 //! last first. Every thumbnailer runs inside bubblewrap, which is required: a decoder
 //! is fed files from anywhere and there is no unconfined path for it to take.
 
@@ -111,9 +111,7 @@ impl ThumbnailStore {
 /// Thumbnailers to run at once. Leaves headroom for the UI, compositor, and
 /// picture loader while scrolling through uncached media folders.
 fn max_parallel() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 4))
-        .unwrap_or(2)
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4))
 }
 
 /// Concurrent on-disk freedesktop thumbnail cache probes (stat + 8 KiB PNG
@@ -792,7 +790,7 @@ enum Failure {
 }
 
 /// The command lines that may draw a file of `content_type`, in the order they are
-/// tried: the bundled helper first for the pictures it decodes and for AppImages, as it
+/// tried: the bundled helper first for the pictures it decodes and for `AppImages`, as it
 /// needs nothing installed beside it, then every system entry claiming the type. There is
 /// no other way: decoding in this process would put an untrusted file in front of a
 /// decoder with the whole session behind it.
@@ -820,7 +818,7 @@ fn commands_for(content_type: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Runs on a worker thread. Writes a spec-compliant PNG (Thumb::URI / Thumb::MTime) to
+/// Runs on a worker thread. Writes a spec-compliant PNG (`Thumb::URI` / `Thumb::MTime`) to
 /// `out` atomically.
 fn generate(
     path: &Path,
@@ -857,7 +855,7 @@ fn generate(
     Err(worst)
 }
 
-/// Write the Thumb::URI and Thumb::MTime a thumbnailer's PNG was made for, straight into
+/// Write the `Thumb::URI` and `Thumb::MTime` a thumbnailer's PNG was made for, straight into
 /// the file as PNG text chunks: a read and a write of a few tens of kilobytes, where
 /// decoding and encoding it again would be most of the work of making it. A file that is
 /// not a PNG they can go into is no thumbnail.
@@ -1180,6 +1178,7 @@ fn thumbnailer_dirs() -> Vec<PathBuf> {
 }
 
 fn load_thumbnailers(dirs: &[PathBuf]) -> Vec<Thumbnailer> {
+    const GROUP: &str = "Thumbnailer Entry";
     let mut out = Vec::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -1194,7 +1193,6 @@ fn load_thumbnailers(dirs: &[PathBuf]) -> Vec<Thumbnailer> {
             let Ok(file) = KeyFile::load(&path) else {
                 continue;
             };
-            const GROUP: &str = "Thumbnailer Entry";
             let Some(argv) = file
                 .string(GROUP, "Exec")
                 .and_then(|exec| meridian_desktop::exec::split(&exec))
@@ -1313,19 +1311,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let above = mode(home.path());
         let root = home.path().join("thumbnails");
-        let made = root.join("large");
-        private_dir_in(&root, &made).unwrap();
+        let large_dir = root.join("large");
+        private_dir_in(&root, &large_dir).unwrap();
         assert_eq!(mode(&root), 0o700);
-        assert_eq!(mode(&made), 0o700);
+        assert_eq!(mode(&large_dir), 0o700);
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        private_dir_in(&root, &made).unwrap();
+        private_dir_in(&root, &large_dir).unwrap();
         assert_eq!(mode(&root), 0o700, "one made before taken back");
         assert_eq!(
             mode(home.path()),
             above,
             "what is above the cache left alone"
         );
-        let png = made.join("a.png");
+        let png = large_dir.join("a.png");
         assert!(write_new(&png, b"png"));
         assert_eq!(mode(&png), 0o600);
     }

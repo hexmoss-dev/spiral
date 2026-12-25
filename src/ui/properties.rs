@@ -37,7 +37,7 @@ impl SpiralApp {
         .detach();
     }
 
-    pub(super) fn on_mode_applied(&mut self, wid: WindowId, path: PathBuf, mode: u32, ok: bool) {
+    pub(super) fn on_mode_applied(&mut self, wid: WindowId, path: &Path, mode: u32, ok: bool) {
         if !ok {
             self.toast(wid, tr!("could-not-change-the-permissions"), None);
             return;
@@ -52,7 +52,7 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn on_folder_mode_refreshed(&mut self, folder: PathBuf, new_mode: u32) {
+    pub(super) fn on_folder_mode_refreshed(&mut self, folder: &Path, new_mode: u32) {
         for w in &mut self.windows {
             if let Some(WindowDialog::Properties { entry, mode, .. }) = &mut w.dialog
                 && entry.path == folder
@@ -222,7 +222,7 @@ impl SpiralApp {
     pub(super) fn on_properties_disk_ready(
         &mut self,
         wid: WindowId,
-        path: PathBuf,
+        path: &Path,
         facts: Option<crate::disks::DiskFacts>,
     ) {
         if let Some(w) = self.win_mut(wid)
@@ -233,11 +233,11 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn on_open_in_disks(&mut self, device: String) {
+    pub(super) fn on_open_in_disks(device: &str) {
         let tool = crate::disks::DISK_TOOL;
         if let Some(program) = file_utils::find_program_in_path(tool)
             && let Err(e) = std::process::Command::new(program)
-                .args(["--block-device", &device])
+                .args(["--block-device", device])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -281,10 +281,9 @@ impl SpiralApp {
         dir: PathBuf,
         select: Option<PathBuf>,
     ) {
-        let (is_desktop, pane_idx) = self
-            .win(wid)
-            .map(|w| (w.kind == WindowKind::Desktop, w.tab().active_pane))
-            .unwrap_or((false, 0));
+        let (is_desktop, pane_idx) = self.win(wid).map_or((false, 0), |w| {
+            (w.kind == WindowKind::Desktop, w.tab().active_pane)
+        });
         if let Some(w) = self.win_mut(wid) {
             w.dialog = None;
         }

@@ -102,7 +102,7 @@ impl JobManager {
             .spawn(move || walk::execute(id, &worker_kind, worker_cancel, tx, create_dest_dirs));
         if let Err(e) = spawned {
             tracing::warn!("cannot start a thread for a file operation: {e}");
-            self.record_spawn_failure(id, kind, role, snapshot, cancel, e);
+            self.record_spawn_failure(id, kind, role, snapshot, cancel, &e);
             return id;
         }
         self.jobs.push((
@@ -128,7 +128,7 @@ impl JobManager {
         role: Role,
         mut snapshot: JobSnapshot,
         cancel: CancelToken,
-        err: std::io::Error,
+        err: &std::io::Error,
     ) {
         snapshot.status = JobStatus::Failed;
         self.jobs.push((
@@ -222,7 +222,7 @@ impl JobManager {
         }
         if snapshot.status == JobStatus::Running && entry.cancel.is_paused() {
             snapshot.status = JobStatus::Paused;
-            snapshot.detail = entry.snapshot.detail.clone();
+            snapshot.detail.clone_from(&entry.snapshot.detail);
         } else if snapshot.status == JobStatus::Paused && entry.resuming {
             return;
         } else if snapshot.status == JobStatus::Running {
@@ -238,11 +238,12 @@ impl JobManager {
         failure: Option<String>,
         outcome: Outcome,
     ) -> Option<Ended> {
-        let (_, entry) = self.jobs.iter_mut().find(|(id, _)| *id == snapshot.id)?;
-        entry.snapshot = snapshot.clone();
+        let id = snapshot.id;
+        let status = snapshot.status;
+        let (_, entry) = self.jobs.iter_mut().find(|(job_id, _)| *job_id == id)?;
+        entry.snapshot = snapshot;
         entry.finished = Some(Instant::now());
         let (kind, role, took) = (entry.kind.clone(), entry.role, entry.started.elapsed());
-        let status = snapshot.status;
         if status == JobStatus::Done {
             match role {
                 Role::Asked | Role::Redo => {
@@ -257,7 +258,7 @@ impl JobManager {
             }
         }
         Some(Ended {
-            id: snapshot.id,
+            id,
             undoable: status == JobStatus::Done && role != Role::Undo && self.undo.is_some(),
             kind,
             status,
@@ -286,7 +287,7 @@ impl JobManager {
                 removed.push(*id);
                 false
             } else {
-                let remaining = KEPT_DONE - elapsed;
+                let remaining = KEPT_DONE.saturating_sub(elapsed);
                 next_delay = Some(next_delay.map_or(remaining, |cur| cur.min(remaining)));
                 true
             }
@@ -994,7 +995,7 @@ mod tests {
             Role::Asked,
             snapshot,
             CancelToken::default(),
-            std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit"),
+            &std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit"),
         );
 
         let ev = rx
@@ -1057,8 +1058,12 @@ mod tests {
         mgr.jobs.push(make_entry(2, t0 + Duration::from_secs(2)));
 
         // Firing 1 ms before job 1 expires keeps both jobs and returns 1 ms remaining.
-        let (removed, next) = mgr.forget_finished_at(t0 + KEPT_DONE - Duration::from_millis(1));
-        assert!(removed.is_empty());
+        let (removed, next) = mgr.forget_finished_at(
+            (t0 + KEPT_DONE)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        );
+        assert_eq!(removed, []);
         assert_eq!(next, Some(Duration::from_millis(1)));
         assert_eq!(mgr.jobs.len(), 2);
 
@@ -1087,8 +1092,10 @@ mod tests {
 
         let fifo = src_dir.join("entry");
         let cname = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        #[expect(unsafe_code, reason = "mkfifo is only reached through libc")]
         // SAFETY: `cname` is a valid NUL-terminated path inside our temporary directory.
-        assert_eq!(unsafe { libc::mkfifo(cname.as_ptr(), 0o600) }, 0);
+        let rc = unsafe { libc::mkfifo(cname.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
 
         let mut jobs = Jobs::answering(|q| match q {
             Question::Conflict { reply, .. } => {
@@ -1113,6 +1120,13 @@ mod tests {
     fn failed_rename_move_over_directory_preserves_destination() {
         use std::os::unix::fs::PermissionsExt;
 
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
         if rustix::process::getuid().is_root() {
             return;
         }
@@ -1125,12 +1139,6 @@ mod tests {
         fs::write(src_dir.join("entry"), "source").unwrap();
         fs::write(target_dir.join("keep.txt"), "precious").unwrap();
 
-        struct RestorePerm(PathBuf);
-        impl Drop for RestorePerm {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-            }
-        }
         fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o555)).unwrap();
         let _restore = RestorePerm(src_dir.clone());
 

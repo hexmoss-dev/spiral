@@ -411,6 +411,48 @@ fn the_keys_unfold_the_folder_at_the_cursor_and_fold_back_to_it() {
     assert!(!unfolded(&mut driver));
 }
 
+fn assert_band_select_noop_and_commit(app: &mut SpiralApp, wid: WindowId) {
+    // BandSelect skips view rebuilds and Rc reallocation when selected indices match.
+    assert!(App::update_changed(
+        app,
+        Message::BandSelect(
+            wid,
+            0,
+            BandPick {
+                cells: vec![0],
+                keys: Modifiers::default(),
+                ended: false,
+            },
+        )
+    ));
+    let sel_before = Rc::clone(&app.windows[0].pane().selection);
+    assert!(!App::update_changed(
+        app,
+        Message::BandSelect(
+            wid,
+            0,
+            BandPick {
+                cells: vec![0],
+                keys: Modifiers::default(),
+                ended: false,
+            },
+        )
+    ));
+    assert!(Rc::ptr_eq(&app.windows[0].pane().selection, &sel_before));
+    assert!(App::update_changed(
+        app,
+        Message::BandSelect(
+            wid,
+            0,
+            BandPick {
+                cells: vec![0, 1],
+                keys: Modifiers::default(),
+                ended: true,
+            },
+        )
+    ));
+}
+
 #[test]
 fn noop_drag_band_and_layout_messages_return_false_from_update_changed() {
     let dir = tempfile::tempdir().unwrap();
@@ -492,45 +534,7 @@ fn noop_drag_band_and_layout_messages_return_false_from_update_changed() {
             Message::EditLeftOut(wid, true)
         ));
 
-        // BandSelect skips view rebuilds and Rc reallocation when selected indices match.
-        assert!(App::update_changed(
-            &mut app,
-            Message::BandSelect(
-                wid,
-                0,
-                BandPick {
-                    cells: vec![0],
-                    keys: Modifiers::default(),
-                    ended: false,
-                },
-            )
-        ));
-        let sel_before = Rc::clone(&app.windows[0].pane().selection);
-        assert!(!App::update_changed(
-            &mut app,
-            Message::BandSelect(
-                wid,
-                0,
-                BandPick {
-                    cells: vec![0],
-                    keys: Modifiers::default(),
-                    ended: false,
-                },
-            )
-        ));
-        assert!(Rc::ptr_eq(&app.windows[0].pane().selection, &sel_before));
-        assert!(App::update_changed(
-            &mut app,
-            Message::BandSelect(
-                wid,
-                0,
-                BandPick {
-                    cells: vec![0, 1],
-                    keys: Modifiers::default(),
-                    ended: true,
-                },
-            )
-        ));
+        assert_band_select_noop_and_commit(&mut app, wid);
         app
     });
 }

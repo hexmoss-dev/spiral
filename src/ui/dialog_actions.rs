@@ -272,8 +272,7 @@ impl SpiralApp {
                 let default_name = if sources.len() == 1 {
                     sources[0]
                         .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| tr!("archive"))
+                        .map_or_else(|| tr!("archive"), |s| s.to_string_lossy().into_owned())
                 } else {
                     tr!("archive")
                 };
@@ -366,8 +365,7 @@ impl SpiralApp {
                 .pane()
                 .location
                 .as_path()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(meridian_dirs::home);
+                .map_or_else(meridian_dirs::home, Path::to_path_buf);
             Some((sources, current))
         });
         let Some((sources, current)) = opened else {
@@ -417,7 +415,7 @@ impl SpiralApp {
         &mut self,
         wid: WindowId,
         generation: u64,
-        dir: PathBuf,
+        dir: &Path,
         loaded_entries: Vec<FileEntry>,
     ) {
         if let Some(w) = self.win_mut(wid)
@@ -458,8 +456,7 @@ impl SpiralApp {
             let destination = selected
                 .and_then(|i| entries.get(i))
                 .filter(|e| e.is_dir)
-                .map(|e| e.path.clone())
-                .unwrap_or(current);
+                .map_or(current, |e| e.path.clone());
             let kind = match purpose {
                 Choosing::ExtractTo => JobKind::Extract {
                     archives: sources,
@@ -479,7 +476,7 @@ impl SpiralApp {
 
     pub(super) fn on_open_with_dialog(&mut self, wid: WindowId, paths: Vec<PathBuf>, mime: String) {
         let (mut apps, assoc) = file_utils::load_apps();
-        apps.retain(|a| a.shows());
+        apps.retain(meridian_desktop::DesktopEntry::shows);
         apps.sort_by_key(|a| a.name().to_lowercase());
         let db = file_utils::mime_db();
         let fitting: Vec<String> = assoc
@@ -565,16 +562,16 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn on_confirm_trust_executable(&mut self, wid: WindowId, path: PathBuf) {
+    pub(super) fn on_confirm_trust_executable(&mut self, wid: WindowId, path: &Path) {
         if let Some(w) = self.win_mut(wid) {
             w.dialog = None;
         }
-        if !crate::disks::is_local_path(&path) {
+        if !crate::disks::is_local_path(path) {
             return;
         }
-        if let Err(e) = file_utils::mark_executable(&path) {
+        if let Err(e) = file_utils::mark_executable(path) {
             self.toast(wid, e.to_string(), None);
-        } else if let Err(e) = file_utils::run_program(&path) {
+        } else if let Err(e) = file_utils::run_program(path) {
             self.toast(wid, e, None);
         }
     }
@@ -615,7 +612,7 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn on_toggle_column(&mut self, key: &'static str) {
+    pub(super) fn on_toggle_column(key: &'static str) {
         let order: Vec<&str> = file_utils::optional_columns()
             .iter()
             .map(|(key, _)| *key)
@@ -640,11 +637,11 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn on_set_caption(&mut self, line: usize, key: &'static str) {
+    pub(super) fn on_set_caption(line: usize, key: &'static str) {
         crate::prefs::change_views(|v| {
             v.captions.resize(3, "none".to_owned());
             if let Some(caption) = v.captions.get_mut(line) {
-                *caption = key.to_owned();
+                key.clone_into(caption);
             }
         });
     }

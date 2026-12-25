@@ -13,3 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 spiral-core.workspace = true
+
+[lints]
+workspace = true

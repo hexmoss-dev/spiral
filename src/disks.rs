@@ -127,7 +127,10 @@ impl DiskDevice {
     /// Active in-flight operation for this drive, matching either its own key
     /// or its backing LUKS container path while an unlock-and-mount is running.
     #[must_use]
-    pub fn busy_op(&self, busy: &HashMap<String, DeviceOp>) -> Option<DeviceOp> {
+    pub fn busy_op<S: std::hash::BuildHasher>(
+        &self,
+        busy: &HashMap<String, DeviceOp, S>,
+    ) -> Option<DeviceOp> {
         busy.get(self.busy_key())
             .or_else(|| {
                 self.encrypted_path
@@ -240,7 +243,7 @@ pub fn os_summary() -> OsSummary {
         if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
             let trimmed = v.trim_matches('"').trim();
             if !trimmed.is_empty() {
-                pretty_os = trimmed.to_owned();
+                trimmed.clone_into(&mut pretty_os);
             }
         }
     }
@@ -288,10 +291,11 @@ fn system_logo(os_release: &str) -> String {
 /// Free and total bytes on the filesystem containing `path`.
 pub fn space(path: &Path) -> Option<(u64, u64)> {
     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    #[expect(unsafe_code, reason = "statvfs is only reached through libc")]
     // SAFETY: libc::statvfs fills our zeroed struct for a valid NUL-terminated path.
     unsafe {
         let mut st = std::mem::zeroed::<libc::statvfs>();
-        if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+        if libc::statvfs(cpath.as_ptr(), &raw mut st) != 0 {
             return None;
         }
         let frsize = if st.f_frsize > 0 {
@@ -705,10 +709,11 @@ pub fn disk_facts(dir: &Path) -> Option<DiskFacts> {
 /// what an unprivileged user may still write.
 fn usage(path: &Path) -> Option<(u64, u64, u64)> {
     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    #[expect(unsafe_code, reason = "statvfs is only reached through libc")]
     // SAFETY: libc::statvfs fills our zeroed struct for a valid NUL-terminated path.
     let st = unsafe {
         let mut st = std::mem::zeroed::<libc::statvfs>();
-        if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+        if libc::statvfs(cpath.as_ptr(), &raw mut st) != 0 {
             return None;
         }
         st
@@ -775,6 +780,7 @@ fn bytestring(bytes: &[u8]) -> Option<String> {
 /// What UDisks knows of the volume `device` is: `None` for a device it does
 /// not list, which is anything that is not a block device.
 fn volume_of(device: &str) -> zbus::Result<Option<Volume>> {
+    const BLOCK: &str = "org.freedesktop.UDisks2.Block";
     let conn = zbus::blocking::Connection::system()?;
     let reply = conn.call_method(
         Some("org.freedesktop.UDisks2"),
@@ -788,7 +794,6 @@ fn volume_of(device: &str) -> zbus::Result<Option<Volume>> {
         .iter()
         .map(|(path, ifaces)| (path.to_string(), ifaces))
         .collect();
-    const BLOCK: &str = "org.freedesktop.UDisks2.Block";
     // The node the mount names is often a link, /dev/mapper/name to /dev/dm-2.
     let real = fs::canonicalize(device)
         .ok()
@@ -989,6 +994,10 @@ pub fn watch_devices(on_change: impl Fn() + 'static) -> DeviceWatch {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "netlink kobject uevent socket setup is only reached through libc"
+)]
 fn open_usb_uevent_socket() -> std::io::Result<OwnedFd> {
     // SAFETY: fixed netlink socket parameters; negative return turns into an error before wrapping.
     let fd = unsafe {
@@ -1036,6 +1045,10 @@ fn watch_usb_uevent_fd(
     .map_err(|err| std::io::Error::other(err.to_string()))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "netlink recvfrom for uevent packets is only reached through libc"
+)]
 fn drain_usb_uevents(fd: BorrowedFd<'_>, require_udev_multicast: bool) -> bool {
     let mut buf = [0u8; UEVENT_PACKET_LIMIT];
     let mut saw_usb = false;
@@ -1256,10 +1269,10 @@ fn append_proc_mounts(
         let name = if is_system {
             tr!("system")
         } else {
-            m.mount_point
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| m.mount_point.display().to_string())
+            m.mount_point.file_name().map_or_else(
+                || m.mount_point.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
         };
         let icon_name = if is_mobile_fstype(&m.fs_type) {
             "phone".to_owned()
@@ -1273,9 +1286,7 @@ fn append_proc_mounts(
         let (free_bytes, total_bytes) = if !read_remote_space && group == DeviceGroup::Network {
             (None, None)
         } else {
-            space(&m.mount_point)
-                .map(|(f, t)| (Some(f), Some(t)))
-                .unwrap_or((None, None))
+            space(&m.mount_point).map_or((None, None), |(f, t)| (Some(f), Some(t)))
         };
         let id = proc_mount_id(m, is_system, &source_counts, &mut seen_ids);
         devices.push(DiskDevice {
@@ -1446,6 +1457,7 @@ fn user_name() -> Option<String> {
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut found = std::ptr::null_mut();
     let mut buf = vec![0 as libc::c_char; 4096];
+    #[expect(unsafe_code, reason = "getpwuid_r is only reached through libc")]
     // SAFETY: entry and buf outlive the call, buf.len() is the room getpwuid_r may use,
     // and pw_name is read only when it found an entry, pointing into buf.
     unsafe {
@@ -1573,13 +1585,12 @@ fn fetch_udisks2_objects() -> zbus::Result<Objects> {
         reply.body().deserialize()
     };
     let conn = system_blocking_connection()?;
-    match call(&conn) {
-        Ok(objects) => Ok(objects),
-        Err(_) => {
-            drop_system_blocking_connection();
-            let fresh = system_blocking_connection()?;
-            call(&fresh)
-        }
+    if let Ok(objects) = call(&conn) {
+        Ok(objects)
+    } else {
+        drop_system_blocking_connection();
+        let fresh = system_blocking_connection()?;
+        call(&fresh)
     }
 }
 
@@ -1626,8 +1637,7 @@ fn proc_options<'a>(mount_point: &Path, proc_mounts: &'a [ProcMount]) -> &'a str
     proc_mounts
         .iter()
         .find(|mount| mount.mount_point == mount_point)
-        .map(|mount| mount.options.as_str())
-        .unwrap_or("")
+        .map_or("", |mount| mount.options.as_str())
 }
 
 fn is_gvfs_hidden(mount_point: &Path, proc_mounts: &[ProcMount], places: &Places) -> bool {
@@ -1658,8 +1668,9 @@ fn device_space(
 ) -> (Option<u64>, Option<u64>) {
     mount_point
         .and_then(space)
-        .map(|(free, total)| (Some(free), Some(total)))
-        .unwrap_or((None, fallback_size))
+        .map_or((None, fallback_size), |(free, total)| {
+            (Some(free), Some(total))
+        })
 }
 
 fn empty_device(id: String, name: String, group: DeviceGroup) -> DiskDevice {
@@ -1827,9 +1838,7 @@ fn managed_mount_device(mount: &spiral_vfs_common::MountInfo, read_space: bool) 
     let mp = PathBuf::from(&mount.mount_path);
     let parsed = spiral_vfs_common::RemoteUri::parse(&mount.uri).ok();
     let (free_bytes, total_bytes) = if read_space {
-        space(&mp)
-            .map(|(free, total)| (Some(free), Some(total)))
-            .unwrap_or((None, None))
+        space(&mp).map_or((None, None), |(free, total)| (Some(free), Some(total)))
     } else {
         (None, None)
     };
@@ -1971,8 +1980,7 @@ pub(crate) fn merge_vfs_devices(
     }
     for entry in discovered.iter().filter(|entry| entry.is_removable) {
         let already = spiral_vfs_common::RemoteUri::parse(&entry.uri)
-            .ok()
-            .is_some_and(|uri| mounted_ids.contains(uri.mount_id().as_str()));
+            .is_ok_and(|uri| mounted_ids.contains(uri.mount_id().as_str()));
         if !already {
             devices.push(discovered_mtp_device(entry));
         }
@@ -2611,8 +2619,7 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
         OwnedValue::try_from(v.into()).unwrap()
     }
 
-    #[test]
-    fn external_usb_ssd_luks_siblings_and_transient_error_cache() {
+    fn sample_usb_ssd_objects() -> Objects {
         let mut objects: Objects = HashMap::new();
         let usb_drive = obj_path("/org/freedesktop/UDisks2/drives/usb_ssd");
         objects.insert(
@@ -2631,7 +2638,7 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
         // Partition 1: mounted at /mnt/backup with HintSystem=true (must NOT vanish on mount!)
         let part1 = obj_path("/org/freedesktop/UDisks2/block_devices/sdb1");
         objects.insert(
-            part1.clone(),
+            part1,
             HashMap::from([
                 (
                     meridian_drives::BLOCK_IFACE.to_owned(),
@@ -2663,7 +2670,7 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
                     meridian_drives::BLOCK_IFACE.to_owned(),
                     HashMap::from([
                         ("Device".to_owned(), val(bytes_nul("/dev/sdb2"))),
-                        ("Drive".to_owned(), val(usb_drive.clone())),
+                        ("Drive".to_owned(), val(usb_drive)),
                     ]),
                 ),
                 (
@@ -2673,7 +2680,7 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
             ]),
         );
         objects.insert(
-            part2_clear.clone(),
+            part2_clear,
             HashMap::from([
                 (
                     meridian_drives::BLOCK_IFACE.to_owned(),
@@ -2683,7 +2690,7 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
                         ("IdLabel".to_owned(), val("Vault")),
                         ("IdType".to_owned(), val("ext4")),
                         ("Drive".to_owned(), val(obj_path("/"))),
-                        ("CryptoBackingDevice".to_owned(), val(part2_enc.clone())),
+                        ("CryptoBackingDevice".to_owned(), val(part2_enc)),
                     ]),
                 ),
                 (
@@ -2695,6 +2702,10 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
                 ),
             ]),
         );
+        objects
+    }
+
+    fn append_nvme_objects(objects: &mut Objects) {
         // Unmounted EFI System Partition must be filtered out while an unmounted
         // internal data partition with HintSystem=true stays visible, and a
         // plain /mnt mount without x-gvfs-show stays hidden.
@@ -2783,6 +2794,12 @@ spiral-mtp /tmp/m-mtp fuse.spiral-mtp rw 0 0
                 ),
             ]),
         );
+    }
+
+    #[test]
+    fn external_usb_ssd_luks_siblings_and_transient_error_cache() {
+        let mut objects = sample_usb_ssd_objects();
+        append_nvme_objects(&mut objects);
 
         let places = Places {
             home: PathBuf::from("/home/ada"),

@@ -204,7 +204,7 @@ impl SpiralApp {
         match outcome {
             ConnectOutcome::Stay => {}
             ConnectOutcome::Cancel => self.on_dismiss_dialog(win_id),
-            ConnectOutcome::Forget(uri) => self.on_forget_server(win_id, uri),
+            ConnectOutcome::Forget(uri) => self.on_forget_server(win_id, &uri),
             ConnectOutcome::Navigate(loc) => {
                 self.on_dismiss_dialog(win_id);
                 self.navigate_pane(win_id, pane_idx, loc);
@@ -219,7 +219,7 @@ impl SpiralApp {
         &mut self,
         win_id: WindowId,
         request: PromptRequest,
-        reply: Arc<Mutex<Option<oneshot::Sender<PromptReply>>>>,
+        reply: &Arc<Mutex<Option<oneshot::Sender<PromptReply>>>>,
     ) {
         let Some(sender) = reply.lock().ok().and_then(|mut slot| slot.take()) else {
             return;
@@ -254,14 +254,14 @@ impl SpiralApp {
         tab_idx: usize,
         pane_idx: usize,
         generation: u64,
-        target: RemoteUri,
+        target: &RemoteUri,
         from_connect: bool,
         outcome: Result<MountInfo, String>,
     ) {
         self.refresh_devices_async();
         match outcome {
             Ok(info) => {
-                let dest = vfs::mount_for_uri_in(&target, std::slice::from_ref(&info))
+                let dest = vfs::mount_for_uri_in(target, std::slice::from_ref(&info))
                     .map_or_else(|| PathBuf::from(&info.mount_path), |(_, path)| path);
                 self.finish_vfs_mount_ok(win_id, tab_idx, pane_idx, generation, from_connect, dest);
             }
@@ -334,8 +334,8 @@ impl SpiralApp {
     }
 
     pub(super) fn on_vfs_discovered_refreshed(&mut self, entries: Vec<DiscoveredEntry>) {
-        vfs::set_cached_discovered(entries.clone());
         let file_entries = Rc::new(vfs::discovered_file_entries(&entries));
+        vfs::set_cached_discovered(entries);
         for win in &mut self.windows {
             for tab in &mut win.tabs {
                 for pane in &mut tab.panes {
@@ -354,11 +354,7 @@ impl SpiralApp {
     pub(super) fn on_vfs_event(&mut self, event: VfsEvent) {
         match event {
             VfsEvent::MountsChanged => self.refresh_devices_async(),
-            VfsEvent::DaemonRestarted => {
-                self.refresh_devices_async();
-                self.refresh_discovered_async();
-            }
-            VfsEvent::DiscoveryChanged => {
+            VfsEvent::DaemonRestarted | VfsEvent::DiscoveryChanged => {
                 self.refresh_devices_async();
                 self.refresh_discovered_async();
             }
@@ -413,8 +409,8 @@ impl SpiralApp {
         .detach();
     }
 
-    pub(super) fn on_forget_server(&mut self, win_id: WindowId, uri: String) {
-        vfs::forget_server_and_credentials(&uri);
+    pub(super) fn on_forget_server(&mut self, win_id: WindowId, uri: &str) {
+        vfs::forget_server_and_credentials(uri);
         if let Some(win) = self.win_mut(win_id) {
             win.context_menu = None;
         }

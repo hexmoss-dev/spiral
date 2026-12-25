@@ -599,7 +599,7 @@ fn sidebar_and_computer_busy_state_sets_and_clears_across_unlock_and_mount() {
     let locked_sync = locked_dev.clone();
     let obj_sync = obj_path.clone();
     let cleartext_sync = cleartext.clone();
-    let _sync_driver = meridian_toolkit::testing::Driver::new(move |sender| {
+    let sync_driver = meridian_toolkit::testing::Driver::new(move |sender| {
         let mut app = SpiralApp::for_test(sender, Location::Path(root));
         let wid = app.windows[0].id;
         app.devices = Rc::new(vec![locked_sync.clone()]);
@@ -646,7 +646,7 @@ fn sidebar_and_computer_busy_state_sets_and_clears_across_unlock_and_mount() {
         assert!(!app.busy_devices.contains_key(&obj_sync));
         app
     });
-    drop(_sync_driver);
+    drop(sync_driver);
 
     // Verify sidebar, Computer view, and error toast rendering in AppDriver.
     let (mut driver, wid) = driven(dir.path(), &[]);

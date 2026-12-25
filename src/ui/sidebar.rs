@@ -198,7 +198,7 @@ pub(crate) fn tag_content<M: 'static>(tag: &tags::Tag) -> View<M> {
     .into()
 }
 
-pub fn build(
+pub(crate) fn build(
     win: &WindowState,
     devices: &Rc<Vec<DiskDevice>>,
     busy_devices: &Rc<HashMap<String, DeviceOp>>,

@@ -252,7 +252,7 @@ impl std::fmt::Debug for TextEditor {
             .debug_struct("TextEditor")
             .field("handle", &self.handle)
             .field("truncated", &self.truncated)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -473,7 +473,7 @@ impl Preview {
         };
         let fit = fit_scale(size, shape);
         let center = window.map_or((shape.0 / 2.0, shape.1 / 2.0), |(w, h)| {
-            (w / 2.0, (h + DIALOG_HEADER) / 2.0)
+            (w / 2.0, f32::midpoint(h, DIALOG_HEADER))
         });
         match phase {
             Phase::Down => {

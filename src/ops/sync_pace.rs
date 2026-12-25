@@ -279,6 +279,7 @@ fn call_sync_file_range(
     let len =
         libc::off64_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
     loop {
+        #[expect(unsafe_code, reason = "sync_file_range is only reached through libc")]
         // SAFETY: `fd` is a valid borrowed descriptor and `sync_file_range` takes plain integer arguments.
         let rc = unsafe { libc::sync_file_range(fd.as_raw_fd(), offset, len, flags) };
         if rc == 0 {
@@ -309,8 +310,7 @@ pub(crate) fn drop_clean_cache(fd: BorrowedFd<'_>, offset: u64, len: u64) {
 /// Flushes dirty data and metadata on the filesystem hosting `fd`.
 pub(crate) fn sync_fs_fd(fd: BorrowedFd<'_>) -> io::Result<()> {
     match rustix::fs::syncfs(fd) {
-        Ok(()) => Ok(()),
-        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Ok(()) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
         Err(err) => Err(err.into()),
     }
 }

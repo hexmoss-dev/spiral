@@ -22,11 +22,15 @@ pub(super) fn probe_media(path: &Path) -> Vec<(&'static str, String)> {
     if !ran.status.success() {
         return Vec::new();
     }
+    parse_ffprobe_output(&String::from_utf8_lossy(&ran.stdout))
+}
+
+fn parse_ffprobe_output(stdout: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let mut codec_type = String::new();
     let mut audio_tracks = 0u32;
     let mut subtitle_tracks = 0u32;
-    for line in String::from_utf8_lossy(&ran.stdout).lines() {
+    for line in stdout.lines() {
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
@@ -36,7 +40,7 @@ pub(super) fn probe_media(path: &Path) -> Vec<(&'static str, String)> {
         }
         match key {
             "codec_type" => {
-                codec_type = val.to_owned();
+                val.clone_into(&mut codec_type);
                 if val == "audio" {
                     audio_tracks += 1;
                 } else if val == "subtitle" {

@@ -2,7 +2,7 @@
 //! time from the top right or left, and the three ways of arranging them on it.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 
 /// A point or a size in the desktop's logical pixels, from its top left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +79,7 @@ impl Grid {
     }
 
     /// The grid with its first column at the right edge when `right` is set.
+    #[must_use]
     pub fn aligned_right(self, right: bool) -> Self {
         Self { right, ..self }
     }
@@ -173,11 +174,11 @@ impl Grid {
 /// Where each of `items`, given in the order of the sort, goes: from `kept`, the places
 /// they were left in, as `arrangement` has it. Items with no place take the first free
 /// cells; when the grid is full the rest share its last cell.
-pub fn arrange<K: Hash + Eq + Clone>(
+pub fn arrange<K: Hash + Eq + Clone, S: BuildHasher>(
     grid: &Grid,
     arrangement: Arrangement,
     items: &[K],
-    kept: &HashMap<K, Point>,
+    kept: &HashMap<K, Point, S>,
 ) -> HashMap<K, Point> {
     let last = (grid.columns() - 1, grid.rows() - 1);
     let mut placed = HashMap::with_capacity(items.len());
@@ -220,14 +221,14 @@ pub fn arrange<K: Hash + Eq + Clone>(
 /// Moves `moved` by `by` from where they are in `placed`, keeping their places relative to
 /// each other, and settles them as `arrangement` has it; the rest stay. Nothing moves when
 /// the icons are arranged by the sort.
-pub fn move_by<K: Hash + Eq + Clone>(
+pub fn move_by<K: Hash + Eq + Clone, S: BuildHasher>(
     grid: &Grid,
     arrangement: Arrangement,
-    placed: &HashMap<K, Point>,
+    placed: &HashMap<K, Point, S>,
     moved: &[K],
     by: Point,
 ) -> HashMap<K, Point> {
-    let mut result = placed.clone();
+    let mut result: HashMap<K, Point> = placed.iter().map(|(k, &v)| (k.clone(), v)).collect();
     if arrangement == Arrangement::Auto {
         return result;
     }
@@ -264,8 +265,8 @@ pub fn move_by<K: Hash + Eq + Clone>(
 }
 
 /// Places kept for an area `from` large, made to fit one `to` large by scaling them.
-pub fn rescale<K: Hash + Eq + Clone>(
-    kept: &HashMap<K, Point>,
+pub fn rescale<K: Hash + Eq + Clone, S: BuildHasher>(
+    kept: &HashMap<K, Point, S>,
     from: Point,
     to: Point,
 ) -> HashMap<K, Point> {
@@ -365,7 +366,7 @@ mod tests {
     }
 
     fn names(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| n.to_string()).collect()
+        names.iter().map(std::string::ToString::to_string).collect()
     }
 
     fn kept(places: &[(&str, f64, f64)]) -> HashMap<String, Point> {

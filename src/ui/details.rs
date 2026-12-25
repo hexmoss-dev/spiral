@@ -173,8 +173,7 @@ fn single_entry(
             if entry.is_dir {
                 entry
                     .item_count
-                    .map(crate::file_utils::format_item_count)
-                    .unwrap_or_else(|| tr!("folder"))
+                    .map_or_else(|| tr!("folder"), crate::file_utils::format_item_count)
             } else {
                 crate::prefs::size(entry.size)
             },
@@ -211,8 +210,34 @@ fn single_entry(
                 .collect()
         })
         .unwrap_or_default();
+    let tag_section = entry_tag_section(win_id, entry);
 
-    let tag_section: Option<View<Message>> = tags::enabled().then(|| {
+    column![
+        preview,
+        row![
+            label(entry.display_name.clone())
+                .font(Font::HEADING)
+                .wrap()
+                .expand_width()
+                .align(Align::Start, Align::Center),
+            star_btn,
+        ]
+        .spacing(6.0),
+        divider(),
+        column(rows).spacing(10.0),
+        ..if meta_rows.is_empty() {
+            None
+        } else {
+            Some(column![divider(), column(meta_rows).spacing(10.0)].spacing(12.0))
+        },
+        ..tag_section.map(|t| column![divider(), t].spacing(12.0)),
+    ]
+    .spacing(12.0)
+    .into()
+}
+
+fn entry_tag_section(win_id: WindowId, entry: &FileEntry) -> Option<View<Message>> {
+    tags::enabled().then(|| {
         let pills: Vec<View<Message>> = tags::all()
             .into_iter()
             .map(|tag| {
@@ -255,30 +280,7 @@ fn single_entry(
         ]
         .spacing(6.0)
         .into()
-    });
-
-    column![
-        preview,
-        row![
-            label(entry.display_name.clone())
-                .font(Font::HEADING)
-                .wrap()
-                .expand_width()
-                .align(Align::Start, Align::Center),
-            star_btn,
-        ]
-        .spacing(6.0),
-        divider(),
-        column(rows).spacing(10.0),
-        ..if !meta_rows.is_empty() {
-            Some(column![divider(), column(meta_rows).spacing(10.0)].spacing(12.0))
-        } else {
-            None
-        },
-        ..tag_section.map(|t| column![divider(), t].spacing(12.0)),
-    ]
-    .spacing(12.0)
-    .into()
+    })
 }
 
 fn detail_row(title: String, value: String) -> View<Message> {

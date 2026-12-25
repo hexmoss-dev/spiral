@@ -8,7 +8,7 @@ use crate::tr;
 use meridian_desktop::DesktopEntry;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Answer, Axis, Font, Insets, MenuItem, Paint, Role, Spring, Steps, View, Widget,
+    Align, Answer, Axis, Font, Insets, MenuItem, Paint, Role, Section, Spring, Steps, View, Widget,
     WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, alert, button, card_list,
     color_chooser, column, combo_row, desktop_icon, dialog, empty, entry, entry_row, form_dialog,
     grid, icon, icon_button, label, level_bar, list_row, menu, menu_at, overlay, paint, parse_hex,
@@ -309,7 +309,7 @@ fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> 
             .on_press(Message::CloseTab(win_id, idx))
             .align(Align::End, Align::Start)
             .margin(Insets::all(6.0));
-        let tile = overlay![shown, close]
+        let tab_tile = overlay![shown, close]
             .min_size(TAB_TILE_MIN_WIDTH, TAB_TILE.1)
             .max_width(TAB_TILE.0)
             .expand_width()
@@ -319,7 +319,7 @@ fn tab_overview(win: &WindowState, window: Option<(f32, f32)>) -> View<Message> 
             .pressed_background(paint::LIST_ROW_PRESSED)
             .on_press(Message::SelectTab(win_id, idx))
             .accessible_name(title);
-        tile.cell(idx % across, idx / across, 1, 1)
+        tab_tile.cell(idx % across, idx / across, 1, 1)
     });
     let new_tab = button(tr!("new-tab"))
         .on_press(Message::NewTab(win_id, None))
@@ -439,56 +439,18 @@ fn build_dialog(
             selected,
             loading,
             ..
-        } => folder_chooser_dialog(win_id, purpose, current, entries, *selected, *loading),
-        WindowDialog::ConfirmDelete { paths } => {
-            let n = paths.len() as u32;
-            let body = if n == 1 {
-                let name = paths[0]
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                tr!("name-will-be-permanently-deleted-and", name = &name)
-            } else {
-                tr!("count-item-will-be-permanently-deleted", count = n)
-            };
-            alert(tr!("delete-permanently-2"))
-                .body(body)
-                .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
-                .answer(
-                    tr!("delete"),
-                    Answer::Destructive,
-                    Message::ConfirmDelete(win_id),
-                )
-                .no_scrim()
-                .into()
+        } => folder_chooser_dialog(win_id, *purpose, current, entries, *selected, *loading),
+        _ => build_secondary_dialog(win_id, dlg),
+    }
+}
+
+fn build_secondary_dialog(win_id: WindowId, dlg: &WindowDialog) -> View<Message> {
+    match dlg {
+        WindowDialog::ConfirmDelete { paths } => confirm_delete_dialog(win_id, paths),
+        WindowDialog::ConfirmEmptyTrash => confirm_empty_trash_dialog(win_id),
+        WindowDialog::TrustExecutable { path, name, runs } => {
+            trust_executable_dialog(win_id, path, name, runs.as_deref())
         }
-        WindowDialog::ConfirmEmptyTrash => alert(tr!("empty-trash-2"))
-            .body(tr!("all-items-in-the-trash-will"))
-            .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
-            .answer(
-                tr!("empty-trash"),
-                Answer::Destructive,
-                Message::ConfirmEmptyTrash(win_id),
-            )
-            .no_scrim()
-            .into(),
-        WindowDialog::TrustExecutable { path, name, runs } => alert(tr!("run-program"))
-            .body(match runs {
-                Some(command) => format!(
-                    "{}\n\n{}",
-                    tr!("name-is-not-marked-as-executable", name = name),
-                    tr!("it-runs-command", command = command)
-                ),
-                None => tr!("name-is-not-marked-as-executable", name = name),
-            })
-            .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
-            .answer(
-                tr!("run"),
-                Answer::Suggested,
-                Message::ConfirmTrustExecutable(win_id, path.clone()),
-            )
-            .no_scrim()
-            .into(),
         WindowDialog::OpenWith {
             search,
             mime,
@@ -540,22 +502,7 @@ fn build_dialog(
             custom: None,
         } => new_tag_dialog(win_id, name, color),
         WindowDialog::RenamePlace { place, name } => rename_place_dialog(win_id, place, name),
-        WindowDialog::RemoveTag { name, carriers } => {
-            alert(tr!("remove-tag-name", name = name.as_str()))
-                .body(if *carriers == 0 {
-                    tr!("no-file-carries-it")
-                } else {
-                    tr!("it-will-be-taken-off-the", count = *carriers)
-                })
-                .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
-                .answer(
-                    tr!("remove"),
-                    Answer::Destructive,
-                    Message::ConfirmRemoveTag(win_id),
-                )
-                .no_scrim()
-                .into()
-        }
+        WindowDialog::RemoveTag { name, carriers } => remove_tag_dialog(win_id, name, *carriers),
         WindowDialog::ConnectServer(state) => {
             let recent = crate::vfs::saved_servers();
             crate::ui::vfs_dialogs::connect_server_dialog(state, &recent, move |action| {
@@ -567,7 +514,86 @@ fn build_dialog(
                 Message::VfsPromptAction(win_id, action)
             })
         }
+        _ => unreachable!("only secondary dialog variants route here"),
     }
+}
+
+fn confirm_delete_dialog(win_id: WindowId, paths: &[PathBuf]) -> View<Message> {
+    let n = paths.len() as u32;
+    let body = if n == 1 {
+        let name = paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        tr!("name-will-be-permanently-deleted-and", name = &name)
+    } else {
+        tr!("count-item-will-be-permanently-deleted", count = n)
+    };
+    alert(tr!("delete-permanently-2"))
+        .body(body)
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+        .answer(
+            tr!("delete"),
+            Answer::Destructive,
+            Message::ConfirmDelete(win_id),
+        )
+        .no_scrim()
+        .into()
+}
+
+fn confirm_empty_trash_dialog(win_id: WindowId) -> View<Message> {
+    alert(tr!("empty-trash-2"))
+        .body(tr!("all-items-in-the-trash-will"))
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+        .answer(
+            tr!("empty-trash"),
+            Answer::Destructive,
+            Message::ConfirmEmptyTrash(win_id),
+        )
+        .no_scrim()
+        .into()
+}
+
+fn trust_executable_dialog(
+    win_id: WindowId,
+    path: &Path,
+    name: &str,
+    runs: Option<&str>,
+) -> View<Message> {
+    alert(tr!("run-program"))
+        .body(match runs {
+            Some(command) => format!(
+                "{}\n\n{}",
+                tr!("name-is-not-marked-as-executable", name = name),
+                tr!("it-runs-command", command = command)
+            ),
+            None => tr!("name-is-not-marked-as-executable", name = name),
+        })
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+        .answer(
+            tr!("run"),
+            Answer::Suggested,
+            Message::ConfirmTrustExecutable(win_id, path.to_path_buf()),
+        )
+        .no_scrim()
+        .into()
+}
+
+fn remove_tag_dialog(win_id: WindowId, name: &str, carriers: usize) -> View<Message> {
+    alert(tr!("remove-tag-name", name = name))
+        .body(if carriers == 0 {
+            tr!("no-file-carries-it")
+        } else {
+            tr!("it-will-be-taken-off-the", count = carriers)
+        })
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+        .answer(
+            tr!("remove"),
+            Answer::Destructive,
+            Message::ConfirmRemoveTag(win_id),
+        )
+        .no_scrim()
+        .into()
 }
 
 fn name_exists_in(dir: &Path, name: &str, entries: &[FileEntry]) -> bool {
@@ -689,11 +715,9 @@ fn rename_dialog(
         .into()
 }
 
-/// Renames `entries` together, one of three ways, showing what comes of it.
 #[expect(clippy::too_many_arguments, reason = "the dialog's fields")]
-fn batch_rename_dialog(
+fn batch_rename_controls(
     win_id: WindowId,
-    entries: &[FileEntry],
     mode: usize,
     find: &str,
     replace: &str,
@@ -703,11 +727,7 @@ fn batch_rename_dialog(
     start: u32,
     pad: usize,
 ) -> View<Message> {
-    let modes = vec![tr!("find-replace"), tr!("add-text"), tr!("numbering")];
-    let switcher = view_switcher(modes, mode, move |m| Message::BatchRenameMode(win_id, m))
-        .align(Align::Center, Align::Start);
-
-    let controls: View<Message> = match mode {
+    match mode {
         0 => column![
             entry_row(
                 tr!("find"),
@@ -759,7 +779,29 @@ fn batch_rename_dialog(
         ]
         .spacing(6.0)
         .into(),
-    };
+    }
+}
+
+/// Renames `entries` together, one of three ways, showing what comes of it.
+#[expect(clippy::too_many_arguments, reason = "the dialog's fields")]
+fn batch_rename_dialog(
+    win_id: WindowId,
+    entries: &[FileEntry],
+    mode: usize,
+    find: &str,
+    replace: &str,
+    add_text: &str,
+    at_end: bool,
+    prefix: &str,
+    start: u32,
+    pad: usize,
+) -> View<Message> {
+    let modes = vec![tr!("find-replace"), tr!("add-text"), tr!("numbering")];
+    let switcher = view_switcher(modes, mode, move |m| Message::BatchRenameMode(win_id, m))
+        .align(Align::Center, Align::Start);
+    let controls = batch_rename_controls(
+        win_id, mode, find, replace, add_text, at_end, prefix, start, pad,
+    );
 
     let preview_pairs = compute_batch_renames(
         entries, mode, find, replace, add_text, at_end, prefix, start, pad,
@@ -852,7 +894,7 @@ fn compress_dialog(win_id: WindowId, dir: &Path, name: &str, format_idx: usize) 
 /// Picks the folder to copy, move or extract into, browsing from `current`.
 fn folder_chooser_dialog(
     win_id: WindowId,
-    purpose: &Choosing,
+    purpose: Choosing,
     current: &Path,
     entries: &[FileEntry],
     selected: Option<usize>,
@@ -959,12 +1001,10 @@ fn open_with_dialog(
     let rows: Vec<View<Message>> = shown
         .iter()
         .map(|app| {
-            let ic: View<Message> =
-                app.icon()
-                    .map(|ic| desktop_icon(&ic, 32.0))
-                    .unwrap_or_else(|| {
-                        themed_icon(["application-x-executable".to_owned()], 32.0).into()
-                    });
+            let ic: View<Message> = app.icon().map_or_else(
+                || themed_icon(["application-x-executable".to_owned()], 32.0).into(),
+                |ic| desktop_icon(&ic, 32.0),
+            );
             let is_chosen = chosen.is_some_and(|c| c.id() == app.id());
             let mut line = list_row(app.name()).prefix(ic);
             if default == Some(app.id()) {
@@ -1406,30 +1446,11 @@ fn tag_colour_chooser(win_id: WindowId, current: &str, text: &str) -> View<Messa
 /// The Desktop page among the preferences' pages.
 const DESKTOP_PREFERENCES: usize = 3;
 
-fn build_preferences(
-    win_id: WindowId,
-    page: usize,
-    query: &str,
-    terminals: &[(String, String)],
-    displays: &[String],
-) -> View<Message> {
-    let general = crate::prefs::general();
-    let views = crate::prefs::views();
-    let desk = crate::prefs::desktop();
-
-    let scope_labels = vec![tr!("local-files-only"), tr!("always"), tr!("never")];
-    let scope_idx = |s: Scope| match s {
-        Scope::Local => 0,
-        Scope::Always => 1,
-        Scope::Never => 2,
-    };
-    let idx_scope = |i: usize| match i {
-        1 => Scope::Always,
-        2 => Scope::Never,
-        _ => Scope::Local,
-    };
-
-    let views_sections = [
+fn preferences_views_sections(
+    general: &crate::prefs::General,
+    views: &crate::prefs::Views,
+) -> [Section<Message>; 2] {
+    [
         section(tr!("display")).rows([
             View::from(switch_row(
                 tr!("sort-folders-before-files"),
@@ -1483,9 +1504,11 @@ fn build_preferences(
                 },
             )),
         ]),
-    ];
+    ]
+}
 
-    let sidebar_sections = [section(tr!("sidebar")).rows([
+fn preferences_sidebar_sections(views: &crate::prefs::Views) -> [Section<Message>; 1] {
+    [section(tr!("sidebar")).rows([
         View::from(switch_row(
             tr!("show-file-system"),
             views.show_root,
@@ -1528,7 +1551,59 @@ fn build_preferences(
             views.use_tags,
             Message::PrefUseTags,
         )),
-    ])];
+    ])]
+}
+
+fn preferences_context_menu_section(general: &crate::prefs::General) -> Section<Message> {
+    section(tr!("context-menu")).rows([
+        View::from(switch_row(
+            tr!("delete-permanently"),
+            general.show_delete_permanently,
+            Message::PrefShowDeletePerm,
+        )),
+        View::from(switch_row(
+            tr!("create-link"),
+            general.show_create_link,
+            Message::PrefShowCreateLink,
+        )),
+        View::from(switch_row(
+            tr!("open-in-new-tab"),
+            general.show_open_new_tab,
+            Message::PrefShowOpenNewTab,
+        )),
+        View::from(switch_row(
+            tr!("open-in-new-window"),
+            general.show_open_new_window,
+            Message::PrefShowOpenNewWindow,
+        )),
+        View::from(switch_row(
+            tr!("copy-to"),
+            general.show_copy_to,
+            Message::PrefShowCopyTo,
+        )),
+        View::from(switch_row(
+            tr!("move-to"),
+            general.show_move_to,
+            Message::PrefShowMoveTo,
+        )),
+    ])
+}
+
+fn preferences_behaviour_sections(
+    general: &crate::prefs::General,
+    terminals: &[(String, String)],
+) -> [Section<Message>; 3] {
+    let scope_labels = vec![tr!("local-files-only"), tr!("always"), tr!("never")];
+    let scope_idx = |s: Scope| match s {
+        Scope::Local => 0,
+        Scope::Always => 1,
+        Scope::Never => 2,
+    };
+    let idx_scope = |i: usize| match i {
+        1 => Scope::Always,
+        2 => Scope::Never,
+        _ => Scope::Local,
+    };
 
     let mut term_labels = vec![tr!("automatic")];
     let mut term_ids = vec![String::new()];
@@ -1540,12 +1615,12 @@ fn build_preferences(
         term_labels.push(general.terminal.clone());
         term_ids.push(general.terminal.clone());
     }
-    let term_idx = term_ids
+    let selected_term = term_ids
         .iter()
         .position(|id| id == &general.terminal)
         .unwrap_or(0);
 
-    let behaviour_sections = [
+    [
         section(tr!("interaction")).rows([
             View::from(combo_row(
                 tr!("open-items-with"),
@@ -1567,7 +1642,7 @@ fn build_preferences(
             View::from(combo_row(
                 tr!("terminal"),
                 &term_labels,
-                term_idx,
+                selected_term,
                 move |i| {
                     let chosen = term_ids.get(i).cloned().unwrap_or_default();
                     Message::PrefTerminal(chosen)
@@ -1600,46 +1675,14 @@ fn build_preferences(
                 move |i| Message::PrefRecursiveSearch(idx_scope(i)),
             )),
         ]),
-        section(tr!("context-menu")).rows([
-            View::from(switch_row(
-                tr!("delete-permanently"),
-                general.show_delete_permanently,
-                Message::PrefShowDeletePerm,
-            )),
-            View::from(switch_row(
-                tr!("create-link"),
-                general.show_create_link,
-                Message::PrefShowCreateLink,
-            )),
-            View::from(switch_row(
-                tr!("open-in-new-tab"),
-                general.show_open_new_tab,
-                Message::PrefShowOpenNewTab,
-            )),
-            View::from(switch_row(
-                tr!("open-in-new-window"),
-                general.show_open_new_window,
-                Message::PrefShowOpenNewWindow,
-            )),
-            View::from(switch_row(
-                tr!("copy-to"),
-                general.show_copy_to,
-                Message::PrefShowCopyTo,
-            )),
-            View::from(switch_row(
-                tr!("move-to"),
-                general.show_move_to,
-                Message::PrefShowMoveTo,
-            )),
-        ]),
-    ];
+        preferences_context_menu_section(general),
+    ]
+}
 
-    let sort_idx = match desk.sort_key {
-        SortKey::Size => 1,
-        SortKey::Type => 2,
-        SortKey::Modified => 3,
-        _ => 0,
-    };
+fn preferences_desktop_items_section(
+    desk: &crate::prefs::DesktopPrefs,
+    displays: &[String],
+) -> Section<Message> {
     let mut display_labels = vec![tr!("automatic")];
     let mut display_keys = vec![String::new()];
     for key in displays {
@@ -1651,7 +1694,51 @@ fn build_preferences(
         .position(|k| k == &desk.main_display)
         .unwrap_or(0);
 
-    let desktop_sections = [
+    section(tr!("items")).rows([
+        View::from(switch_row(
+            tr!("home-folder"),
+            desk.show_home,
+            Message::PrefDesktopShowHome,
+        )),
+        View::from(switch_row(
+            tr!("trash"),
+            desk.show_trash,
+            Message::PrefDesktopShowTrash,
+        )),
+        View::from(switch_row(
+            tr!("mounted-drives"),
+            desk.show_drives,
+            Message::PrefDesktopShowDrives,
+        )),
+        View::from(switch_row(
+            tr!("show-on-every-display"),
+            desk.every_display,
+            Message::PrefDesktopEveryDisplay,
+        )),
+        View::from(combo_row(
+            tr!("main-display"),
+            &display_labels,
+            display_idx,
+            move |i| {
+                let chosen = display_keys.get(i).cloned().unwrap_or_default();
+                Message::PrefDesktopMainDisplay(chosen)
+            },
+        )),
+    ])
+}
+
+fn preferences_desktop_sections(
+    desk: &crate::prefs::DesktopPrefs,
+    displays: &[String],
+) -> [Section<Message>; 2] {
+    let sort_idx = match desk.sort_key {
+        SortKey::Size => 1,
+        SortKey::Type => 2,
+        SortKey::Modified => 3,
+        _ => 0,
+    };
+
+    [
         section(tr!("layout")).rows([
             View::from(combo_row(
                 tr!("arrangement"),
@@ -1717,48 +1804,230 @@ fn build_preferences(
                 Message::PrefDesktopShowCaptions,
             )),
         ]),
-        section(tr!("items")).rows([
-            View::from(switch_row(
-                tr!("home-folder"),
-                desk.show_home,
-                Message::PrefDesktopShowHome,
-            )),
-            View::from(switch_row(
-                tr!("trash"),
-                desk.show_trash,
-                Message::PrefDesktopShowTrash,
-            )),
-            View::from(switch_row(
-                tr!("mounted-drives"),
-                desk.show_drives,
-                Message::PrefDesktopShowDrives,
-            )),
-            View::from(switch_row(
-                tr!("show-on-every-display"),
-                desk.every_display,
-                Message::PrefDesktopEveryDisplay,
-            )),
-            View::from(combo_row(
-                tr!("main-display"),
-                &display_labels,
-                display_idx,
-                move |i| {
-                    let chosen = display_keys.get(i).cloned().unwrap_or_default();
-                    Message::PrefDesktopMainDisplay(chosen)
-                },
-            )),
-        ]),
-    ];
+        preferences_desktop_items_section(desk, displays),
+    ]
+}
+
+fn build_preferences(
+    win_id: WindowId,
+    page: usize,
+    query: &str,
+    terminals: &[(String, String)],
+    displays: &[String],
+) -> View<Message> {
+    let general = crate::prefs::general();
+    let views = crate::prefs::views();
+    let desk = crate::prefs::desktop();
 
     settings_dialog(tr!("preferences"), Message::DismissDialog(win_id))
-        .page(tr!("views"), views_sections)
-        .page(tr!("sidebar"), sidebar_sections)
-        .page(tr!("behaviour"), behaviour_sections)
-        .page(tr!("desktop"), desktop_sections)
+        .page(tr!("views"), preferences_views_sections(&general, &views))
+        .page(tr!("sidebar"), preferences_sidebar_sections(&views))
+        .page(
+            tr!("behaviour"),
+            preferences_behaviour_sections(&general, terminals),
+        )
+        .page(
+            tr!("desktop"),
+            preferences_desktop_sections(&desk, displays),
+        )
         .shown(page, move |p| Message::SetPreferencesPage(win_id, p))
         .search(query, move |q| Message::SetPreferencesSearch(win_id, q))
         .no_scrim()
         .into()
+}
+
+fn properties_general_facts(
+    win_id: WindowId,
+    entry: &crate::file_utils::FileEntry,
+    facts: Option<&crate::metadata::Facts>,
+    dir_summary: Option<(u64, usize)>,
+    clock_24h: bool,
+) -> Vec<PropFact> {
+    let size_text = if entry.is_dir {
+        match dir_summary {
+            Some((bytes, count)) => format!(
+                "{} ({})",
+                crate::prefs::size(bytes),
+                crate::file_utils::format_item_count(count)
+            ),
+            None => tr!("calculating"),
+        }
+    } else {
+        crate::prefs::size(entry.size)
+    };
+    let mut facts_shown: Vec<PropFact> = vec![(tr!("type"), entry.type_description(), None)];
+    if !entry.is_dir {
+        facts_shown.push((tr!("mime-type"), entry.mime_type.clone(), None));
+    }
+    facts_shown.push((tr!("size"), size_text, None));
+    if let Some(parent) = entry.path.parent() {
+        let reveal =
+            Message::RevealFromProperties(win_id, parent.to_path_buf(), Some(entry.path.clone()));
+        facts_shown.push((
+            tr!("location"),
+            crate::file_utils::folder_shown(parent),
+            Some((tr!("open-parent-folder"), reveal)),
+        ));
+    }
+    if let Some(target) = &entry.symlink_target {
+        let resolved = if target.is_absolute() {
+            target.clone()
+        } else if let Some(parent) = entry.path.parent() {
+            parent.join(target)
+        } else {
+            target.clone()
+        };
+        let reveal = resolved.parent().map(|dir| {
+            (
+                tr!("open-link-target-location"),
+                Message::RevealFromProperties(win_id, dir.to_path_buf(), Some(resolved.clone())),
+            )
+        });
+        facts_shown.push((tr!("link-target"), target.display().to_string(), reveal));
+    }
+    if let Some(orig) = &entry.trash_original
+        && let Some(orig_dir) = orig.parent()
+    {
+        let reveal = (
+            tr!("open-original-folder"),
+            Message::RevealFromProperties(win_id, orig_dir.to_path_buf(), None),
+        );
+        facts_shown.push((
+            tr!("original-location"),
+            crate::file_utils::folder_shown(orig_dir),
+            Some(reveal),
+        ));
+    }
+    if let Some(deleted) = &entry.trash_deleted {
+        facts_shown.push((
+            tr!("trashed-on"),
+            crate::prefs::date(deleted, clock_24h),
+            None,
+        ));
+    }
+    if let Some(m) = &entry.modified {
+        facts_shown.push((tr!("modified"), crate::prefs::date(m, clock_24h), None));
+    }
+    if let Some(a) = &entry.accessed {
+        facts_shown.push((tr!("accessed"), crate::prefs::date(a, clock_24h), None));
+    }
+    if let Some(c) = &entry.created {
+        facts_shown.push((tr!("created"), crate::prefs::date(c, clock_24h), None));
+    }
+    if let Some(f) = facts {
+        facts_shown.extend(f.rows(clock_24h).into_iter().map(|(k, v)| (k, v, None)));
+    }
+    facts_shown
+}
+
+fn properties_general_page(
+    win_id: WindowId,
+    entry: &crate::file_utils::FileEntry,
+    facts: Option<&crate::metadata::Facts>,
+    dir_summary: Option<(u64, usize)>,
+    clock_24h: bool,
+) -> View<Message> {
+    let facts_shown = properties_general_facts(win_id, entry, facts, dir_summary, clock_24h);
+    let icon: View<Message> = crate::ui::views::file_icon(entry, None, 96.0, 8.0);
+    // A folder's icon is pressed to change it, as a picture.
+    let icon: View<Message> = if entry.is_dir {
+        overlay![icon.margin(Insets::all(6.0))]
+            .radius(12.0)
+            .hover_background(paint::LIST_ROW_HOVER)
+            .pressed_background(paint::LIST_ROW_PRESSED)
+            .on_press(Message::PickIcon(win_id, entry.path.clone()))
+            .tooltip(tr!("change-icon"))
+            .accessible_name(tr!("change-icon"))
+            .role(Role::Button)
+            .into()
+    } else {
+        icon
+    };
+    let reset = (entry.is_dir && entry.thumbnail.is_some()).then(|| -> View<Message> {
+        button(tr!("reset-icon"))
+            .flat()
+            .on_press(Message::SetIcon(win_id, entry.path.clone(), None))
+            .align(Align::Center, Align::Start)
+            .into()
+    });
+    column![
+        column![
+            icon.align(Align::Center, Align::Start),
+            ..reset,
+            label(entry.display_name.clone())
+                .font(Font::TITLE)
+                .wrap()
+                .centered()
+                .align(Align::Center, Align::Start),
+        ]
+        .spacing(12.0),
+        prop_grid(facts_shown),
+    ]
+    .spacing(20.0)
+    .into()
+}
+
+fn properties_permissions_page(
+    win_id: WindowId,
+    entry: &crate::file_utils::FileEntry,
+    mode: u32,
+) -> View<Message> {
+    let me = rustix::process::getuid().as_raw();
+    let editable = entry.uid == me || me == 0;
+    let levels: Vec<String> = if entry.is_dir {
+        vec![
+            tr!("none"),
+            tr!("list-files-only"),
+            tr!("access-files"),
+            tr!("create-and-delete-files"),
+        ]
+    } else {
+        vec![tr!("none"), tr!("read-only"), tr!("read-and-write")]
+    };
+    let is_dir = entry.is_dir;
+    let classes = [
+        (tr!("owner"), entry.owner_name(), 6),
+        (tr!("group"), entry.group_name(), 3),
+        (tr!("others"), String::new(), 0),
+    ];
+    let mut rows: Vec<View<Message>> = classes
+        .into_iter()
+        .map(|(title, subtitle, shift)| {
+            combo_row(
+                title,
+                &levels,
+                crate::file_utils::access_level(mode, shift, is_dir),
+                move |level| Message::SetAccessLevel(win_id, shift, level),
+            )
+            .subtitle(subtitle)
+            .enabled(editable)
+            .into()
+        })
+        .collect();
+    if !is_dir {
+        rows.push(
+            switch_row(
+                tr!("executable"),
+                mode & 0o111 != 0,
+                Message::ToggleExecutableBit(win_id, entry.path.clone()),
+            )
+            .subtitle(tr!("allow-running-as-a-program"))
+            .enabled(editable)
+            .into(),
+        );
+    }
+    let access = section(String::new())
+        .description(if editable {
+            String::new()
+        } else {
+            tr!("you-are-not-the-owner-so")
+        })
+        .rows(rows);
+    let enclosed = (is_dir && editable).then(|| {
+        section(String::new()).rows([list_row(tr!("change-permissions-for-enclosed-files"))
+            .on_press(Message::OpenEnclosedAccess(win_id))])
+    });
+    sections([Some(access), enclosed].into_iter().flatten()).into()
 }
 
 #[expect(
@@ -1783,198 +2052,26 @@ fn build_properties(
     let switcher = view_switcher(tabs, page, move |p| Message::SetPropertiesPage(win_id, p))
         .align(Align::Center, Align::Start);
 
-    let general = || -> View<Message> {
-        let size_text = if entry.is_dir {
-            match dir_summary {
-                Some((bytes, count)) => format!(
-                    "{} ({})",
-                    crate::prefs::size(bytes),
-                    crate::file_utils::format_item_count(count)
-                ),
-                None => tr!("calculating"),
-            }
-        } else {
-            crate::prefs::size(entry.size)
-        };
-        let mut facts_shown: Vec<PropFact> = vec![(tr!("type"), entry.type_description(), None)];
-        if !entry.is_dir {
-            facts_shown.push((tr!("mime-type"), entry.mime_type.clone(), None));
-        }
-        facts_shown.push((tr!("size"), size_text, None));
-        if let Some(parent) = entry.path.parent() {
-            let reveal = Message::RevealFromProperties(
-                win_id,
-                parent.to_path_buf(),
-                Some(entry.path.clone()),
-            );
-            facts_shown.push((
-                tr!("location"),
-                crate::file_utils::folder_shown(parent),
-                Some((tr!("open-parent-folder"), reveal)),
-            ));
-        }
-        if let Some(target) = &entry.symlink_target {
-            let resolved = if target.is_absolute() {
-                target.clone()
-            } else if let Some(parent) = entry.path.parent() {
-                parent.join(target)
-            } else {
-                target.clone()
-            };
-            let reveal = resolved.parent().map(|dir| {
-                (
-                    tr!("open-link-target-location"),
-                    Message::RevealFromProperties(
-                        win_id,
-                        dir.to_path_buf(),
-                        Some(resolved.clone()),
-                    ),
-                )
-            });
-            facts_shown.push((tr!("link-target"), target.display().to_string(), reveal));
-        }
-        if let Some(orig) = &entry.trash_original
-            && let Some(orig_dir) = orig.parent()
-        {
-            let reveal = (
-                tr!("open-original-folder"),
-                Message::RevealFromProperties(win_id, orig_dir.to_path_buf(), None),
-            );
-            facts_shown.push((
-                tr!("original-location"),
-                crate::file_utils::folder_shown(orig_dir),
-                Some(reveal),
-            ));
-        }
-        if let Some(deleted) = &entry.trash_deleted {
-            facts_shown.push((
-                tr!("trashed-on"),
-                crate::prefs::date(deleted, clock_24h),
-                None,
-            ));
-        }
-        if let Some(m) = &entry.modified {
-            facts_shown.push((tr!("modified"), crate::prefs::date(m, clock_24h), None));
-        }
-        if let Some(a) = &entry.accessed {
-            facts_shown.push((tr!("accessed"), crate::prefs::date(a, clock_24h), None));
-        }
-        if let Some(c) = &entry.created {
-            facts_shown.push((tr!("created"), crate::prefs::date(c, clock_24h), None));
-        }
-        if let Some(f) = facts {
-            facts_shown.extend(f.rows(clock_24h).into_iter().map(|(k, v)| (k, v, None)));
-        }
-        let icon: View<Message> = crate::ui::views::file_icon(entry, None, 96.0, 8.0);
-        // A folder's icon is pressed to change it, as a picture.
-        let icon: View<Message> = if entry.is_dir {
-            overlay![icon.margin(Insets::all(6.0))]
-                .radius(12.0)
-                .hover_background(paint::LIST_ROW_HOVER)
-                .pressed_background(paint::LIST_ROW_PRESSED)
-                .on_press(Message::PickIcon(win_id, entry.path.clone()))
-                .tooltip(tr!("change-icon"))
-                .accessible_name(tr!("change-icon"))
-                .role(Role::Button)
-                .into()
-        } else {
-            icon
-        };
-        let reset = (entry.is_dir && entry.thumbnail.is_some()).then(|| -> View<Message> {
-            button(tr!("reset-icon"))
-                .flat()
-                .on_press(Message::SetIcon(win_id, entry.path.clone(), None))
-                .align(Align::Center, Align::Start)
-                .into()
-        });
-        column![
-            column![
-                icon.align(Align::Center, Align::Start),
-                ..reset,
-                label(entry.display_name.clone())
-                    .font(Font::TITLE)
-                    .wrap()
-                    .centered()
-                    .align(Align::Center, Align::Start),
-            ]
-            .spacing(12.0),
-            prop_grid(facts_shown),
-        ]
-        .spacing(20.0)
-        .into()
-    };
-
-    let permissions = || -> View<Message> {
-        let me = rustix::process::getuid().as_raw();
-        let editable = entry.uid == me || me == 0;
-        let levels: Vec<String> = if entry.is_dir {
-            vec![
-                tr!("none"),
-                tr!("list-files-only"),
-                tr!("access-files"),
-                tr!("create-and-delete-files"),
-            ]
-        } else {
-            vec![tr!("none"), tr!("read-only"), tr!("read-and-write")]
-        };
-        let is_dir = entry.is_dir;
-        let classes = [
-            (tr!("owner"), entry.owner_name(), 6),
-            (tr!("group"), entry.group_name(), 3),
-            (tr!("others"), String::new(), 0),
-        ];
-        let mut rows: Vec<View<Message>> = classes
-            .into_iter()
-            .map(|(title, subtitle, shift)| {
-                combo_row(
-                    title,
-                    &levels,
-                    crate::file_utils::access_level(mode, shift, is_dir),
-                    move |level| Message::SetAccessLevel(win_id, shift, level),
-                )
-                .subtitle(subtitle)
-                .enabled(editable)
-                .into()
-            })
-            .collect();
-        if !is_dir {
-            rows.push(
-                switch_row(
-                    tr!("executable"),
-                    mode & 0o111 != 0,
-                    Message::ToggleExecutableBit(win_id, entry.path.clone()),
-                )
-                .subtitle(tr!("allow-running-as-a-program"))
-                .enabled(editable)
-                .into(),
-            );
-        }
-        let access = section(String::new())
-            .description(if editable {
-                String::new()
-            } else {
-                tr!("you-are-not-the-owner-so")
-            })
-            .rows(rows);
-        let enclosed = (is_dir && editable).then(|| {
-            section(String::new()).rows([list_row(tr!("change-permissions-for-enclosed-files"))
-                .on_press(Message::OpenEnclosedAccess(win_id))])
-        });
-        sections([Some(access), enclosed].into_iter().flatten()).into()
-    };
-
     // Every tab in a stack keeps the window as large as the largest.
     let pages = stack(
         page,
-        std::iter::once(general())
-            .chain(disk.map(disk_page))
-            .chain(std::iter::once(permissions()))
-            .enumerate()
-            .map(|(at, view)| {
-                scroll(Axis::Down, view.margin(Insets::all(20.0)))
-                    .max_content_size(440.0)
-                    .key(at)
-            }),
+        std::iter::once(properties_general_page(
+            win_id,
+            entry,
+            facts,
+            dir_summary,
+            clock_24h,
+        ))
+        .chain(disk.map(disk_page))
+        .chain(std::iter::once(properties_permissions_page(
+            win_id, entry, mode,
+        )))
+        .enumerate()
+        .map(|(at, view)| {
+            scroll(Axis::Down, view.margin(Insets::all(20.0)))
+                .max_content_size(440.0)
+                .key(at)
+        }),
     )
     .crossfade(Spring::QUICK);
 
@@ -3456,7 +3553,7 @@ mod tests {
                 StyleProbe::new(choices, move || {
                     folder_chooser_dialog(
                         WindowId(1),
-                        &Choosing::CopyTo,
+                        Choosing::CopyTo,
                         Path::new("/tmp"),
                         &entries,
                         Some(0),

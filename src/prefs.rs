@@ -524,7 +524,7 @@ pub fn move_hidden_place(from: &str, to: Option<&str>) {
             return;
         };
         match to {
-            Some(to) => v.hidden_places[at] = to.to_owned(),
+            Some(to) => to.clone_into(&mut v.hidden_places[at]),
             None => {
                 v.hidden_places.remove(at);
             }
