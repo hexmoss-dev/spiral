@@ -1,5 +1,4 @@
-use super::super::*;
-use super::{chosen, driven, driven_sized, load_pane_sync, select_first_two};
+use super::*;
 
 fn test_local_devices(count: usize) -> Vec<DiskDevice> {
     (0..count)

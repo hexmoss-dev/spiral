@@ -1,5 +1,5 @@
-use super::super::*;
-use super::{driven, menu_labels, test_luks_device};
+use super::super::desktop;
+use super::*;
 
 fn managed_temp_dir() -> tempfile::TempDir {
     let root = spiral_vfs_common::mount_root().expect("XDG_RUNTIME_DIR must be set");

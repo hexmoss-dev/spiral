@@ -1,5 +1,5 @@
-use super::super::*;
-use super::{chosen, driven, driven_sized};
+use super::super::preview;
+use super::*;
 
 fn wait_text_preview(driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>, expected: &str) {
     driver.run_until("preview loaded", |d| {

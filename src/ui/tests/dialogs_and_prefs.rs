@@ -1,5 +1,4 @@
-use super::super::*;
-use super::{driven, driven_sized};
+use super::*;
 use crate::ui::state::Choosing;
 
 #[test]
