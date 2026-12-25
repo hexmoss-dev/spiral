@@ -14,6 +14,10 @@ updates:
       interval: weekly
     commit-message:
       prefix: build
+    ignore:
+      # blocking 1.7.0 gates idle worker exit on thread_count > thread_limit, keeping idle threads waking at 2 Hz.
+      - dependency-name: blocking
+        versions: ["= 1.7.0"]
     groups:
       crates:
         update-types: [minor, patch]
