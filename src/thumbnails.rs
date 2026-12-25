@@ -4,6 +4,10 @@
 //! last first. Every thumbnailer runs inside bubblewrap, which is required: a decoder
 //! is fed files from anywhere and there is no unconfined path for it to take.
 
+mod cache;
+mod render;
+mod runner;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -13,22 +17,28 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use md5::{Digest, Md5};
 use meridian_desktop::exec::uri_of_path;
-use meridian_desktop::keyfile::KeyFile;
 
 use crate::entry::FileEntry;
+use cache::{Cached, cached_thumbnail, recent, remember_failure, still};
+#[cfg(test)]
+use cache::{
+    PNG_SIGNATURE, private_dir, private_dir_in, stamp, stamped_for, thumb_mtime, with_text,
+    write_new,
+};
+use runner::{
+    Failure, commands_for, generate, is_builtin_thumbnailable, may_thumbnail_now, thumbnailer_index,
+};
+#[cfg(test)]
+use runner::{Thumbnailer, ThumbnailerIndex, expand, load_thumbnailers};
 
-/// How long one thumbnailer may take before it is killed.
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
-const SIZE: u32 = 256;
-
-/// The eight bytes every PNG starts with.
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-
-/// Largest thumbnail taken from a thumbnailer. One at the size asked for is a few hundred
-/// kilobytes; some draw larger than asked, none this large.
-const OUTPUT_LIMIT: u64 = 32 << 20;
+pub use cache::cache_path;
+pub(crate) use render::read_exif_orientation;
+pub use render::{
+    ThumbnailError, decode_image_to_png, render_image_thumbnail, render_video_thumbnail,
+};
+pub(crate) use runner::TIMEOUT;
+pub use runner::bundled_helper;
 
 /// Files waiting for a thumbnail past this many are forgotten, those asked for longest ago
 /// first: scrolling through a folder of thousands must not leave a queue of rows long gone.
@@ -44,6 +54,16 @@ const OVERLAY_LIMIT: usize = 8192;
 /// Coalescing window for newly generated thumbnails so UI grid/list rebuilds
 /// batch smoothly instead of firing every frame.
 const BATCH_COALESCE: Duration = Duration::from_millis(60);
+
+/// Concurrent on-disk freedesktop thumbnail cache probes (stat + 8 KiB PNG
+/// header read only, no subprocesses), kept separate from `max_parallel()`
+/// so cached thumbnails never stall behind bubblewrap thumbnailers.
+const CACHE_PROBE_LIMIT: usize = 16;
+
+/// Largest explicit custom-icon picture accepted for pre-scaling.
+const CUSTOM_ICON_LIMIT: u64 = 64 << 20;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// UI-thread side store of arriving thumbnails keyed by file path and
 /// `(mtime, thumb_path)`, decoupled from `Rc<Vec<FileEntry>>` so thumbnail
@@ -114,14 +134,6 @@ fn max_parallel() -> usize {
     std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4))
 }
 
-/// Concurrent on-disk freedesktop thumbnail cache probes (stat + 8 KiB PNG
-/// header read only, no subprocesses), kept separate from `max_parallel()`
-/// so cached thumbnails never stall behind bubblewrap thumbnailers.
-const CACHE_PROBE_LIMIT: usize = 16;
-
-/// Largest explicit custom-icon picture accepted for pre-scaling.
-const CUSTOM_ICON_LIMIT: u64 = 64 << 20;
-
 /// Path, modification time and size. The size belongs in the key because a file being
 /// written is seen empty first, and a verdict of "no thumbnail" taken from that snapshot
 /// would otherwise outlive the write whenever both land in the same second.
@@ -176,12 +188,6 @@ thread_local! {
     static LIMIT: Cell<usize> = Cell::new(max_parallel());
 }
 
-/// Upper bound on cached MIME subclass verdicts in `ThumbnailerIndex`.
-const MAX_MIME_VERDICTS: usize = 512;
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-static THUMBNAILERS: OnceLock<ThumbnailerIndex> = OnceLock::new();
-
 /// Has thumbnails found or made from here on told through `told`.
 pub(crate) fn serve(told: Told) {
     QUEUE.with(|q| q.borrow_mut().told = Some(Rc::from(told)));
@@ -233,28 +239,6 @@ pub(crate) fn warm_index() {
 /// Whether `content_type` has a built-in or installed thumbnailer.
 pub(crate) fn can_thumbnail(content_type: &str) -> bool {
     is_builtin_thumbnailable(content_type) || thumbnailer_index().supports(content_type)
-}
-
-fn is_bundled_video(content_type: &str) -> bool {
-    matches!(
-        content_type,
-        "video/mp4" | "video/quicktime" | "video/x-m4v"
-    )
-}
-
-fn is_builtin_thumbnailable(content_type: &str) -> bool {
-    is_bundled_video(content_type)
-        || image::ImageFormat::from_mime_type(content_type).is_some_and(|f| f.reading_enabled())
-        || crate::appimage::readable(content_type)
-}
-
-fn may_thumbnail_now(content_type: &str) -> bool {
-    if is_builtin_thumbnailable(content_type) {
-        return true;
-    }
-    THUMBNAILERS
-        .get()
-        .is_none_or(|index| index.supports(content_type))
 }
 
 fn bump_queued_job(q: &mut Queue, key: &Key, at: usize, round: u64, custom_icon: bool) {
@@ -619,692 +603,6 @@ fn drawn_aside(png: &Path) -> Option<PathBuf> {
     let copy = dir.join(format!("{}.png", SEQ.fetch_add(1, Ordering::Relaxed)));
     fs::copy(png, &copy).ok()?;
     Some(copy)
-}
-
-struct CacheDirs {
-    root: PathBuf,
-    fail: PathBuf,
-    large: PathBuf,
-    xx_large: PathBuf,
-    x_large: PathBuf,
-    normal: PathBuf,
-}
-
-fn cache_dirs() -> &'static CacheDirs {
-    static DIRS: OnceLock<CacheDirs> = OnceLock::new();
-    DIRS.get_or_init(|| {
-        let root = meridian_dirs::cache_home().join("thumbnails");
-        CacheDirs {
-            fail: root.join("fail").join("spiral"),
-            large: root.join("large"),
-            xx_large: root.join("xx-large"),
-            x_large: root.join("x-large"),
-            normal: root.join("normal"),
-            root,
-        }
-    })
-}
-
-/// Path in `$XDG_CACHE_HOME/thumbnails/large` where a thumbnail for `uri` lives.
-pub fn cache_path(uri: &str) -> PathBuf {
-    cache_dirs().large.join(cache_name(uri))
-}
-
-fn cache_name(uri: &str) -> String {
-    use std::fmt::Write;
-    let mut name = String::with_capacity(36);
-    for byte in Md5::digest(uri.as_bytes()) {
-        let _ = write!(name, "{byte:02x}");
-    }
-    name.push_str(".png");
-    name
-}
-
-/// What the freedesktop cache holds for a file: a thumbnail made for this version of it,
-/// a note that making one failed, or nothing.
-enum Cached {
-    Png(PathBuf),
-    Failed,
-    Missing,
-}
-
-fn cached_thumbnail(uri: &str, mtime: u64) -> Cached {
-    let dirs = cache_dirs();
-    let name = cache_name(uri);
-    let large = dirs.large.join(&name);
-    if stamped_for(&large, mtime) {
-        return Cached::Png(large);
-    }
-    // A file that has already defeated a thumbnailer is not handed to one again on every
-    // start. Only Spiral's own notes count: the spec keeps them per program because
-    // programs draw with different tools, and a file another program gave up on before a
-    // codec was installed is not one this one cannot draw.
-    if stamped_for(&dirs.fail.join(&name), mtime) {
-        return Cached::Failed;
-    }
-    for dir in [&dirs.xx_large, &dirs.x_large, &dirs.normal] {
-        let png = dir.join(&name);
-        if stamped_for(&png, mtime) {
-            return Cached::Png(png);
-        }
-    }
-    Cached::Missing
-}
-
-/// Whether `mtime` is this second or the one before, as the clock has it now.
-fn recent(mtime: u64) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    now <= mtime.saturating_add(1)
-}
-
-/// Whether the file at `path` is still as it was when its row was read: written in the
-/// same second, and as long.
-fn still(path: &Path, mtime: u64, size: u64) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path).is_ok_and(|meta| meta.mtime().max(0) as u64 == mtime && meta.len() == size)
-}
-
-fn fail_path(name: &str) -> PathBuf {
-    cache_dirs().fail.join(name)
-}
-
-/// Leave a note that this file cannot be drawn, so the next run does not try again. The
-/// note is a one-pixel PNG carrying the name and time of the file, which is what makes it
-/// stale when the file is written again.
-fn remember_failure(uri: &str, mtime: u64) {
-    let png = fail_path(&cache_name(uri));
-    let Some(dir) = png.parent() else { return };
-    if private_dir(dir).is_err() {
-        return;
-    }
-    let mut blank = Vec::new();
-    let encoded = image::RgbaImage::new(1, 1).write_to(
-        &mut std::io::Cursor::new(&mut blank),
-        image::ImageFormat::Png,
-    );
-    if encoded.is_ok()
-        && let Some(note) = with_text(&blank, uri, mtime)
-    {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = png.with_extension(format!("{}-{seq}.fail.png", std::process::id()));
-        if write_new(&tmp, &note) {
-            if fs::rename(&tmp, &png).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
-}
-
-/// Whether `png` is a thumbnail carrying the `Thumb::MTime` of a file last changed at
-/// `mtime`, which is what the spec calls valid. The text chunks sit at the head of the
-/// file, so this reads a few kilobytes and decodes nothing.
-fn stamped_for(png: &Path, mtime: u64) -> bool {
-    thumb_mtime(png) == Some(mtime)
-}
-
-fn thumb_mtime(png: &Path) -> Option<u64> {
-    let mut head = [0u8; 8192];
-    let mut file = fs::File::open(png).ok()?;
-    let read = std::io::Read::read(&mut file, &mut head).ok()?;
-    let head = &head[..read];
-    if !head.starts_with(PNG_SIGNATURE) {
-        return None;
-    }
-    let mut at = 8;
-    while at + 8 <= head.len() {
-        let len = u32::from_be_bytes(head[at..at + 4].try_into().ok()?) as usize;
-        let kind = &head[at + 4..at + 8];
-        // Everything a thumbnail says about itself comes before the pixels.
-        if kind == b"IDAT" || kind == b"IEND" {
-            return None;
-        }
-        let start = at + 8;
-        let end = start.checked_add(len)?;
-        if end > head.len() {
-            return None;
-        }
-        if kind == b"tEXt"
-            && let Some(stamp) = head[start..end].strip_prefix(b"Thumb::MTime\0")
-        {
-            return std::str::from_utf8(stamp).ok()?.trim().parse().ok();
-        }
-        at = end + 4;
-    }
-    None
-}
-
-/// Why a thumbnail was not made.
-enum Failure {
-    /// The thumbnailer looked at the file and could not draw it. Worth a note, so the
-    /// next start does not ask again.
-    OfTheFile,
-    /// The thumbnailer ran out of time or could not be started. A machine busy with
-    /// other decoders, a long film decoded in software, or a helper that is not installed
-    /// yet say nothing about the file, and a note would keep it from ever being asked
-    /// about again once things are quieter or the helper is there.
-    OfTheMoment,
-}
-
-/// The command lines that may draw a file of `content_type`, in the order they are
-/// tried: the bundled helper first for the pictures it decodes and for `AppImages`, as it
-/// needs nothing installed beside it, then every system entry claiming the type. There is
-/// no other way: decoding in this process would put an untrusted file in front of a
-/// decoder with the whole session behind it.
-fn commands_for(content_type: &str) -> Vec<Vec<String>> {
-    let helper = is_builtin_thumbnailable(content_type)
-        .then(bundled_helper)
-        .flatten()
-        .map(|helper| {
-            let mut argv = vec![helper.to_string_lossy().into_owned()];
-            if crate::appimage::readable(content_type) {
-                argv.push("--appimage".into());
-            } else if is_bundled_video(content_type) {
-                argv.push("--video".into());
-            }
-            argv.extend(["%i", "%o", "%s"].map(String::from));
-            argv
-        });
-    helper
-        .into_iter()
-        .chain(
-            thumbnailers_for(content_type)
-                .into_iter()
-                .map(|t| t.argv.clone()),
-        )
-        .collect()
-}
-
-/// Runs on a worker thread. Writes a spec-compliant PNG (`Thumb::URI` / `Thumb::MTime`) to
-/// `out` atomically.
-fn generate(
-    path: &Path,
-    uri: &str,
-    mtime: u64,
-    out: &Path,
-    commands: &[Vec<String>],
-) -> Result<(), Failure> {
-    let Some(dir) = out.parent() else {
-        return Err(Failure::OfTheMoment);
-    };
-    let _ = private_dir(dir);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = out.with_extension(format!("{}-{seq}.tmp.png", std::process::id()));
-    let mut worst = Failure::OfTheFile;
-    // Where several entries claim a type they are tried in turn: one that lacks a codec
-    // the next one has, or hangs on a file, does not decide for the others.
-    for argv in commands {
-        let run = run_thumbnailer(argv, path, &tmp);
-        // A cached thumbnail that does not name the file it was made from counts as
-        // invalid, so one that does not say so is written again with the words.
-        if run.is_ok()
-            && (stamped_for(&tmp, mtime) || stamp(&tmp, uri, mtime))
-            && fs::rename(&tmp, out).is_ok()
-        {
-            return Ok(());
-        }
-        let _ = fs::remove_file(&tmp);
-        if matches!(run, Ok(()) | Err(Failure::OfTheMoment)) {
-            worst = Failure::OfTheMoment;
-        }
-    }
-    tracing::debug!("thumbnail {uri}: generation failed");
-    Err(worst)
-}
-
-/// Write the `Thumb::URI` and `Thumb::MTime` a thumbnailer's PNG was made for, straight into
-/// the file as PNG text chunks: a read and a write of a few tens of kilobytes, where
-/// decoding and encoding it again would be most of the work of making it. A file that is
-/// not a PNG they can go into is no thumbnail.
-fn stamp(png: &Path, uri: &str, mtime: u64) -> bool {
-    fs::read(png)
-        .ok()
-        .and_then(|bytes| with_text(&bytes, uri, mtime))
-        .is_some_and(|stamped| fs::write(png, stamped).is_ok())
-}
-
-/// `bytes` with the two text chunks put in after the header, or None if it does not begin
-/// like a PNG whose header is where the format says it is.
-fn with_text(bytes: &[u8], uri: &str, mtime: u64) -> Option<Vec<u8>> {
-    // Signature, then IHDR: length (13), type, thirteen bytes of it, and the checksum.
-    const AFTER_HEADER: usize = 8 + 4 + 4 + 13 + 4;
-    if bytes.len() < AFTER_HEADER
-        || !bytes.starts_with(PNG_SIGNATURE)
-        || &bytes[8..16] != b"\x00\x00\x00\x0dIHDR"
-    {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() + 128);
-    out.extend_from_slice(&bytes[..AFTER_HEADER]);
-    for (key, value) in [("Thumb::URI", uri), ("Thumb::MTime", &mtime.to_string())] {
-        let mut data = Vec::with_capacity(key.len() + 1 + value.len());
-        data.extend_from_slice(key.as_bytes());
-        data.push(0);
-        data.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(&u32::try_from(data.len()).ok()?.to_be_bytes());
-        out.extend_from_slice(b"tEXt");
-        out.extend_from_slice(&data);
-        let mut crc = b"tEXt".to_vec();
-        crc.extend_from_slice(&data);
-        out.extend_from_slice(&crc32(&crc).to_be_bytes());
-    }
-    out.extend_from_slice(&bytes[AFTER_HEADER..]);
-    Some(out)
-}
-
-/// The checksum PNG puts after every chunk.
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-/// Locate our bundled `spiral-thumbnailer` executable beside the running binary,
-/// in `<prefix>/libexec` relative to the binary, or in `LIBEXECDIR` / standard paths.
-pub fn bundled_helper() -> Option<PathBuf> {
-    static HELPER: OnceLock<Option<PathBuf>> = OnceLock::new();
-    HELPER
-        .get_or_init(|| {
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                let sibling = dir.join("spiral-thumbnailer");
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-                if let Some(prefix) = dir.parent() {
-                    let libexec = prefix.join("libexec").join("spiral-thumbnailer");
-                    if libexec.is_file() {
-                        return Some(libexec);
-                    }
-                }
-            }
-            for dir in [
-                crate::config::LIBEXECDIR,
-                "/usr/libexec",
-                "/usr/lib/spiral",
-                "/usr/local/libexec",
-            ] {
-                let candidate = Path::new(dir).join("spiral-thumbnailer");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-            crate::launch::find_program_in_path("spiral-thumbnailer")
-        })
-        .clone()
-}
-
-fn run_thumbnailer(argv: &[String], input: &Path, output: &Path) -> Result<(), Failure> {
-    // Inside the sandbox the input is /tmp/in.<ext> and the output lands in a private
-    // directory bound at /tmp/out, so the thumbnailer sees nothing else of the home.
-    let work = output.with_extension("d");
-    let ext = input
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    let in_path = PathBuf::from(format!("/tmp/in{ext}"));
-    let out_path = PathBuf::from("/tmp/out/thumb.png");
-    let in_uri = uri_of_path(&in_path);
-    let (in_s, out_s, size_s) = (
-        in_path.to_string_lossy(),
-        out_path.to_string_lossy(),
-        SIZE.to_string(),
-    );
-    let argv: Vec<String> = argv
-        .iter()
-        .map(|a| {
-            expand(
-                a,
-                &[('i', &in_s), ('u', &in_uri), ('o', &out_s), ('s', &size_s)],
-            )
-        })
-        .collect();
-    let Some(program) = argv.first() else {
-        return Err(Failure::OfTheMoment);
-    };
-    let Some(sandbox) = crate::sandbox::command(program) else {
-        return Err(Failure::OfTheMoment);
-    };
-    if private_dir(&work).is_err() {
-        return Err(Failure::OfTheMoment);
-    }
-    let mut cmd = std::process::Command::new(&sandbox.argv[0]);
-    cmd.args(&sandbox.argv[1..]);
-    let font_cache = meridian_dirs::cache_home().join("fontconfig");
-    cmd.args(["--ro-bind-try", "/etc/fonts", "/etc/fonts"]);
-    cmd.args([
-        "--ro-bind-try",
-        "/var/cache/fontconfig",
-        "/var/cache/fontconfig",
-    ]);
-    cmd.arg("--ro-bind-try").arg(&font_cache).arg(&font_cache);
-    // Icons installed for the user alone, for the thumbnailers of launchers that name
-    // them; bound where an icon lookup looks with `HOME=/tmp`.
-    cmd.arg("--ro-bind-try")
-        .arg(meridian_dirs::data_home().join("icons"))
-        .arg("/tmp/.local/share/icons");
-    cmd.arg("--ro-bind").arg(input).arg(&in_path);
-    cmd.arg("--bind").arg(&work).arg("/tmp/out");
-    cmd.arg("--");
-    cmd.args(&argv);
-    let run = crate::sandbox::run_bounded(&mut cmd, sandbox.seccomp, TIMEOUT);
-    // What the thumbnailer left is copied out, not moved: see `read_output`.
-    if run.as_ref().is_ok_and(|ran| ran.ok)
-        && let Some(png) = crate::sandbox::read_output(&work.join("thumb.png"), OUTPUT_LIMIT)
-            .filter(|png| png.starts_with(PNG_SIGNATURE))
-        && !write_new(output, &png)
-    {
-        let _ = fs::remove_file(output);
-    }
-    let _ = fs::remove_dir_all(&work);
-    match run {
-        Ok(ran) if ran.ok && output.exists() => Ok(()),
-        Ok(ran) => {
-            tracing::debug!("thumbnailer {argv:?} failed: {}", ran.trouble);
-            Err(if ran.timed_out {
-                Failure::OfTheMoment
-            } else {
-                Failure::OfTheFile
-            })
-        }
-        Err(e) => {
-            tracing::debug!("thumbnailer {argv:?} could not start: {e}");
-            Err(Failure::OfTheMoment)
-        }
-    }
-}
-
-/// `arg` with each `%` field code in `codes` replaced, in one pass: what a code is replaced
-/// with is not looked at again, so a file whose name holds `%o` stays the file it is.
-fn expand(arg: &str, codes: &[(char, &str)]) -> String {
-    let mut out = String::with_capacity(arg.len());
-    let mut chars = arg.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        let next = chars.clone().next();
-        match codes.iter().find(|(code, _)| Some(*code) == next) {
-            Some((_, value)) => {
-                out.push_str(value);
-                chars.next();
-            }
-            None => out.push(c),
-        }
-    }
-    out
-}
-
-/// Makes `dir` and what is missing above it for this user alone, and takes the others'
-/// way into the thumbnail folders made before: a thumbnail shows what the file it was
-/// made from holds, and the spec has the cache 0700 and its files 0600.
-fn private_dir(dir: &Path) -> std::io::Result<()> {
-    private_dir_in(&cache_dirs().root, dir)
-}
-
-fn private_dir_in(root: &Path, dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let uid = rustix::process::geteuid().as_raw();
-    for folder in dir
-        .ancestors()
-        .take_while(|folder| folder.starts_with(root))
-    {
-        if let Ok(meta) = fs::symlink_metadata(folder)
-            && meta.is_dir()
-            && meta.uid() == uid
-            && meta.mode() & 0o077 != 0
-        {
-            fs::set_permissions(folder, fs::Permissions::from_mode(meta.mode() & 0o700))?;
-        }
-    }
-    Ok(())
-}
-
-/// Write `bytes` to `path`, which must not exist yet, for this user alone.
-fn write_new(path: &Path, bytes: &[u8]) -> bool {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut file| file.write_all(bytes))
-        .is_ok()
-}
-
-struct Thumbnailer {
-    argv: Vec<String>,
-    mime_types: Vec<String>,
-}
-
-struct ThumbnailerIndex {
-    entries: Vec<Thumbnailer>,
-    exact_mimes: HashSet<String>,
-    unique_mimes: Vec<String>,
-    verdicts: std::sync::Mutex<HashMap<String, bool>>,
-}
-
-impl ThumbnailerIndex {
-    fn from_entries(entries: Vec<Thumbnailer>) -> Self {
-        let mut exact_mimes = HashSet::new();
-        let mut unique_mimes = Vec::new();
-        for entry in &entries {
-            for mime in &entry.mime_types {
-                if exact_mimes.insert(mime.clone()) {
-                    unique_mimes.push(mime.clone());
-                }
-            }
-        }
-        Self {
-            entries,
-            exact_mimes,
-            unique_mimes,
-            verdicts: std::sync::Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn supports(&self, content_type: &str) -> bool {
-        if self.exact_mimes.is_empty() {
-            return false;
-        }
-        if self.exact_mimes.contains(content_type) {
-            return true;
-        }
-        if let Ok(guard) = self.verdicts.lock()
-            && let Some(&matched) = guard.get(content_type)
-        {
-            return matched;
-        }
-        let db = crate::entry::mime_db();
-        let matched = self
-            .unique_mimes
-            .iter()
-            .any(|declared| db.is_a(content_type, declared));
-        if let Ok(mut guard) = self.verdicts.lock() {
-            if guard.len() >= MAX_MIME_VERDICTS && !guard.contains_key(content_type) {
-                guard.clear();
-            }
-            guard.insert(content_type.to_owned(), matched);
-        }
-        matched
-    }
-}
-
-fn thumbnailer_index() -> &'static ThumbnailerIndex {
-    THUMBNAILERS
-        .get_or_init(|| ThumbnailerIndex::from_entries(load_thumbnailers(&thumbnailer_dirs())))
-}
-
-/// Every system entry claiming the type, in the order they are tried. Runs on a worker
-/// thread: the entries are read from disk the first time.
-fn thumbnailers_for(content_type: &str) -> Vec<&'static Thumbnailer> {
-    let db = crate::entry::mime_db();
-    thumbnailer_index()
-        .entries
-        .iter()
-        .filter(|t| t.mime_types.iter().any(|m| db.is_a(content_type, m)))
-        .collect()
-}
-
-/// The user's thumbnailer entries, then those of `XDG_DATA_DIRS`.
-fn thumbnailer_dirs() -> Vec<PathBuf> {
-    let system = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|dirs| !dirs.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    std::iter::once(meridian_dirs::data_home())
-        .chain(std::env::split_paths(&system))
-        .map(|dir| dir.join("thumbnailers"))
-        .collect()
-}
-
-fn load_thumbnailers(dirs: &[PathBuf]) -> Vec<Thumbnailer> {
-    const GROUP: &str = "Thumbnailer Entry";
-    let mut out = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        // The order of a directory listing is whatever the filesystem makes it, and it
-        // decides which of two entries claiming a type is tried first; by name it is the
-        // same on every machine, and a user's own entries come before the system's.
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            let Ok(file) = KeyFile::load(&path) else {
-                continue;
-            };
-            let Some(argv) = file
-                .string(GROUP, "Exec")
-                .and_then(|exec| meridian_desktop::exec::split(&exec))
-                .filter(|argv| !argv.is_empty())
-            else {
-                continue;
-            };
-            if let Some(try_exec) = file.string(GROUP, "TryExec")
-                && crate::launch::find_program_in_path(&try_exec).is_none()
-            {
-                continue;
-            }
-            let Some(mime_types) = file.strings(GROUP, "MimeType") else {
-                continue;
-            };
-            out.push(Thumbnailer { argv, mime_types });
-        }
-    }
-    tracing::debug!("loaded {} thumbnailers", out.len());
-    out
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ThumbnailError {
-    #[error(transparent)]
-    Image(#[from] image::ImageError),
-    #[error("{0}")]
-    Video(String),
-    #[error("invalid video poster frame dimensions")]
-    InvalidPosterDimensions,
-}
-
-/// Helper-side image thumbnailing with EXIF orientation applied (no GLib/gdk-pixbuf).
-pub fn render_image_thumbnail(
-    input: &Path,
-    output: &Path,
-    size: u32,
-) -> Result<(), ThumbnailError> {
-    let size = size.clamp(16, 1024);
-    let orientation = read_exif_orientation(input);
-    let img = image::open(input)?;
-    let oriented = apply_orientation(img, orientation);
-    let scaled = oriented.thumbnail(size, size);
-    scaled.save_with_format(output, image::ImageFormat::Png)?;
-    Ok(())
-}
-
-/// Helper-side MP4 video poster thumbnailing with `tkhd` rotation applied.
-pub fn render_video_thumbnail(
-    input: &Path,
-    output: &Path,
-    size: u32,
-) -> Result<(), ThumbnailError> {
-    use meridian_toolkit::Transform;
-    let size = size.clamp(16, 1024);
-    let poster = meridian_toolkit::video::extract_poster(input)
-        .map_err(|e| ThumbnailError::Video(e.to_string()))?;
-    let rgba = image::RgbaImage::from_raw(poster.width, poster.height, poster.rgba)
-        .ok_or(ThumbnailError::InvalidPosterDimensions)?;
-    let img = image::DynamicImage::ImageRgba8(rgba);
-    let oriented = match poster.transform {
-        Transform::Normal => img,
-        Transform::_90 => img.rotate90(),
-        Transform::_180 => img.rotate180(),
-        Transform::_270 => img.rotate270(),
-        Transform::Flipped => img.fliph(),
-        Transform::Flipped90 => img.fliph().rotate90(),
-        Transform::Flipped180 => img.flipv(),
-        Transform::Flipped270 => img.fliph().rotate270(),
-    };
-    oriented
-        .thumbnail(size, size)
-        .save_with_format(output, image::ImageFormat::Png)?;
-    Ok(())
-}
-
-/// Helper-side full image decode to PNG (for Space preview fallback).
-pub fn decode_image_to_png(
-    input: &Path,
-    output: &Path,
-    orientation: u32,
-) -> Result<(), ThumbnailError> {
-    let img = image::open(input)?;
-    let oriented = apply_orientation(img, orientation);
-    oriented.save_with_format(output, image::ImageFormat::Png)?;
-    Ok(())
-}
-
-pub(crate) fn read_exif_orientation(path: &Path) -> u32 {
-    let Ok(file) = fs::File::open(path) else {
-        return 1;
-    };
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file))
-    else {
-        return 1;
-    };
-    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
-        .and_then(|f| f.value.get_uint(0))
-        .unwrap_or(1)
-}
-
-fn apply_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
-    match orientation {
-        2 => img.fliph(),
-        3 => img.rotate180(),
-        4 => img.flipv(),
-        5 => img.rotate90().fliph(),
-        6 => img.rotate90(),
-        7 => img.rotate270().fliph(),
-        8 => img.rotate270(),
-        _ => img,
-    }
 }
 
 #[cfg(test)]
