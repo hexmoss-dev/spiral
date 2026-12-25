@@ -1,4 +1,11 @@
+use super::file_forms::folder_chooser_dialog;
+use super::file_forms::validate_archive_name;
+use super::file_forms::validate_batch_renames;
+use super::secondary::tag_tick_foreground;
 use super::*;
+use crate::naming;
+use crate::tags;
+use std::path::PathBuf;
 
 fn test_entry(dir: &Path, name: &str, is_dir: bool) -> FileEntry {
     FileEntry {

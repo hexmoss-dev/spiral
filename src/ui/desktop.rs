@@ -35,10 +35,12 @@ use crate::tr;
 use crate::ui::dialogs::DesktopCard;
 use crate::ui::drag::{self, PileFellow};
 use crate::ui::state::{DesktopOutput, Message, PaneState, WindowId, WindowState};
+use crate::ui::views::grid::{
+    DragPreviewFn, GridTiles, chosen_tile, grid_cell_for, grid_tile_min_width,
+};
 use crate::ui::views::{
-    DRAGGING, DragPreviewFn, FileMarks, GridTiles, chosen_tile, drop_highlight, dropped_files,
-    file_icon, grid_cell_for, grid_tile_min_width, grid_tile_padding, may_truncate, takes_files,
-    wallpaper_ink, wallpaper_tile,
+    DRAGGING, FileMarks, drop_highlight, dropped_files, file_icon, grid_tile_padding, may_truncate,
+    takes_files, wallpaper_ink, wallpaper_tile,
 };
 
 /// How long files dropped from elsewhere are waited for to put them where

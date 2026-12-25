@@ -246,10 +246,10 @@ impl SpiralApp {
             pad,
         }) = dlg
         {
-            let pairs = dialogs::compute_batch_renames(
+            let pairs = dialogs::file_forms::compute_batch_renames(
                 &entries, mode, &find, &replace, &add_text, at_end, &prefix, start, pad,
             );
-            if dialogs::validate_batch_renames(&entries, &pairs).is_some() {
+            if dialogs::file_forms::validate_batch_renames(&entries, &pairs).is_some() {
                 return;
             }
             let renames: Vec<(PathBuf, String)> = entries
@@ -316,7 +316,7 @@ impl SpiralApp {
             let formats = crate::ops::archive::creatable_formats();
             if let Some(fmt) = formats.get(format_idx).or_else(|| formats.first()) {
                 if matches!(
-                    dialogs::validate_archive_name(&dir, &name, fmt.extension),
+                    dialogs::file_forms::validate_archive_name(&dir, &name, fmt.extension),
                     crate::naming::Verdict::Error(_)
                 ) {
                     return;

@@ -156,7 +156,7 @@ fn sidebar_device_context_menu_offers_mount_unlock_and_eject_unmount() {
     let labels = |dev: &DiskDevice| -> Vec<String> {
         let loc = dev.mount_point.clone().map(Location::Path);
         driver.with(|app| {
-            dialogs::sidebar_place_menu(
+            dialogs::context_menus::sidebar_place_menu(
                 &app.windows[0],
                 &dev.id,
                 loc.as_ref(),
@@ -492,13 +492,31 @@ fn unlocked_luks_desktop_and_item_menus_offer_lock() {
 
     driver.with(|app| {
         let win = app.win(wid).unwrap();
-        let desk_m = dialogs::desktop_place_menu(wid, &special_for_device(&mounted), &all, false);
-        let desk_u = dialogs::desktop_place_menu(wid, &special_for_device(&unmounted), &all, false);
-        let desk_l = dialogs::desktop_place_menu(wid, &special_for_device(&locked), &all, false);
+        let desk_m = dialogs::context_menus::desktop_place_menu(
+            wid,
+            &special_for_device(&mounted),
+            &all,
+            false,
+        );
+        let desk_u = dialogs::context_menus::desktop_place_menu(
+            wid,
+            &special_for_device(&unmounted),
+            &all,
+            false,
+        );
+        let desk_l = dialogs::context_menus::desktop_place_menu(
+            wid,
+            &special_for_device(&locked),
+            &all,
+            false,
+        );
         assert!(menu_labels(desk_m).contains(&tr!("lock")));
         assert!(menu_labels(desk_u).contains(&tr!("lock")));
         assert!(!menu_labels(desk_l).contains(&tr!("lock")));
-        assert!(menu_labels(dialogs::item_menu(win, &[mp], &all, false)).contains(&tr!("lock")));
+        assert!(
+            menu_labels(dialogs::item_menu::item_menu(win, &[mp], &all, false))
+                .contains(&tr!("lock"))
+        );
     });
 }
 
@@ -516,7 +534,7 @@ fn unlocked_luks_sidebar_and_computer_menus_offer_lock_except_system_and_locked(
     driver.with(|app| {
         let win = app.win(wid).unwrap();
         let sb = |loc, dev| {
-            menu_labels(dialogs::sidebar_place_menu(
+            menu_labels(dialogs::context_menus::sidebar_place_menu(
                 win,
                 "d",
                 loc,
@@ -532,17 +550,30 @@ fn unlocked_luks_sidebar_and_computer_menus_offer_lock_except_system_and_locked(
         assert!(!sb(Some(&root), &system_root).contains(&tr!("lock")));
 
         assert!(
-            menu_labels(dialogs::computer_tile_menu(wid, &mounted, false)).contains(&tr!("lock"))
+            menu_labels(dialogs::context_menus::computer_tile_menu(
+                wid, &mounted, false
+            ))
+            .contains(&tr!("lock"))
         );
         assert!(
-            menu_labels(dialogs::computer_tile_menu(wid, &unmounted, false)).contains(&tr!("lock"))
+            menu_labels(dialogs::context_menus::computer_tile_menu(
+                wid, &unmounted, false
+            ))
+            .contains(&tr!("lock"))
         );
         assert!(
-            !menu_labels(dialogs::computer_tile_menu(wid, &locked, false)).contains(&tr!("lock"))
+            !menu_labels(dialogs::context_menus::computer_tile_menu(
+                wid, &locked, false
+            ))
+            .contains(&tr!("lock"))
         );
         assert!(
-            !menu_labels(dialogs::computer_tile_menu(wid, &system_root, false))
-                .contains(&tr!("lock"))
+            !menu_labels(dialogs::context_menus::computer_tile_menu(
+                wid,
+                &system_root,
+                false
+            ))
+            .contains(&tr!("lock"))
         );
     });
 }

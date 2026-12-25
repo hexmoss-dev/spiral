@@ -292,12 +292,12 @@ fn windows_emits_active_or_newest_window_first_and_scopes_widget_keys() {
         toolbar::location_bar_key(wid2)
     );
     assert_ne!(
-        views::list_row_key(wid1, 0, &file),
-        views::list_row_key(wid2, 0, &file)
+        views::list::list_row_key(wid1, 0, &file),
+        views::list::list_row_key(wid2, 0, &file)
     );
     assert_ne!(
-        views::list_row_key(wid1, 0, &file),
-        views::list_row_key(wid1, 1, &file)
+        views::list::list_row_key(wid1, 0, &file),
+        views::list::list_row_key(wid1, 1, &file)
     );
 }
 
@@ -309,7 +309,7 @@ fn close_window_clears_active_drag_marks_for_closed_source_window() {
         dir.path().to_path_buf(),
     ))));
     let wid2 = driver.with(|app| app.windows[1].id);
-    let uri = views::drag_uris_for(
+    let uri = views::grid::drag_uris_for(
         driver
             .with(|app| app.windows[0].pane().visible_entries().to_vec())
             .as_slice(),
