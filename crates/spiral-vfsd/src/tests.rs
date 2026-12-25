@@ -25,8 +25,9 @@ use crate::known_hosts::{
     format_hashed_entry, format_host_pattern, hmac_sha1, record_accepted_host_key,
     sha256_fingerprint,
 };
-use crate::manager::{
-    SupervisorState, build_mount_info, load_valid_or_prune_records, parse_mountable_uri,
+use crate::manager::SupervisorState;
+use crate::manager::lifecycle::{
+    build_mount_info, load_valid_or_prune_records, parse_mountable_uri,
 };
 use crate::proc_mount::{
     cleanup_mount_artifacts, is_record_process_alive, parse_mountinfo_has_path,
@@ -874,7 +875,7 @@ fn wsdd_parse_caps_xaddrs_and_hub_retains_active_cycle_only() {
 
 #[test]
 fn unmount_clean_preserves_live_worker_when_mount_is_busy() {
-    use crate::manager::unmount_clean_ordered;
+    use crate::manager::lifecycle::unmount_clean_ordered;
 
     let stop_called = Arc::new(AtomicUsize::new(0));
     let stop_counter = Arc::clone(&stop_called);
@@ -907,7 +908,7 @@ fn unmount_clean_preserves_live_worker_when_mount_is_busy() {
 
 #[test]
 fn unmount_clean_detaches_before_waiting_or_stopping_worker() {
-    use crate::manager::unmount_clean_ordered;
+    use crate::manager::lifecycle::unmount_clean_ordered;
 
     let order = Arc::new(std::sync::Mutex::new(Vec::new()));
     let o1 = Arc::clone(&order);

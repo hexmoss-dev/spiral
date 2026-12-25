@@ -28,7 +28,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::backend::{Nfs3Backend, NfsBackend};
 use crate::client::{ActiveMount, connect_mount, list_server_exports};
-use crate::nfs4::{ActiveNfs4Mount, V4ConnectOutcome, connect_v4, list_pseudoroot_exports};
+use crate::nfs4::connect::{connect_v4, list_pseudoroot_exports};
+use crate::nfs4::{ActiveNfs4Mount, V4ConnectOutcome};
 
 enum ActiveWorkerMount {
     V3(ActiveMount),

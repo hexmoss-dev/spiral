@@ -31,9 +31,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::PromptSink;
-use crate::backend::{
-    COPY_DATA_EXTENSION, SftpBackend, build_set_attributes, resolve_chunk_limits,
-};
+use crate::backend::protocol::{build_set_attributes, resolve_chunk_limits};
+use crate::backend::{COPY_DATA_EXTENSION, SftpBackend};
 use crate::error::{is_transport_sftp_error, map_sftp_status, map_ssh_error};
 use crate::host_key::{
     HostKeyDecision, build_host_key_prompt, check_known_hosts_file, encode_openssh_parts,
