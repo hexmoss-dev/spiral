@@ -620,3 +620,16 @@ fn inactive_columns_tab_watches_strip_columns_and_syncs_after_tab_over() {
         },
     );
 }
+
+#[test]
+fn refused_tab_drag_does_not_panic_when_source_window_tabs_are_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (driver, _) = driven(dir.path(), &[]);
+    let mut app = SpiralApp::for_test(driver.sender(), Location::Path(dir.path().to_path_buf()));
+    let wid = app.windows[0].id;
+    meridian_toolkit::App::update(&mut app, Message::DragTab(wid, 0, DragPhase::Began));
+    app.windows[0].tabs.clear();
+    meridian_toolkit::App::update(&mut app, Message::DragTab(wid, 0, DragPhase::Refused));
+    assert!(app.tab_drag.is_none());
+    assert_eq!(app.windows[0].active_tab, 0);
+}

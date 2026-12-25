@@ -274,7 +274,7 @@ impl SpiralApp {
                 if let Some(drag) = self.tab_drag.take() {
                     self.move_tab_to(drag.at, drag.from);
                     if let Some(w) = self.win_mut(drag.from.0) {
-                        w.active_tab = drag.shown.min(w.tabs.len() - 1);
+                        w.active_tab = drag.shown.min(w.tabs.len().saturating_sub(1));
                     }
                     self.reload_stale_active_tab(drag.from.0);
                 }
