@@ -12,6 +12,16 @@ use meridian_desktop::{DesktopEntry, apps, terminal};
 use crate::entry::mime_db;
 use crate::tr;
 
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    #[error("{}", tr!("no-application-is-installed-to-open"))]
+    NoDefaultApplication,
+    #[error("{}", tr!("cannot-run-remote-program"))]
+    RemoteProgram,
+    #[error(transparent)]
+    Spawn(#[from] std::io::Error),
+}
+
 /// All installed desktop applications and MIME associations.
 pub fn load_apps() -> (Vec<DesktopEntry>, Associations) {
     (apps::all(), Associations::load())
@@ -74,12 +84,12 @@ pub fn open_with_default_async(
 }
 
 /// Open a local file with its default application.
-pub fn open_with_default(path: &Path) -> Result<(), String> {
+pub fn open_with_default(path: &Path) -> Result<(), LaunchError> {
     let db = mime_db();
     let mime = db.guess_file(path);
     let (all_apps, assoc) = load_apps();
     let Some(app) = assoc.default_for(&mime, &all_apps, &db) else {
-        return Err(tr!("no-application-is-installed-to-open"));
+        return Err(LaunchError::NoDefaultApplication);
     };
     let app = app.clone();
     let term = terminal::preferred(&all_apps, &[]).cloned();
@@ -118,9 +128,9 @@ pub fn open_with_entry(app: DesktopEntry, paths: Vec<PathBuf>) {
 }
 
 /// Execute a local binary/AppImage directly, or launch a `.desktop` entry.
-pub fn run_program(path: &Path) -> Result<(), String> {
+pub fn run_program(path: &Path) -> Result<(), LaunchError> {
     if !crate::disks::is_local_path(path) {
-        return Err(tr!("cannot-run-remote-program"));
+        return Err(LaunchError::RemoteProgram);
     }
     if path.extension().is_some_and(|e| e == "desktop") {
         let id = path
@@ -140,9 +150,8 @@ pub fn run_program(path: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .spawn()?;
+    Ok(())
 }
 
 /// The command line the launcher at `path` starts, if it is one.

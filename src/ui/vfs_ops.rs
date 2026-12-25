@@ -97,7 +97,7 @@ impl SpiralApp {
         meridian_loop::Task::start(async move {
             let (entries, error) = match vfs::list_exports(host_uri.as_str(), handler).await {
                 Ok(exports) => (vfs::export_file_entries(&exports), None),
-                Err(err) => (Vec::new(), Some(err)),
+                Err(err) => (Vec::new(), Some(err.to_string())),
             };
             sender.send(Message::FolderLoaded {
                 win: win_id,
@@ -256,7 +256,7 @@ impl SpiralApp {
         generation: u64,
         target: &RemoteUri,
         from_connect: bool,
-        outcome: Result<MountInfo, String>,
+        outcome: Result<MountInfo, vfs::VfsError>,
     ) {
         self.refresh_devices_async();
         match outcome {
@@ -266,7 +266,14 @@ impl SpiralApp {
                 self.finish_vfs_mount_ok(win_id, tab_idx, pane_idx, generation, from_connect, dest);
             }
             Err(err) => {
-                self.finish_vfs_mount_err(win_id, tab_idx, pane_idx, generation, from_connect, err);
+                self.finish_vfs_mount_err(
+                    win_id,
+                    tab_idx,
+                    pane_idx,
+                    generation,
+                    from_connect,
+                    err.to_string(),
+                );
             }
         }
     }
@@ -403,7 +410,7 @@ impl SpiralApp {
             let res = vfs::unmount(&mount_id, true)
                 .await
                 .map(|()| crate::disks::UnmountOutcome::Ejected)
-                .map_err(crate::disks::UnmountError::Failed);
+                .map_err(|err| crate::disks::UnmountError::Failed(err.to_string()));
             sender.send(Message::DeviceUnmounted(win_id, None, None, None, res));
         })
         .detach();

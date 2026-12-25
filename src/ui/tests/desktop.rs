@@ -772,7 +772,7 @@ fn desktop_window_renders_named_lock_toast_and_tracks_busy_spinner() {
         wid,
         obj_path.clone(),
         false,
-        Err("mount failed".into()),
+        Err(disks::MountError::Drive("mount failed".into())),
     ));
     assert!(!driver.with(|app| app.busy_devices.contains_key(&obj_path)));
     assert!(!vault_spinning(&driver));

@@ -232,10 +232,9 @@ fn managed_mount_blocks_execution_trashing_and_local_scope_features() {
     assert!(!crate::disks::is_local_path(&symlink));
     let linked_entry = crate::entry::inspect_path(&symlink, false).expect("inspect link");
     assert!(!linked_entry.is_launchable_program());
-    assert_eq!(
-        crate::launch::run_program(&symlink),
-        Err(tr!("cannot-run-remote-program"))
-    );
+    let run_err = crate::launch::run_program(&symlink).unwrap_err();
+    assert!(matches!(run_err, crate::launch::LaunchError::RemoteProgram));
+    assert_eq!(run_err.to_string(), tr!("cannot-run-remote-program"));
 
     let linked_dir = local_dir.path().join("share-link");
     std::os::unix::fs::symlink(dir.path(), &linked_dir).unwrap();
@@ -641,7 +640,7 @@ fn sidebar_and_computer_busy_state_sets_and_clears_across_unlock_and_mount() {
         app.handle(Message::DeviceMounted(
             wid,
             obj_sync.clone(),
-            Err("mount refused".into()),
+            Err(disks::MountError::Drive("mount refused".into())),
         ));
         assert!(!app.busy_devices.contains_key(&obj_sync));
         app
@@ -658,7 +657,7 @@ fn sidebar_and_computer_busy_state_sets_and_clears_across_unlock_and_mount() {
     driver.send(Message::DeviceMounted(
         wid,
         obj_path.clone(),
-        Err("incorrect passphrase".into()),
+        Err(disks::MountError::Drive("incorrect passphrase".into())),
     ));
     driver.with(|app| assert!(!app.busy_devices.contains_key(&obj_path)));
     assert!(driver.shows("incorrect passphrase"));

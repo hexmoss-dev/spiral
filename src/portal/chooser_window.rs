@@ -206,9 +206,9 @@ pub enum Message {
     UnlockPassphrase(u64, Secret),
     ConfirmUnlock(u64),
     DismissUnlock(u64),
-    DeviceMounted(u64, Result<PathBuf, String>),
+    DeviceMounted(u64, Result<PathBuf, crate::disks::MountError>),
     EjectDevice(u64, Box<DiskDevice>),
-    DeviceUnmounted(u64, Result<(), String>),
+    DeviceUnmounted(u64, Result<(), crate::disks::UnmountError>),
     OpenConnectServer(u64),
     ConnectServerAction(u64, crate::ui::vfs_dialogs::ConnectAction),
     VfsPromptRequested(
@@ -217,13 +217,13 @@ pub enum Message {
         Arc<Mutex<Option<oneshot::Sender<spiral_vfs_common::PromptReply>>>>,
     ),
     VfsPromptAction(u64, crate::ui::vfs_dialogs::PromptAction),
-    VfsExportsLoaded(u64, u64, Result<Vec<FileEntry>, String>),
+    VfsExportsLoaded(u64, u64, Result<Vec<FileEntry>, crate::vfs::VfsError>),
     VfsMounted(
         u64,
         u64,
         spiral_vfs_common::RemoteUri,
         bool,
-        Result<spiral_vfs_common::MountInfo, String>,
+        Result<spiral_vfs_common::MountInfo, crate::vfs::VfsError>,
     ),
     VfsDiscovered(Vec<spiral_vfs_common::DiscoveredEntry>),
     VfsEvent(crate::vfs::VfsEvent),
@@ -841,13 +841,13 @@ impl PortalApp {
         None
     }
 
-    fn finish_device_mount(&mut self, id: u64, mounted: Result<PathBuf, String>) {
+    fn finish_device_mount(&mut self, id: u64, mounted: Result<PathBuf, crate::disks::MountError>) {
         self.read_devices();
         match mounted {
             Ok(mount_point) => self.update(Message::Navigate(id, Location::Path(mount_point))),
             Err(error) => {
                 if let Some(s) = self.session_mut(id) {
-                    s.error = Some(error);
+                    s.error = Some(error.to_string());
                 }
             }
         }
@@ -1441,18 +1441,7 @@ impl PortalApp {
             Message::EjectDevice(id, dev) => {
                 let sender = self.sender.clone();
                 meridian_loop::Task::start(async move {
-                    let res = crate::disks::unmount_device(&dev, false)
-                        .await
-                        .map(|_| ())
-                        .map_err(|err| match err {
-                            crate::disks::UnmountError::Busy { holders } if !holders.is_empty() => {
-                                format!("{} {}", crate::tr!("drive-busy-apps"), holders.join(", "))
-                            }
-                            crate::disks::UnmountError::Busy { .. } => {
-                                crate::tr!("drive-busy-generic")
-                            }
-                            crate::disks::UnmountError::Failed(why) => why,
-                        });
+                    let res = crate::disks::unmount_device(&dev, false).await.map(|_| ());
                     sender.send(Message::DeviceUnmounted(id, res));
                 })
                 .detach();
@@ -1462,7 +1451,7 @@ impl PortalApp {
                 if let Err(err) = res
                     && let Some(s) = self.session_mut(id)
                 {
-                    s.error = Some(err);
+                    s.error = Some(err.to_string());
                 }
             }
             Message::VfsDiscovered(entries) => {
@@ -1733,7 +1722,7 @@ impl PortalApp {
                     if let Some(s) = self.session_mut(id)
                         && s.load_gen == generation
                     {
-                        s.error = Some(err);
+                        s.error = Some(err.to_string());
                     }
                 }
             },
@@ -1751,7 +1740,7 @@ impl PortalApp {
         generation: u64,
         target: &spiral_vfs_common::RemoteUri,
         from_connect: bool,
-        outcome: Result<spiral_vfs_common::MountInfo, String>,
+        outcome: Result<spiral_vfs_common::MountInfo, crate::vfs::VfsError>,
     ) {
         self.read_devices();
         match outcome {
@@ -1776,9 +1765,9 @@ impl PortalApp {
                 if let Some(s) = self.session_mut(id) {
                     if from_connect && let Some(connect) = &mut s.connect_server {
                         connect.busy = false;
-                        connect.error = Some(err);
+                        connect.error = Some(err.to_string());
                     } else {
-                        s.error = Some(err);
+                        s.error = Some(err.to_string());
                     }
                 }
             }
@@ -4361,7 +4350,10 @@ mod tests {
             "dismissing the unlock dialog must keep the chooser open"
         );
 
-        driver.send(Message::DeviceMounted(id, Err("wrong passphrase".into())));
+        driver.send(Message::DeviceMounted(
+            id,
+            Err(crate::disks::MountError::Drive("wrong passphrase".into())),
+        ));
         assert_eq!(
             driver.with(|app| app.sessions[0].error.clone()),
             Some("wrong passphrase".to_owned())

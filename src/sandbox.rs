@@ -97,12 +97,24 @@ pub(crate) fn available() -> bool {
     !matches!(probe_sandbox(), ProcSupport::Failed)
 }
 
-fn probe_true(with_proc: bool) -> Result<(), String> {
+#[derive(Debug, thiserror::Error)]
+enum SandboxError {
+    #[error("bwrap (bubblewrap) is not installed")]
+    BwrapMissing,
+    #[error("the seccomp filter could not be built")]
+    SeccompFilter,
+    #[error("{0}")]
+    ProbeFailed(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+fn probe_true(with_proc: bool) -> Result<(), SandboxError> {
     let Some(sandbox) = build_command("/", with_proc) else {
         return Err(if bwrap_path().is_none() {
-            "bwrap (bubblewrap) is not installed".into()
+            SandboxError::BwrapMissing
         } else {
-            "the seccomp filter could not be built".into()
+            SandboxError::SeccompFilter
         });
     };
     let Some(inside) = find_program_in_path("true") else {
@@ -110,11 +122,11 @@ fn probe_true(with_proc: bool) -> Result<(), String> {
     };
     let mut cmd = std::process::Command::new(&sandbox.argv[0]);
     cmd.args(&sandbox.argv[1..]).arg("--").arg(&inside);
-    let outcome = run_bounded(&mut cmd, sandbox.seccomp, crate::thumbnails::TIMEOUT);
-    match outcome {
-        Ok(ran) if ran.ok => Ok(()),
-        Ok(ran) => Err(ran.trouble),
-        Err(e) => Err(e.to_string()),
+    let outcome = run_bounded(&mut cmd, sandbox.seccomp, crate::thumbnails::TIMEOUT)?;
+    if outcome.ok {
+        Ok(())
+    } else {
+        Err(SandboxError::ProbeFailed(outcome.trouble))
     }
 }
 
