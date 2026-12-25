@@ -1,5 +1,6 @@
 use super::super::*;
 use super::{driven, driven_sized};
+use crate::ui::state::Choosing;
 
 #[test]
 fn multi_selection_properties_computes_summary_and_ignores_stale_results() {
@@ -230,7 +231,7 @@ fn default_app_save_runs_off_thread_and_toasts_on_error() {
     let flag = Arc::clone(&ran_off_main);
     let sender = driver.with(|app| app.sender.clone());
 
-    report_default_app_save(sender, wid, move || {
+    dialog_actions::report_default_app_save(sender, wid, move || {
         flag.store(
             std::thread::current().id() != main_thread,
             Ordering::Relaxed,

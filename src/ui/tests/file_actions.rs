@@ -1,5 +1,7 @@
 use super::super::*;
 use super::driven;
+use crate::ui::state::Dropped;
+use meridian_toolkit::DropAction;
 
 #[test]
 fn sidebar_tag_live_shuffle_commits_on_slot_drop_and_reverts_on_refusal() {
