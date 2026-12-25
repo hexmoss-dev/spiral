@@ -23,6 +23,11 @@ pub enum JobKind {
     Delete {
         files: Vec<PathBuf>,
     },
+    /// Permanently deletes every item inside `folders`, or all active user
+    /// trash folders when `None`, enumerating off the UI thread.
+    EmptyTrash {
+        folders: Option<Vec<PathBuf>>,
+    },
     /// (file, its new name); one entry for a rename, many for a batch.
     Rename {
         renames: Vec<(PathBuf, String)>,
@@ -136,6 +141,7 @@ impl JobKind {
                 |name| tr!("deleting-name", name = name),
                 |count| tr!("deleting-count-file", count = count),
             ),
+            Self::EmptyTrash { .. } => tr!("empty-trash"),
             Self::Rename { renames } => match renames.as_slice() {
                 [(file, new_name)] => {
                     tr!(
@@ -199,6 +205,7 @@ impl JobKind {
                 .flat_map(|(src, dest)| [src.clone(), dest.clone()])
                 .collect(),
             Self::Trash { files } | Self::Delete { files } => files.clone(),
+            Self::EmptyTrash { folders } => folders.clone().unwrap_or_default(),
             Self::Rename { renames } => renames.iter().map(|(file, _)| file.clone()).collect(),
             Self::CreateFolder { parent, .. } | Self::SaveImage { parent, .. } => {
                 vec![parent.clone()]
@@ -280,6 +287,7 @@ impl JobKind {
                 |name| tr!("deleted-name", name = name),
                 |count| tr!("deleted-count-file", count = count),
             ),
+            Self::EmptyTrash { .. } => tr!("empty-trash"),
             Self::Rename { renames } => match renames.as_slice() {
                 [(_, new_name)] => tr!("renamed-to-name", name = new_name),
                 many => tr!("renamed-count-file", count = many.len()),

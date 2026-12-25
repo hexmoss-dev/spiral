@@ -17,7 +17,6 @@ use meridian_desktop::DesktopEntry;
 use meridian_desktop::exec::path_of_uri;
 use meridian_desktop::exec::uri_of_path;
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -456,19 +455,14 @@ impl SpiralApp {
     }
 
     pub(super) fn on_confirm_empty_trash(&mut self, wid: WindowId) {
+        self.start_empty_trash(wid, None);
+    }
+
+    pub(super) fn start_empty_trash(&mut self, wid: WindowId, folders: Option<Vec<PathBuf>>) {
         if let Some(w) = self.win_mut(wid) {
             w.dialog = None;
         }
-        // Everything in the trash goes, hidden items and those a view leaves out
-        // too.
-        let files: Vec<PathBuf> = crate::trash::folders()
-            .into_iter()
-            .filter_map(|trash| fs::read_dir(trash.join("files")).ok())
-            .flat_map(|read| read.flatten().map(|item| item.path()))
-            .collect();
-        if !files.is_empty() {
-            self.start_job(wid, JobKind::Delete { files });
-        }
+        self.start_job(wid, JobKind::EmptyTrash { folders });
     }
 
     pub(super) fn on_create_link(&mut self, wid: WindowId) {

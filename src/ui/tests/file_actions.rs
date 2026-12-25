@@ -589,3 +589,62 @@ fn reorder_target_handles_noop_missing_and_end_of_list() {
     assert_eq!(reorder_target(&items, &"a", 2), Some((&"c", true)));
     assert_eq!(reorder_target(&items, &"c", 0), Some((&"a", false)));
 }
+
+#[test]
+fn confirm_empty_trash_dispatches_off_thread_empty_trash_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("Trash");
+    let files_dir = trash.join("files");
+    let info_dir = trash.join("info");
+    fs::create_dir_all(&files_dir).unwrap();
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(files_dir.join("old.txt"), "old").unwrap();
+    fs::write(files_dir.join(".dot"), "hidden").unwrap();
+    fs::write(info_dir.join("old.txt.trashinfo"), "[Trash Info]").unwrap();
+    fs::write(info_dir.join(".dot.trashinfo"), "[Trash Info]").unwrap();
+
+    let (driver, _) = driven(dir.path(), &[]);
+    let mut app = SpiralApp::for_test(driver.sender(), Location::Path(dir.path().to_path_buf()));
+    let wid = app.windows[0].id;
+    app.windows[0].dialog = Some(WindowDialog::ConfirmEmptyTrash);
+    app.start_empty_trash(wid, Some(vec![trash]));
+
+    assert!(app.windows[0].dialog.is_none());
+    let descriptions: Vec<String> = app
+        .jobs
+        .jobs()
+        .into_iter()
+        .map(|job| job.description)
+        .collect();
+    assert_eq!(
+        descriptions,
+        vec![tr!("empty-trash")],
+        "confirming empty trash must enqueue JobKind::EmptyTrash rather than pre-enumerating into JobKind::Delete on the UI thread"
+    );
+
+    let events = app.jobs.receiver();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.jobs.jobs().iter().any(|job| !job.is_finished()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "empty trash job did not finish before deadline"
+        );
+        match events.try_recv() {
+            Ok(event) => meridian_toolkit::App::update(
+                &mut app,
+                Message::JobEventReceived(Arc::new(Mutex::new(Some(event)))),
+            ),
+            Err(async_channel::TryRecvError::Empty) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(async_channel::TryRecvError::Closed) => {
+                panic!("job event channel closed before empty trash finished");
+            }
+        }
+    }
+    assert_eq!(app.jobs.jobs()[0].status, crate::ops::JobStatus::Done);
+    assert!(!files_dir.join("old.txt").exists());
+    assert!(!files_dir.join(".dot").exists());
+    assert!(!info_dir.join("old.txt.trashinfo").exists());
+    assert!(!info_dir.join(".dot.trashinfo").exists());
+}

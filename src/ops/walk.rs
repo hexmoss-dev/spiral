@@ -488,6 +488,7 @@ impl Run {
                 let gone = self.delete_all(files)?;
                 self.outcome.deleted.extend(gone);
             }
+            JobKind::EmptyTrash { folders } => self.empty_trash(folders.as_deref())?,
             JobKind::Rename { renames } => self.rename_all(renames)?,
             JobKind::CreateFolder { parent, name } => self.create_folder(parent, name)?,
             JobKind::NewFolderWith {
