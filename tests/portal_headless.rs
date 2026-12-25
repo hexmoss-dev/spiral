@@ -5,7 +5,7 @@ mod common;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -543,13 +543,7 @@ fn portal_toolbar_location_and_search_input_flows() {
     ));
 }
 
-#[test]
-fn portal_search_matches_browser_depth_and_prefix_ranking() {
-    use spiral_core::enums::SortKey;
-    use spiral_core::ui::SpiralApp;
-    use spiral_core::ui::state::Message as BrowserMessage;
-
-    let ws = TestWorkspace::new();
+fn make_ranked_search_fixture(ws: &TestWorkspace) -> (Vec<PathBuf>, PathBuf) {
     let deep_dir = ws.create_dir("a_deep/b_deeper/00_note_folder");
     let deep_exact = ws.write_file("a_deep/b_deeper/note.txt", b"x");
     let sub_exact = ws.write_file("sub/note.txt", b"x");
@@ -560,20 +554,30 @@ fn portal_search_matches_browser_depth_and_prefix_ranking() {
     let root_prefix_big = ws.write_file("notes_archive.txt", b"12345678");
     let root_word = ws.write_file("my_note.txt", b"x");
     let root_substring = ws.write_file("keynote.txt", b"x");
-    let folder = ws.root().to_path_buf();
-
     let expected = vec![
-        root_exact_dir.clone(),
-        root_exact_stem.clone(),
-        root_prefix_small.clone(),
+        root_exact_dir,
+        root_exact_stem,
+        root_prefix_small,
         root_prefix_big.clone(),
-        root_word.clone(),
-        root_substring.clone(),
-        sub_exact.clone(),
-        sub_prefix.clone(),
-        deep_exact.clone(),
-        deep_dir.clone(),
+        root_word,
+        root_substring,
+        sub_exact,
+        sub_prefix,
+        deep_exact,
+        deep_dir,
     ];
+    (expected, root_prefix_big)
+}
+
+#[test]
+fn portal_search_matches_browser_depth_and_prefix_ranking() {
+    use spiral_core::enums::SortKey;
+    use spiral_core::ui::SpiralApp;
+    use spiral_core::ui::state::Message as BrowserMessage;
+
+    let ws = TestWorkspace::new();
+    let (expected, root_prefix_big) = make_ranked_search_fixture(&ws);
+    let folder = ws.root().to_path_buf();
 
     let start = folder.clone();
     let mut browser =

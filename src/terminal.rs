@@ -18,7 +18,7 @@ pub fn installed() -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = apps::all()
         .into_iter()
         .filter(terminal::is_terminal)
-        .map(|app| (app.id().to_owned(), app.name().to_owned()))
+        .map(|app| (app.id().to_owned(), app.name().clone()))
         .collect();
     found.sort_by(|a, b| {
         a.1.to_lowercase()
@@ -108,9 +108,9 @@ pub fn open_in(dir: &Path) -> Result<(), String> {
     let Some(argv) = term.commands(&[]).and_then(|mut c| c.drain(..).next()) else {
         return Err(format!("{} has no Exec line", term.id()));
     };
-    let (program, args) = argv.split_first().ok_or("empty terminal command")?;
+    let (program, cmd_args) = argv.split_first().ok_or("empty terminal command")?;
     Command::new(program)
-        .args(args)
+        .args(cmd_args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

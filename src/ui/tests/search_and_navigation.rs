@@ -21,7 +21,7 @@ fn ending_a_search_chooses_the_folder_holding_the_result() {
     search(&mut driver);
     let deep = sub.join("inner.txt");
     let first = driver.with(|app| app.windows[0].pane().visible_entries()[0].path.clone());
-    let pick = if first == deep { 0 } else { 1 };
+    let pick = usize::from(first != deep);
     driver.send(Message::ItemClick(wid, 0, pick, Modifiers::default()));
     assert_eq!(chosen_paths(&driver), [deep]);
     driver.send(Message::ClearSearch(wid));

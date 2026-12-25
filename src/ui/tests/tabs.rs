@@ -272,7 +272,7 @@ fn windows_emits_active_or_newest_window_first_and_scopes_widget_keys() {
     assert_eq!(driver.with(|app| app.active_window), Some(wid2));
 
     // Newest window is emitted first so Program::present activates it.
-    assert_eq!(driver.with(|app| app.preferred_window()), Some(wid2));
+    assert_eq!(driver.with(SpiralApp::preferred_window), Some(wid2));
 
     // Focusing window 1 switches preferred_window back to window 1.
     driver.send(Message::WindowChanged {
@@ -282,7 +282,7 @@ fn windows_emits_active_or_newest_window_first_and_scopes_widget_keys() {
         maximized: false,
         active: true,
     });
-    assert_eq!(driver.with(|app| app.preferred_window()), Some(wid1));
+    assert_eq!(driver.with(SpiralApp::preferred_window), Some(wid1));
 
     // Per-window and per-pane focus keys are distinct across windows and split panes.
     assert_ne!(toolbar::search_bar_key(wid1), toolbar::search_bar_key(wid2));

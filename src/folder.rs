@@ -141,15 +141,7 @@ impl DirReadCtx {
     }
 
     fn read_entry(&mut self, item: &fs::DirEntry) -> Option<FileEntry> {
-        let mut entry = entry_of(
-            item,
-            self.show_hidden,
-            self.read_tags,
-            self.dir_xattrs,
-            self.count_items,
-            self.parent_writable,
-            &self.mime_db,
-        )?;
+        let mut entry = self.entry_of(item)?;
         if self.check_thumbnails
             && !entry.is_dir
             && !entry.is_broken_symlink
@@ -159,6 +151,39 @@ impl DirReadCtx {
         {
             self.thumb_checks += 1;
             entry.thumbnail = crate::thumbnails::cached_png_for_entry(&entry);
+        }
+        Some(entry)
+    }
+
+    fn entry_of(&self, item: &fs::DirEntry) -> Option<FileEntry> {
+        let raw_name = item.file_name();
+        let name = raw_name.to_string_lossy();
+        if crate::ops::archive::is_work_folder_name(&name)
+            || (!self.show_hidden && name.starts_with('.'))
+        {
+            return None;
+        }
+        let path = item.path();
+        let mut entry = file_utils::inspect_dir_entry_prechecked(
+            &path,
+            self.parent_writable,
+            self.read_tags,
+            Some(self.dir_xattrs),
+            &self.mime_db,
+            None,
+            None,
+        )?;
+        if self.count_items
+            && entry.is_dir
+            && let Ok(sub) = fs::read_dir(&path)
+        {
+            let count = sub
+                .flatten()
+                .filter(|e| {
+                    self.show_hidden || e.file_name().as_encoded_bytes().first() != Some(&b'.')
+                })
+                .count();
+            entry.item_count = Some(count);
         }
         Some(entry)
     }
@@ -223,43 +248,6 @@ pub fn read_directory(
         }
     }
     None
-}
-
-fn entry_of(
-    item: &fs::DirEntry,
-    show_hidden: bool,
-    read_tags: bool,
-    dir_xattrs: bool,
-    count_items: bool,
-    parent_writable: bool,
-    mime_db: &meridian_desktop::mime::Database,
-) -> Option<FileEntry> {
-    let raw_name = item.file_name();
-    let name = raw_name.to_string_lossy();
-    if crate::ops::archive::is_work_folder_name(&name) || (!show_hidden && name.starts_with('.')) {
-        return None;
-    }
-    let path = item.path();
-    let mut entry = file_utils::inspect_dir_entry_prechecked(
-        &path,
-        parent_writable,
-        read_tags,
-        Some(dir_xattrs),
-        mime_db,
-        None,
-        None,
-    )?;
-    if count_items
-        && entry.is_dir
-        && let Ok(sub) = fs::read_dir(&path)
-    {
-        let count = sub
-            .flatten()
-            .filter(|e| show_hidden || e.file_name().as_encoded_bytes().first() != Some(&b'.'))
-            .count();
-        entry.item_count = Some(count);
-    }
-    Some(entry)
 }
 
 /// Suggest grid view when a folder holds mostly images or videos.

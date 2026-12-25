@@ -1,4 +1,4 @@
-//! The icon an AppImage carries, read without running it via `unsquashfs`, rendered
+//! The icon an `AppImage` carries, read without running it via `unsquashfs`, rendered
 //! to PNG using `image` (raster) or `resvg` (SVG).
 
 use std::io::Read;
@@ -37,7 +37,7 @@ fn image_offset(head: &[u8]) -> Option<u64> {
     table.checked_add(entry * entries)
 }
 
-/// Render the icon of the AppImage at `input` into a PNG at `output`, fitting within `size`.
+/// Render the icon of the `AppImage` at `input` into a PNG at `output`, fitting within `size`.
 pub fn thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
     let mut head = [0; 64];
     std::fs::File::open(input)

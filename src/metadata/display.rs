@@ -1,6 +1,6 @@
 //! How the facts are put into words for the details panel.
 
-use super::*;
+use super::{Facts, tr};
 
 impl Facts {
     /// The facts worth a row, in the order they are shown: title and value.
@@ -71,7 +71,7 @@ impl Facts {
     pub(super) fn page_text(&self) -> Option<String> {
         let (w, h) = self.page_width.zip(self.page_height)?;
         let mm = |points: f64| (points * 25.4 / 72.0).round().to_string();
-        let size = unit(tr!("value-mm", value = format!("{} × {}", mm(w), mm(h))));
+        let size = unit(&tr!("value-mm", value = format!("{} × {}", mm(w), mm(h))));
         Some(match &self.paper {
             Some(paper) => {
                 let mut name = paper.chars();
@@ -86,10 +86,10 @@ impl Facts {
         let parts: Vec<String> = [
             self.aperture.map(|f| format!("f/{}", trimmed(f, 1))),
             self.exposure
-                .map(|t| unit(tr!("value-s", value = shutter(t)))),
-            self.iso.map(|n| unit(format!("ISO {n}"))),
+                .map(|t| unit(&tr!("value-s", value = shutter(t)))),
+            self.iso.map(|n| unit(&format!("ISO {n}"))),
             self.focal
-                .map(|mm| unit(tr!("value-mm", value = trimmed(mm, 1)))),
+                .map(|mm| unit(&tr!("value-mm", value = trimmed(mm, 1)))),
         ]
         .into_iter()
         .flatten()
@@ -100,7 +100,7 @@ impl Facts {
     fn video_text(&self) -> Option<String> {
         let fps = self
             .fps
-            .map(|f| unit(tr!("value-fps", value = trimmed(f, 2))));
+            .map(|f| unit(&tr!("value-fps", value = trimmed(f, 2))));
         join([self.video.clone(), fps])
     }
 
@@ -110,13 +110,16 @@ impl Facts {
             2 => tr!("stereo"),
             n => tr!("count-channel", count = n),
         });
-        let rate = self
-            .rate
-            .map(|hz| unit(tr!("value-khz", value = trimmed(f64::from(hz) / 1000.0, 3))));
+        let rate = self.rate.map(|hz| {
+            unit(&tr!(
+                "value-khz",
+                value = trimmed(f64::from(hz) / 1000.0, 3)
+            ))
+        });
         let bitrate = self
             .bitrate
-            .map(|b| unit(tr!("value-kbit-s", value = (b / 1000).to_string())));
-        let depth = self.depth.map(|d| unit(tr!("value-bit", value = d)));
+            .map(|b| unit(&tr!("value-kbit-s", value = (b / 1000).to_string())));
+        let depth = self.depth.map(|d| unit(&tr!("value-bit", value = d)));
         join([self.audio.clone(), channels, rate, depth, bitrate])
     }
 }
@@ -126,7 +129,7 @@ pub(super) fn language_names(codes: &str) -> String {
 }
 
 /// A number and its unit, kept on one line when the panel wraps the rest.
-pub(super) fn unit(text: String) -> String {
+pub(super) fn unit(text: &str) -> String {
     text.replace(' ', "\u{a0}")
 }
 

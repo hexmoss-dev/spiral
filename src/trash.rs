@@ -308,7 +308,7 @@ pub fn restore(entry: &FileEntry) -> Result<PathBuf, std::io::Error> {
         };
         match crate::ops::walk::rename_noreplace(&entry.path, &candidate) {
             Ok(()) => break candidate,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
     };

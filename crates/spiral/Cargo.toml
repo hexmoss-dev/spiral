@@ -22,3 +22,6 @@ path = "src/bin/spiral-thumbnailer.rs"
 
 [dependencies]
 spiral-core.workspace = true
+
+[lints]
+workspace = true

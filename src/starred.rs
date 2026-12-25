@@ -140,7 +140,11 @@ pub fn relocate(from: &Path, to: &Path) {
 }
 
 fn save(list: &Lines) {
-    let text: String = list.to_vec().iter().map(|s| format!("{s}\n")).collect();
+    use std::fmt::Write;
+    let mut text = String::new();
+    for line in list.to_vec() {
+        let _ = writeln!(text, "{line}");
+    }
     let p = path();
     let _ = p.parent().map(std::fs::create_dir_all);
     if let Err(e) = std::fs::write(&p, text) {

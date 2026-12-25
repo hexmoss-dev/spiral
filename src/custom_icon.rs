@@ -149,7 +149,7 @@ pub(crate) fn active_theme() -> String {
 fn raster_mime(picture: &Path) -> Option<&'static str> {
     image::ImageFormat::from_path(picture)
         .ok()
-        .filter(|format| format.reading_enabled())
+        .filter(image::ImageFormat::reading_enabled)
         .map(|format| format.to_mime_type())
 }
 
@@ -330,7 +330,7 @@ fn resolve_with(picture: &Path, px: u32, bases: &[PathBuf], active: &str) -> Res
         None => {}
     }
 
-    let Some((mtime, size, cached)) = crate::thumbnails::cached_for_file(picture) else {
+    let Some((modified, size, cached)) = crate::thumbnails::cached_for_file(picture) else {
         return Resolved::Picture(picture.to_owned());
     };
     if size <= SMALL_RASTER_BYTES {
@@ -341,10 +341,10 @@ fn resolve_with(picture: &Path, px: u32, bases: &[PathBuf], active: &str) -> Res
         insert_raster_cache(picture.to_path_buf(), RasterState::Cached(png.clone()));
         return Resolved::Picture(png);
     }
-    request_raster_thumb(picture, mtime, size, mime)
+    request_raster_thumb(picture, modified, size, mime)
 }
 
-fn request_raster_thumb(picture: &Path, mtime: u64, size: u64, mime: &str) -> Resolved {
+fn request_raster_thumb(picture: &Path, modified: u64, size: u64, mime: &str) -> Resolved {
     if !crate::thumbnails::has_observer() {
         return Resolved::Picture(picture.to_owned());
     }
@@ -352,7 +352,7 @@ fn request_raster_thumb(picture: &Path, mtime: u64, size: u64, mime: &str) -> Re
     let key = picture.to_path_buf();
     crate::thumbnails::want_picture(
         key.clone(),
-        mtime,
+        modified,
         size,
         mime.to_owned(),
         Box::new(move |made| finish_raster(key, made)),
@@ -506,7 +506,7 @@ impl Kept {
     }
 
     /// Takes out the icons of `file` and what is in it.
-    fn taken(&self, state: &mut KeptState, file: &Path) -> Vec<(String, String)> {
+    fn taken(state: &mut KeptState, file: &Path) -> Vec<(String, String)> {
         let uri = uri_of_path(file);
         let below = format!("{uri}/");
         let (gone, kept) = std::mem::take(&mut state.icons)
@@ -518,14 +518,14 @@ impl Kept {
 
     fn forget_all(&self, file: &Path) {
         let mut state = self.state(true);
-        if !self.taken(&mut state, file).is_empty() {
+        if !Self::taken(&mut state, file).is_empty() {
             self.save_logged(&mut state);
         }
     }
 
     fn trashed(&self, file: &Path) {
         let mut state = self.state(true);
-        let gone = self.taken(&mut state, file);
+        let gone = Self::taken(&mut state, file);
         if !gone.is_empty() {
             state.trashed.extend(gone);
             self.save_logged(&mut state);
@@ -553,7 +553,7 @@ impl Kept {
 
     fn relocate(&self, from: &Path, to: &Path) {
         let mut state = self.state(true);
-        let moved = self.taken(&mut state, from);
+        let moved = Self::taken(&mut state, from);
         if moved.is_empty() {
             return;
         }

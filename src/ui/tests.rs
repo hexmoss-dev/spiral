@@ -100,7 +100,7 @@ fn driven_sized(
         app
     });
     let wid = driver.with(|app| app.windows[0].id);
-    load_pane_sync(&mut driver, wid, 0, 0, Location::Path(dir.to_path_buf()));
+    load_pane_sync(&mut driver, wid, 0, 0, &Location::Path(dir.to_path_buf()));
     (driver, wid)
 }
 
@@ -109,9 +109,9 @@ fn load_pane_sync(
     wid: WindowId,
     tab: usize,
     pane: usize,
-    loc: Location,
+    loc: &Location,
 ) {
-    let listing = crate::folder::load(&loc, false, SortKey::Name, false);
+    let listing = crate::folder::load(loc, false, SortKey::Name, false);
     let generation = driver.with(|app| app.win(wid).unwrap().tabs[tab].panes[pane].load_gen);
     driver.send(Message::FolderLoaded {
         win: wid,

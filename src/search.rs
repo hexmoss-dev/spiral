@@ -337,14 +337,14 @@ fn merge_sorted_into(
     let mut next_s = suffix_iter.next();
     let mut next_f = fresh_iter.next();
     while let (Some(se), Some(fe)) = (next_s.as_ref(), next_f.as_ref()) {
-        if cmp_with_keys(se, &suffix_keys[si], fe, &fresh_keys[fi], opts) != CmpOrdering::Greater {
-            results.push(next_s.take().expect("checked Some"));
-            si += 1;
-            next_s = suffix_iter.next();
-        } else {
+        if cmp_with_keys(se, &suffix_keys[si], fe, &fresh_keys[fi], opts) == CmpOrdering::Greater {
             results.push(next_f.take().expect("checked Some"));
             fi += 1;
             next_f = fresh_iter.next();
+        } else {
+            results.push(next_s.take().expect("checked Some"));
+            si += 1;
+            next_s = suffix_iter.next();
         }
     }
     if let Some(se) = next_s {
@@ -599,27 +599,39 @@ fn scan_dir(
     }
 }
 
+enum ExtMime {
+    Reject,
+    Unknown,
+    Known(String),
+}
+
+enum HitMeta {
+    Reject,
+    Deferred,
+    Resolved(Box<file_utils::ResolvedMeta>),
+}
+
 fn known_ext_mime(
     name: &str,
     file_type: fs::FileType,
     by_name: bool,
     ctx: &WalkContext<'_>,
-) -> Option<Option<String>> {
+) -> ExtMime {
     if !file_type.is_file() || (ctx.query.kind == SearchKind::Any && by_name) {
-        return Some(None);
+        return ExtMime::Unknown;
     }
     let mut by_ext = ctx.mime_db.by_name(name);
     if by_ext.len() != 1 {
-        return Some(None);
+        return ExtMime::Unknown;
     }
     let mime = by_ext.pop().expect("length checked");
     if !matches_mime_kind(&mime, false, ctx.query.kind, &ctx.mime_db) {
-        return None;
+        return ExtMime::Reject;
     }
     if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
-        return None;
+        return ExtMime::Reject;
     }
-    Some(Some(mime))
+    ExtMime::Known(mime)
 }
 
 fn check_hit_metadata(
@@ -628,17 +640,19 @@ fn check_hit_metadata(
     by_name: bool,
     known_mime: &mut Option<String>,
     ctx: &mut WalkContext<'_>,
-) -> Option<Option<file_utils::ResolvedMeta>> {
+) -> HitMeta {
     let mut resolved = None;
     if ctx.since.is_some() {
-        let pre = file_utils::resolve_path_meta(path)?;
+        let Some(pre) = file_utils::resolve_path_meta(path) else {
+            return HitMeta::Reject;
+        };
         let modified = pre
             .meta
             .modified()
             .ok()
             .and_then(|t| Timestamp::try_from(t).ok());
         if !matches_since(modified, ctx.since) {
-            return None;
+            return HitMeta::Reject;
         }
         resolved = Some(pre);
     }
@@ -646,10 +660,10 @@ fn check_hit_metadata(
         let mime = ctx.mime_db.guess_file(path);
         let is_dir_target = mime == meridian_desktop::mime::FOLDER;
         if !matches_mime_kind(&mime, is_dir_target, ctx.query.kind, &ctx.mime_db) {
-            return None;
+            return HitMeta::Reject;
         }
         if !by_name && !ctx.mime_db.is_a(&mime, "text/plain") {
-            return None;
+            return HitMeta::Reject;
         }
         *known_mime = Some(mime);
     }
@@ -662,9 +676,9 @@ fn check_hit_metadata(
             ctx,
         )
     {
-        return None;
+        return HitMeta::Reject;
     }
-    Some(resolved)
+    resolved.map_or(HitMeta::Deferred, |meta| HitMeta::Resolved(Box::new(meta)))
 }
 
 fn hit_dir_xattrs(
@@ -721,9 +735,17 @@ fn inspect_hit(
     if ctx.query.match_mode == SearchMatch::Name && !by_name {
         return None;
     }
-    let mut known_mime = known_ext_mime(&name, file_type, by_name, ctx)?;
+    let mut known_mime = match known_ext_mime(&name, file_type, by_name, ctx) {
+        ExtMime::Reject => return None,
+        ExtMime::Unknown => None,
+        ExtMime::Known(mime) => Some(mime),
+    };
     let path = item.path();
-    let resolved = check_hit_metadata(&path, is_real_dir, by_name, &mut known_mime, ctx)?;
+    let resolved = match check_hit_metadata(&path, is_real_dir, by_name, &mut known_mime, ctx) {
+        HitMeta::Reject => return None,
+        HitMeta::Deferred => None,
+        HitMeta::Resolved(meta) => Some(*meta),
+    };
     let (parent_writable, dir_xattrs, entry_dir_xattrs) =
         hit_dir_xattrs(dir, &path, is_real_dir, resolved.as_ref(), dir_access, ctx);
     let entry = file_utils::inspect_dir_entry_prechecked(
@@ -785,12 +807,11 @@ fn matches_content_candidate(
         return false;
     }
     let guessed;
-    let mime = match known_mime {
-        Some(mime) => mime,
-        None => {
-            guessed = ctx.mime_db.guess_file(path);
-            &guessed
-        }
+    let mime = if let Some(mime) = known_mime {
+        mime
+    } else {
+        guessed = ctx.mime_db.guess_file(path);
+        &guessed
     };
     if !matches_mime_kind(mime, false, ctx.query.kind, &ctx.mime_db)
         || !ctx.mime_db.is_a(mime, "text/plain")
@@ -915,7 +936,7 @@ fn content_contains_ascii_stream(
     buf: &mut Vec<u8>,
 ) -> bool {
     let overlap = needle_lower.len().saturating_sub(1);
-    let mut chunk = [0u8; READ_CHUNK];
+    let mut chunk = vec![0u8; READ_CHUNK];
     buf.clear();
     let mut matched = false;
     let mut first_chunk = true;
@@ -977,7 +998,7 @@ fn content_contains_buf(
     }
     buf.clear();
     let mut limited = limited;
-    let mut chunk = [0u8; READ_CHUNK];
+    let mut chunk = vec![0u8; READ_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return false;
@@ -1056,12 +1077,12 @@ mod tests {
         let mut names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["note-folder", "note-link.txt", "note.txt"]);
-        let named = |name: &str| found.iter().find(|e| e.name == name).unwrap();
+        let entry_named = |name: &str| found.iter().find(|e| e.name == name).unwrap();
         assert_eq!(
-            named("note-link.txt").mime_type,
-            named("note.txt").mime_type
+            entry_named("note-link.txt").mime_type,
+            entry_named("note.txt").mime_type
         );
-        assert!(named("note-folder").is_dir);
+        assert!(entry_named("note-folder").is_dir);
     }
 
     /// Kinds go by what a type is a kind of, and only text is read for
@@ -1107,8 +1128,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("stream.txt");
         let cname = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        #[expect(unsafe_code, reason = "mkfifo is only reached through libc")]
         // SAFETY: `cname` is a valid NUL-terminated path in our temporary directory.
-        assert_eq!(unsafe { libc::mkfifo(cname.as_ptr(), 0o600) }, 0);
+        let rc = unsafe { libc::mkfifo(cname.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
         assert!(!content_contains(&fifo, "needle"));
     }
 
@@ -1197,13 +1220,13 @@ mod tests {
         std::os::unix::fs::symlink(dir.path(), sub.join("loop_back")).unwrap();
 
         let _restore = {
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
             struct Restore(PathBuf);
             impl Drop for Restore {
                 fn drop(&mut self) {
                     let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
                 }
             }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
             Restore(locked.clone())
         };
 
@@ -1226,7 +1249,7 @@ mod tests {
         run(dir.path(), &query, &canceled, |hits| {
             after_cancel.extend(hits);
         });
-        assert!(after_cancel.is_empty());
+        assert_eq!(after_cancel, []);
     }
 
     #[test]

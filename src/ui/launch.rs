@@ -20,8 +20,8 @@ pub(super) enum LaunchMode {
 }
 
 impl SpiralApp {
-    pub(super) fn on_open_arguments(&mut self, args: Vec<String>) {
-        let parsed = parse_launch_args(&args);
+    pub(super) fn on_open_arguments(&mut self, args: &[String]) {
+        let parsed = parse_launch_args(args);
         if parsed.quit {
             self.pending_launch = parsed.has_positional.then_some(LaunchMode::Skip);
             self.on_quit();

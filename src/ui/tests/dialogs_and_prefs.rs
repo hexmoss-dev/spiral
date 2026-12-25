@@ -106,7 +106,7 @@ fn preferences_handlers_update_terminal_and_desktop_settings() {
 fn about_and_shortcuts_describe_summary_and_preferences() {
     let about = SpiralApp::about();
     assert_eq!(about.name, tr!("files"));
-    assert!(about.developer.is_empty());
+    assert_eq!(about.developer, "");
     assert_eq!(about.comments, tr!("about-summary"));
     let sections = SpiralApp::shortcut_sections();
     let has_prefs = sections.iter().any(|section| {

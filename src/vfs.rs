@@ -115,7 +115,7 @@ impl PromptEndpoint {
         #[zbus(header)] header: zbus::message::Header<'_>,
         request: PromptRequest,
     ) -> zbus::fdo::Result<PromptReply> {
-        let sender = header.sender().map(|name| name.as_str());
+        let sender = header.sender().map(zbus::names::UniqueName::as_str);
         if sender != Some(self.allowed_sender.as_str()) {
             return Err(zbus::fdo::Error::AccessDenied(format!(
                 "unexpected prompt caller: {sender:?}"

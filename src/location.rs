@@ -144,9 +144,10 @@ impl Location {
                 } else if *p == Path::new("/") {
                     tr!("file-system")
                 } else {
-                    p.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.display().to_string())
+                    p.file_name().map_or_else(
+                        || p.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    )
                 }
             }
             Self::Trash => tr!("trash"),
@@ -209,10 +210,10 @@ impl Location {
             }
             Self::RemoteHost(_) => Some(Self::Network),
             Self::Remote(uri) => {
-                if uri.path() != "/" {
-                    uri.join_relative("..").ok().map(Self::from_remote_uri)
-                } else {
+                if uri.path() == "/" {
                     matches!(uri.scheme(), Scheme::Smb | Scheme::Nfs).then_some(Self::Network)
+                } else {
+                    uri.join_relative("..").ok().map(Self::from_remote_uri)
                 }
             }
             _ => None,

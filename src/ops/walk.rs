@@ -344,6 +344,10 @@ impl Run {
         paced
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "records syncfs_calls under cfg(test)")
+    )]
     fn sync_fd(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
         sync_pace::sync_fs_fd(fd)?;
         #[cfg(test)]
@@ -353,6 +357,10 @@ impl Run {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "records syncfs_calls under cfg(test)")
+    )]
     fn sync_dir_path(&mut self, dir: &Path) -> io::Result<()> {
         sync_pace::sync_path(dir)?;
         #[cfg(test)]
@@ -729,71 +737,18 @@ impl Run {
                 self.outcome.deleted.extend(gone);
             }
             JobKind::Rename { renames } => self.rename_all(renames)?,
-            JobKind::CreateFolder { parent, name } => {
-                valid_entry_name(name).map_err(|e| Fail::Failed(describe(&e)))?;
-                let dir = parent.join(name);
-                fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
-                self.note_dest_dir(parent);
-                self.outcome.created.push(dir);
-            }
+            JobKind::CreateFolder { parent, name } => self.create_folder(parent, name)?,
             JobKind::NewFolderWith {
                 parent,
                 name: folder,
                 files,
-            } => {
-                valid_entry_name(folder).map_err(|e| Fail::Failed(describe(&e)))?;
-                let dir = parent.join(folder);
-                fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
-                self.note_dest_dir(parent);
-                self.outcome.created.push(dir.clone());
-                self.count(files)?;
-                for src in files {
-                    if let Some(went) = self.transfer_one(src, &dir, &name(src), true)?
-                        && !went.deferred_move
-                    {
-                        self.outcome.moved.push((src.clone(), went.path));
-                    }
-                    if self.pacing.should_checkpoint_small() {
-                        self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
-                    }
-                }
-                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
-            }
-            JobKind::Unfold { folder, pairs } => {
-                let items: Vec<PathBuf> = pairs.iter().map(|(item, _)| item.clone()).collect();
-                self.count(&items)?;
-                for (item, to) in pairs {
-                    if let Some(went) = self.transfer_one(item, to, &name(item), true)?
-                        && !went.deferred_move
-                    {
-                        self.outcome.moved.push((item.clone(), went.path));
-                    }
-                    if self.pacing.should_checkpoint_small() {
-                        self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
-                    }
-                }
-                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
-                // Only an empty folder goes; one given something else since stays, with
-                // that in it.
-                let _ = fs::remove_dir(folder);
-            }
+            } => self.new_folder_with(parent, folder, files)?,
+            JobKind::Unfold { folder, pairs } => self.unfold(folder, pairs)?,
             JobKind::SetPermissions {
                 folder,
                 files,
                 folders,
-            } => {
-                self.count(std::slice::from_ref(folder))?;
-                // A mode is set on an item whatever it weighs, so this one goes by items.
-                self.bytes_total = 0;
-                let mut failed = 0u32;
-                self.set_permissions(folder, *files, *folders, &mut failed)?;
-                if failed > 0 {
-                    return Err(Fail::Failed(tr!(
-                        "the-permissions-of-count-item-could",
-                        count = failed
-                    )));
-                }
-            }
+            } => self.apply_permissions(folder, *files, *folders)?,
             JobKind::CreateFile {
                 parent,
                 name,
@@ -809,19 +764,7 @@ impl Run {
                 parent,
                 image,
                 extension,
-            } => {
-                let file = parent.join(unique_image_name(parent, extension));
-                let written = File::create_new(&file).and_then(|mut out| {
-                    out.write_all(image)?;
-                    close_checked(out)
-                });
-                if let Err(e) = written {
-                    let _ = fs::remove_file(&file);
-                    return Err(Fail::Failed(describe(&e)));
-                }
-                self.note_dest_dir(parent);
-                self.outcome.created.push(file);
-            }
+            } => self.save_image(parent, image, extension)?,
             JobKind::Extract { archives, dest } => {
                 self.files_total = archives.len() as u64;
                 super::archive::extract(self, archives, dest)?;
@@ -832,23 +775,110 @@ impl Run {
                 file_name,
                 password,
             } => super::archive::compress(self, files, dest, file_name, password.as_ref())?,
-            JobKind::Link { files, dest } => {
-                self.files_total = files.len() as u64;
-                self.note_dest_dir(dest);
-                for file in files {
-                    self.check()?;
-                    let link = dest.join(unique_link_name(dest, file));
-                    std::os::unix::fs::symlink(file, &link)
-                        .map_err(|e| Fail::Failed(describe(&e)))?;
-                    self.outcome.created.push(link);
-                    self.files_done += 1;
-                    self.report(true);
-                }
-            }
+            JobKind::Link { files, dest } => self.create_links(files, dest)?,
             JobKind::Restore { pairs } => self.restore(pairs)?,
         }
         self.finalize_removable_mounts()?;
         self.report(true);
+        Ok(())
+    }
+
+    fn create_folder(&mut self, parent: &Path, folder: &str) -> Res<()> {
+        valid_entry_name(folder).map_err(|e| Fail::Failed(describe(&e)))?;
+        let dir = parent.join(folder);
+        fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
+        self.note_dest_dir(parent);
+        self.outcome.created.push(dir);
+        Ok(())
+    }
+
+    fn new_folder_with(&mut self, parent: &Path, folder: &str, files: &[PathBuf]) -> Res<()> {
+        valid_entry_name(folder).map_err(|e| Fail::Failed(describe(&e)))?;
+        let dir = parent.join(folder);
+        fs::create_dir(&dir).map_err(|e| Fail::Failed(describe(&e)))?;
+        self.note_dest_dir(parent);
+        self.outcome.created.push(dir.clone());
+        self.count(files)?;
+        for src in files {
+            if let Some(went) = self.transfer_one(src, &dir, &name(src), true)?
+                && !went.deferred_move
+            {
+                self.outcome.moved.push((src.clone(), went.path));
+            }
+            if self.pacing.should_checkpoint_small() {
+                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
+            }
+        }
+        self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
+        Ok(())
+    }
+
+    fn unfold(&mut self, folder: &Path, pairs: &[(PathBuf, PathBuf)]) -> Res<()> {
+        let items: Vec<PathBuf> = pairs.iter().map(|(item, _)| item.clone()).collect();
+        self.count(&items)?;
+        for (item, to) in pairs {
+            if let Some(went) = self.transfer_one(item, to, &name(item), true)?
+                && !went.deferred_move
+            {
+                self.outcome.moved.push((item.clone(), went.path));
+            }
+            if self.pacing.should_checkpoint_small() {
+                self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
+            }
+        }
+        self.flush_deferred_moves(0, None, Verb::Moving, &mut None, true, false)?;
+        // Only an empty folder goes; one given something else since stays, with
+        // that in it.
+        let _ = fs::remove_dir(folder);
+        Ok(())
+    }
+
+    fn apply_permissions(
+        &mut self,
+        folder: &PathBuf,
+        files: (u32, u32),
+        folders: (u32, u32),
+    ) -> Res<()> {
+        self.count(std::slice::from_ref(folder))?;
+        // A mode is set on an item whatever it weighs, so this one goes by items.
+        self.bytes_total = 0;
+        let mut failed = 0u32;
+        self.set_permissions(folder, files, folders, &mut failed)?;
+        if failed > 0 {
+            return Err(Fail::Failed(tr!(
+                "the-permissions-of-count-item-could",
+                count = failed
+            )));
+        }
+        Ok(())
+    }
+
+    fn save_image(&mut self, parent: &Path, image: &[u8], extension: &str) -> Res<()> {
+        let file = parent.join(unique_image_name(parent, extension));
+        let written = File::create_new(&file).and_then(|mut out| {
+            out.write_all(image)?;
+            close_checked(out)
+        });
+        if let Err(e) = written {
+            let _ = fs::remove_file(&file);
+            return Err(Fail::Failed(describe(&e)));
+        }
+        self.note_dest_dir(parent);
+        self.outcome.created.push(file);
+        Ok(())
+    }
+
+    fn create_links(&mut self, files: &[PathBuf], dest: &Path) -> Res<()> {
+        self.files_total = files.len() as u64;
+        self.note_dest_dir(dest);
+        for file in files {
+            self.check()?;
+            let link = dest.join(unique_link_name(dest, file));
+            std::os::unix::fs::symlink(file, &link).map_err(|e| Fail::Failed(describe(&e)))?;
+            self.outcome.created.push(link);
+            self.files_done += 1;
+            self.report(true);
+        }
         Ok(())
     }
 
@@ -1099,7 +1129,7 @@ impl Run {
             return Ok(None);
         };
         self.transfer_at(
-            Anchored {
+            &Anchored {
                 parent: src_parent.as_fd(),
                 name: &src_name,
                 path: src,
@@ -1117,7 +1147,7 @@ impl Run {
     /// mid-transfer cannot escape either tree.
     fn transfer_at(
         &mut self,
-        src: Anchored<'_>,
+        src: &Anchored<'_>,
         dest_parent: BorrowedFd<'_>,
         dest_dir: &Path,
         dest_name: &OsStr,
@@ -1135,7 +1165,7 @@ impl Run {
                 name: &dest_name_os,
                 path: &dest_path,
             };
-            match self.transfer_step(&src, &dest, is_move, overwrite, merging, before)? {
+            match self.transfer_step(src, &dest, is_move, overwrite, merging, before)? {
                 StepOutcome::Done(res) => return Ok(res),
                 StepOutcome::Retry { reset_overwrite } => overwrite &= !reset_overwrite,
                 StepOutcome::Overwrite => overwrite = true,
@@ -1461,7 +1491,7 @@ impl Run {
         for child in children {
             let child_src = src.path.join(&child);
             let went = self.transfer_at(
-                Anchored {
+                &Anchored {
                     parent: src_dir.as_fd(),
                     name: &child,
                     path: &child_src,
@@ -1821,23 +1851,22 @@ impl Run {
     }
 
     fn resolve_conflict(&mut self, src: &Path, dest: &Path, merge: bool) -> Res<Step> {
-        let resolution = match self.apply_all.clone() {
-            Some(remembered) => remembered,
-            None => {
-                let (source, destination) = (src.to_owned(), dest.to_owned());
-                let (resolution, all) = self
-                    .ask(|reply| Question::Conflict {
-                        source,
-                        destination,
-                        merge,
-                        reply,
-                    })
-                    .unwrap_or((Resolution::Cancel, false));
-                if all && matches!(resolution, Resolution::Skip | Resolution::Replace) {
-                    self.apply_all = Some(resolution.clone());
-                }
-                resolution
+        let resolution = if let Some(remembered) = self.apply_all.clone() {
+            remembered
+        } else {
+            let (source, destination) = (src.to_owned(), dest.to_owned());
+            let (resolution, all) = self
+                .ask(|reply| Question::Conflict {
+                    source,
+                    destination,
+                    merge,
+                    reply,
+                })
+                .unwrap_or((Resolution::Cancel, false));
+            if all && matches!(resolution, Resolution::Skip | Resolution::Replace) {
+                self.apply_all = Some(resolution.clone());
             }
+            resolution
         };
         Ok(match resolution {
             Resolution::Skip => Step::Skip,
@@ -2451,7 +2480,7 @@ fn park_entry_at(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OsString> {
         let parked = unique_temp_name(".spiral-replace");
         match rename_noreplace_at(parent, name, parent, &parked) {
             Ok(()) => return Ok(parked),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
@@ -2526,7 +2555,9 @@ fn copy_symlink_at(
 ) -> io::Result<()> {
     let target = rustix::fs::readlinkat(src_parent, src_name, Vec::new())?;
     let target = OsStr::from_bytes(target.as_bytes());
-    if replace != ReplaceTarget::Fresh {
+    if replace == ReplaceTarget::Fresh {
+        rustix::fs::symlinkat(target, dest_parent, dest_name).map_err(io::Error::from)
+    } else {
         let temp = unique_temp_name(".spiral-link");
         rustix::fs::symlinkat(target, dest_parent, &temp)?;
         if let Err(err) = commit_temp_at(dest_parent, &temp, dest_name, replace) {
@@ -2534,8 +2565,6 @@ fn copy_symlink_at(
             return Err(err);
         }
         Ok(())
-    } else {
-        rustix::fs::symlinkat(target, dest_parent, dest_name).map_err(io::Error::from)
     }
 }
 
@@ -2610,6 +2639,10 @@ fn get_xattr_value(from: &File, attr: &std::ffi::CStr, buf: &mut Vec<u8>) -> Opt
 
 /// Closes an owned file descriptor and surfaces any `close(2)` error (such as
 /// FUSE `flush` failures on remote mounts) that `File::drop` would discard.
+#[expect(
+    unsafe_code,
+    reason = "explicit close(2) surfaces flush errors that File::drop discards"
+)]
 fn close_checked(file: File) -> io::Result<()> {
     use std::os::fd::IntoRawFd;
     // SAFETY: `into_raw_fd` transfers exclusive ownership of the open descriptor
@@ -2622,6 +2655,10 @@ fn close_checked(file: File) -> io::Result<()> {
 /// # Safety
 /// `fd` must either be an invalid descriptor or an exclusively owned open
 /// descriptor that will not be used again after this call.
+#[expect(
+    unsafe_code,
+    reason = "close(2) is only reached through libc to preserve flush errors"
+)]
 unsafe fn close_raw_checked(fd: std::os::fd::RawFd) -> io::Result<()> {
     // SAFETY: caller upholds exclusive ownership of `fd`. On Linux `close(2)`
     // releases the descriptor even on `EINTR`, so retrying risks closing a reused fd.
@@ -2689,10 +2726,13 @@ fn taken(path: &Path) -> bool {
 
 /// The first of `candidates` for the numbers 1, 2, … that nothing in `dir` has.
 fn first_free(dir: &Path, candidate: impl Fn(u32) -> String) -> String {
-    (1..)
-        .map(&candidate)
-        .find(|name| !taken(&dir.join(name)))
-        .unwrap_or_else(|| candidate(1))
+    for n in 1u32.. {
+        let name = candidate(n);
+        if !taken(&dir.join(&name)) {
+            return name;
+        }
+    }
+    candidate(1)
 }
 
 /// Name for a link to `file` in `dir`: the file's own name elsewhere, “Link to x”
@@ -2987,6 +3027,7 @@ mod tests {
         close_checked(file).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "payload");
 
+        #[expect(unsafe_code, reason = "tests close_raw_checked with invalid fd -1")]
         // SAFETY: `-1` is a guaranteed invalid file descriptor and cannot collide with live fds.
         let err = unsafe { close_raw_checked(-1) }.unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
@@ -3090,7 +3131,7 @@ mod tests {
     fn copy_contents_reuses_single_buffer_across_multiple_files() {
         let root = tempfile::tempdir().unwrap();
         let expected = fs::read("/proc/self/comm").unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, Vec::<u8>::new());
 
         let (tx, _rx) = async_channel::unbounded();
         let mut run = Run::new(
@@ -3101,7 +3142,7 @@ mod tests {
             tx,
             false,
         );
-        assert!(run.copy_buf.is_empty());
+        assert_eq!(run.copy_buf, Vec::<u8>::new());
 
         let first = root.path().join("first");
         let mut src1 = File::open("/proc/self/comm").unwrap();

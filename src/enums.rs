@@ -32,6 +32,7 @@ impl ViewMode {
     }
 
     /// The next view when cycling with the toolbar view button.
+    #[must_use]
     pub fn next(self) -> Self {
         match self {
             Self::Grid => Self::List,

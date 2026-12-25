@@ -332,7 +332,7 @@ fn transfers_disconnect_resets_transfers_shown_and_restores_running_notice() {
 
     let (event_tx, event_rx) = async_channel::unbounded();
     let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
-        app._transfers_rx_task = Some(launch::spawn_transfers_rx_task(
+        app.background_watches.transfers_rx_task = Some(launch::spawn_transfers_rx_task(
             event_rx,
             app.sender.clone(),
         ));

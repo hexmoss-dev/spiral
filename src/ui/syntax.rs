@@ -512,17 +512,17 @@ mod tests {
         let rust = SyntectHighlighter::for_document(Some(Path::new("lib.rs")), None);
         let dark_spans = rust.highlight_line(0, "pub fn answer() -> u32 { 42 }", true);
         let light_spans = rust.highlight_line(0, "pub fn answer() -> u32 { 42 }", false);
-        assert!(!dark_spans.is_empty());
-        assert!(!light_spans.is_empty());
+        assert_ne!(dark_spans, []);
+        assert_ne!(light_spans, []);
         assert_ne!(dark_spans, light_spans);
 
         let toml = SyntectHighlighter::for_document(Some(Path::new("Cargo.toml")), None);
         let toml_header = toml.highlight_line(0, "[package]", true);
         let toml_kv_dark = toml.highlight_line(1, "name = \"spiral\"", true);
         let toml_kv_light = toml.highlight_line(1, "name = \"spiral\"", false);
-        assert!(!toml_header.is_empty());
-        assert!(!toml_kv_dark.is_empty());
-        assert!(!toml_kv_light.is_empty());
+        assert_ne!(toml_header, []);
+        assert_ne!(toml_kv_dark, []);
+        assert_ne!(toml_kv_light, []);
         assert_ne!(toml_kv_dark, toml_kv_light);
 
         let plain = SyntectHighlighter::for_document(Some(Path::new("notes.unknownext")), None);
@@ -531,9 +531,11 @@ mod tests {
 
     #[test]
     fn multiline_state_and_theme_switch_stay_consistent_across_checkpoints() {
+        use std::fmt::Write;
+
         let mut source = String::from("/* block comment\n");
         for idx in 0..40 {
-            source.push_str(&format!("line {idx} still commented\n"));
+            let _ = writeln!(source, "line {idx} still commented");
         }
         source.push_str("*/\npub fn done() -> bool { true }\n");
 
@@ -543,12 +545,12 @@ mod tests {
         hl.prepare(&buffer, 20..43, true);
         let dark_comment = hl.highlight_line(25, buffer.line(25).unwrap(), true);
         let dark_fn = hl.highlight_line(42, buffer.line(42).unwrap(), true);
-        assert!(!dark_comment.is_empty());
-        assert!(!dark_fn.is_empty());
+        assert_ne!(dark_comment, []);
+        assert_ne!(dark_fn, []);
 
         hl.prepare(&buffer, 20..43, false);
         let light_fn = hl.highlight_line(42, buffer.line(42).unwrap(), false);
-        assert!(!light_fn.is_empty());
+        assert_ne!(light_fn, []);
         assert_ne!(dark_fn, light_fn);
     }
 

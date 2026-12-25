@@ -83,6 +83,7 @@ pub fn kind_of(content_type: &str) -> Option<&'static str> {
 
 /// Run inside the sandbox helper: emit `key<TAB>value` lines for `path`.
 pub fn probe(kind: &str, path: &Path) -> String {
+    use std::fmt::Write;
     let facts = match kind {
         "image" => probe_image(path, false),
         "raw" => probe_image(path, true),
@@ -91,10 +92,11 @@ pub fn probe(kind: &str, path: &Path) -> String {
         "document" => probe_document(path),
         _ => Vec::new(),
     };
-    facts
-        .into_iter()
-        .map(|(key, value)| format!("{key}\t{}\n", one_line(&value)))
-        .collect()
+    let mut out = String::new();
+    for (key, value) in facts {
+        let _ = writeln!(out, "{key}\t{}", one_line(&value));
+    }
+    out
 }
 
 fn one_line(text: &str) -> String {

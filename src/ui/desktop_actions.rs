@@ -170,7 +170,7 @@ impl SpiralApp {
         (places_opened, all_shown)
     }
 
-    pub(super) fn dispatch_desktop_on(&mut self, output: String, message: Message) {
+    pub(super) fn dispatch_desktop_on(&mut self, output: &str, message: Message) {
         let Some(mut desktop) = self.desktop.take() else {
             return self.handle(message);
         };
@@ -198,7 +198,7 @@ impl SpiralApp {
         let (places_opened, all_shown) = Self::apply_desktop_output_message(
             &mut desktop,
             entries,
-            &output,
+            output,
             &message,
             pressed_unchosen,
             dragging_chosen_files,
@@ -324,13 +324,13 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn on_desktop_type(&mut self, wid: WindowId, text: String) {
+    pub(super) fn on_desktop_type(&mut self, wid: WindowId, text: &str) {
         let Some(mut desktop) = self.desktop.take() else {
             return;
         };
         let found = self.win(wid).and_then(|w| {
             let entries = w.pane().visible_entries();
-            let idx = desktop.typed_ahead(entries, &text)?;
+            let idx = desktop.typed_ahead(entries, text)?;
             Some(entries[idx].name.clone())
         });
         self.desktop = Some(desktop);

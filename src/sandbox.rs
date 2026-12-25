@@ -242,11 +242,13 @@ fn compile_seccomp_bpf() -> Option<Vec<u8>> {
         )
         .ok()?;
     }
+    #[expect(unsafe_code, reason = "memfd_create is only reached through libc")]
     // SAFETY: static NUL-terminated name and valid flags for memfd_create.
     let fd = unsafe { libc::memfd_create(c"spiral-seccomp-build".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return None;
     }
+    #[expect(unsafe_code, reason = "wrapping newly created memfd in File")]
     // SAFETY: `fd` is a newly created, owned memfd.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     ctx.export_bpf(&mut file).ok()?;
@@ -270,16 +272,22 @@ fn seccomp_filter() -> Option<std::fs::File> {
     let bpf = seccomp_bpf()?;
     // No MFD_CLOEXEC on purpose: bwrap reads the program through this very fd
     // without losing the posix_spawn fast path; seal the program immutable once written.
+    #[expect(unsafe_code, reason = "memfd_create is only reached through libc")]
     // SAFETY: static NUL-terminated name and valid flags for memfd_create.
     let fd = unsafe { libc::memfd_create(c"spiral-seccomp".as_ptr(), libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return None;
     }
+    #[expect(unsafe_code, reason = "wrapping newly created memfd in File")]
     // SAFETY: `fd` is a newly created, owned memfd.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     file.write_all(bpf).ok()?;
     file.rewind().ok()?;
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    #[expect(
+        unsafe_code,
+        reason = "F_ADD_SEALS is only reached through libc::fcntl"
+    )]
     // SAFETY: `file` owns a live memfd created with MFD_ALLOW_SEALING.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return None;
@@ -348,6 +356,10 @@ pub(crate) fn run_bounded(
 /// while they do. Both are set after the child has started, since a pre-exec hook would cost
 /// the fork-free spawn; the child inherits them for whatever it starts in turn.
 pub(crate) fn stand_aside(pid: u32) {
+    #[expect(
+        unsafe_code,
+        reason = "setpriority and SYS_ioprio_set are only reached through libc"
+    )]
     // SAFETY: both calls take plain integers and change only the scheduling of `pid`, a
     // child of this process; a failure leaves it as it was.
     unsafe {
@@ -491,7 +503,10 @@ mod tests {
         std::fs::write(&plain, b"pixels").unwrap();
         std::os::unix::fs::symlink(&plain, &link).unwrap();
         let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        #[expect(unsafe_code, reason = "mkfifo is only reached through libc")]
+        // SAFETY: `name` is a valid NUL-terminated path inside our temporary directory.
+        let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
 
         assert_eq!(read_output(&plain, 64).as_deref(), Some(&b"pixels"[..]));
         assert_eq!(read_output(&plain, 3), None, "larger than the limit");
@@ -515,6 +530,10 @@ mod tests {
                 "missing {required} in sandbox args"
             );
         }
+        #[expect(
+            unsafe_code,
+            reason = "F_GET_SEALS is only reached through libc::fcntl"
+        )]
         // SAFETY: `without_proc.seccomp` owns a live memfd.
         let seals = unsafe { libc::fcntl(without_proc.seccomp.as_raw_fd(), libc::F_GET_SEALS) };
         let expected =
@@ -537,7 +556,7 @@ mod tests {
         let mut bytes_b = Vec::new();
         first.read_to_end(&mut bytes_a).unwrap();
         second.read_to_end(&mut bytes_b).unwrap();
-        assert!(!bytes_a.is_empty());
+        assert_ne!(bytes_a, Vec::<u8>::new());
         assert_eq!(bytes_a, bytes_b);
         assert_eq!(Some(bytes_a.as_slice()), seccomp_bpf());
     }

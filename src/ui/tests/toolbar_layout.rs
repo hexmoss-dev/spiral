@@ -76,7 +76,7 @@ fn dual_folder_tabs_driver(
         app
     });
     let wid = driver.with(|app| app.windows[0].id);
-    load_pane_sync(&mut driver, wid, 0, 0, Location::Path(left_dir.clone()));
+    load_pane_sync(&mut driver, wid, 0, 0, &Location::Path(left_dir.clone()));
     driver.send(Message::NewTab(
         wid,
         Some(Location::Path(right_dir.clone())),
@@ -372,7 +372,7 @@ fn tabs_strip_and_search_filters_clear_toolbar_in_split_pane() {
 
     driver.send(Message::ToggleSplitPane(wid));
     driver.send(Message::Navigate(wid, 1, Location::Path(right_dir.clone())));
-    load_pane_sync(&mut driver, wid, 0, 1, Location::Path(right_dir));
+    load_pane_sync(&mut driver, wid, 0, 1, &Location::Path(right_dir));
     select_first_two(&mut driver, wid, 0);
     driver.send(Message::FocusPane(wid, 1));
     driver.send(Message::ToggleSearch(wid));

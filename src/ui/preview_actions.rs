@@ -1,6 +1,6 @@
 //! Quick preview lifecycle, navigation, zoom, pan, and video handlers for [`SpiralApp`].
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use meridian_toolkit::App;
 use meridian_toolkit::video::VideoEvent;
@@ -172,16 +172,11 @@ impl SpiralApp {
         }
     }
 
-    pub(super) fn on_preview_picture_read(
-        &mut self,
-        win: WindowId,
-        generation: u64,
-        path: PathBuf,
-    ) {
+    pub(super) fn on_preview_picture_read(&mut self, win: WindowId, generation: u64, path: &Path) {
         if let Some(w) = self.win_mut(win)
             && let Some(WindowDialog::Preview(preview)) = &mut w.dialog
             && preview.generation == generation
-            && preview.to_read().as_ref() == Some(&path)
+            && preview.to_read().as_deref() == Some(path)
         {
             preview.picture_read = true;
             preview.revealed = true;
