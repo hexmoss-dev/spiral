@@ -28,7 +28,7 @@ the pictures.
 
     crates/spiral/src/bin/ the three executables, thin mains around src/programs.rs
     crates/spiral-desktop/ the desktop icons, run inside the same application
-    src/ui/mod.rs          the application: its state, every Message, each window's view
+    src/ui.rs              the application: its state, every Message, each window's view
     src/ui/state.rs        windows, tabs, panes and the Message enum
     src/ui/views.rs        grid, list and columns, the Computer page
     src/ui/toolbar.rs      path bar, location entry, search bar, tabs
