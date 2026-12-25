@@ -530,20 +530,20 @@ fn toggle_search_clears_filters_and_restores_exact_y_across_grid_list_and_column
     // List
     driver.send(Message::SetViewMode(wid, ViewMode::List));
     let list_before = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("list row drawn")
         .rect
         .y;
     driver.send(Message::ToggleSearch(wid));
     let list_open = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("list row drawn with search open")
         .rect
         .y;
     assert!(list_open > list_before + 20.0);
     driver.send(Message::ToggleSearch(wid));
     let list_closed = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("list row drawn after closing search")
         .rect
         .y;
@@ -552,20 +552,20 @@ fn toggle_search_clears_filters_and_restores_exact_y_across_grid_list_and_column
     // Columns
     driver.send(Message::SetViewMode(wid, ViewMode::Columns));
     let col_before = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("columns row drawn")
         .rect
         .y;
     driver.send(Message::ToggleSearch(wid));
     let col_open = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("columns row drawn with search open")
         .rect
         .y;
     assert!(col_open > col_before + 20.0);
     driver.send(Message::ToggleSearch(wid));
     let col_closed = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("columns row drawn after closing search")
         .rect
         .y;

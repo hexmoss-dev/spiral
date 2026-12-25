@@ -179,9 +179,9 @@ impl SpiralApp {
                     });
                 if let Some(path) = target {
                     self.sender
-                        .focus(views::list_row_key(win_id, pane_idx, &path));
+                        .focus(views::list::list_row_key(win_id, pane_idx, &path));
                 } else {
-                    self.sender.focus(views::list_table_key(
+                    self.sender.focus(views::list::list_table_key(
                         pane.id,
                         pane.listed_at.clone(),
                         pane.search_results.is_some(),
@@ -405,7 +405,7 @@ impl SpiralApp {
             .detach();
         }
         for (wid, pi) in moved {
-            self.sender.reveal(views::strip_end(wid, pi));
+            self.sender.reveal(views::strip::strip_end(wid, pi));
         }
     }
 

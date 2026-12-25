@@ -342,7 +342,7 @@ fn desktop_finger_menu_omits_select_and_ignores_selection_mode() {
         else {
             return false;
         };
-        dialogs::item_menu(win, paths, &app.devices, *by_finger)
+        dialogs::item_menu::item_menu(win, paths, &app.devices, *by_finger)
             .into_iter()
             .flatten()
             .any(|item| item.label() == tr!("select"))
@@ -412,7 +412,7 @@ fn desktop_item_menu_hides_preview_on_folders_and_open_in_new_tab() {
     });
 
     let folder_labels: Vec<String> = driver.with(|app| {
-        dialogs::item_menu(
+        dialogs::item_menu::item_menu(
             &app.windows[0],
             std::slice::from_ref(&folder),
             &app.devices,
@@ -427,7 +427,7 @@ fn desktop_item_menu_hides_preview_on_folders_and_open_in_new_tab() {
     assert!(!folder_labels.contains(&tr!("open-in-new-tab")));
 
     let file_labels: Vec<String> = driver.with(|app| {
-        dialogs::item_menu(
+        dialogs::item_menu::item_menu(
             &app.windows[0],
             std::slice::from_ref(&file),
             &app.devices,
@@ -649,7 +649,7 @@ fn desktop_specials_sync_from_devices_and_drive_menu_always_shows_actions() {
 
     let menu_labels = |special: &crate::desktop::specials::SpecialItem| -> Vec<String> {
         driver.with(|app| {
-            dialogs::desktop_place_menu(wid, special, &app.devices, app.trash_full)
+            dialogs::context_menus::desktop_place_menu(wid, special, &app.devices, app.trash_full)
                 .into_iter()
                 .flatten()
                 .map(|item| item.label().to_owned())

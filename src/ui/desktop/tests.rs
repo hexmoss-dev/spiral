@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::views::grid_cell;
+use crate::ui::views::grid::grid_cell;
 
 fn test_output(name: &str, x: i32) -> DesktopOutput {
     DesktopOutput {

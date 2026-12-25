@@ -255,7 +255,7 @@ fn a_menu_a_finger_opens_offers_selection_mode_with_the_file_chosen() {
             else {
                 return None;
             };
-            let menu = dialogs::item_menu(win, paths, &[], *by_finger);
+            let menu = dialogs::item_menu::item_menu(win, paths, &[], *by_finger);
             Some(menu.iter().flatten().any(|item| item.label() == "Select"))
         })
     };

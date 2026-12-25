@@ -186,7 +186,7 @@ fn under_toolbar_list_and_columns_clear_toolbar_and_filters() {
     driver.send(Message::SetViewMode(wid, ViewMode::List));
     select_first_two(&mut driver, wid, 0);
     let list_row = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("list row 0 drawn")
         .rect;
     assert!(
@@ -201,7 +201,7 @@ fn under_toolbar_list_and_columns_clear_toolbar_and_filters() {
         .expect("list search filter pill drawn")
         .rect;
     let search_row = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("list row 0 drawn with search open")
         .rect;
     assert!(filter_pill.y >= toolbar_h + 3.5);
@@ -210,7 +210,7 @@ fn under_toolbar_list_and_columns_clear_toolbar_and_filters() {
 
     driver.scroll_in("item_00.txt", 40.0);
     let list_scrolled = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("list row 0 remains rendered while scrolling under header band")
         .rect;
     assert!(
@@ -222,13 +222,13 @@ fn under_toolbar_list_and_columns_clear_toolbar_and_filters() {
 
     driver.send(Message::SetViewMode(wid, ViewMode::Columns));
     let col_row = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("columns row 0 drawn")
         .rect;
     assert!((col_row.y - (toolbar_h + 6.0)).abs() < 1.5);
     driver.scroll_in("item_00.txt", 80.0);
     let col_scrolled = driver
-        .drawn_background_of_key(views::list_row_key(wid, 0, &first_path))
+        .drawn_background_of_key(views::list::list_row_key(wid, 0, &first_path))
         .expect("columns row 0 rendered after scroll")
         .rect;
     assert!(col_scrolled.y < toolbar_h);

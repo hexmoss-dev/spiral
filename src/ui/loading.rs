@@ -486,7 +486,7 @@ impl SpiralApp {
         if let Some((again, focus_files, reveal_strip)) = listed {
             self.refresh_details_metadata(win);
             if reveal_strip {
-                self.sender.reveal(views::strip_end(win, pane));
+                self.sender.reveal(views::strip::strip_end(win, pane));
             }
             if focus_files {
                 self.focus_pane_files(win, pane);
