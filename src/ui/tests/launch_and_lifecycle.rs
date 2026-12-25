@@ -1,5 +1,7 @@
 use super::super::*;
 use super::{driven, driven_as, test_luks_device};
+use crate::dbus::file_manager1::FileManager1Request;
+use meridian_toolkit::OpenTarget;
 
 #[test]
 fn second_launch_arguments_open_another_window() {
@@ -330,7 +332,10 @@ fn transfers_disconnect_resets_transfers_shown_and_restores_running_notice() {
 
     let (event_tx, event_rx) = async_channel::unbounded();
     let (mut driver, wid) = driven_as(dir.path(), &[], move |app| {
-        app._transfers_rx_task = Some(spawn_transfers_rx_task(event_rx, app.sender.clone()));
+        app._transfers_rx_task = Some(launch::spawn_transfers_rx_task(
+            event_rx,
+            app.sender.clone(),
+        ));
     });
     driver.send(Message::DropAs(wid, dst_dir, vec![src], DropChoice::Copy));
     event_tx

@@ -1,6 +1,7 @@
 use super::super::*;
 use super::{driven, driven_as, test_luks_device};
-use crate::ui::state::DesktopOutput;
+use crate::ui::state::{DesktopOutput, Dropped};
+use meridian_toolkit::DropAction;
 
 #[test]
 fn places_on_the_desktop_are_chosen_with_its_files_and_have_a_menu_of_their_own() {
