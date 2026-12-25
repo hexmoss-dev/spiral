@@ -171,7 +171,7 @@ pub(super) fn duration_text(ms: u64) -> String {
 
 pub(super) fn taken_text(iso: &str, clock_24h: bool) -> Option<String> {
     if let Ok(ts) = iso.parse::<jiff::Timestamp>() {
-        return Some(crate::file_utils::full_date(&ts, clock_24h));
+        return Some(crate::format::full_date(&ts, clock_24h));
     }
     let dt = iso.parse::<jiff::civil::DateTime>().ok()?;
     let fmt = if clock_24h {

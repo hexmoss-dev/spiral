@@ -16,7 +16,8 @@ use meridian_toolkit::{
     icon_button, label, overlay, spinner, themed_icon,
 };
 
-use crate::file_utils::{self, FileEntry};
+use crate::entry::{self, FileEntry};
+use crate::launch;
 use crate::tr;
 use crate::ui::state::{DragStep, Message, WindowId};
 use crate::ui::syntax::SyntectHighlighter;
@@ -646,7 +647,7 @@ pub(crate) fn load(entry: &FileEntry) -> Shown {
             None => Shown::Nothing,
         };
     }
-    let db = file_utils::mime_db();
+    let db = entry::mime_db();
     if db.is_a(mime, "text/plain")
         && let Ok(file) = fs::File::open(&entry.path)
     {
@@ -687,8 +688,8 @@ fn size_of(path: &Path) -> Option<(f32, f32)> {
 /// Runs on a worker thread: page `page` (from 0) of the PDF at `pdf`, drawn in the
 /// sandbox by `pdftoppm` or `mutool`.
 pub(crate) fn draw_page(pdf: &Path, page: usize) -> Option<RenderedPage> {
-    let tool = file_utils::find_program_in_path("pdftoppm")
-        .or_else(|| file_utils::find_program_in_path("mutool"))?;
+    let tool = launch::find_program_in_path("pdftoppm")
+        .or_else(|| launch::find_program_in_path("mutool"))?;
     let work = crate::sandbox::private_dir("spiral-pdf")?;
     let guard = Arc::new(TempDirGuard(work.clone()));
     let sandbox = crate::sandbox::command(&tool.to_string_lossy())?;

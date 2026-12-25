@@ -17,8 +17,8 @@ use meridian_toolkit::{
 };
 
 use crate::disks::{DeviceGroup, DeviceOp, DiskDevice};
+use crate::entry::FileEntry;
 use crate::enums::{SortKey, ViewMode};
-use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::search::{SearchDate, SearchKind, SearchMatch};
 use crate::tags;
@@ -1868,7 +1868,7 @@ fn fixed_list_columns(has_search_results: bool, is_trash: bool) -> [ListColumnSp
 fn list_columns(key: &ListKey, visible_cols: &[String]) -> ListColumns {
     let shown = |id: &str| visible_cols.iter().any(|c| c == id);
     let fixed = fixed_list_columns(key.has_search_results, key.location == Location::Trash);
-    let optional = crate::file_utils::optional_columns()
+    let optional = crate::format::optional_columns()
         .into_iter()
         .map(|(id, title)| {
             let (width, sort) = optional_column_spec(id);
@@ -2020,7 +2020,7 @@ impl ListCellCtx {
             "location" => dim(entry
                 .path
                 .parent()
-                .map(crate::file_utils::folder_shown)
+                .map(crate::format::folder_shown)
                 .unwrap_or_default())
             .ellipsize_in_middle()
             .into(),
@@ -2028,13 +2028,13 @@ impl ListCellCtx {
                 .trash_original
                 .as_deref()
                 .and_then(std::path::Path::parent)
-                .map(crate::file_utils::folder_shown)
+                .map(crate::format::folder_shown)
                 .unwrap_or_default())
             .ellipsize_in_middle()
             .into(),
             "trashed-on" => dim(date(entry.trash_deleted.as_ref(), self.clock_24h)).into(),
             "size" if entry.is_dir => match entry.item_count {
-                Some(n) => dim(crate::file_utils::format_item_count(n)).into(),
+                Some(n) => dim(crate::format::format_item_count(n)).into(),
                 None => dim("—".into()).into(),
             },
             "size" => dim(crate::prefs::size(entry.size)).into(),

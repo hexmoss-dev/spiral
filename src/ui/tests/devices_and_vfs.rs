@@ -202,7 +202,7 @@ fn managed_mount_blocks_execution_trashing_and_local_scope_features() {
     assert!(!crate::prefs::counts_for(&loc));
     assert!(!crate::disks::supports_xattrs(&desktop));
 
-    let entry = crate::file_utils::inspect_path(&desktop, false).expect("inspect desktop");
+    let entry = crate::entry::inspect_path(&desktop, false).expect("inspect desktop");
     assert!(entry.is_executable);
     assert!(!entry.is_launchable_program());
 
@@ -230,10 +230,10 @@ fn managed_mount_blocks_execution_trashing_and_local_scope_features() {
     let symlink = local_dir.path().join("linked.desktop");
     std::os::unix::fs::symlink(&desktop, &symlink).unwrap();
     assert!(!crate::disks::is_local_path(&symlink));
-    let linked_entry = crate::file_utils::inspect_path(&symlink, false).expect("inspect link");
+    let linked_entry = crate::entry::inspect_path(&symlink, false).expect("inspect link");
     assert!(!linked_entry.is_launchable_program());
     assert_eq!(
-        crate::file_utils::run_program(&symlink),
+        crate::launch::run_program(&symlink),
         Err(tr!("cannot-run-remote-program"))
     );
 

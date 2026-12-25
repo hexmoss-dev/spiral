@@ -44,14 +44,15 @@ use crate::dbus::file_manager1;
 use crate::dbus::transfers::{self, TransfersClient};
 use crate::desktop::positions::Place;
 use crate::disks::{self, DiskDevice};
+use crate::entry::{self, FileEntry};
 use crate::enums::{SortKey, ViewMode};
-use crate::file_utils::{self, FileEntry};
 use crate::location::Location;
 use crate::metadata::Facts;
 use crate::ops::JobManager;
 use crate::ops::{JobId, JobKind};
 use crate::prefs::{DesktopPrefs, General, Views};
 use crate::search::{SearchDate, SearchKind, SearchMatch};
+use crate::sort;
 use crate::ui::state::{
     BandPick, ContextMenu, DragStep, DropChoice, Message, NamedPlace, PaneState, Pasting,
     SidebarDrag, SidebarMenuTarget, SidebarSection, StripColumn, StripMenuTarget, TabDrag,
@@ -747,7 +748,7 @@ impl SpiralApp {
             return false;
         };
         let folders_first = crate::prefs::folders_first();
-        file_utils::sort_entries(&mut entries, sort_key, sort_reversed, folders_first);
+        sort::sort_entries(&mut entries, sort_key, sort_reversed, folders_first);
         if let Some(w) = self.win_mut(win_id)
             && let Some(p) = w
                 .tabs
@@ -1564,18 +1565,13 @@ impl SpiralApp {
                         held.extend(batch);
                         if streamed && handed.elapsed() >= LIST_HANDOVER {
                             let mut chunk = std::mem::take(&mut held);
-                            file_utils::sort_entries(
-                                &mut chunk,
-                                sort_key,
-                                sort_reversed,
-                                folders_first,
-                            );
+                            sort::sort_entries(&mut chunk, sort_key, sort_reversed, folders_first);
                             let _ = found.send_blocking(chunk);
                             handed = Instant::now();
                         }
                     },
                 );
-                file_utils::sort_entries(&mut held, sort_key, sort_reversed, folders_first);
+                sort::sort_entries(&mut held, sort_key, sort_reversed, folders_first);
                 (held, error)
             });
             // A folder read at once comes as one; one taking longer shows
@@ -1720,7 +1716,7 @@ impl SpiralApp {
     fn refresh_user_dirs_async(&self) {
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let changed = blocking::unblock(file_utils::refresh_user_dirs).await;
+            let changed = blocking::unblock(entry::refresh_user_dirs).await;
             if changed {
                 sender.send(Message::Redraw);
             }
@@ -1829,7 +1825,7 @@ impl SpiralApp {
         if p.location.as_path().is_some() {
             let current_sort = (p.sort_key, p.sort_reversed, crate::prefs::folders_first());
             if p.load_sort == current_sort {
-                file_utils::merge_sorted_entries(
+                sort::merge_sorted_entries(
                     pane_entries,
                     entries,
                     current_sort.0,
@@ -1838,12 +1834,7 @@ impl SpiralApp {
                 );
             } else {
                 pane_entries.extend(entries);
-                file_utils::sort_entries(
-                    pane_entries,
-                    current_sort.0,
-                    current_sort.1,
-                    current_sort.2,
-                );
+                sort::sort_entries(pane_entries, current_sort.0, current_sort.1, current_sort.2);
                 p.load_sort = current_sort;
             }
         } else {
@@ -2146,7 +2137,7 @@ impl SpiralApp {
             return;
         }
         let sender = self.sender.clone();
-        file_utils::open_with_default_async(entry.path, entry.mime_type, move |err| {
+        crate::launch::open_with_default_async(entry.path, entry.mime_type, move |err| {
             sender.send(Message::ShowToast(win_id, err));
         });
     }
@@ -2160,11 +2151,11 @@ impl SpiralApp {
             return;
         }
         if entry.is_executable {
-            if let Err(e) = file_utils::run_program(&entry.path) {
+            if let Err(e) = crate::launch::run_program(&entry.path) {
                 self.toast(win_id, e, None);
             }
         } else if let Some(w) = self.win_mut(win_id) {
-            let runs = file_utils::launcher_command(&entry.path);
+            let runs = crate::launch::launcher_command(&entry.path);
             w.dialog = Some(WindowDialog::TrustExecutable {
                 path: entry.path,
                 name: entry.display_name,
@@ -2408,7 +2399,7 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(win_id) {
             let pane = w.pane_mut();
             let selected = pane.selected_paths();
-            file_utils::sort_entries(
+            sort::sort_entries(
                 Rc::make_mut(&mut pane.entries).as_mut_slice(),
                 pane.sort_key,
                 pane.sort_reversed,
@@ -2426,12 +2417,7 @@ impl SpiralApp {
                 );
             }
             for children in pane.expanded_children.values_mut() {
-                file_utils::sort_entries(
-                    children,
-                    pane.sort_key,
-                    pane.sort_reversed,
-                    folders_first,
-                );
+                sort::sort_entries(children, pane.sort_key, pane.sort_reversed, folders_first);
             }
             pane.relist_tree();
             pane.select_paths(&selected);
@@ -4811,7 +4797,7 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
-        file_utils::open_with_entry(entry, paths);
+        crate::launch::open_with_entry(entry, paths);
     }
 
     fn on_create_from_template(&mut self, wid: WindowId, template: PathBuf) {

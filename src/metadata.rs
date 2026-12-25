@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::tr;
 
-use crate::file_utils::FileEntry;
+use crate::entry::FileEntry;
 
 mod display;
 mod document;
@@ -62,7 +62,7 @@ pub struct Facts {
 }
 
 pub fn kind_of(content_type: &str) -> Option<&'static str> {
-    let db = crate::file_utils::mime_db();
+    let db = crate::entry::mime_db();
     if content_type == "application/pdf" {
         Some("pdf")
     } else if content_type.starts_with("application/vnd.oasis.opendocument.")

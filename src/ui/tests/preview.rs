@@ -315,10 +315,10 @@ fn thumbnails_ready_updates_visible_pane_without_cloning_entries_rc() {
     fs::write(&other_path, b"img").unwrap();
 
     let entries = vec![
-        file_utils::inspect_path(&photo_path, false).unwrap(),
-        file_utils::inspect_path(&second_path, false).unwrap(),
+        entry::inspect_path(&photo_path, false).unwrap(),
+        entry::inspect_path(&second_path, false).unwrap(),
     ];
-    let other_entries = vec![file_utils::inspect_path(&other_path, false).unwrap()];
+    let other_entries = vec![entry::inspect_path(&other_path, false).unwrap()];
     let photo_mtime = crate::thumbnails::mtime_of(&entries[0]);
     let root = dir.path().to_path_buf();
     let other_root = other_dir.path().to_path_buf();

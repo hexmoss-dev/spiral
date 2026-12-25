@@ -58,7 +58,10 @@ the pictures.
     src/prefs.rs           settings, kept in TOML files through the toolkit
     src/naming.rs          name validation
     src/tags.rs            color tags: the xattr on the file, the index, the setting
-    src/file_utils.rs      names, dates, sizes, icons
+    src/entry.rs           file entries, path inspection, MIME lookup, XDG user folders
+    src/format.rs          human-readable names, dates, sizes, permissions, and owners
+    src/launch.rs          application lookup, PATH discovery, and program launching
+    src/sort.rs            natural sorting and streaming entry merges
     src/lines.rs           the tag index and the favorites in memory, and who watches them
 
 `update` runs on the main loop and never waits on the disk. Reading a folder, walking a

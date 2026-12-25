@@ -9,7 +9,7 @@ use meridian_toolkit::{
     paint,
 };
 
-use crate::file_utils::FileEntry;
+use crate::entry::FileEntry;
 use crate::ui::state::Message;
 use crate::ui::views::file_icon;
 

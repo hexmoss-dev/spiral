@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::file_utils::{self, FileEntry};
+use crate::entry::{self, FileEntry};
+use crate::format;
+use crate::launch;
 use crate::location::Location;
 use crate::ops::JobKind;
 use crate::tr;
@@ -181,7 +183,7 @@ impl SpiralApp {
         }
         let sender = self.sender.clone();
         meridian_loop::Task::start(async move {
-            let entry = blocking::unblock(move || file_utils::inspect_path(&path, false)).await;
+            let entry = blocking::unblock(move || entry::inspect_path(&path, false)).await;
             sender.send(Message::PropertiesTargetLoaded(
                 wid,
                 gen_id,
@@ -235,7 +237,7 @@ impl SpiralApp {
 
     pub(super) fn on_open_in_disks(device: &str) {
         let tool = crate::disks::DISK_TOOL;
-        if let Some(program) = file_utils::find_program_in_path(tool)
+        if let Some(program) = launch::find_program_in_path(tool)
             && let Err(e) = std::process::Command::new(program)
                 .args(["--block-device", device])
                 .stdin(std::process::Stdio::null())
@@ -337,7 +339,7 @@ impl SpiralApp {
         if let Some(w) = self.win(wid)
             && let Some(WindowDialog::Properties { entry, mode, .. }) = &w.dialog
         {
-            let next = file_utils::with_access_level(*mode, shift, level, entry.is_dir);
+            let next = format::with_access_level(*mode, shift, level, entry.is_dir);
             let path = entry.path.clone();
             self.set_mode(wid, &path, next);
         }
@@ -402,8 +404,8 @@ impl SpiralApp {
         };
         // A file keeps its execute bits; the levels speak of reading
         // and writing only.
-        let files = bits(files, &file_utils::FILE_LEVELS, 6);
-        let folders = bits(folders, &file_utils::DIR_LEVELS, 7);
+        let files = bits(files, &format::FILE_LEVELS, 6);
+        let folders = bits(folders, &format::DIR_LEVELS, 7);
         if files.1 != 0 || folders.1 != 0 {
             let folder = entry.path.clone();
             self.start_job(

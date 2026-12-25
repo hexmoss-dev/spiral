@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use spiral_core::file_utils::FileEntry;
+use spiral_core::entry::FileEntry;
 use tempfile::TempDir;
 
 /// Isolated temporary workspace with a dedicated per-thread settings directory.

@@ -12,7 +12,7 @@ use jiff::{Timestamp, ZonedDateTime, civil, tz::TimeZone};
 use meridian_files::trash as mtrash;
 use percent_encoding::percent_decode_str;
 
-use crate::file_utils::{self, FileEntry};
+use crate::entry::{self, FileEntry};
 
 pub fn folders() -> Vec<PathBuf> {
     mtrash::folders(&mtrash::drive_tops())
@@ -219,7 +219,7 @@ pub fn list() -> Vec<FileEntry> {
             info_name.push(".trashinfo");
             let info_path = info_dir.join(&info_name);
             let (original, deleted) = parse_trashinfo(&info_path, drive_top.as_deref());
-            let Some(mut entry) = file_utils::inspect_path(&file_path, false) else {
+            let Some(mut entry) = entry::inspect_path(&file_path, false) else {
                 continue;
             };
             if let Some(orig) = &original
@@ -451,7 +451,7 @@ mod tests {
         let original = dir.path().join("target.txt");
         std::os::unix::fs::symlink(dir.path().join("missing"), &original).unwrap();
 
-        let mut entry = file_utils::inspect_path(&trashed_file, false).unwrap();
+        let mut entry = entry::inspect_path(&trashed_file, false).unwrap();
         entry.trash_original = Some(original.clone());
         let landed = restore(&entry).unwrap();
         assert_ne!(landed, original);

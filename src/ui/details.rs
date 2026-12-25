@@ -8,7 +8,7 @@ use meridian_toolkit::{
     label, overlay, row, scroll, swatch, themed_icon, wrap_box,
 };
 
-use crate::file_utils::FileEntry;
+use crate::entry::FileEntry;
 use crate::tags;
 use crate::ui::state::{Message, WindowId, WindowState};
 
@@ -173,7 +173,7 @@ fn single_entry(
             if entry.is_dir {
                 entry
                     .item_count
-                    .map_or_else(|| tr!("folder"), crate::file_utils::format_item_count)
+                    .map_or_else(|| tr!("folder"), crate::format::format_item_count)
             } else {
                 crate::prefs::size(entry.size)
             },
@@ -197,7 +197,7 @@ fn single_entry(
     if let Some(orig) = &entry.trash_original {
         rows.push(detail_row(
             tr!("original-location"),
-            crate::file_utils::folder_shown(orig),
+            crate::format::folder_shown(orig),
         ));
     }
     rows.push(detail_row(tr!("permissions"), entry.permissions_string()));

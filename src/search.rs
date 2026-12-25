@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use jiff::{Span, Timestamp, tz::TimeZone};
 use meridian_desktop::mime::Database as MimeDb;
 
+use crate::entry::{self, FileEntry};
 use crate::enums::SortKey;
-use crate::file_utils::{self, FileEntry};
+use crate::sort;
 
 #[derive(Debug)]
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -155,7 +156,7 @@ fn build_rank_keys(
     sort_key: SortKey,
 ) -> Vec<EntryRankKey> {
     let type_descs =
-        (sort_key == SortKey::Type).then(|| file_utils::precompute_type_descriptions(entries));
+        (sort_key == SortKey::Type).then(|| sort::precompute_type_descriptions(entries));
     entries
         .iter()
         .enumerate()
@@ -198,7 +199,7 @@ fn cmp_with_keys(
             .type_desc
             .as_deref()
             .cmp(&kb.type_desc.as_deref())
-            .then_with(|| file_utils::natural_cmp(&a.display_name, &b.display_name));
+            .then_with(|| sort::natural_cmp(&a.display_name, &b.display_name));
         let ord = if opts.sort_reversed {
             ord.reverse()
         } else {
@@ -206,7 +207,7 @@ fn cmp_with_keys(
         };
         return ord.then_with(|| a.path.cmp(&b.path));
     }
-    file_utils::cmp_entries(a, b, opts.sort_key, opts.sort_reversed, opts.folders_first)
+    sort::cmp_entries(a, b, opts.sort_key, opts.sort_reversed, opts.folders_first)
 }
 
 fn cmp_entry_direct(
@@ -227,7 +228,7 @@ fn cmp_entry_direct(
             return rank_ord;
         }
     }
-    file_utils::cmp_entries(a, b, opts.sort_key, opts.sort_reversed, opts.folders_first)
+    sort::cmp_entries(a, b, opts.sort_key, opts.sort_reversed, opts.folders_first)
 }
 
 /// Ranks search results by directory depth relative to `root` first, then
@@ -256,7 +257,7 @@ pub fn sort_results(
     order.sort_unstable_by(|&ia, &ib| {
         cmp_with_keys(&entries[ia], &keys[ia], &entries[ib], &keys[ib], opts)
     });
-    file_utils::apply_permutation(entries, &order);
+    sort::apply_permutation(entries, &order);
 }
 
 /// Deduplicates `incoming` against `results`, ranks `incoming`, and merges it
@@ -553,7 +554,7 @@ pub fn run(
         needle: query.text.trim().to_lowercase(),
         since: query.date.since(),
         read_tags: crate::prefs::use_tags(),
-        mime_db: file_utils::mime_db(),
+        mime_db: entry::mime_db(),
         xattrs: crate::disks::XattrScope::new(),
         cancel,
         queue: VecDeque::from([(root.to_path_buf(), 0usize)]),
@@ -608,7 +609,7 @@ enum ExtMime {
 enum HitMeta {
     Reject,
     Deferred,
-    Resolved(Box<file_utils::ResolvedMeta>),
+    Resolved(Box<entry::ResolvedMeta>),
 }
 
 fn known_ext_mime(
@@ -643,7 +644,7 @@ fn check_hit_metadata(
 ) -> HitMeta {
     let mut resolved = None;
     if ctx.since.is_some() {
-        let Some(pre) = file_utils::resolve_path_meta(path) else {
+        let Some(pre) = entry::resolve_path_meta(path) else {
             return HitMeta::Reject;
         };
         let modified = pre
@@ -685,7 +686,7 @@ fn hit_dir_xattrs(
     dir: &Path,
     path: &Path,
     is_real_dir: bool,
-    resolved: Option<&file_utils::ResolvedMeta>,
+    resolved: Option<&entry::ResolvedMeta>,
     dir_access: &mut Option<(bool, bool)>,
     ctx: &mut WalkContext<'_>,
 ) -> (bool, bool, Option<bool>) {
@@ -748,7 +749,7 @@ fn inspect_hit(
     };
     let (parent_writable, dir_xattrs, entry_dir_xattrs) =
         hit_dir_xattrs(dir, &path, is_real_dir, resolved.as_ref(), dir_access, ctx);
-    let entry = file_utils::inspect_dir_entry_prechecked(
+    let entry = entry::inspect_dir_entry_prechecked(
         &path,
         parent_writable,
         ctx.read_tags && dir_xattrs,
@@ -776,7 +777,7 @@ fn passes_early_dir_kind(kind: SearchKind, is_real_dir: bool, is_symlink: bool) 
 fn matches_content_candidate(
     path: &Path,
     is_real_dir: bool,
-    resolved: Option<&file_utils::ResolvedMeta>,
+    resolved: Option<&entry::ResolvedMeta>,
     known_mime: Option<&str>,
     ctx: &mut WalkContext<'_>,
 ) -> bool {
@@ -884,7 +885,7 @@ fn ascii_contains_folded(haystack: &[u8], needle_lower: &[u8]) -> bool {
 }
 
 fn matches_kind(entry: &FileEntry, kind: SearchKind) -> bool {
-    matches_kind_with(entry, kind, &file_utils::mime_db())
+    matches_kind_with(entry, kind, &entry::mime_db())
 }
 
 fn matches_kind_with(entry: &FileEntry, kind: SearchKind, db: &MimeDb) -> bool {

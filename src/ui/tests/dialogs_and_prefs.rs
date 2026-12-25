@@ -48,7 +48,7 @@ fn reveal_from_properties_navigates_and_selects_target() {
     let target = sub.join("note.txt");
     fs::write(&target, "hi").unwrap();
     let (mut driver, wid) = driven(dir.path(), &[]);
-    let entry = crate::file_utils::inspect_path(&target, false).unwrap();
+    let entry = crate::entry::inspect_path(&target, false).unwrap();
     driver.send(Message::OpenProperties(wid, Some(Box::new(entry))));
     driver.send(Message::RevealFromProperties(
         wid,
@@ -202,7 +202,7 @@ fn folder_chooser_loads_asynchronously_and_ignores_stale_results() {
     });
 
     // A late result from the earlier generation must not overwrite sub_b.
-    let stale_entry = file_utils::inspect_path(&nested_a, false).unwrap();
+    let stale_entry = entry::inspect_path(&nested_a, false).unwrap();
     driver.send(Message::FolderChooserLoaded {
         win: wid,
         generation: stale_gen,

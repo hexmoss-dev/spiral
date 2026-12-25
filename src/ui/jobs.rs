@@ -15,7 +15,7 @@ use meridian_toolkit::{
 
 use crate::config::APP_ID;
 use crate::dbus::transfers::TransferEvent;
-use crate::file_utils::{self, FileEntry};
+use crate::entry::{self, FileEntry};
 use crate::ops::job::{JobKind, JobSnapshot, JobStatus, Resolution, name};
 use crate::ops::manager::{Ended, changed_folders};
 use crate::ops::{ErrorChoice, JobEvent, JobId, JobManager, Question, Verb};
@@ -135,8 +135,7 @@ impl SpiralApp {
                     let sender = self.sender.clone();
                     meridian_loop::Task::start(async move {
                         let files = blocking::unblock(move || {
-                            file_utils::inspect_path(&dst, false)
-                                .zip(file_utils::inspect_path(&src, false))
+                            entry::inspect_path(&dst, false).zip(entry::inspect_path(&src, false))
                         })
                         .await;
                         sender.send(Message::ConflictFilesLoaded(id, files.map(Box::new)));

@@ -15,11 +15,11 @@ use meridian_toolkit::{Band, Drag, DragPhase, Modifiers, Secret, Selection};
 use crate::dbus::file_manager1::FileManager1Request;
 use crate::dbus::transfers::TransferEvent;
 use crate::disks::{DiskDevice, UnmountError, UnmountOutcome};
+use crate::entry::FileEntry;
 use crate::enums::{
     Alignment, Arrangement, ClickPolicy, DateFormat, Scope, SizeUnits, SortKey, StartLocation,
     ViewMode,
 };
-use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::metadata::Facts;
 use crate::ops::{ErrorChoice, JobEvent, JobId, Resolution};
@@ -1799,7 +1799,7 @@ mod tests {
         pane.entries = Rc::new(
             ["a.txt", "b.txt", "c.txt"]
                 .iter()
-                .filter_map(|n| crate::file_utils::inspect_path(&dir.path().join(n), false))
+                .filter_map(|n| crate::entry::inspect_path(&dir.path().join(n), false))
                 .collect(),
         );
         pane.selection_mut().press(0, Modifiers::default());

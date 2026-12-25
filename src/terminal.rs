@@ -76,7 +76,7 @@ fn probe_available() -> bool {
     let pref = crate::prefs::general().terminal;
     if !pref.is_empty()
         && !pref.ends_with(".desktop")
-        && crate::file_utils::find_program_in_path(&pref).is_some()
+        && crate::launch::find_program_in_path(&pref).is_some()
     {
         return true;
     }
@@ -89,7 +89,7 @@ pub fn open_in(dir: &Path) -> Result<(), String> {
     let pref = crate::prefs::general().terminal;
     if !pref.is_empty()
         && !pref.ends_with(".desktop")
-        && crate::file_utils::find_program_in_path(&pref).is_some()
+        && crate::launch::find_program_in_path(&pref).is_some()
     {
         Command::new(&pref)
             .current_dir(dir)

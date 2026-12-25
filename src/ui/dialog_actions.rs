@@ -6,8 +6,10 @@ use meridian_desktop::DesktopEntry;
 use meridian_toolkit::{Modifiers, Secret, Sender};
 
 use crate::disks;
+use crate::entry::{self, FileEntry};
 use crate::enums::SortKey;
-use crate::file_utils::{self, FileEntry};
+use crate::format;
+use crate::launch;
 use crate::location::Location;
 use crate::ops::JobKind;
 use crate::tr;
@@ -475,10 +477,10 @@ impl SpiralApp {
     }
 
     pub(super) fn on_open_with_dialog(&mut self, wid: WindowId, paths: Vec<PathBuf>, mime: String) {
-        let (mut apps, assoc) = file_utils::load_apps();
+        let (mut apps, assoc) = launch::load_apps();
         apps.retain(meridian_desktop::DesktopEntry::shows);
         apps.sort_by_key(|a| a.name().to_lowercase());
-        let db = file_utils::mime_db();
+        let db = entry::mime_db();
         let fitting: Vec<String> = assoc
             .all_for(&mime, &apps, &db)
             .into_iter()
@@ -558,7 +560,7 @@ impl SpiralApp {
             });
         }
         if !paths.is_empty() {
-            file_utils::open_with_entry(app, paths);
+            launch::open_with_entry(app, paths);
         }
     }
 
@@ -569,9 +571,9 @@ impl SpiralApp {
         if !crate::disks::is_local_path(path) {
             return;
         }
-        if let Err(e) = file_utils::mark_executable(path) {
+        if let Err(e) = launch::mark_executable(path) {
             self.toast(wid, e.to_string(), None);
-        } else if let Err(e) = file_utils::run_program(path) {
+        } else if let Err(e) = launch::run_program(path) {
             self.toast(wid, e, None);
         }
     }
@@ -613,7 +615,7 @@ impl SpiralApp {
     }
 
     pub(super) fn on_toggle_column(key: &'static str) {
-        let order: Vec<&str> = file_utils::optional_columns()
+        let order: Vec<&str> = format::optional_columns()
             .iter()
             .map(|(key, _)| *key)
             .chain(["star"])
