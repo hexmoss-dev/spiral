@@ -1,4 +1,9 @@
+use std::path::{Path, PathBuf};
+
+use spiral_vfs_common::{DiscoveredEntry, MountInfo, RemoteUri};
+
 use super::*;
+use crate::location::Location;
 
 fn sample_mount(uri: &str, mount_path: &str, display_name: &str, removable: bool) -> MountInfo {
     let parsed = RemoteUri::parse(uri).expect("valid mount uri");
