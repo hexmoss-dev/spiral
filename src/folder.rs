@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::entry::{self, FileEntry};
 use crate::enums::{SortKey, ViewMode};
-use crate::file_utils::{self, FileEntry};
 use crate::location::Location;
+use crate::sort;
 
 #[derive(Debug, Clone)]
 pub struct Listing {
@@ -36,7 +37,7 @@ pub fn load(
             crate::thumbnails::warm_index();
             let list = crate::recent::list()
                 .into_iter()
-                .filter_map(|item| file_utils::inspect_path(&item.path, read_tags))
+                .filter_map(|item| entry::inspect_path(&item.path, read_tags))
                 .collect();
             (list, None)
         }
@@ -44,7 +45,7 @@ pub fn load(
             crate::thumbnails::warm_index();
             let list = crate::starred::paths()
                 .into_iter()
-                .filter_map(|p| file_utils::inspect_path(&p, read_tags))
+                .filter_map(|p| entry::inspect_path(&p, read_tags))
                 .collect();
             (list, None)
         }
@@ -52,7 +53,7 @@ pub fn load(
             crate::thumbnails::warm_index();
             let list = crate::tags::files_with_tag(tag)
                 .into_iter()
-                .filter_map(|p| file_utils::inspect_path(&p, read_tags))
+                .filter_map(|p| entry::inspect_path(&p, read_tags))
                 .collect();
             (list, None)
         }
@@ -64,7 +65,7 @@ pub fn load(
     };
 
     let folders_first = crate::prefs::folders_first();
-    file_utils::sort_entries(&mut entries, sort_key, sort_reversed, folders_first);
+    sort::sort_entries(&mut entries, sort_key, sort_reversed, folders_first);
 
     Listing {
         location: location.clone(),
@@ -135,7 +136,7 @@ impl DirReadCtx {
             count_items,
             parent_writable,
             check_thumbnails,
-            mime_db: file_utils::mime_db(),
+            mime_db: entry::mime_db(),
             thumb_checks: 0,
         }
     }
@@ -164,7 +165,7 @@ impl DirReadCtx {
             return None;
         }
         let path = item.path();
-        let mut entry = file_utils::inspect_dir_entry_prechecked(
+        let mut entry = entry::inspect_dir_entry_prechecked(
             &path,
             self.parent_writable,
             self.read_tags,
@@ -289,7 +290,7 @@ mod tests {
         fs::write(&photo, b"img").unwrap();
         fs::write(&note, b"txt").unwrap();
 
-        let inspected = file_utils::inspect_path(&photo, false).unwrap();
+        let inspected = entry::inspect_path(&photo, false).unwrap();
         let mtime = crate::thumbnails::mtime_of(&inspected);
         let uri = meridian_desktop::exec::uri_of_path(&photo);
         let cached_png = crate::thumbnails::cache_path(&uri);

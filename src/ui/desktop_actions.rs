@@ -9,7 +9,7 @@ use meridian_toolkit::{DropAction, Modifiers};
 
 use crate::dbus::file_manager1::FileManager1Request;
 use crate::desktop::positions::Place;
-use crate::file_utils::{self, FileEntry};
+use crate::entry::{self, FileEntry};
 use crate::location::Location;
 use crate::ui::desktop::Desktop;
 use crate::ui::state::{ContextMenu, DropChoice, Dropped, Message, WindowId};
@@ -467,7 +467,7 @@ impl SpiralApp {
                     let entries = blocking::unblock(move || {
                         paths
                             .iter()
-                            .filter_map(|p| file_utils::inspect_path(p, false))
+                            .filter_map(|p| entry::inspect_path(p, false))
                             .collect::<Vec<_>>()
                     })
                     .await;

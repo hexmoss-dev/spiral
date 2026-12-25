@@ -538,7 +538,7 @@ pub fn tabs_strip(
             let loc = &tab.pane().location;
             let tip = loc
                 .as_path()
-                .map_or_else(|| loc.display_name(), crate::file_utils::folder_shown);
+                .map_or_else(|| loc.display_name(), crate::format::folder_shown);
             TabItem::new(tab.title())
                 .key(tab.id)
                 .leading(icon(loc.symbolic_icon_name(), 14.0).align(Align::Center, Align::Center))

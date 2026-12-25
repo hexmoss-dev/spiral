@@ -45,7 +45,7 @@ pub(crate) fn places(trash_full: bool) -> Vec<(&'static str, String, Location)> 
         tr!("home"),
         Location::Path(home.clone()),
     ));
-    if let Some(desktop) = crate::file_utils::existing_user_folder(Folder::Desktop)
+    if let Some(desktop) = crate::entry::existing_user_folder(Folder::Desktop)
         && desktop != home
     {
         rows.push((
@@ -93,7 +93,7 @@ pub(crate) fn bookmarked() -> Vec<(&'static str, String, Location, bool)> {
         (Folder::Pictures, "folder-pictures-symbolic"),
         (Folder::Videos, "folder-videos-symbolic"),
     ] {
-        let Some(path) = crate::file_utils::existing_user_folder(folder) else {
+        let Some(path) = crate::entry::existing_user_folder(folder) else {
             continue;
         };
         if path == home {
@@ -908,7 +908,7 @@ fn build_places(
         drag: drag.cloned(),
         prefs_gen: crate::prefs::generation(),
         bookmarks_gen: bookmarks::generation(),
-        user_dirs_gen: crate::file_utils::user_dirs_generation(),
+        user_dirs_gen: crate::entry::user_dirs_generation(),
         density: meridian_toolkit::density(),
     };
     let content = memo(key, render_sidebar_sections);
@@ -1170,7 +1170,7 @@ mod tests {
             drag: None,
             prefs_gen: crate::prefs::generation(),
             bookmarks_gen: bookmarks::generation(),
-            user_dirs_gen: crate::file_utils::user_dirs_generation(),
+            user_dirs_gen: crate::entry::user_dirs_generation(),
             density: Density::Default,
         };
         let k1 = make_key(&win_a);

@@ -91,7 +91,7 @@ pub fn takes(app: &DesktopEntry, types: &[String], db: &Database) -> bool {
 }
 
 pub fn for_selection(mimes: &[String]) -> Vec<DesktopEntry> {
-    let db = crate::file_utils::mime_db();
+    let db = crate::entry::mime_db();
     menu_entries(ITEM_MENU)
         .into_iter()
         .filter(|app| takes(app, mimes, &db))

@@ -17,10 +17,10 @@ use meridian_toolkit::{
 };
 
 use crate::disks::DiskDevice;
+use crate::entry::FileEntry;
 use crate::enums::{
     Alignment, Arrangement, ClickPolicy, DateFormat, Scope, SizeUnits, SortKey, StartLocation,
 };
-use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::naming::{self, Verdict};
 use crate::tags;
@@ -1206,7 +1206,7 @@ fn device_transfers_dialog(
 /// Switches the list's optional columns on and off.
 fn visible_columns_dialog(win_id: WindowId) -> View<Message> {
     let shown = crate::prefs::views().visible_columns;
-    let columns = crate::file_utils::optional_columns()
+    let columns = crate::format::optional_columns()
         .into_iter()
         .chain([("star", tr!("star"))])
         .map(|(key, title)| {
@@ -1226,7 +1226,7 @@ fn visible_columns_dialog(win_id: WindowId) -> View<Message> {
 /// Picks what the lines under file names tell.
 fn captions_dialog(win_id: WindowId) -> View<Message> {
     let captions = crate::prefs::views().captions;
-    let kinds = crate::file_utils::caption_kinds();
+    let kinds = crate::format::caption_kinds();
     let titles: Vec<String> = kinds.iter().map(|(_, title)| title.clone()).collect();
     let keys: Vec<&'static str> = kinds.iter().map(|(key, _)| *key).collect();
     let lines = [tr!("first"), tr!("second"), tr!("third")]
@@ -1838,7 +1838,7 @@ fn build_preferences(
 
 fn properties_general_facts(
     win_id: WindowId,
-    entry: &crate::file_utils::FileEntry,
+    entry: &crate::entry::FileEntry,
     facts: Option<&crate::metadata::Facts>,
     dir_summary: Option<(u64, usize)>,
     clock_24h: bool,
@@ -1848,7 +1848,7 @@ fn properties_general_facts(
             Some((bytes, count)) => format!(
                 "{} ({})",
                 crate::prefs::size(bytes),
-                crate::file_utils::format_item_count(count)
+                crate::format::format_item_count(count)
             ),
             None => tr!("calculating"),
         }
@@ -1865,7 +1865,7 @@ fn properties_general_facts(
             Message::RevealFromProperties(win_id, parent.to_path_buf(), Some(entry.path.clone()));
         facts_shown.push((
             tr!("location"),
-            crate::file_utils::folder_shown(parent),
+            crate::format::folder_shown(parent),
             Some((tr!("open-parent-folder"), reveal)),
         ));
     }
@@ -1894,7 +1894,7 @@ fn properties_general_facts(
         );
         facts_shown.push((
             tr!("original-location"),
-            crate::file_utils::folder_shown(orig_dir),
+            crate::format::folder_shown(orig_dir),
             Some(reveal),
         ));
     }
@@ -1922,7 +1922,7 @@ fn properties_general_facts(
 
 fn properties_general_page(
     win_id: WindowId,
-    entry: &crate::file_utils::FileEntry,
+    entry: &crate::entry::FileEntry,
     facts: Option<&crate::metadata::Facts>,
     dir_summary: Option<(u64, usize)>,
     clock_24h: bool,
@@ -1969,7 +1969,7 @@ fn properties_general_page(
 
 fn properties_permissions_page(
     win_id: WindowId,
-    entry: &crate::file_utils::FileEntry,
+    entry: &crate::entry::FileEntry,
     mode: u32,
 ) -> View<Message> {
     let me = rustix::process::getuid().as_raw();
@@ -1996,7 +1996,7 @@ fn properties_permissions_page(
             combo_row(
                 title,
                 &levels,
-                crate::file_utils::access_level(mode, shift, is_dir),
+                crate::format::access_level(mode, shift, is_dir),
                 move |level| Message::SetAccessLevel(win_id, shift, level),
             )
             .subtitle(subtitle)
@@ -2036,7 +2036,7 @@ fn properties_permissions_page(
 )]
 fn build_properties(
     win_id: WindowId,
-    entry: &crate::file_utils::FileEntry,
+    entry: &crate::entry::FileEntry,
     page: usize,
     facts: Option<&crate::metadata::Facts>,
     mode: u32,
@@ -2120,7 +2120,7 @@ fn disk_page(disk: &DiskPage) -> View<Message> {
         let drive = section(tr!("drive")).content(fields_card(&facts.drive));
         match &facts.device {
             Some(device)
-                if crate::file_utils::find_program_in_path(crate::disks::DISK_TOOL).is_some() =>
+                if crate::launch::find_program_in_path(crate::disks::DISK_TOOL).is_some() =>
             {
                 drive.suffix(
                     button(tr!("open-in-disks"))
@@ -2160,12 +2160,12 @@ fn fields_card(fields: &[(String, String)]) -> View<Message> {
 /// Properties dialog for several selected items together.
 fn build_multi_properties(
     win_id: WindowId,
-    entries: &[crate::file_utils::FileEntry],
+    entries: &[crate::entry::FileEntry],
     summary: Option<(u64, usize)>,
 ) -> View<Message> {
     let first_type = entries
         .first()
-        .map(crate::file_utils::FileEntry::type_description);
+        .map(crate::entry::FileEntry::type_description);
     let kind = match first_type {
         Some(t) if entries.iter().all(|e| e.type_description() == t) => t,
         _ => tr!("mixed"),
@@ -2174,7 +2174,7 @@ fn build_multi_properties(
         Some((bytes, count)) => format!(
             "{} ({})",
             crate::prefs::size(bytes),
-            crate::file_utils::format_item_count(count)
+            crate::format::format_item_count(count)
         ),
         None => tr!("calculating"),
     };
@@ -2187,7 +2187,7 @@ fn build_multi_properties(
     match common_parent {
         Some(dir) => facts_shown.push((
             tr!("location"),
-            crate::file_utils::folder_shown(dir),
+            crate::format::folder_shown(dir),
             Some((
                 tr!("open-parent-folder"),
                 Message::RevealFromProperties(win_id, dir.to_path_buf(), None),
@@ -2268,7 +2268,7 @@ fn prop_grid(facts: Vec<PropFact>) -> View<Message> {
 /// folders apart, a class left unchanged unless one is picked for it.
 fn enclosed_access(
     win_id: WindowId,
-    entry: &crate::file_utils::FileEntry,
+    entry: &crate::entry::FileEntry,
     picked: [[usize; 3]; 2],
 ) -> View<Message> {
     let unchanged = tr!("unchanged");
@@ -3373,7 +3373,7 @@ pub(crate) fn validate_batch_renames(
 /// Compute `(old_name, new_name)` pairs for Batch Rename live preview and execution.
 #[expect(clippy::too_many_arguments, reason = "batch rename parameters")]
 pub fn compute_batch_renames(
-    entries: &[crate::file_utils::FileEntry],
+    entries: &[crate::entry::FileEntry],
     mode: usize,
     find: &str,
     replace: &str,

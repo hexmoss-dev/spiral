@@ -69,7 +69,7 @@ fn stopping_a_folder_read_keeps_what_has_come() {
     };
     // Queued together with Stop so the fast local read cannot finish before Stop cancels it.
     let next = driver.with(|app| app.windows[0].pane().load_gen) + 1;
-    let first = crate::file_utils::inspect_path(&sub.join("a.txt"), false).unwrap();
+    let first = crate::entry::inspect_path(&sub.join("a.txt"), false).unwrap();
     let sender = driver.sender();
     sender.send(Message::Navigate(wid, 0, Location::Path(sub.clone())));
     sender.send(Message::FolderLoaded {
@@ -142,8 +142,7 @@ fn search_results_come_in_the_order_the_list_is_sorted_in() {
     driver.send(Message::ToggleSearch(wid));
     driver.send(Message::SearchInput(wid, ".txt".into()));
     let generation = driver.with(|app| app.windows[0].pane().search_gen);
-    let found =
-        |name: &str| crate::file_utils::inspect_path(&dir.path().join(name), false).unwrap();
+    let found = |name: &str| crate::entry::inspect_path(&dir.path().join(name), false).unwrap();
     let names = |driver: &meridian_toolkit::testing::AppDriver<SpiralApp>| {
         driver.with(|app| {
             let pane = app.windows[0].pane();
@@ -295,7 +294,7 @@ fn computer_page_ignores_search_and_virtual_pages_ignore_file_mutations() {
     driver.with(|app| assert!(app.win(wid).unwrap().dialog.is_none()));
 
     let trashed_path = dir.path().join("alpha.txt");
-    let entry = crate::file_utils::inspect_path(&trashed_path, false).unwrap();
+    let entry = crate::entry::inspect_path(&trashed_path, false).unwrap();
     let next = driver.with(|app| app.win(wid).unwrap().pane().load_gen) + 1;
     let sender = driver.sender();
     sender.send(Message::Navigate(wid, 0, Location::Trash));
@@ -361,10 +360,10 @@ fn streaming_folder_batches_re_scroll_revealed_target_to_sorted_index() {
     }
     let target = sub.join("item_075.txt");
     let early: Vec<_> = (70..80)
-        .map(|i| file_utils::inspect_path(&sub.join(format!("item_{i:03}.txt")), false).unwrap())
+        .map(|i| entry::inspect_path(&sub.join(format!("item_{i:03}.txt")), false).unwrap())
         .collect();
     let rest: Vec<_> = (0..70)
-        .map(|i| file_utils::inspect_path(&sub.join(format!("item_{i:03}.txt")), false).unwrap())
+        .map(|i| entry::inspect_path(&sub.join(format!("item_{i:03}.txt")), false).unwrap())
         .collect();
 
     let generation = 999_u64;

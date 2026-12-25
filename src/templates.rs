@@ -78,7 +78,7 @@ fn scan(dir: &Path, depth: u32) -> Vec<Entry> {
             Some((name, path, is_dir))
         })
         .collect();
-    items.sort_by(|a, b| crate::file_utils::natural_cmp(&a.0, &b.0));
+    items.sort_by(|a, b| crate::sort::natural_cmp(&a.0, &b.0));
 
     let mut out = Vec::new();
     for (name, path, is_dir) in items.into_iter().take(PER_FOLDER) {

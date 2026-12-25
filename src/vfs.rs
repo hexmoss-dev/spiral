@@ -462,14 +462,14 @@ fn discovered_icon_name(entry: &DiscoveredEntry) -> String {
     }
 }
 
-pub fn discovered_file_entries(entries: &[DiscoveredEntry]) -> Vec<crate::file_utils::FileEntry> {
+pub fn discovered_file_entries(entries: &[DiscoveredEntry]) -> Vec<crate::entry::FileEntry> {
     entries
         .iter()
         .filter(|entry| !entry.is_removable)
         .filter_map(|entry| {
             let tag = network_protocol_tag(&entry.protocol_tag)?;
             let icon = discovered_icon_name(entry);
-            Some(crate::file_utils::FileEntry {
+            Some(crate::entry::FileEntry {
                 path: PathBuf::from(format!("/network/{}", entry.id)),
                 name: entry.display_name.clone(),
                 display_name: entry.display_name.clone(),
@@ -484,10 +484,10 @@ pub fn discovered_file_entries(entries: &[DiscoveredEntry]) -> Vec<crate::file_u
         .collect()
 }
 
-pub fn export_file_entries(exports: &[ExportEntry]) -> Vec<crate::file_utils::FileEntry> {
+pub fn export_file_entries(exports: &[ExportEntry]) -> Vec<crate::entry::FileEntry> {
     exports
         .iter()
-        .map(|export| crate::file_utils::FileEntry {
+        .map(|export| crate::entry::FileEntry {
             path: PathBuf::from(format!("/network-export/{}", export.uri)),
             name: export.name.clone(),
             display_name: export.name.clone(),

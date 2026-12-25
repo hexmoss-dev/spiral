@@ -286,8 +286,8 @@ fn strip_menu_opens_item_and_background_menus_for_other_columns() {
     let (mut driver, wid) = driven(&child, &["inside.txt"]);
     driver.send(Message::SetViewMode(wid, ViewMode::Columns));
     let parent_entries = vec![
-        crate::file_utils::inspect_path(&child, false).unwrap(),
-        crate::file_utils::inspect_path(&sibling, false).unwrap(),
+        crate::entry::inspect_path(&child, false).unwrap(),
+        crate::entry::inspect_path(&sibling, false).unwrap(),
     ];
     driver.send(Message::StripLoaded {
         win: wid,
@@ -461,8 +461,8 @@ fn noop_drag_band_and_layout_messages_return_false_from_update_changed() {
     fs::write(&a_path, b"a").unwrap();
     fs::write(&b_path, b"b").unwrap();
     let entries = vec![
-        file_utils::inspect_path(&a_path, false).unwrap(),
-        file_utils::inspect_path(&b_path, false).unwrap(),
+        entry::inspect_path(&a_path, false).unwrap(),
+        entry::inspect_path(&b_path, false).unwrap(),
     ];
     let root = dir.path().to_path_buf();
 

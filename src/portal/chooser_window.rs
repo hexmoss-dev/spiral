@@ -29,8 +29,8 @@ use meridian_toolkit::{
 
 use crate::config::APP_ID;
 use crate::disks::DiskDevice;
+use crate::entry::FileEntry;
 use crate::enums::{SortKey, ViewMode};
-use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::naming::Verdict;
 use crate::ui::state::BandPick;
@@ -466,7 +466,7 @@ impl PortalApp {
         else {
             return false;
         };
-        crate::file_utils::sort_entries(&mut entries, sort, rev, folders_first);
+        crate::sort::sort_entries(&mut entries, sort, rev, folders_first);
         self.apply_folder_loaded(id, generation, entries);
         true
     }
@@ -920,7 +920,7 @@ impl PortalApp {
             s.sort_key = key;
             s.sort_reversed = rev;
             let folders_first = crate::prefs::folders_first();
-            crate::file_utils::sort_entries(
+            crate::sort::sort_entries(
                 Rc::make_mut(&mut s.entries).as_mut_slice(),
                 key,
                 rev,
@@ -1283,7 +1283,7 @@ impl PortalApp {
                 let current_sort = (s.sort_key, s.sort_reversed, crate::prefs::folders_first());
                 let target = Rc::make_mut(&mut s.entries);
                 if s.load_sort == current_sort {
-                    crate::file_utils::merge_sorted_entries(
+                    crate::sort::merge_sorted_entries(
                         target,
                         chunk,
                         current_sort.0,
@@ -1292,7 +1292,7 @@ impl PortalApp {
                     );
                 } else {
                     target.extend(chunk);
-                    crate::file_utils::sort_entries(
+                    crate::sort::sort_entries(
                         target,
                         current_sort.0,
                         current_sort.1,
@@ -2217,7 +2217,7 @@ fn filter_matches(filter: &FileFilter, entry: &FileEntry) -> bool {
     {
         return true;
     }
-    let mime = crate::file_utils::mime_db();
+    let mime = crate::entry::mime_db();
     types.iter().any(|kind| mime.is_a(&entry.mime_type, kind))
 }
 
@@ -2322,13 +2322,13 @@ fn spawn_path_loader(
                     held.extend(batch);
                     if handed.elapsed() >= CHOOSER_HANDOVER {
                         let mut chunk = std::mem::take(&mut held);
-                        crate::file_utils::sort_entries(&mut chunk, sort, rev, folders_first);
+                        crate::sort::sort_entries(&mut chunk, sort, rev, folders_first);
                         let _ = found.send_blocking(chunk);
                         handed = Instant::now();
                     }
                 },
             );
-            crate::file_utils::sort_entries(&mut held, sort, rev, folders_first);
+            crate::sort::sort_entries(&mut held, sort, rev, folders_first);
             held
         });
         while let Ok(chunk) = arrived.recv().await {
@@ -2788,7 +2788,7 @@ fn chooser_sidebar(s: &ChooserSession, devices: &Rc<Vec<DiskDevice>>) -> View<Me
         devices: Rc::clone(devices),
         prefs_gen: crate::prefs::generation(),
         bookmarks_gen: crate::bookmarks::generation(),
-        user_dirs_gen: crate::file_utils::user_dirs_generation(),
+        user_dirs_gen: crate::entry::user_dirs_generation(),
         density: meridian_toolkit::density(),
     };
     let content = memo(key, render_chooser_sidebar);
@@ -3095,7 +3095,7 @@ fn chooser_list_cell(
         Shown::Location => label(
             e.path
                 .parent()
-                .map(crate::file_utils::folder_shown)
+                .map(crate::format::folder_shown)
                 .unwrap_or_default(),
         )
         .font(Font::SMALL)
@@ -3916,7 +3916,7 @@ mod tests {
         let entry = |name: &str, bytes: &[u8]| {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
-            crate::file_utils::inspect_path(&path, false).unwrap()
+            crate::entry::inspect_path(&path, false).unwrap()
         };
         let photo = entry("photo.PNG", b"\x89PNG\r\n\x1a\n");
         let notes = entry("notes.txt", b"hello");
@@ -4459,8 +4459,8 @@ mod tests {
         driver.send(Message::SearchInput(id, "txt".into()));
         let generation = driver.with(|app| app.sessions[0].search_gen);
 
-        let zeta_entry = crate::file_utils::inspect_path(&zeta, false).unwrap();
-        let alpha_entry = crate::file_utils::inspect_path(&alpha, false).unwrap();
+        let zeta_entry = crate::entry::inspect_path(&zeta, false).unwrap();
+        let alpha_entry = crate::entry::inspect_path(&alpha, false).unwrap();
         driver.send(Message::SearchLoaded(
             id,
             generation,
@@ -4611,8 +4611,8 @@ mod tests {
             session.search_open = true;
             session.view_mode = ViewMode::List;
             session.list_zoom = 20;
-            let entry = crate::file_utils::inspect_path(&dir.join("alpha.txt"), false)
-                .expect("inspect alpha");
+            let entry =
+                crate::entry::inspect_path(&dir.join("alpha.txt"), false).expect("inspect alpha");
             session.entries = Rc::new(vec![entry]);
             session
                 .selection_mut()
@@ -4739,7 +4739,7 @@ mod tests {
             .compatible()
             .unwrap()
             .timestamp();
-        let mut entry = crate::file_utils::inspect_path(&file, false).unwrap();
+        let mut entry = crate::entry::inspect_path(&file, false).unwrap();
         entry.modified = Some(afternoon);
 
         let mut driver = chooser_driver(
@@ -4953,7 +4953,7 @@ mod tests {
             .map(|i| {
                 let p = dir.path().join(format!("item_{i:02}.txt"));
                 std::fs::write(&p, "x").unwrap();
-                crate::file_utils::inspect_path(&p, false).unwrap()
+                crate::entry::inspect_path(&p, false).unwrap()
             })
             .collect();
         let first_path = entries[0].path.clone();
@@ -5223,8 +5223,8 @@ mod tests {
         std::fs::write(&report, b"top").unwrap();
         std::fs::write(&next, b"other").unwrap();
         let entries = vec![
-            crate::file_utils::inspect_path(&report, false).unwrap(),
-            crate::file_utils::inspect_path(&next, false).unwrap(),
+            crate::entry::inspect_path(&report, false).unwrap(),
+            crate::entry::inspect_path(&next, false).unwrap(),
         ];
 
         for mode in [ViewMode::Grid, ViewMode::List] {
@@ -5407,9 +5407,9 @@ mod tests {
         for path in [&alpha, &beta, &gamma] {
             std::fs::write(path, "x").unwrap();
         }
-        let e_alpha = crate::file_utils::inspect_path(&alpha, false).unwrap();
-        let e_beta = crate::file_utils::inspect_path(&beta, false).unwrap();
-        let e_gamma = crate::file_utils::inspect_path(&gamma, false).unwrap();
+        let e_alpha = crate::entry::inspect_path(&alpha, false).unwrap();
+        let e_beta = crate::entry::inspect_path(&beta, false).unwrap();
+        let e_gamma = crate::entry::inspect_path(&gamma, false).unwrap();
 
         let (reply_tx, _reply_rx) = oneshot::channel();
         let req = Request {
@@ -5479,9 +5479,9 @@ mod tests {
         for path in [&alpha, &beta, &gamma] {
             std::fs::write(path, "x").unwrap();
         }
-        let e_alpha = crate::file_utils::inspect_path(&alpha, false).unwrap();
-        let e_beta = crate::file_utils::inspect_path(&beta, false).unwrap();
-        let e_gamma = crate::file_utils::inspect_path(&gamma, false).unwrap();
+        let e_alpha = crate::entry::inspect_path(&alpha, false).unwrap();
+        let e_beta = crate::entry::inspect_path(&beta, false).unwrap();
+        let e_gamma = crate::entry::inspect_path(&gamma, false).unwrap();
 
         let mut app_driver = meridian_toolkit::testing::AppDriver::new(|sender| {
             let mut app = PortalApp::headless(sender, None);

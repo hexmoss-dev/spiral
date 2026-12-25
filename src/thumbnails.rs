@@ -17,7 +17,7 @@ use md5::{Digest, Md5};
 use meridian_desktop::exec::uri_of_path;
 use meridian_desktop::keyfile::KeyFile;
 
-use crate::file_utils::FileEntry;
+use crate::entry::FileEntry;
 
 /// How long one thumbnailer may take before it is killed.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
@@ -942,7 +942,7 @@ pub fn bundled_helper() -> Option<PathBuf> {
                     return Some(candidate);
                 }
             }
-            crate::file_utils::find_program_in_path("spiral-thumbnailer")
+            crate::launch::find_program_in_path("spiral-thumbnailer")
         })
         .clone()
 }
@@ -1134,7 +1134,7 @@ impl ThumbnailerIndex {
         {
             return matched;
         }
-        let db = crate::file_utils::mime_db();
+        let db = crate::entry::mime_db();
         let matched = self
             .unique_mimes
             .iter()
@@ -1157,7 +1157,7 @@ fn thumbnailer_index() -> &'static ThumbnailerIndex {
 /// Every system entry claiming the type, in the order they are tried. Runs on a worker
 /// thread: the entries are read from disk the first time.
 fn thumbnailers_for(content_type: &str) -> Vec<&'static Thumbnailer> {
-    let db = crate::file_utils::mime_db();
+    let db = crate::entry::mime_db();
     thumbnailer_index()
         .entries
         .iter()
@@ -1201,7 +1201,7 @@ fn load_thumbnailers(dirs: &[PathBuf]) -> Vec<Thumbnailer> {
                 continue;
             };
             if let Some(try_exec) = file.string(GROUP, "TryExec")
-                && crate::file_utils::find_program_in_path(&try_exec).is_none()
+                && crate::launch::find_program_in_path(&try_exec).is_none()
             {
                 continue;
             }
@@ -1531,7 +1531,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("cached_photo.png");
         fs::write(&file, b"img").unwrap();
-        let entry = crate::file_utils::inspect_path(&file, false).unwrap();
+        let entry = crate::entry::inspect_path(&file, false).unwrap();
         let mtime = mtime_of(&entry);
         let uri = uri_of_path(&file);
         let cached_png = cache_path(&uri);
@@ -1593,7 +1593,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let note = dir.path().join("notes.txt");
         fs::write(&note, b"plain text").unwrap();
-        let entry = crate::file_utils::inspect_path(&note, false).unwrap();
+        let entry = crate::entry::inspect_path(&note, false).unwrap();
         assert!(!can_thumbnail(&entry.mime_type));
 
         QUEUE.with(|q| *q.borrow_mut() = Queue::default());

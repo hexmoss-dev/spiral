@@ -3,7 +3,7 @@
 
 use std::os::fd::AsRawFd;
 
-use crate::file_utils::find_program_in_path;
+use crate::launch::find_program_in_path;
 
 /// A `bwrap` command line up to (not including) the caller's own binds and `--`, for running
 /// helpers over untrusted input. None when bwrap is not installed or the seccomp filter

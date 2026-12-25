@@ -11,8 +11,8 @@ use common::{TestWorkspace, entry_names};
 use meridian_desktop::exec::uri_of_path;
 use meridian_toolkit::testing::AppDriver;
 use meridian_toolkit::{App, CheckState, ClipboardFiles, Modifiers, Role};
+use spiral_core::entry;
 use spiral_core::enums::{Scope, SortKey, ViewMode};
-use spiral_core::file_utils;
 use spiral_core::location::Location;
 use spiral_core::ops::{ErrorChoice, Question, Verb};
 use spiral_core::search::{SearchKind, SearchMatch};
@@ -149,7 +149,7 @@ fn listing_sorting_reversed_and_folders_first() {
         let pane = app.windows()[0].pane();
         let types: Vec<String> = pane.visible_entries()[2..]
             .iter()
-            .map(spiral_core::file_utils::FileEntry::type_description)
+            .map(spiral_core::entry::FileEntry::type_description)
             .collect();
         pane.sort_key == SortKey::Type
             && !pane.sort_reversed
@@ -1052,7 +1052,7 @@ fn open_item_location_reveals_hidden_target_in_current_and_other_tab() {
     driver.send(Message::SelectTab(wid, 0));
     driver.send(Message::OpenProperties(
         wid,
-        Some(Box::new(file_utils::inspect_path(&hidden, false).unwrap())),
+        Some(Box::new(entry::inspect_path(&hidden, false).unwrap())),
     ));
     driver.send(Message::ToggleHidden(wid));
     driver.send(Message::RevealFromProperties(
@@ -1169,9 +1169,9 @@ fn search_ignores_stale_batches_and_sorts_duplicate_names_stably() {
     driver.send(Message::SearchInput(wid, "readme".into()));
     let generation = driver.with(|app| app.windows()[0].pane().search_gen);
 
-    let entry_a = file_utils::inspect_path(&a, false).unwrap();
-    let entry_b = file_utils::inspect_path(&b, false).unwrap();
-    let entry_other = file_utils::inspect_path(&other, false).unwrap();
+    let entry_a = entry::inspect_path(&a, false).unwrap();
+    let entry_b = entry::inspect_path(&b, false).unwrap();
+    let entry_other = entry::inspect_path(&other, false).unwrap();
 
     // Deliver in reverse path order; sorting must break ties by path deterministically.
     driver.send(Message::SearchLoaded {
@@ -1344,7 +1344,7 @@ fn open_item_location_from_same_folder_search_returns_to_search_on_back_and_guar
     driver.send(Message::CloseWindow(wid2));
 
     // OpenItemLocation inside Trash must not navigate into raw trash storage directories.
-    let mut trashed_entry = file_utils::inspect_path(&target, false).unwrap();
+    let mut trashed_entry = entry::inspect_path(&target, false).unwrap();
     trashed_entry.trash_original = Some(ws.path("restored.txt"));
     let next_gen = driver.with(|app| app.windows()[0].pane().load_gen) + 1;
     let sender = driver.sender();
@@ -2324,7 +2324,7 @@ fn selection_mode_actions_for_trash_network_and_split_pane() {
     }
 
     // Trash view Selection Mode shows Restore + Delete Permanently (not Trash or Cut).
-    let mut entry = spiral_core::file_utils::inspect_path(&trashed, false).unwrap();
+    let mut entry = spiral_core::entry::inspect_path(&trashed, false).unwrap();
     entry.trash_original = Some(ws.path("restored.txt"));
     let next_gen = driver.with(|app| app.windows()[0].pane().load_gen) + 1;
     let sender = driver.sender();

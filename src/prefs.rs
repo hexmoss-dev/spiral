@@ -452,14 +452,14 @@ change_cached_group!(change_window, WINDOW_CACHE, WindowPrefs);
 /// Human size in the unit system the user chose.
 pub fn size(bytes: u64) -> String {
     let units = with_general(|g| g.size_units);
-    crate::file_utils::format_size(bytes, units)
+    crate::format::format_size(bytes, units)
 }
 
 /// A timestamp formatted in the user's preferred style.
 pub fn date(timestamp: &jiff::Timestamp, clock_24h: bool) -> String {
     match with_general(|g| g.date_format) {
-        DateFormat::Full => crate::file_utils::full_date(timestamp, clock_24h),
-        DateFormat::Relative => crate::file_utils::relative_date(timestamp, clock_24h),
+        DateFormat::Full => crate::format::full_date(timestamp, clock_24h),
+        DateFormat::Relative => crate::format::relative_date(timestamp, clock_24h),
     }
 }
 

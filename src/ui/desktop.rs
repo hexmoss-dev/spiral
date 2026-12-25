@@ -27,8 +27,8 @@ use crate::desktop::displays::{Displays, Layout, Monitor};
 use crate::desktop::placement::{self, Point};
 use crate::desktop::positions::{Place, Positions};
 use crate::desktop::specials::{ENCRYPTED_HARDDISK_ICON, ENCRYPTED_REMOVABLE_ICON, SpecialItem};
+use crate::entry::FileEntry;
 use crate::enums::{Alignment, Arrangement};
-use crate::file_utils::FileEntry;
 use crate::location::Location;
 use crate::prefs::DesktopPrefs;
 use crate::tr;
@@ -126,13 +126,13 @@ pub(crate) fn place_facts(specials: &[SpecialItem]) -> HashMap<String, PlaceFact
         .iter()
         .map(|special| {
             let path = special.location.as_ref().and_then(Location::as_path);
-            let mut entry = path.and_then(|path| crate::file_utils::inspect_path(path, false));
+            let mut entry = path.and_then(|path| crate::entry::inspect_path(path, false));
             let size = if special.location == Some(Location::Trash) {
                 let held: usize = (crate::trash::folders().iter())
                     .filter_map(|folder| std::fs::read_dir(folder.join("files")).ok())
                     .map(std::iter::Iterator::count)
                     .sum();
-                Some(crate::file_utils::format_item_count(held))
+                Some(crate::format::format_item_count(held))
             } else if special.device_id.is_some() {
                 path.and_then(|path| rustix::fs::statvfs(path).ok())
                     .map(|room| room.f_bavail.saturating_mul(room.f_frsize))
@@ -1414,7 +1414,7 @@ mod tests {
         let entry = |name: &str| {
             let path = files.path().join(name);
             std::fs::write(&path, "").unwrap();
-            crate::file_utils::inspect_path(&path, false).unwrap()
+            crate::entry::inspect_path(&path, false).unwrap()
         };
         let (a, c) = (entry("a"), entry("c"));
         desktop.keep_places(&[a.clone(), c.clone()]);
@@ -1457,7 +1457,7 @@ mod tests {
             .map(|name| {
                 let path = files.path().join(name);
                 std::fs::write(&path, "").unwrap();
-                crate::file_utils::inspect_path(&path, false).unwrap()
+                crate::entry::inspect_path(&path, false).unwrap()
             })
             .collect();
         desktop.keep_places(&entries);
@@ -1529,7 +1529,7 @@ mod tests {
         let entry = |name: &str| {
             let path = files.path().join(name);
             std::fs::write(&path, "").unwrap();
-            crate::file_utils::inspect_path(&path, false).unwrap()
+            crate::entry::inspect_path(&path, false).unwrap()
         };
         let a = entry("a");
         desktop.keep_places(std::slice::from_ref(&a));
@@ -1572,7 +1572,7 @@ mod tests {
             .map(|name| {
                 let path = files.path().join(name);
                 std::fs::write(&path, "").unwrap();
-                crate::file_utils::inspect_path(&path, false).unwrap()
+                crate::entry::inspect_path(&path, false).unwrap()
             })
             .collect();
         desktop.keep_places(&entries);
@@ -1615,7 +1615,7 @@ mod tests {
         let facts = place_facts(&[place("home", None), place("drive", Some("sdb1".to_owned()))]);
         assert_eq!(
             facts["home"].caption("size", true),
-            Some(crate::file_utils::format_item_count(2)),
+            Some(crate::format::format_item_count(2)),
             "hidden files left out"
         );
         let free = facts["drive"].caption("size", true).unwrap();
@@ -1661,7 +1661,7 @@ mod tests {
         );
         let path = files.path().join("note.txt");
         std::fs::write(&path, "hi").unwrap();
-        let entry = crate::file_utils::inspect_path(&path, false).unwrap();
+        let entry = crate::entry::inspect_path(&path, false).unwrap();
         desktop.keep_places(std::slice::from_ref(&entry));
         desktop.cursor = Some(Place::File("note.txt".to_owned()));
 
@@ -1750,7 +1750,7 @@ mod tests {
         );
         let path = files.path().join("big.bin");
         std::fs::write(&path, "hi").unwrap();
-        let entry = crate::file_utils::inspect_path(&path, false).unwrap();
+        let entry = crate::entry::inspect_path(&path, false).unwrap();
         desktop.specials = vec![SpecialItem {
             id: "home".to_owned(),
             label: "Home".to_owned(),

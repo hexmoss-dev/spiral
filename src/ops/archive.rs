@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::tr;
 
-use crate::file_utils::find_program_in_path;
+use crate::launch::find_program_in_path;
 use meridian_toolkit::Secret;
 
 use crate::ops::job::name;
@@ -79,7 +79,7 @@ pub fn is_work_folder_name(name: &str) -> bool {
 /// The extractors able to read `mime`, in order of preference.
 fn extractors(mime: &str) -> &'static [Tool] {
     const TAR: &[Tool] = &[Tool::Tar, Tool::Bsdtar];
-    let db = crate::file_utils::mime_db();
+    let db = crate::entry::mime_db();
     let is = |t: &str| db.is_a(mime, t);
     if is("application/zip") {
         &[Tool::SevenZip, Tool::Bsdtar, Tool::Unzip]
@@ -413,7 +413,7 @@ fn tar_filter(mime: &str) -> Option<&'static [&'static str]> {
         ("application/x-lz4-compressed-tar", &["-I", "lz4"]),
         ("application/x-tar", &[]),
     ];
-    let db = crate::file_utils::mime_db();
+    let db = crate::entry::mime_db();
     FILTERS
         .iter()
         .find(|(t, _)| db.is_a(mime, t))
@@ -538,7 +538,7 @@ fn extract_one(
     before: u64,
     size: u64,
 ) -> Result<PathBuf, Fail> {
-    let mime = crate::file_utils::mime_db().guess_file(archive);
+    let mime = crate::entry::mime_db().guess_file(archive);
     let tools = extractors(&mime);
     let Some((tool, exe)) = tools.iter().find_map(|t| t.path().map(|p| (*t, p))) else {
         return Err(no_tool(archive, tools));
