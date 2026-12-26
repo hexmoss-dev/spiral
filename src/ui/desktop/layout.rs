@@ -14,6 +14,11 @@ use crate::ui::state::DesktopOutput;
 
 use super::{Desktop, EDGE, EXPECTED_FOR, Expected, Item, TYPE_AHEAD_PAUSE};
 
+enum PlacedItem {
+    File(usize),
+    Special(String),
+}
+
 /// What the captions under a place are made of: its folder as a file's,
 /// and for its size what the trash holds or the room left on a drive.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -162,6 +167,33 @@ impl Desktop {
         (files, places)
     }
 
+    /// The icons on the display named `output` and where each stands, keeping
+    /// file indices directly to avoid name scans during rubber-band selection.
+    fn placed_items_on(
+        &self,
+        entries: &[FileEntry],
+        output: &str,
+    ) -> Option<(placement::Grid, Vec<(PlacedItem, Point)>)> {
+        let prefs = crate::prefs::desktop();
+        let by_output = self.items_by_output(entries);
+        let items = by_output.get(output)?;
+        let shown = self.outputs.iter().find(|shown| shown.name == output)?;
+        let cell = self.cell_size(&prefs);
+        let (_, grid, placed) = self.arranged(shown, items, cell, &prefs);
+        let tiles = items
+            .iter()
+            .filter_map(|item| {
+                let at = *placed.get(&item.place())?;
+                let placed_item = match item {
+                    Item::File(idx, _) => PlacedItem::File(*idx),
+                    Item::Special(special) => PlacedItem::Special(special.id.clone()),
+                };
+                Some((placed_item, at))
+            })
+            .collect();
+        Some((grid, tiles))
+    }
+
     /// The icons on the display named `output` the band from `from` to
     /// `to` touches, as `entries`' indices of its files and the ids of its
     /// places.
@@ -172,7 +204,7 @@ impl Desktop {
         from: (f32, f32),
         to: (f32, f32),
     ) -> (Vec<usize>, Vec<String>) {
-        let Some((grid, tiles)) = self.tiles_on(entries, output) else {
+        let Some((grid, tiles)) = self.placed_items_on(entries, output) else {
             return (Vec::new(), Vec::new());
         };
         let size = grid.cell_size();
@@ -180,17 +212,15 @@ impl Desktop {
         let (top, bottom) = (f64::from(from.1.min(to.1)), f64::from(from.1.max(to.1)));
         let mut files = Vec::new();
         let mut places = Vec::new();
-        for (place, at) in tiles {
+        for (item, at) in tiles {
             let touched =
                 at.x < right && at.x + size.x > left && at.y < bottom && at.y + size.y > top;
             if !touched {
                 continue;
             }
-            match place {
-                Place::File(name) => {
-                    files.extend(entries.iter().position(|entry| entry.name == name));
-                }
-                Place::Special(id) => places.push(id),
+            match item {
+                PlacedItem::File(idx) => files.push(idx),
+                PlacedItem::Special(id) => places.push(id),
             }
         }
         (files, places)

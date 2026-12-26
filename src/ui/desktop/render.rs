@@ -171,13 +171,27 @@ impl DesktopPile {
 }
 
 fn theme_has_encrypted_drive_icon(removable: bool) -> bool {
-    let theme = meridian_icons::IconTheme::cached(&crate::custom_icon::active_theme());
-    let primary = if removable {
-        ENCRYPTED_REMOVABLE_ICON
+    thread_local! {
+        static CACHE: std::cell::Cell<Option<(u64, bool, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    let icon_gen = crate::custom_icon::generation();
+    let (has_removable, has_harddisk) = CACHE.with(|slot| {
+        if let Some((cached_gen, rem, hd)) = slot.get()
+            && cached_gen == icon_gen
+        {
+            return (rem, hd);
+        }
+        let theme = meridian_icons::IconTheme::cached(&crate::custom_icon::active_theme());
+        let hd = theme.find(ENCRYPTED_HARDDISK_ICON, 48, 1).is_some();
+        let rem = hd || theme.find(ENCRYPTED_REMOVABLE_ICON, 48, 1).is_some();
+        slot.set(Some((icon_gen, rem, hd)));
+        (rem, hd)
+    });
+    if removable {
+        has_removable
     } else {
-        ENCRYPTED_HARDDISK_ICON
-    };
-    theme.find(primary, 48, 1).is_some() || theme.find(ENCRYPTED_HARDDISK_ICON, 48, 1).is_some()
+        has_harddisk
+    }
 }
 
 fn special_glyph(special: &SpecialItem, names: Vec<String>, zoom: f32) -> View<Message> {
