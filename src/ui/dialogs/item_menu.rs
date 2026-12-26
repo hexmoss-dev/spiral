@@ -11,12 +11,48 @@ use crate::ui::state::WindowId;
 use crate::ui::state::WindowKind;
 use crate::ui::state::WindowState;
 use meridian_toolkit::MenuItem;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
 
 /// Whether files can be made in or taken out of `dir`.
 pub(super) fn writable(dir: &Path) -> bool {
     rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok()
+}
+
+pub(super) fn all_parents_writable(
+    paths: &[PathBuf],
+    mut check_writable: impl FnMut(&Path) -> bool,
+) -> bool {
+    let mut checked: HashSet<&Path> = HashSet::new();
+    paths.iter().all(|path| {
+        path.parent()
+            .is_some_and(|dir| !checked.insert(dir) || check_writable(dir))
+    })
+}
+
+pub(super) fn resolve_selected_entries<'a>(
+    visible: &'a [FileEntry],
+    paths: &[PathBuf],
+) -> Vec<&'a FileEntry> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    if paths.len() == 1 {
+        return visible
+            .iter()
+            .find(|entry| entry.path == paths[0])
+            .into_iter()
+            .collect();
+    }
+    let by_path: HashMap<&Path, &FileEntry> = visible
+        .iter()
+        .map(|entry| (entry.path.as_path(), entry))
+        .collect();
+    paths
+        .iter()
+        .filter_map(|path| by_path.get(path.as_path()).copied())
+        .collect()
 }
 
 struct ItemMenuCtx<'a> {
@@ -39,10 +75,7 @@ impl<'a> ItemMenuCtx<'a> {
     fn new(win: &'a WindowState, paths: &'a [PathBuf]) -> Self {
         let pane = win.pane();
         let n = paths.len();
-        let entries: Vec<&FileEntry> = paths
-            .iter()
-            .filter_map(|p| pane.visible_entries().iter().find(|e| &e.path == p))
-            .collect();
+        let entries = resolve_selected_entries(pane.visible_entries(), paths);
         let all_folders = n > 0 && entries.len() == n && entries.iter().all(|e| e.is_dir);
         let any_folder = entries.iter().any(|e| e.is_dir);
         let here = pane.location.as_path();
@@ -64,7 +97,7 @@ impl<'a> ItemMenuCtx<'a> {
             here,
             searching,
             can_write: here.is_some_and(writable),
-            can_delete: paths.iter().all(|p| p.parent().is_some_and(writable)),
+            can_delete: all_parents_writable(paths, writable),
             in_list,
         }
     }
@@ -276,19 +309,15 @@ fn item_drop_ins_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
 fn item_favorites_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
     let win_id = ctx.win.id;
     let n = ctx.paths.len();
-    let starred = ctx
-        .paths
-        .iter()
-        .filter(|p| crate::starred::is_starred(p))
-        .count();
+    let (any_starred, any_unstarred) = crate::starred::selection_flags(ctx.paths);
     let mut favorites = Vec::new();
-    if !ctx.in_trash && starred < n {
+    if !ctx.in_trash && any_unstarred {
         favorites.push(MenuItem::new(
             tr!("add-to-favorites"),
             Message::SetStarred(win_id, ctx.paths.to_vec(), true),
         ));
     }
-    if starred > 0 {
+    if any_starred {
         favorites.push(MenuItem::new(
             tr!("remove-from-favorites"),
             Message::SetStarred(win_id, ctx.paths.to_vec(), false),

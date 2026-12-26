@@ -267,6 +267,13 @@ fn for_selection_respects_mime_types_and_multi_file_exec_when_enabled() {
         .collect();
     assert_eq!(for_two, vec!["multi-image.desktop"]);
 
+    let two_identical_pngs = vec!["image/png".to_owned(), "image/png".to_owned()];
+    let for_two_identical: Vec<String> = for_selection(&two_identical_pngs)
+        .into_iter()
+        .map(|entry| entry.id().to_owned())
+        .collect();
+    assert_eq!(for_two_identical, vec!["multi-image.desktop"]);
+
     let for_text: Vec<String> = for_selection(&text_file)
         .into_iter()
         .map(|entry| entry.id().to_owned())
