@@ -215,6 +215,17 @@ fn resolved_target_prefers_explicit_uri_user_and_port() {
 }
 
 #[test]
+fn load_ssh_config_rejects_oversized_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ssh_dir = dir.path().join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let mut huge = String::from("Host alias\n  HostName 192.0.2.10\n# ");
+    huge.push_str(&"a".repeat(2 * 1024 * 1024));
+    fs::write(ssh_dir.join("config"), huge).expect("write oversized ssh config");
+    assert!(load_ssh_config("alias", Some(dir.path())).is_err());
+}
+
+#[test]
 fn hmac_sha1_matches_rfc2202_vector() {
     let digest = hmac_sha1(&[0x0b; 20], b"Hi There");
     let expected = [
