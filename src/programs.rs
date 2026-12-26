@@ -2,11 +2,13 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use ashpd::zbus;
 use futures_util::StreamExt;
 
-use crate::portal::backend::{BUS_NAME, SpiralChooser};
+use crate::portal::backend::{ActiveSlot, BUS_NAME, MAX_ACTIVE_REQUESTS, SpiralChooser};
 use crate::portal::chooser_window;
 
 /// The file manager. Run [`crate::init_early`] first.
@@ -21,7 +23,7 @@ pub fn file_manager() -> ExitCode {
 /// The `FileChooser` portal backend: serves `org.freedesktop.impl.portal.desktop.spiral` and
 /// shows Spiral's chooser window for each request.
 pub fn portal() -> ExitCode {
-    let (tx, rx) = async_channel::unbounded();
+    let (tx, rx) = async_channel::bounded(MAX_ACTIVE_REQUESTS);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
 
     std::thread::Builder::new()
@@ -38,7 +40,7 @@ pub fn portal() -> ExitCode {
                     .map_err(failed)?;
                 let serving = ashpd::backend::Builder::new(BUS_NAME)?
                     .file_chooser(SpiralChooser::new(tx))
-                    .with_spawn(RequestThreads)
+                    .with_spawn(RequestThreads::new())
                     .with_name_lost(|| std::process::exit(0))
                     .build_with_connection(connection);
                 let ready = async move {
@@ -62,18 +64,37 @@ pub fn portal() -> ExitCode {
     chooser_window::run(rx)
 }
 
+/// Upper bound on concurrent portal D-Bus handler threads to prevent OS thread exhaustion.
+pub(crate) const MAX_REQUEST_THREADS: usize = 32;
+
 /// Runs each task the portal backend starts on a thread of its own: a
 /// request lives while its dialog is open, and few are open at once.
-struct RequestThreads;
+pub(crate) struct RequestThreads {
+    active: Arc<AtomicUsize>,
+}
+
+impl RequestThreads {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
 
 impl futures_util::task::Spawn for RequestThreads {
     fn spawn_obj(
         &self,
         future: futures_util::task::FutureObj<'static, ()>,
     ) -> Result<(), futures_util::task::SpawnError> {
+        let Some(slot) = ActiveSlot::acquire(&self.active, MAX_REQUEST_THREADS) else {
+            return Err(futures_util::task::SpawnError::shutdown());
+        };
         std::thread::Builder::new()
             .name("portal-request".into())
-            .spawn(move || zbus::block_on(future))
+            .spawn(move || {
+                let _slot = slot;
+                zbus::block_on(future);
+            })
             .map(drop)
             .map_err(|_| futures_util::task::SpawnError::shutdown())
     }

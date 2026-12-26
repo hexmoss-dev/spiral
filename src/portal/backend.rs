@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ashpd::backend::Result;
 use ashpd::backend::file_chooser::FileChooserImpl;
 use ashpd::backend::request::RequestImpl;
@@ -13,13 +16,48 @@ use super::{Kind, Request};
 
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.spiral";
 
+/// Ample for legitimate parallel file dialogs while bounding D-Bus flood exhaustion.
+pub(crate) const MAX_ACTIVE_REQUESTS: usize = 16;
+
 pub struct SpiralChooser {
     tx: async_channel::Sender<Request>,
+    active: Arc<AtomicUsize>,
+}
+
+pub(crate) struct ActiveSlot(Arc<AtomicUsize>);
+
+impl ActiveSlot {
+    pub(crate) fn acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl SpiralChooser {
     pub fn new(tx: async_channel::Sender<Request>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            active: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     async fn dispatch(
@@ -28,6 +66,11 @@ impl SpiralChooser {
         parent: Option<WindowIdentifierType>,
         title: &str,
     ) -> Result<SelectedFiles> {
+        let Some(_slot) = ActiveSlot::acquire(&self.active, MAX_ACTIVE_REQUESTS) else {
+            return Err(PortalError::Failed(
+                "too many open file chooser requests".into(),
+            ));
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         let req = Request {
             kind,
@@ -91,3 +134,6 @@ impl FileChooserImpl for SpiralChooser {
         self.dispatch(Kind::SaveFiles(options), parent, title).await
     }
 }
+
+#[cfg(test)]
+mod tests;
