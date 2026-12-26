@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -20,6 +20,32 @@ pub(super) const MAX_LEFT_SEARCH_CACHES: usize = 3;
 /// Maximum number of entries retained in a single cached `LeftSearch.results`
 /// vector; larger result sets re-run when revisiting history.
 pub(super) const MAX_LEFT_SEARCH_ENTRIES: usize = 1000;
+
+/// Threshold above which path membership switches from linear slice scan to a hash set.
+const PATH_LOOKUP_SET_THRESHOLD: usize = 8;
+
+/// Zero-clone membership index over a slice of paths.
+pub(crate) enum PathLookup<'a> {
+    Slice(&'a [PathBuf]),
+    Set(HashSet<&'a Path>),
+}
+
+impl<'a> PathLookup<'a> {
+    pub(crate) fn new(paths: &'a [PathBuf]) -> Self {
+        if paths.len() <= PATH_LOOKUP_SET_THRESHOLD {
+            Self::Slice(paths)
+        } else {
+            Self::Set(paths.iter().map(PathBuf::as_path).collect())
+        }
+    }
+
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        match self {
+            Self::Slice(slice) => slice.iter().any(|p| p.as_path() == path),
+            Self::Set(set) => set.contains(path),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PaneState {
@@ -401,10 +427,11 @@ impl PaneState {
             self.strip.clear();
             self.strip_next = None;
         }
+        let lookup = PathLookup::new(&files);
         let present = self
             .visible_entries()
             .iter()
-            .find(|e| files.contains(&e.path))
+            .find(|e| lookup.contains(&e.path))
             .map(|e| e.path.clone());
         if !unhid
             && self.listed
@@ -429,7 +456,8 @@ impl PaneState {
         if !self.reveal {
             return false;
         }
-        let first = (self.visible_entries().iter()).find(|e| wanted.contains(&e.path));
+        let lookup = PathLookup::new(wanted);
+        let first = (self.visible_entries().iter()).find(|e| lookup.contains(&e.path));
         if let Some(first) = first.map(|e| e.path.clone()) {
             self.cursor = Some(first);
             self.stepped += 1;
@@ -442,11 +470,12 @@ impl PaneState {
     /// Chooses the items at `paths` in place of the rest: the selection follows files, not
     /// the places they had before a reload or a resort.
     pub fn select_paths(&mut self, paths: &[PathBuf]) {
+        let lookup = PathLookup::new(paths);
         let at: Vec<usize> = self
             .visible_entries()
             .iter()
             .enumerate()
-            .filter(|(_, e)| paths.contains(&e.path))
+            .filter(|(_, e)| lookup.contains(&e.path))
             .map(|(i, _)| i)
             .collect();
         self.clear_selection();
@@ -591,10 +620,11 @@ impl PaneState {
         }
         if self.search_results.is_some() && !selected.is_empty() {
             self.select_paths(&selected);
+            let lookup = PathLookup::new(&selected);
             self.cursor = self
                 .visible_entries()
                 .iter()
-                .find(|e| selected.contains(&e.path))
+                .find(|e| lookup.contains(&e.path))
                 .map(|e| e.path.clone());
             if self.cursor.is_some() {
                 self.stepped += 1;
@@ -623,13 +653,14 @@ impl PaneState {
         }
         let mut keep: Vec<PathBuf> = Vec::new();
         if let Some(dir) = self.location.as_path() {
+            let mut seen = HashSet::with_capacity(chosen.len());
             for path in chosen {
                 let toward = path
                     .strip_prefix(dir)
                     .ok()
                     .and_then(|rest| rest.components().next())
                     .map_or(path.clone(), |first| dir.join(first));
-                if !keep.contains(&toward) {
+                if seen.insert(toward.clone()) {
                     keep.push(toward);
                 }
             }
@@ -637,10 +668,11 @@ impl PaneState {
             keep = chosen;
         }
         self.select_paths(&keep);
+        let lookup = PathLookup::new(&keep);
         if let Some(first) = self
             .visible_entries()
             .iter()
-            .find(|e| keep.contains(&e.path))
+            .find(|e| lookup.contains(&e.path))
             .map(|e| e.path.clone())
         {
             self.cursor = Some(first);

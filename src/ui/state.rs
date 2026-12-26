@@ -26,6 +26,7 @@ pub use dialogs::{
     Reply, SidebarMenuTarget, StripMenuTarget, ToastAction, ToastNotice, WindowDialog,
 };
 pub use message::Message;
+pub(crate) use pane::PathLookup;
 pub use pane::{Left, LeftSearch, PaneState, StripColumn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
