@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 pub use config::AppImageConfig;
 pub(crate) use integrate::{AppImagePaths, install_appimage, sync_all, uninstall_appimage};
-pub use update::{AvailableUpdate, UpdateCheckOutcome, UpdateError};
+pub use update::{AvailableUpdate, UpdateApplyOutcome, UpdateCheckOutcome, UpdateError};
 
 pub const APPLICATIONS_DIR_NAME: &str = "Applications";
 

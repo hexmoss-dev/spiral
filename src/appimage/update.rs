@@ -1,23 +1,34 @@
 //! Pure Rust HTTPS updater for installed Type 2 `AppImage`s with asset selection,
 //! ELF architecture and SHA-256 verification, and atomic Trash-backed swaps.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use sha2::{Digest, Sha256};
 use ureq::Agent;
 use url::Url;
 
-use super::config::{AppImageConfig, update_store};
+use super::config::{AppImageConfig, update_store_unlocked};
 use super::elf::{matches_host_arch, read_type2_elf_info};
+use super::extract::extract_metadata_sandboxed;
 use super::forge::{
     HttpPolicy, MAX_CHECKSUM_BYTES, ReleaseAsset, ReleaseInfo, UpdateSource, build_agent,
     download_to_sibling_temp, enforce_scheme, fetch_bounded, fetch_gitea_release,
     fetch_github_release, fetch_gitlab_release, header_str, normalize_sha256_hex,
     request_with_redirects,
 };
-use super::integrate::{AppImagePaths, acquire_lock, sync_all};
+use super::integrate::{AppImagePaths, acquire_lock, sync_all_unlocked};
+
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateApplyOutcome {
+    Updated,
+    Unchanged,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableUpdate {
@@ -107,7 +118,7 @@ pub(crate) fn apply_update(
     update: &AvailableUpdate,
     config_override: Option<&AppImageConfig>,
     paths: &AppImagePaths,
-) -> Result<(), UpdateError> {
+) -> Result<UpdateApplyOutcome, UpdateError> {
     apply_update_with(
         installed_path,
         update,
@@ -123,7 +134,7 @@ pub(crate) fn apply_update_with(
     config_override: Option<&AppImageConfig>,
     paths: &AppImagePaths,
     policy: HttpPolicy,
-) -> Result<(), UpdateError> {
+) -> Result<UpdateApplyOutcome, UpdateError> {
     if installed_path.parent() != Some(paths.applications_dir.as_path()) {
         return Err(UpdateError::Io(
             "AppImage is not installed in Applications".to_owned(),
@@ -143,22 +154,71 @@ pub(crate) fn apply_update_with(
     let preserve_mode = (existing_mode & 0o777) | ((existing_mode & 0o444) >> 2) | 0o100;
 
     let agent = build_agent(policy);
-    let (temp_path, actual_sha256) =
+    let (temp, actual_sha256) =
         download_to_sibling_temp(&agent, &download_url, &paths.applications_dir, policy)?;
 
-    if let Err(err) = verify_downloaded_appimage(&temp_path, &actual_sha256, update) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
+    verify_downloaded_appimage(temp.path(), &actual_sha256, update)?;
+
+    let installed_sha256 =
+        sha256_file(installed_path).map_err(|err| UpdateError::Io(err.to_string()))?;
+    if digests_equal_hex(&installed_sha256, &actual_sha256) {
+        let file_name = installed_file_name(installed_path)?;
+        let _lock =
+            acquire_lock(&paths.lock_path).map_err(|err| UpdateError::Io(err.to_string()))?;
+        record_update_metadata_unlocked(&paths.config_path, file_name, update, config_override)?;
+        if config_override.is_some() {
+            sync_all_unlocked(paths, extract_metadata_sandboxed)
+                .map_err(|err| UpdateError::Io(err.to_string()))?;
+        }
+        return Ok(UpdateApplyOutcome::Unchanged);
     }
 
-    if let Err(err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(preserve_mode)) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(UpdateError::Io(err.to_string()));
-    }
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(preserve_mode))
+        .map_err(|err| UpdateError::Io(err.to_string()))?;
 
+    let temp_path = temp.into_temp_path();
     swap_verified_appimage(installed_path, &temp_path, update, config_override, paths)?;
-    sync_all(paths).map_err(|err| UpdateError::Io(err.to_string()))?;
-    Ok(())
+    let _ = temp_path.keep();
+    Ok(UpdateApplyOutcome::Updated)
+}
+
+fn installed_file_name(installed_path: &Path) -> Result<String, UpdateError> {
+    installed_path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_owned)
+        .ok_or_else(|| UpdateError::Io("invalid AppImage filename".to_owned()))
+}
+
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target AppImage is not a regular file",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 fn verify_downloaded_appimage(
@@ -178,31 +238,38 @@ fn verify_downloaded_appimage(
     Ok(())
 }
 
-fn swap_verified_appimage(
+pub(crate) fn swap_verified_appimage(
     installed_path: &Path,
     temp_path: &Path,
     update: &AvailableUpdate,
     config_override: Option<&AppImageConfig>,
     paths: &AppImagePaths,
 ) -> Result<(), UpdateError> {
-    let file_name = installed_path
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| UpdateError::Io("invalid AppImage filename".to_owned()))?
-        .to_owned();
+    let file_name = installed_file_name(installed_path)?;
 
-    let lock = acquire_lock(&paths.lock_path).map_err(|err| UpdateError::Io(err.to_string()))?;
+    let _lock = acquire_lock(&paths.lock_path).map_err(|err| UpdateError::Io(err.to_string()))?;
     let trashed =
         crate::trash::put(installed_path).map_err(|err| UpdateError::Io(err.to_string()))?;
     if let Err(err) = crate::ops::walk::rename_noreplace(temp_path, installed_path) {
-        let _ = fs::rename(&trashed, installed_path);
+        let _ = crate::trash::rollback_put(&trashed, installed_path);
         let _ = fs::remove_file(temp_path);
         return Err(UpdateError::Io(err.to_string()));
     }
-    drop(lock);
 
+    record_update_metadata_unlocked(&paths.config_path, file_name, update, config_override)?;
+    sync_all_unlocked(paths, extract_metadata_sandboxed)
+        .map_err(|err| UpdateError::Io(err.to_string()))?;
+    Ok(())
+}
+
+fn record_update_metadata_unlocked(
+    config_path: &Path,
+    file_name: String,
+    update: &AvailableUpdate,
+    config_override: Option<&AppImageConfig>,
+) -> Result<(), UpdateError> {
     let now = jiff::Timestamp::now().as_second();
-    update_store(paths, |store| {
+    update_store_unlocked(config_path, |store| {
         let entry = store.apps.entry(file_name).or_default();
         if let Some(cfg) = config_override {
             entry.update_url.clone_from(&cfg.update_url);
@@ -222,8 +289,7 @@ fn swap_verified_appimage(
         }
         entry.last_checked = now;
     })
-    .map_err(|err| UpdateError::Io(err.to_string()))?;
-    Ok(())
+    .map_err(|err| UpdateError::Io(err.to_string()))
 }
 
 fn resolve_forge_update(
@@ -266,8 +332,13 @@ fn check_direct_url(
     if !config.last_modified.is_empty() {
         headers.push(("If-Modified-Since", config.last_modified.as_str()));
     }
-    let response = request_with_redirects(agent, "HEAD", url, &headers, policy)?;
-    let status = response.status().as_u16();
+    let mut response = request_with_redirects(agent, "HEAD", url, &headers, policy)?;
+    let mut status = response.status().as_u16();
+    if matches!(status, 403 | 405) {
+        headers.push(("Range", "bytes=0-0"));
+        response = request_with_redirects(agent, "GET", url, &headers, policy)?;
+        status = response.status().as_u16();
+    }
     if status == 304 {
         return Ok(UpdateCheckOutcome::UpToDate {
             current_version: config.current_version.clone(),

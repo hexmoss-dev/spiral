@@ -6,7 +6,6 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use meridian_desktop::keyfile::KeyFile;
@@ -173,6 +172,13 @@ pub(crate) fn sync_all_with(
     extractor: impl Fn(&Path) -> ExtractedMetadata,
 ) -> Result<SyncReport, AppImageError> {
     let _lock = acquire_lock(&paths.lock_path)?;
+    sync_all_unlocked(paths, extractor)
+}
+
+pub(crate) fn sync_all_unlocked(
+    paths: &AppImagePaths,
+    extractor: impl Fn(&Path) -> ExtractedMetadata,
+) -> Result<SyncReport, AppImageError> {
     let store = load_store(&paths.config_path).unwrap_or_default();
     let mut report = SyncReport::default();
     let mut active_ids = HashSet::new();
@@ -435,8 +441,11 @@ fn move_into_dir(src: &Path, dest_dir: &Path, file_name: &OsStr) -> io::Result<P
     ))
 }
 
-fn copy_then_remove_across_fs(src: &Path, dest_dir: &Path, base: &Path) -> io::Result<PathBuf> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn copy_then_remove_across_fs(
+    src: &Path,
+    dest_dir: &Path,
+    base: &Path,
+) -> io::Result<PathBuf> {
     let mut input = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -448,32 +457,15 @@ fn copy_then_remove_across_fs(src: &Path, dest_dir: &Path, base: &Path) -> io::R
             "AppImage source is not a regular file",
         ));
     }
-    let temp = dest_dir.join(format!(
-        ".spiral-install-{}-{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&temp)?;
-    let copy_result = (|| -> io::Result<()> {
-        io::copy(&mut input, &mut out)?;
-        out.sync_all()?;
-        out.set_permissions(fs::Permissions::from_mode(
-            src_meta.permissions().mode() & 0o777,
-        ))?;
-        Ok(())
-    })();
-    drop(out);
-    if let Err(err) = copy_result {
-        let _ = fs::remove_file(&temp);
-        return Err(err);
-    }
-
-    let dest = commit_temp_unique(&temp, base)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dest_dir)?;
+    io::copy(&mut input, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.as_file().set_permissions(fs::Permissions::from_mode(
+        src_meta.permissions().mode() & 0o777,
+    ))?;
+    let temp_path = temp.into_temp_path();
+    let dest = commit_temp_unique(&temp_path, base)?;
+    let _ = temp_path.keep();
     if let Err(err) = fs::remove_file(src) {
         tracing::warn!(
             "copied AppImage to {} but could not remove source {}: {err}",
@@ -494,13 +486,9 @@ fn commit_temp_unique(temp: &Path, base: &Path) -> io::Result<PathBuf> {
         match crate::ops::walk::rename_noreplace(temp, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                let _ = fs::remove_file(temp);
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
     }
-    let _ = fs::remove_file(temp);
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "could not find a free filename in Applications",

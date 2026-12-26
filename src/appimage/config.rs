@@ -232,15 +232,23 @@ pub(crate) fn load_app_config(paths: &AppImagePaths, file_name: &str) -> AppImag
     }
 }
 
+/// Atomically mutate `appimages.toml` when the shared `AppImage` lockfile is already held.
+pub(crate) fn update_store_unlocked(
+    config_path: &Path,
+    mutate: impl FnOnce(&mut AppImageConfigStore),
+) -> Result<(), ConfigStoreError> {
+    let mut store = load_store(config_path)?;
+    mutate(&mut store);
+    save_store_unlocked(config_path, &store)
+}
+
 /// Atomically mutate `appimages.toml` under the shared `AppImage` lockfile.
 pub(crate) fn update_store(
     paths: &AppImagePaths,
     mutate: impl FnOnce(&mut AppImageConfigStore),
 ) -> Result<(), ConfigStoreError> {
     let _lock = acquire_lock(&paths.lock_path)?;
-    let mut store = load_store(&paths.config_path)?;
-    mutate(&mut store);
-    save_store_unlocked(&paths.config_path, &store)
+    update_store_unlocked(&paths.config_path, mutate)
 }
 
 /// Save one app's settings and immediately refresh its managed desktop entry.

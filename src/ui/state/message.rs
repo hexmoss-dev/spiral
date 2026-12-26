@@ -537,7 +537,7 @@ pub enum Message {
         generation: u64,
         apps_dir: PathBuf,
         version: String,
-        result: Result<(), crate::appimage::UpdateError>,
+        result: Result<crate::appimage::UpdateApplyOutcome, crate::appimage::UpdateError>,
     },
     SaveAppImageSettings(WindowId),
     AppImageSettingsSaved(WindowId, Result<(), crate::appimage::AppImageActionError>),

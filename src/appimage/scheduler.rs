@@ -1,10 +1,14 @@
 //! Background 24-hour unmetered-network auto-update scheduler for `spiral-desktop`.
 
+use std::path::{Component, Path};
 use std::time::Duration;
 
-use super::config::{load_store, update_store};
+use super::config::{AppImageConfig, load_store, update_store};
+use super::forge::HttpPolicy;
 use super::integrate::{AppImagePaths, display_name_for_installed};
-use super::update::{UpdateCheckOutcome, apply_update, check_for_update};
+use super::update::{
+    UpdateApplyOutcome, UpdateCheckOutcome, UpdateError, apply_update_with, check_for_update_with,
+};
 
 /// Minimum interval between automatic background update checks per `AppImage` (24 hours).
 pub(crate) const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
@@ -70,7 +74,7 @@ pub(crate) const fn nm_allows_background_update(state: u32, metered: u32) -> boo
 }
 
 async fn check_network_manager() -> Option<bool> {
-    let conn = zbus::Connection::system().await.ok()?;
+    let conn = meridian_loop::bus::system().await.ok()?;
     let proxy = zbus::fdo::PropertiesProxy::builder(&conn)
         .destination(NM_BUS)
         .ok()?
@@ -121,6 +125,17 @@ async fn check_portal_network_monitor() -> Option<bool> {
     Some(!metered)
 }
 
+fn is_safe_appimage_key(name: &str) -> bool {
+    if name.contains('\0') || super::is_ignored_filename(name) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    )
+}
+
 /// Return the filenames of opted-in installed `AppImage`s whose last check is older than 24 hours.
 pub(crate) fn due_auto_updates(
     paths: &AppImagePaths,
@@ -133,12 +148,47 @@ pub(crate) fn due_auto_updates(
         .apps
         .into_iter()
         .filter(|(name, cfg)| {
-            cfg.auto_update
+            is_safe_appimage_key(name)
+                && cfg.auto_update
                 && !cfg.update_url.trim().is_empty()
                 && now_secs.saturating_sub(cfg.last_checked) >= CHECK_INTERVAL_SECS
-                && paths.applications_dir.join(name).is_file()
+                && std::fs::symlink_metadata(paths.applications_dir.join(name))
+                    .is_ok_and(|meta| meta.is_file())
         })
         .collect()
+}
+
+pub(crate) fn run_scheduled_check_with(
+    paths: &AppImagePaths,
+    file_name: &str,
+    cfg: &AppImageConfig,
+    policy: HttpPolicy,
+    api_base_override: Option<&str>,
+) -> Result<Option<(String, String)>, UpdateError> {
+    let checked_at = jiff::Timestamp::now().as_second();
+    match check_for_update_with(cfg, policy, api_base_override)? {
+        UpdateCheckOutcome::Available(avail) => {
+            let installed_path = paths.applications_dir.join(file_name);
+            let version = avail.version.clone();
+            match apply_update_with(&installed_path, &avail, None, paths, policy)? {
+                UpdateApplyOutcome::Updated => {
+                    let label = display_name_for_installed(paths, file_name);
+                    Ok(Some((label, version)))
+                }
+                UpdateApplyOutcome::Unchanged => Ok(None),
+            }
+        }
+        UpdateCheckOutcome::UpToDate { .. } => {
+            if let Err(err) = update_store(paths, |store| {
+                if let Some(entry) = store.apps.get_mut(file_name) {
+                    entry.last_checked = checked_at;
+                }
+            }) {
+                tracing::warn!("could not record AppImage check timestamp: {err}");
+            }
+            Ok(None)
+        }
+    }
 }
 
 async fn run_due_checks(paths: &AppImagePaths, on_updated: &impl Fn(String, String)) {
@@ -156,30 +206,16 @@ async fn run_due_checks(paths: &AppImagePaths, on_updated: &impl Fn(String, Stri
         return;
     }
     for (file_name, cfg) in due {
-        let installed_path = paths.applications_dir.join(&file_name);
         let run_paths = paths.clone();
         let name_for_worker = file_name.clone();
         let outcome = blocking::unblock(move || {
-            let checked_at = jiff::Timestamp::now().as_second();
-            let result = check_for_update(&cfg);
-            if let Err(err) = update_store(&run_paths, |store| {
-                if let Some(entry) = store.apps.get_mut(&name_for_worker) {
-                    entry.last_checked = checked_at;
-                }
-            }) {
-                tracing::warn!("could not record AppImage check timestamp: {err}");
-            }
-            match result {
-                Ok(UpdateCheckOutcome::Available(avail)) => {
-                    let version = avail.version.clone();
-                    apply_update(&installed_path, &avail, None, &run_paths).map(|()| {
-                        let label = display_name_for_installed(&run_paths, &name_for_worker);
-                        Some((label, version))
-                    })
-                }
-                Ok(UpdateCheckOutcome::UpToDate { .. }) => Ok(None),
-                Err(err) => Err(err),
-            }
+            run_scheduled_check_with(
+                &run_paths,
+                &name_for_worker,
+                &cfg,
+                HttpPolicy::HttpsOnly,
+                None,
+            )
         })
         .await;
         match outcome {

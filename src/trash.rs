@@ -31,6 +31,27 @@ pub fn put(path: &Path) -> Result<PathBuf, mtrash::Error> {
     Ok(trashed)
 }
 
+/// Move a freshly trashed file back to `original` and clean up its `.trashinfo`.
+pub(crate) fn rollback_put(trashed: &Path, original: &Path) -> io::Result<()> {
+    crate::ops::walk::rename_noreplace(trashed, original)?;
+    if let Some(info_path) = trashinfo_path_for(trashed) {
+        let _ = fs::remove_file(info_path);
+    }
+    crate::starred::restored(original, original);
+    Ok(())
+}
+
+fn trashinfo_path_for(trashed: &Path) -> Option<PathBuf> {
+    let files_dir = trashed.parent()?;
+    if files_dir.file_name() != Some(std::ffi::OsStr::new("files")) {
+        return None;
+    }
+    let trash_dir = files_dir.parent()?;
+    let mut info_name = trashed.file_name()?.to_os_string();
+    info_name.push(".trashinfo");
+    Some(trash_dir.join("info").join(info_name))
+}
+
 /// Moves `path` to the trash without updating UI-thread indexes; handles
 /// Linux bind mounts where `st_dev` matches home or a parent mount so the
 /// first rename fails with `EXDEV`.
