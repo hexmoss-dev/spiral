@@ -74,3 +74,110 @@ fn dtos_round_trip_in_dbus_wire_format() {
     assert!(!format!("{reply:?}").contains("top-secret-password"));
     assert_dbus_roundtrip(&reply);
 }
+
+#[test]
+fn sandbox_and_peer_gates_reject_sandboxes_mismatched_uid_and_unreadable_proc() {
+    let base = std::env::temp_dir().join(format!("spiral-vfs-sandbox-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let write_proc = |name: &str, status: &str, mountinfo: &str, cgroup: &str| {
+        let dir = base.join(name);
+        std::fs::create_dir_all(dir.join("root")).expect("create proc fixture");
+        std::fs::write(dir.join("status"), status).expect("write status");
+        std::fs::write(dir.join("mountinfo"), mountinfo).expect("write mountinfo");
+        std::fs::write(dir.join("cgroup"), cgroup).expect("write cgroup");
+        dir
+    };
+
+    let host = write_proc(
+        "host",
+        "Name:\tspiral\nNSpid:\t100\n",
+        "22 1 0:20 / / rw - ext4 /dev/sda1 rw\n",
+        "0::/user.slice/user-1000.slice/session-2.scope\n",
+    );
+    assert!(!is_sandboxed_at(&host, true));
+    assert!(!is_sandboxed_at(&host, false));
+
+    let flatpak = write_proc(
+        "flatpak",
+        "Name:\tapp\nNSpid:\t100\t1\n",
+        "44 22 0:40 / /.flatpak-info ro - tmpfs tmpfs ro\n",
+        "0::/user.slice/app-flatpak-org.example.App-1.scope\n",
+    );
+    assert!(is_sandboxed_at(&flatpak, true));
+    assert!(is_sandboxed_at(&flatpak, false));
+    assert!(is_sandboxed_at(&base.join("missing"), true));
+    assert!(!is_sandboxed_at(&base.join("missing"), false));
+
+    let large_mounts_text = "22 1 0:20 / /mnt/vol rw - ext4 /dev/sda1 rw\n".repeat(2_000);
+    assert!(large_mounts_text.len() > 64 * 1024);
+    let large_host = write_proc(
+        "large-host",
+        "Name:\tspiral\nNSpid:\t100\n",
+        &large_mounts_text,
+        "0::/user.slice/user-1000.slice/session-2.scope\n",
+    );
+    assert!(!is_sandboxed_at(&large_host, true));
+
+    let large_flatpak = write_proc(
+        "large-flatpak",
+        "Name:\tapp\nNSpid:\t100\n",
+        &format!("{large_mounts_text}44 22 0:40 / /.flatpak-info ro - tmpfs tmpfs ro\n"),
+        "0::/user.slice/user-1000.slice/session-2.scope\n",
+    );
+    assert!(is_sandboxed_at(&large_flatpak, true));
+    std::fs::remove_dir_all(&base).expect("clean proc fixtures");
+
+    assert!(caller_allowed(false, 42, |_| false));
+    assert!(!caller_allowed(false, 42, |_| true));
+    assert!(!caller_allowed(false, 0, |_| false));
+    assert!(caller_allowed(true, 42, |_| true));
+
+    assert!(control_peer_allowed(
+        1000,
+        false,
+        Some(77),
+        1000,
+        Some(77),
+        |_| true
+    ));
+    assert!(control_peer_allowed(
+        1000,
+        false,
+        Some(77),
+        1000,
+        Some(88),
+        |_| false
+    ));
+    assert!(!control_peer_allowed(
+        1000,
+        false,
+        Some(77),
+        1000,
+        Some(88),
+        |_| true
+    ));
+    assert!(!control_peer_allowed(
+        1000,
+        false,
+        Some(77),
+        1001,
+        Some(77),
+        |_| false
+    ));
+    assert!(!control_peer_allowed(
+        1000,
+        false,
+        Some(77),
+        1000,
+        None,
+        |_| false
+    ));
+    assert!(!control_peer_allowed(
+        1000,
+        false,
+        Some(77),
+        1000,
+        Some(-1),
+        |_| false
+    ));
+}

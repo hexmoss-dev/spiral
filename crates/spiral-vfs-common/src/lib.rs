@@ -14,7 +14,8 @@ pub const PROMPT_INTERFACE: &str = "org.hexmoss.Spiral.Vfs1.Prompt";
 
 pub use dbus::{
     AuthScope, DiscoveredEntry, ExportEntry, HostKeyStatus, MountInfo, PromptKind, PromptReply,
-    PromptRequest,
+    PromptRequest, caller_allowed, control_peer_allowed, is_own_process_sandboxed, is_sandboxed_at,
+    is_sandboxed_pid,
 };
 pub use ipc::{
     BOOTSTRAP_FD_FLAG, BootstrapPayload, ControlRequest, ControlResponse, Credentials, IpcError,
