@@ -8,7 +8,7 @@ use futures_util::future::{Either, select};
 use futures_util::pin_mut;
 use spiral_vfs_common::{
     DiscoveredEntry, ExportEntry, HostKeyStatus, MountInfo, OBJECT_PATH, PROMPT_INTERFACE,
-    PromptReply, PromptRequest,
+    PromptReply, PromptRequest, caller_allowed, is_own_process_sandboxed, is_sandboxed_pid,
 };
 use tracing::{debug, warn};
 use zbus::fdo::{self, DBusProxy};
@@ -25,11 +25,40 @@ const PROMPT_TIMEOUT: Duration = Duration::from_mins(5);
 
 pub struct VfsManager {
     supervisor: Arc<Supervisor>,
+    own_sandboxed: bool,
 }
 
 impl VfsManager {
-    pub const fn new(supervisor: Arc<Supervisor>) -> Self {
-        Self { supervisor }
+    pub fn new(supervisor: Arc<Supervisor>) -> Self {
+        Self {
+            supervisor,
+            own_sandboxed: is_own_process_sandboxed(),
+        }
+    }
+
+    async fn require_unsandboxed_caller(
+        &self,
+        header: &zbus::message::Header<'_>,
+    ) -> fdo::Result<OwnedUniqueName> {
+        let sender = require_unique_sender(header)?;
+        let proxy = DBusProxy::new(self.supervisor.connection())
+            .await
+            .map_err(|_| fdo::Error::AccessDenied("cannot verify D-Bus caller identity".into()))?;
+        let pid = proxy
+            .get_connection_unix_process_id(BusName::from(sender.clone()))
+            .await
+            .map_err(|_| fdo::Error::AccessDenied("cannot resolve D-Bus caller PID".into()))?;
+        if !caller_allowed(self.own_sandboxed, pid, is_sandboxed_pid) {
+            warn!(
+                pid,
+                sender = sender.as_str(),
+                "refusing sandboxed VFS D-Bus caller"
+            );
+            return Err(fdo::Error::AccessDenied(
+                "sandboxed callers cannot manage remote mounts".into(),
+            ));
+        }
+        Ok(sender)
     }
 }
 
@@ -42,22 +71,32 @@ impl VfsManager {
         options: BTreeMap<String, String>,
         prompt_path: ObjectPath<'_>,
     ) -> fdo::Result<MountInfo> {
-        let sender = require_unique_sender(&header)?;
+        let sender = self.require_unsandboxed_caller(&header).await?;
         self.supervisor
             .mount(uri, options, prompt_path, sender)
             .await
             .map_err(Into::into)
     }
 
-    async fn unmount(&self, mount_id: &str, force: bool) -> Result<(), VfsdDbusError> {
+    async fn unmount(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        mount_id: &str,
+        force: bool,
+    ) -> Result<(), VfsdDbusError> {
+        self.require_unsandboxed_caller(&header).await?;
         self.supervisor
             .unmount(mount_id, force)
             .await
             .map_err(Into::into)
     }
 
-    fn list_mounts(&self) -> Vec<MountInfo> {
-        self.supervisor.list_mounts()
+    async fn list_mounts(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<Vec<MountInfo>> {
+        self.require_unsandboxed_caller(&header).await?;
+        Ok(self.supervisor.list_mounts())
     }
 
     async fn list_exports(
@@ -66,14 +105,19 @@ impl VfsManager {
         uri: &str,
         prompt_path: ObjectPath<'_>,
     ) -> fdo::Result<Vec<ExportEntry>> {
-        let sender = require_unique_sender(&header)?;
+        let sender = self.require_unsandboxed_caller(&header).await?;
         self.supervisor
             .list_exports(uri, prompt_path, sender)
             .await
             .map_err(Into::into)
     }
 
-    async fn forget_credentials(&self, uri: &str) -> fdo::Result<()> {
+    async fn forget_credentials(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        uri: &str,
+    ) -> fdo::Result<()> {
+        self.require_unsandboxed_caller(&header).await?;
         self.supervisor
             .forget_credentials(uri)
             .await
@@ -84,23 +128,26 @@ impl VfsManager {
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
-        let sender = require_unique_sender(&header)?;
+        let sender = self.require_unsandboxed_caller(&header).await?;
         self.supervisor.start_discovery(&sender).await;
         Ok(())
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "zbus interface macro extracts message header by value"
-    )]
-    fn stop_discovery(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> fdo::Result<()> {
-        let sender = require_unique_sender(&header)?;
+    async fn stop_discovery(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let sender = self.require_unsandboxed_caller(&header).await?;
         self.supervisor.stop_discovery(&sender);
         Ok(())
     }
 
-    fn list_discovered(&self) -> Vec<DiscoveredEntry> {
-        self.supervisor.list_discovered()
+    async fn list_discovered(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<Vec<DiscoveredEntry>> {
+        self.require_unsandboxed_caller(&header).await?;
+        Ok(self.supervisor.list_discovered())
     }
 
     #[zbus(signal)]

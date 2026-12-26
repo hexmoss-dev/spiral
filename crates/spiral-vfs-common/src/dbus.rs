@@ -432,5 +432,127 @@ impl<'de> Deserialize<'de> for PromptReply {
     }
 }
 
+/// Caps `/proc/<pid>` `status` and `cgroup` reads during peer sandbox verification.
+const MAX_PROC_META_BYTES: u64 = 64 * 1024;
+/// Caps `/proc/<pid>/mountinfo` reads so mount-heavy hosts still verify peers.
+const MAX_PROC_MOUNTINFO_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_proc_meta(path: &std::path::Path, limit: u64) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn has_child_pid_namespace(status: &str) -> bool {
+    status.lines().any(|line| {
+        line.strip_prefix("NSpid:")
+            .is_some_and(|pids| pids.split_whitespace().count() > 1)
+    })
+}
+
+fn has_flatpak_mount(mountinfo: &str) -> bool {
+    mountinfo
+        .lines()
+        .any(|line| line.split_whitespace().nth(4) == Some("/.flatpak-info"))
+}
+
+fn has_sandbox_cgroup(cgroup: &str) -> bool {
+    cgroup.lines().any(|line| {
+        line.split('/')
+            .any(|segment| segment.starts_with("app-flatpak-") || segment.starts_with("snap."))
+    })
+}
+
+/// Returns whether the process represented by `process` (`/proc/<pid>`) runs
+/// inside a sandbox, returning `fail_closed` when metadata cannot be read.
+pub fn is_sandboxed_at(process: &std::path::Path, fail_closed: bool) -> bool {
+    let Some(status) = read_proc_meta(&process.join("status"), MAX_PROC_META_BYTES) else {
+        return fail_closed;
+    };
+    if has_child_pid_namespace(&status) {
+        return true;
+    }
+    let Some(mountinfo) = read_proc_meta(&process.join("mountinfo"), MAX_PROC_MOUNTINFO_BYTES)
+    else {
+        return fail_closed;
+    };
+    if has_flatpak_mount(&mountinfo) {
+        return true;
+    }
+    let Some(cgroup) = read_proc_meta(&process.join("cgroup"), MAX_PROC_META_BYTES) else {
+        return fail_closed;
+    };
+    if has_sandbox_cgroup(&cgroup) {
+        return true;
+    }
+    matches!(process.join("root").try_exists(), Ok(true))
+        && process
+            .join("root/.flatpak-info")
+            .try_exists()
+            .unwrap_or(fail_closed)
+}
+
+/// Returns whether `pid` runs inside a sandbox, failing closed if unreadable.
+pub fn is_sandboxed_pid(pid: u32) -> bool {
+    is_sandboxed_at(&std::path::Path::new("/proc").join(pid.to_string()), true)
+}
+
+/// Returns whether this process runs inside a sandbox, failing safe (`false`)
+/// if `/proc` is unreadable so peer checks never fail open.
+pub fn is_own_process_sandboxed() -> bool {
+    is_sandboxed_at(
+        &std::path::Path::new("/proc").join(std::process::id().to_string()),
+        false,
+    )
+}
+
+/// Decides whether a D-Bus caller with `peer_pid` is allowed to invoke
+/// privileged VFS supervisor methods.
+pub fn caller_allowed(
+    own_sandboxed: bool,
+    peer_pid: u32,
+    check_sandboxed: impl FnOnce(u32) -> bool,
+) -> bool {
+    if peer_pid == 0 {
+        return false;
+    }
+    if own_sandboxed {
+        return true;
+    }
+    !check_sandboxed(peer_pid)
+}
+
+/// Decides whether a UNIX control-socket peer is allowed to command a FUSE
+/// worker process.
+pub fn control_peer_allowed(
+    own_uid: u32,
+    own_sandboxed: bool,
+    supervisor_pid: Option<u32>,
+    caller_uid: u32,
+    process_id: Option<i32>,
+    check_sandboxed: impl FnOnce(u32) -> bool,
+) -> bool {
+    if caller_uid != own_uid {
+        return false;
+    }
+    let Some(pid) = process_id
+        .and_then(|raw| u32::try_from(raw).ok())
+        .filter(|&pid| pid > 0)
+    else {
+        return false;
+    };
+    if own_sandboxed || supervisor_pid == Some(pid) {
+        return true;
+    }
+    !check_sandboxed(pid)
+}
+
 #[cfg(test)]
 mod tests;

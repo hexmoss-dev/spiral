@@ -506,6 +506,10 @@ impl Supervisor {
         }
     }
 
+    pub(super) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SupervisorState> {
         self.state
             .lock()

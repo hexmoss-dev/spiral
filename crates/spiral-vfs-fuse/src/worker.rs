@@ -25,8 +25,8 @@ use serde::de::DeserializeOwned;
 use spiral_vfs_common::{
     ControlRequest, ControlResponse, Credentials, ExportEntry, IpcError, PromptReply,
     PromptRequest, RemoteUri, SupervisorToWorker, WorkerCapabilities, WorkerMode,
-    WorkerToSupervisor, decode_frame, encode_frame, ensure_private_dir, parse_bootstrap_fd,
-    parse_frame_len, set_cloexec,
+    WorkerToSupervisor, control_peer_allowed, decode_frame, encode_frame, ensure_private_dir,
+    is_own_process_sandboxed, is_sandboxed_pid, parse_bootstrap_fd, parse_frame_len, set_cloexec,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -526,6 +526,8 @@ async fn run_mount_mode<F: WorkerFactory>(
     mut prompts: PromptChannel,
     factory: F,
 ) -> Result<(), WorkerError> {
+    // Capture sandbox state before Landlock restricts /proc access inside the worker.
+    let own_sandboxed = is_own_process_sandboxed();
     let mounted =
         match setup_mount(&uri, paths, sandbox_profile, request, &mut prompts, factory).await {
             Ok(mounted) => mounted,
@@ -546,6 +548,7 @@ async fn run_mount_mode<F: WorkerFactory>(
         &uri,
         mounted.capabilities,
         mounted.fatal_rx,
+        own_sandboxed,
     )
     .await
 }
@@ -660,11 +663,23 @@ async fn serve_until_exit(
     uri: &RemoteUri,
     capabilities: WorkerCapabilities,
     mut fatal_rx: Option<oneshot::Receiver<String>>,
+    own_sandboxed: bool,
 ) -> Result<(), WorkerError> {
     let mut sigterm = signal(SignalKind::terminate()).map_err(WorkerError::Signal)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(WorkerError::Signal)?;
     let mount_id = uri.mount_id();
     let mut already_unmounted = false;
+    #[expect(
+        unsafe_code,
+        reason = "geteuid and getppid are only reached through libc"
+    )]
+    // SAFETY: geteuid and getppid have no preconditions and never fail.
+    let (own_uid, supervisor_pid) = unsafe {
+        (
+            libc::geteuid(),
+            u32::try_from(libc::getppid()).ok().filter(|&pid| pid > 0),
+        )
+    };
 
     loop {
         tokio::select! {
@@ -684,6 +699,24 @@ async fn serve_until_exit(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let allowed = match stream.peer_cred() {
+                            Ok(cred) => control_peer_allowed(
+                                own_uid,
+                                own_sandboxed,
+                                supervisor_pid,
+                                cred.uid(),
+                                cred.pid(),
+                                is_sandboxed_pid,
+                            ),
+                            Err(err) => {
+                                warn!(%err, "failed to read control socket peer credentials");
+                                false
+                            }
+                        };
+                        if !allowed {
+                            warn!("refusing unauthorized control socket peer");
+                            continue;
+                        }
                         if serve_control_client(stream, &mount_id, uri.as_str(), capabilities).await {
                             break;
                         }
