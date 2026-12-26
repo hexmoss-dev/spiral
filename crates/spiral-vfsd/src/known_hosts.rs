@@ -14,6 +14,8 @@ use crate::error::VfsdError;
 const DEFAULT_SSH_PORT: u16 = 22;
 const SALT_LEN: usize = 20;
 const SHA1_BLOCK_LEN: usize = 64;
+/// Ample for thousands of SSH host entries while bounding malformed files.
+pub(crate) const MAX_KNOWN_HOSTS_BYTES: u64 = 4 * 1024 * 1024;
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -163,9 +165,9 @@ fn ensure_ssh_dir(ssh_dir: &Path) -> Result<(), VfsdError> {
 }
 
 fn read_existing_known_hosts(path: &Path) -> Result<Vec<u8>, VfsdError> {
-    let mut file = match OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
@@ -190,12 +192,31 @@ fn read_existing_known_hosts(path: &Path) -> Result<Vec<u8>, VfsdError> {
             ),
         });
     }
+    if meta.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err(VfsdError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("known_hosts exceeds {MAX_KNOWN_HOSTS_BYTES} bytes"),
+            ),
+        });
+    }
     let mut existing = Vec::new();
-    file.read_to_end(&mut existing)
+    file.take(MAX_KNOWN_HOSTS_BYTES.saturating_add(1))
+        .read_to_end(&mut existing)
         .map_err(|source| VfsdError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+    if u64::try_from(existing.len()).unwrap_or(u64::MAX) > MAX_KNOWN_HOSTS_BYTES {
+        return Err(VfsdError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("known_hosts exceeds {MAX_KNOWN_HOSTS_BYTES} bytes"),
+            ),
+        });
+    }
     Ok(existing)
 }
 
