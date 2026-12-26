@@ -74,3 +74,26 @@ fn cached_seccomp_bpf_produces_identical_sealed_memfds() {
     assert_eq!(bytes_a, bytes_b);
     assert_eq!(Some(bytes_a.as_slice()), seccomp_bpf());
 }
+
+#[test]
+fn private_dir_uses_unpredictable_0700_name_despite_seq_collision() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let prefix = "spiral-private-dir-collision";
+    let squatted = std::env::temp_dir().join(format!("{prefix}-{}-0", std::process::id()));
+    let _ = std::fs::remove_dir_all(&squatted);
+    std::fs::create_dir(&squatted).expect("create squatted predictable dir");
+
+    let created = private_dir(prefix);
+    let _ = std::fs::remove_dir_all(&squatted);
+
+    let dir = created.expect("private_dir must succeed despite squatted sequential name");
+    let mode = std::fs::metadata(&dir)
+        .expect("stat private dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(mode, 0o700);
+    assert_ne!(dir, squatted);
+}
