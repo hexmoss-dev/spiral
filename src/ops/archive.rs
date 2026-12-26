@@ -233,7 +233,7 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = crate::ops::walk::remove_tree_writable(&self.0);
     }
 }
 
@@ -363,27 +363,43 @@ fn run_tool(
     Err(Fail::Failed(said))
 }
 
+/// Bounded tool-output channel capacity so noisy extractors apply backpressure.
+const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 256;
+/// Maximum retained bytes per tool output line before discarding until the next delimiter.
+const MAX_TOOL_LINE_BYTES: usize = 16 * 1024;
+
 /// The lines of `output`, read on a thread of their own. 7-Zip redraws its percentage
 /// with backspaces, which end a line here as returns do.
 fn read_lines(mut output: impl Read + Send + 'static) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(TOOL_OUTPUT_CHANNEL_CAPACITY);
     std::thread::spawn(move || {
-        let mut pending = String::new();
+        let mut pending = Vec::new();
+        let mut discarding = false;
         let mut buffer = [0u8; 4096];
         while let Ok(read) = output.read(&mut buffer) {
             if read == 0 {
                 break;
             }
-            pending.push_str(&String::from_utf8_lossy(&buffer[..read]));
-            while let Some(cut) = pending.find(['\r', '\n', '\u{8}']) {
-                let line = pending[..cut].trim().to_owned();
-                pending.drain(..=cut);
-                if !line.is_empty() && tx.send(line).is_err() {
-                    return;
+            for &byte in &buffer[..read] {
+                if matches!(byte, b'\r' | b'\n' | b'\x08') {
+                    discarding = false;
+                    let text = String::from_utf8_lossy(&pending);
+                    let line = text.trim();
+                    if !line.is_empty() && tx.send(line.to_owned()).is_err() {
+                        return;
+                    }
+                    pending.clear();
+                } else if !discarding {
+                    if pending.len() < MAX_TOOL_LINE_BYTES {
+                        pending.push(byte);
+                    } else {
+                        discarding = true;
+                    }
                 }
             }
         }
-        let rest = pending.trim();
+        let text = String::from_utf8_lossy(&pending);
+        let rest = text.trim();
         if !rest.is_empty() {
             let _ = tx.send(rest.to_owned());
         }
@@ -559,7 +575,7 @@ fn extract_one(
     let mut password: Option<Secret> = None;
     loop {
         let reading = match filter {
-            Some(_) => Some(File::open(archive).map_err(|e| Fail::Failed(describe(&e)))?),
+            Some(_) => Some(open_regular_archive(archive).map_err(|e| Fail::Failed(describe(&e)))?),
             None => None,
         };
         let handed = match &reading {
@@ -613,7 +629,7 @@ fn extract_one(
             Err(e) => return Err(e),
         }
         // A wrong password can leave empty or garbled files behind.
-        fs::remove_dir_all(&work.0)
+        crate::ops::walk::remove_tree_writable(&work.0)
             .and_then(|()| fs::create_dir(&work.0))
             .map_err(|e| Fail::Failed(describe(&e)))?;
         // The next attempt starts this archive over, and so does the bar.
@@ -629,6 +645,24 @@ fn extract_one(
         password = Some(answer.flatten().ok_or(Fail::Cancelled)?);
     }
     place(&work.0, dest, &file_name).map_err(|e| Fail::Failed(describe(&e)))
+}
+
+fn open_regular_archive(archive: &Path) -> std::io::Result<File> {
+    use rustix::fs::{FileType, Mode, OFlags};
+
+    let fd = rustix::fs::open(
+        archive,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "archive must be a regular file",
+        ));
+    }
+    Ok(File::from(fd))
 }
 
 fn move_unique(from: &Path, dest: &Path, base: &str, ext: &str) -> std::io::Result<PathBuf> {
@@ -655,7 +689,8 @@ fn place(work: &Path, dest: &Path, file_name: &str) -> std::io::Result<PathBuf> 
     match entries.as_slice() {
         [single] => {
             let entry_name = name(single);
-            let (base, ext) = match entry_name.rfind('.').filter(|&i| i > 0 && single.is_file()) {
+            let is_regular_file = fs::symlink_metadata(single).is_ok_and(|meta| meta.is_file());
+            let (base, ext) = match entry_name.rfind('.').filter(|&i| i > 0 && is_regular_file) {
                 Some(i) => (&entry_name[..i], &entry_name[i..]),
                 None => (entry_name.as_str(), ""),
             };

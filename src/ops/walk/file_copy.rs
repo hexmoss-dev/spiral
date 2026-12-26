@@ -201,17 +201,43 @@ impl Run {
             ));
         }
         let mut input = File::from(input_fd);
-        let target_name = if replace == ReplaceTarget::Fresh {
-            dest_name.to_owned()
+        let (target_name, out_fd) = if replace == ReplaceTarget::Fresh {
+            let fd = rustix::fs::openat(
+                dest_parent,
+                dest_name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?;
+            (dest_name.to_owned(), fd)
         } else {
-            unique_temp_name(".spiral-copy")
+            let mut opened = None;
+            for _ in 0..64 {
+                let candidate = unique_temp_name(".spiral-copy");
+                match rustix::fs::openat(
+                    dest_parent,
+                    &candidate,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                ) {
+                    Ok(fd) => {
+                        opened = Some((candidate, fd));
+                        break;
+                    }
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            opened.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "could not allocate temporary name",
+                )
+            })?
         };
-        let out_fd = rustix::fs::openat(
-            dest_parent,
-            &target_name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )?;
         let mut out = File::from(out_fd);
         let written = (|| {
             let copied = self.copy_contents(&mut input, &mut out, bytes_before, paced)?;

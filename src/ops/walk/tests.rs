@@ -687,3 +687,57 @@ fn finish_paced_tail_clears_range_supported_when_range_write_is_unsupported() {
         "real I/O errors must propagate without clearing support flag"
     );
 }
+
+#[test]
+fn create_file_rejects_fifo_template_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("template.fifo");
+    let target = dir.path().join("out.txt");
+    let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    #[expect(unsafe_code, reason = "mkfifo is only reached through libc")]
+    // SAFETY: `cpath` is a valid NUL-terminated path inside our temporary directory.
+    let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
+
+    let (tx, rx) = mpsc::channel();
+    let target_clone = target.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(create_file(&target_clone, Some(&fifo)));
+    });
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("create_file must not block on FIFO template");
+    assert!(outcome.is_err());
+    assert!(!target.exists());
+}
+
+#[test]
+fn remove_tree_best_effort_removes_readonly_replaced_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim");
+    let nested = victim.join("readonly");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("file.txt"), "hello").unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let parent_fd = rustix::fs::open(
+        dir.path(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    fs_ops::remove_tree_best_effort_at(parent_fd.as_fd(), OsStr::new("victim"));
+    let gone = !victim.exists();
+    if !gone {
+        let _ = fs::set_permissions(&victim, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&nested, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&victim);
+    }
+    assert!(
+        gone,
+        "remove_tree_best_effort_at must clean up read-only subtrees"
+    );
+}
