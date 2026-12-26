@@ -58,6 +58,32 @@ pub fn is_starred(file: &Path) -> bool {
     is_starred_uri(&uri_of_path(file))
 }
 
+/// Returns `(any_starred, any_unstarred)` for `paths` using a single snapshot
+/// lock and early exit once both states are observed.
+pub fn selection_flags(paths: &[PathBuf]) -> (bool, bool) {
+    if paths.is_empty() {
+        return (false, false);
+    }
+    let entries = list().to_vec();
+    if entries.is_empty() {
+        return (false, true);
+    }
+    let starred: std::collections::HashSet<&str> = entries.iter().map(String::as_str).collect();
+    let mut any_starred = false;
+    let mut any_unstarred = false;
+    for path in paths {
+        if starred.contains(uri_of_path(path).as_str()) {
+            any_starred = true;
+        } else {
+            any_unstarred = true;
+        }
+        if any_starred && any_unstarred {
+            break;
+        }
+    }
+    (any_starred, any_unstarred)
+}
+
 pub fn toggle(file: &Path) -> bool {
     let next = !is_starred(file);
     set_starred(file, next);

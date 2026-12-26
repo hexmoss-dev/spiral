@@ -208,16 +208,21 @@ pub fn takes(app: &DesktopEntry, types: &[String], db: &Database) -> bool {
         return false;
     }
     let wanted = app.mime_types();
-    wanted.is_empty()
-        || types.iter().all(|kind| {
-            wanted.iter().any(|want| {
+    if wanted.is_empty() {
+        return true;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    types.iter().all(|kind| {
+        !seen.insert(kind.as_str())
+            || wanted.iter().any(|want| {
                 if let Some(prefix) = want.strip_suffix("/*") {
-                    kind.starts_with(&format!("{prefix}/"))
+                    kind.strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
                 } else {
                     db.is_a(kind, want)
                 }
             })
-        })
+    })
 }
 
 pub fn filter_for_selection(

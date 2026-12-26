@@ -1,6 +1,8 @@
 use super::file_forms::folder_chooser_dialog;
 use super::file_forms::validate_archive_name;
 use super::file_forms::validate_batch_renames;
+use super::item_menu::all_parents_writable;
+use super::item_menu::resolve_selected_entries;
 use super::secondary::tag_tick_foreground;
 use super::*;
 use crate::naming;
@@ -176,4 +178,56 @@ fn tag_dot_tick_foreground_uses_wcag_luminance_for_bright_swatches() {
             "dark swatch {dark} must use white tick ink"
         );
     }
+}
+
+#[test]
+fn all_parents_writable_deduplicates_parent_directory_probes() {
+    let dir_a = PathBuf::from("/tmp/spiral-folder-a");
+    let dir_b = PathBuf::from("/tmp/spiral-folder-b");
+    let mut paths = Vec::with_capacity(50);
+    for idx in 0..25 {
+        paths.push(dir_a.join(format!("file-{idx}.txt")));
+        paths.push(dir_b.join(format!("other-{idx}.txt")));
+    }
+
+    let mut probes = 0_usize;
+    let writable_all = all_parents_writable(&paths, |_| {
+        probes += 1;
+        true
+    });
+    assert!(writable_all);
+    assert_eq!(
+        probes, 2,
+        "each unique parent directory must be probed once"
+    );
+
+    let mut failing_probes = 0_usize;
+    let denied = all_parents_writable(&paths, |dir| {
+        failing_probes += 1;
+        dir != dir_b.as_path()
+    });
+    assert!(!denied);
+    assert_eq!(failing_probes, 2);
+}
+
+#[test]
+fn resolve_selected_entries_preserves_order_and_skips_missing() {
+    let dir = Path::new("/tmp/spiral-select");
+    let visible = vec![
+        test_entry(dir, "a.txt", false),
+        test_entry(dir, "b.txt", false),
+        test_entry(dir, "c.txt", false),
+    ];
+    let paths = vec![
+        dir.join("c.txt"),
+        dir.join("missing.txt"),
+        dir.join("a.txt"),
+    ];
+    let resolved = resolve_selected_entries(&visible, &paths);
+    let names: Vec<&str> = resolved.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, vec!["c.txt", "a.txt"]);
+
+    let single = resolve_selected_entries(&visible, &[dir.join("b.txt")]);
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].name, "b.txt");
 }
