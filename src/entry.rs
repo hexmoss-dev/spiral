@@ -169,6 +169,34 @@ pub fn existing_applications_dir() -> Option<PathBuf> {
     }
 }
 
+/// Snapshot of special folder icons and `~/Applications` path captured once per directory read.
+#[derive(Clone)]
+pub(crate) struct UserDirsSnapshot {
+    applications_dir: PathBuf,
+    icons: HashMap<PathBuf, &'static str>,
+}
+
+impl UserDirsSnapshot {
+    fn is_applications_dir(&self, path: &Path) -> bool {
+        self.applications_dir == path
+    }
+
+    fn user_folder_icon(&self, path: &Path) -> Option<&'static str> {
+        self.icons.get(path).copied()
+    }
+}
+
+/// Captures special folder icons and `~/Applications` once to avoid per-entry env/mutex overhead.
+pub(crate) fn user_dirs_snapshot() -> UserDirsSnapshot {
+    with_user_dirs(|c| UserDirsSnapshot {
+        applications_dir: c
+            .applications_dir
+            .clone()
+            .unwrap_or_else(crate::appimage::applications_dir),
+        icons: c.icons.clone(),
+    })
+}
+
 /// Cached lookup of the special icon for home or an XDG user folder.
 pub fn user_folder_icon(path: &Path) -> Option<&'static str> {
     with_user_dirs(|c| c.icons.get(path).copied())
@@ -361,6 +389,7 @@ pub fn inspect_path_in_dir(
         &db,
         None,
         None,
+        None,
     )
 }
 
@@ -395,6 +424,10 @@ pub(crate) fn resolve_path_meta(path: &Path) -> Option<ResolvedMeta> {
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses per-directory prechecked metadata, xattr flag, MIME database, and user-dir snapshot"
+)]
 pub(crate) fn inspect_dir_entry_prechecked(
     path: &Path,
     parent_writable: bool,
@@ -403,6 +436,7 @@ pub(crate) fn inspect_dir_entry_prechecked(
     db: &MimeDb,
     resolved: Option<ResolvedMeta>,
     known_mime: Option<String>,
+    user_dirs: Option<&UserDirsSnapshot>,
 ) -> Option<FileEntry> {
     inspect_path_inner(
         path,
@@ -412,9 +446,35 @@ pub(crate) fn inspect_dir_entry_prechecked(
         db,
         resolved,
         known_mime,
+        user_dirs,
     )
 }
 
+fn is_path_locked(path: &Path, is_broken_symlink: bool, parent_writable: Option<bool>) -> bool {
+    use rustix::fs::Access;
+
+    if is_broken_symlink {
+        return false;
+    }
+    let may = |p: &Path, access| rustix::fs::access(p, access).is_ok();
+    match parent_writable {
+        Some(true) => !may(path, Access::READ_OK | Access::WRITE_OK),
+        Some(false) => !may(path, Access::READ_OK),
+        None => {
+            if may(path, Access::READ_OK | Access::WRITE_OK) {
+                false
+            } else {
+                !may(path, Access::READ_OK)
+                    || path.parent().is_some_and(|dir| may(dir, Access::WRITE_OK))
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal entry builder taking optional prechecked directory state"
+)]
 fn inspect_path_inner(
     path: &Path,
     parent_writable: Option<bool>,
@@ -423,6 +483,7 @@ fn inspect_path_inner(
     db: &MimeDb,
     resolved: Option<ResolvedMeta>,
     known_mime: Option<String>,
+    user_dirs: Option<&UserDirsSnapshot>,
 ) -> Option<FileEntry> {
     let ResolvedMeta {
         meta,
@@ -441,13 +502,7 @@ fn inspect_path_inner(
     let is_hidden = name.starts_with('.');
     let mode = meta.permissions().mode();
     let is_executable = !is_dir && (mode & 0o111) != 0;
-    let may = |path: &Path, access| rustix::fs::access(path, access).is_ok();
-    let is_locked = !is_broken_symlink
-        && (!may(path, rustix::fs::Access::READ_OK)
-            || (parent_writable.unwrap_or_else(|| {
-                path.parent()
-                    .is_some_and(|dir| may(dir, rustix::fs::Access::WRITE_OK))
-            }) && !may(path, rustix::fs::Access::WRITE_OK)));
+    let is_locked = is_path_locked(path, is_broken_symlink, parent_writable);
 
     let mime_type = resolve_mime_type(
         path,
@@ -458,17 +513,27 @@ fn inspect_path_inner(
         known_mime,
         db,
     );
-    let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, db);
+    let is_apps_dir = is_dir
+        && user_dirs.map_or_else(
+            || crate::appimage::is_applications_dir(path),
+            |s| s.is_applications_dir(path),
+        );
+    let icon_name = icon_for_with(
+        path,
+        is_dir,
+        is_broken_symlink,
+        is_apps_dir,
+        &mime_type,
+        db,
+        user_dirs,
+    );
     let tags = if read_tags {
         crate::tags::read_xattr_unchecked(path)
     } else {
         Vec::new()
     };
-    let is_starred = if crate::starred::is_empty() {
-        false
-    } else {
-        crate::starred::is_starred_uri(&uri_of_path(path))
-    };
+    let is_starred =
+        !crate::starred::is_empty() && crate::starred::is_starred_uri(&uri_of_path(path));
     let thumbnail = is_dir
         .then(|| match dir_xattrs {
             Some(has_xattrs) => crate::custom_icon::of_with_xattrs(path, has_xattrs),
@@ -476,7 +541,7 @@ fn inspect_path_inner(
         })
         .flatten();
 
-    let display_name = if is_dir && crate::appimage::is_applications_dir(path) {
+    let display_name = if is_apps_dir {
         tr!("applications")
     } else {
         name.clone()
@@ -597,14 +662,39 @@ pub fn icon_for(
     mime_type: &str,
     db: &MimeDb,
 ) -> String {
+    let is_apps_dir = is_dir && crate::appimage::is_applications_dir(path);
+    icon_for_with(
+        path,
+        is_dir,
+        is_broken_symlink,
+        is_apps_dir,
+        mime_type,
+        db,
+        None,
+    )
+}
+
+fn icon_for_with(
+    path: &Path,
+    is_dir: bool,
+    is_broken_symlink: bool,
+    is_apps_dir: bool,
+    mime_type: &str,
+    db: &MimeDb,
+    user_dirs: Option<&UserDirsSnapshot>,
+) -> String {
     if is_broken_symlink {
         return "dialog-warning".to_owned();
     }
     if is_dir {
-        if crate::appimage::is_applications_dir(path) {
+        if is_apps_dir {
             return "folder-applications".to_owned();
         }
-        if let Some(special) = user_folder_icon(path) {
+        let special = user_dirs.map_or_else(
+            || user_folder_icon(path),
+            |snapshot| snapshot.user_folder_icon(path),
+        );
+        if let Some(special) = special {
             return special.to_owned();
         }
         return "folder".to_owned();

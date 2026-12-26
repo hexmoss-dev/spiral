@@ -121,6 +121,7 @@ struct DirReadCtx {
     parent_writable: bool,
     check_thumbnails: bool,
     mime_db: std::sync::Arc<meridian_desktop::mime::Database>,
+    user_dirs: entry::UserDirsSnapshot,
     thumb_checks: usize,
 }
 
@@ -137,6 +138,7 @@ impl DirReadCtx {
             parent_writable,
             check_thumbnails,
             mime_db: entry::mime_db(),
+            user_dirs: entry::user_dirs_snapshot(),
             thumb_checks: 0,
         }
     }
@@ -173,6 +175,7 @@ impl DirReadCtx {
             &self.mime_db,
             None,
             None,
+            Some(&self.user_dirs),
         )?;
         if self.count_items
             && entry.is_dir

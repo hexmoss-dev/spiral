@@ -139,9 +139,9 @@ fn content_contains_ascii_stream(
     needle_lower: &[u8],
     cancel: &AtomicBool,
     buf: &mut Vec<u8>,
+    chunk: &mut [u8],
 ) -> bool {
     let overlap = needle_lower.len().saturating_sub(1);
-    let mut chunk = vec![0u8; READ_CHUNK];
     buf.clear();
     let mut matched = false;
     let mut first_chunk = true;
@@ -149,7 +149,7 @@ fn content_contains_ascii_stream(
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
-        match limited.read(&mut chunk) {
+        match limited.read(chunk) {
             Ok(0) => return matched,
             Ok(n) => {
                 let data = &chunk[..n];
@@ -160,7 +160,7 @@ fn content_contains_ascii_stream(
                 if ascii_contains_folded(buf, needle_lower) {
                     matched = true;
                     // Return early once a full 64 KiB sniff chunk has been verified NUL-free.
-                    if !first_chunk || n == READ_CHUNK {
+                    if !first_chunk || n == chunk.len() {
                         return true;
                     }
                 }
@@ -184,6 +184,7 @@ pub(super) fn content_contains_buf(
     needle_lower: &str,
     cancel: &AtomicBool,
     buf: &mut Vec<u8>,
+    chunk: &mut [u8],
 ) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -199,16 +200,15 @@ pub(super) fn content_contains_buf(
     }
     let limited = file.take(CONTENT_LIMIT);
     if needle_lower.is_ascii() {
-        return content_contains_ascii_stream(limited, needle_lower.as_bytes(), cancel, buf);
+        return content_contains_ascii_stream(limited, needle_lower.as_bytes(), cancel, buf, chunk);
     }
     buf.clear();
     let mut limited = limited;
-    let mut chunk = vec![0u8; READ_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
-        match limited.read(&mut chunk) {
+        match limited.read(chunk) {
             Ok(0) => break,
             Ok(n) => {
                 if chunk[..n].contains(&0) {
@@ -233,5 +233,12 @@ pub(super) fn content_contains_buf(
 #[cfg(test)]
 pub(super) fn content_contains(path: &Path, needle_lower: &str) -> bool {
     let mut buf = Vec::new();
-    content_contains_buf(path, needle_lower, &AtomicBool::new(false), &mut buf)
+    let mut chunk = vec![0u8; READ_CHUNK];
+    content_contains_buf(
+        path,
+        needle_lower,
+        &AtomicBool::new(false),
+        &mut buf,
+        &mut chunk,
+    )
 }

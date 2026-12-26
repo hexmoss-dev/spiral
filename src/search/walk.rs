@@ -10,8 +10,8 @@ use meridian_desktop::mime::Database as MimeDb;
 use crate::entry::{self, FileEntry};
 
 use super::matching::{
-    CONTENT_LIMIT, contains_folded_buf, content_contains_buf, matches_kind_with, matches_mime_kind,
-    matches_since,
+    CONTENT_LIMIT, READ_CHUNK, contains_folded_buf, content_contains_buf, matches_kind_with,
+    matches_mime_kind, matches_since,
 };
 use super::{MAX_BATCH_HITS, SearchKind, SearchMatch, SearchQuery};
 
@@ -24,11 +24,13 @@ struct WalkContext<'a> {
     since: Option<Timestamp>,
     read_tags: bool,
     mime_db: Arc<MimeDb>,
+    user_dirs: entry::UserDirsSnapshot,
     xattrs: crate::disks::XattrScope,
     cancel: &'a AtomicBool,
     queue: VecDeque<(PathBuf, usize)>,
     fold_buf: String,
     scratch: Vec<u8>,
+    chunk: Vec<u8>,
 }
 
 /// Walks `root` breadth-first and hands what matches to `found` in
@@ -46,11 +48,13 @@ pub fn run(
         since: query.date.since(),
         read_tags: crate::prefs::use_tags(),
         mime_db: entry::mime_db(),
+        user_dirs: entry::user_dirs_snapshot(),
         xattrs: crate::disks::XattrScope::new(),
         cancel,
         queue: VecDeque::from([(root.to_path_buf(), 0usize)]),
         fold_buf: String::new(),
         scratch: Vec::new(),
+        chunk: Vec::new(),
     };
     while let Some((dir, depth)) = ctx.queue.pop_front() {
         if ctx.cancel.load(Ordering::Relaxed) {
@@ -248,6 +252,7 @@ fn inspect_hit(
         &ctx.mime_db,
         resolved,
         known_mime,
+        Some(&ctx.user_dirs),
     )?;
     if !matches_kind_with(&entry, ctx.query.kind, &ctx.mime_db)
         || !matches_since(entry.modified, ctx.since)
@@ -310,5 +315,14 @@ fn matches_content_candidate(
     {
         return false;
     }
-    content_contains_buf(path, &ctx.needle, ctx.cancel, &mut ctx.scratch)
+    if ctx.chunk.is_empty() {
+        ctx.chunk.resize(READ_CHUNK, 0);
+    }
+    content_contains_buf(
+        path,
+        &ctx.needle,
+        ctx.cancel,
+        &mut ctx.scratch,
+        &mut ctx.chunk,
+    )
 }
