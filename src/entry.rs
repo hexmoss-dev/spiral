@@ -18,6 +18,9 @@ use crate::format::{
 };
 use crate::tr;
 
+/// Upper bound on a `.desktop` file read when resolving launcher metadata.
+const MAX_DESKTOP_ENTRY_BYTES: u64 = 256 * 1024;
+
 static MIME_DB: OnceLock<Arc<MimeDb>> = OnceLock::new();
 
 pub fn mime_db() -> Arc<MimeDb> {
@@ -162,6 +165,7 @@ pub struct FileEntry {
     pub created: Option<Timestamp>,
     pub mime_type: String,
     pub icon_name: String,
+    pub is_launcher_icon: bool,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -200,6 +204,14 @@ impl FileEntry {
 
     /// Icon name fallback chain from most specific to generic for themed icon lookup.
     pub fn icon_names(&self) -> Vec<String> {
+        if self.is_launcher_icon && !self.icon_name.is_empty() {
+            let fallback = if self.icon_name.ends_with("-symbolic") {
+                "application-x-executable"
+            } else {
+                "application-x-executable-symbolic"
+            };
+            return vec![self.icon_name.clone(), fallback.to_owned()];
+        }
         let mut names = Vec::with_capacity(3);
         if !self.icon_name.is_empty() {
             names.push(self.icon_name.clone());
@@ -442,7 +454,7 @@ fn inspect_path_inner(
         })
         .flatten();
 
-    Some(FileEntry {
+    let mut entry = FileEntry {
         path: path.to_path_buf(),
         display_name: name.clone(),
         name,
@@ -458,6 +470,7 @@ fn inspect_path_inner(
         created: meta.created().ok().and_then(system_time_to_timestamp),
         mime_type,
         icon_name,
+        is_launcher_icon: false,
         mode,
         uid: meta.uid(),
         gid: meta.gid(),
@@ -471,7 +484,45 @@ fn inspect_path_inner(
         trash_info: None,
         target_uri: None,
         protocol_tag: None,
-    })
+    };
+    apply_desktop_launcher(&mut entry, &meta);
+    Some(entry)
+}
+
+fn apply_desktop_launcher(entry: &mut FileEntry, meta: &fs::Metadata) {
+    if entry.is_dir
+        || entry.is_broken_symlink
+        || !entry.is_executable
+        || entry.mime_type != "application/x-desktop"
+        || !meta.is_file()
+        || meta.len() > MAX_DESKTOP_ENTRY_BYTES
+        || !crate::disks::is_local_path(&entry.path)
+    {
+        return;
+    }
+    let Some(desktop) = meridian_desktop::DesktopEntry::load(entry.name.clone(), &entry.path)
+    else {
+        return;
+    };
+    if desktop.kind().as_deref() != Some("Application") {
+        return;
+    }
+    if let Some(title) = desktop
+        .locale_string("Name")
+        .filter(|title| !title.trim().is_empty())
+    {
+        entry.display_name = title;
+    }
+    match desktop.icon() {
+        Some(meridian_desktop::entry::Icon::Named(icon)) if !icon.trim().is_empty() => {
+            entry.icon_name = icon;
+            entry.is_launcher_icon = true;
+        }
+        Some(meridian_desktop::entry::Icon::File(icon_path)) if icon_path.is_file() => {
+            entry.thumbnail = Some(icon_path);
+        }
+        _ => {}
+    }
 }
 
 fn system_time_to_timestamp(t: SystemTime) -> Option<Timestamp> {
