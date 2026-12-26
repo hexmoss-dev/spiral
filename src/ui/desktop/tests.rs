@@ -34,7 +34,7 @@ fn a_file_added_takes_a_free_cell_and_the_others_stay_where_they_were() {
     desktop.keep_places(&[a, b, c]);
     let prefs = crate::prefs::desktop();
     let cell = grid_cell(icon_size(&prefs), 0.0);
-    let (area, grid) = grid_on(&output, cell, &prefs);
+    let (area, grid) = grid_on(desktop.surface_size(&output), cell, &prefs);
     let kept = Positions::open(&state.path().join("positions")).kept(
         &output.name,
         true,
@@ -81,7 +81,7 @@ fn icons_dragged_keep_their_places_to_each_other_or_stack_on_another_display() {
             .iter()
             .find(|output| output.name == name)
             .unwrap();
-        let (area, grid) = grid_on(output, cell, &prefs);
+        let (area, grid) = grid_on(desktop.surface_size(output), cell, &prefs);
         let kept = Positions::open(&state.path().join("positions")).kept(
             name,
             name == "HEADLESS-1",
@@ -146,7 +146,11 @@ fn a_file_dropped_from_elsewhere_stands_where_it_was_let_go_once_it_arrives() {
     let a = entry("a");
     desktop.keep_places(std::slice::from_ref(&a));
     let prefs = crate::prefs::desktop();
-    let (area, grid) = grid_on(&output, grid_cell(icon_size(&prefs), 0.0), &prefs);
+    let (area, grid) = grid_on(
+        desktop.surface_size(&output),
+        grid_cell(icon_size(&prefs), 0.0),
+        &prefs,
+    );
     // In the middle of the third cell from the right, second row.
     let size = grid.cell_size();
     let at = grid.at_cells(Point::new(2.0, 1.0));
@@ -184,7 +188,11 @@ fn a_band_chooses_the_icons_it_touches_and_no_others() {
         .collect();
     desktop.keep_places(&entries);
     let prefs = crate::prefs::desktop();
-    let (_, grid) = grid_on(&output, grid_cell(icon_size(&prefs), 0.0), &prefs);
+    let (_, grid) = grid_on(
+        desktop.surface_size(&output),
+        grid_cell(icon_size(&prefs), 0.0),
+        &prefs,
+    );
     let size = grid.cell_size();
     let first = grid.at_cells(Point::new(0.0, 0.0));
     // From left of the column to the middle of its second cell.
@@ -295,6 +303,10 @@ impl meridian_toolkit::surface::Component for DesktopProbe {
     type Message = Message;
 
     fn update(&mut self, message: Self::Message) {
+        if let Message::DesktopSurfaceSized(output, width, height) = message {
+            let _ = self.desktop.set_surface_size(output, width, height);
+            return;
+        }
         self.messages.push(message);
     }
 

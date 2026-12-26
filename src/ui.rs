@@ -559,6 +559,13 @@ impl App for SpiralApp {
                 .desktop
                 .as_mut()
                 .is_some_and(|desktop| desktop.set_behind(output, light)),
+            Message::DesktopSurfaceSized(output, width, height) => {
+                let changed = self.on_desktop_surface_sized(output, width, height);
+                if changed {
+                    self.keep_desktop_places();
+                }
+                changed
+            }
             Message::WindowChanged {
                 win,
                 width,

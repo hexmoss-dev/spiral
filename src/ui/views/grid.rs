@@ -366,49 +366,65 @@ impl GridTiles {
         if let Some(opacity) = entry_opacity(&self.cut, &self.dragging, entry) {
             tile = tile.opacity(opacity);
         }
-        let tile = if alone || (chosen && self.on_wallpaper) {
-            chosen_tile(
-                tile.into(),
-                alone.then_some(cell_h),
-                self.on_wallpaper,
-                self.wallpaper_light,
-                overflowing,
-            )
+        let backing = if self.on_wallpaper && overflowing {
+            TileBacking::WallpaperCard
+        } else if self.on_wallpaper && (chosen || alone) {
+            TileBacking::WallpaperLift {
+                light: self.wallpaper_light,
+            }
+        } else if alone {
+            TileBacking::Window
         } else {
-            tile.into()
+            TileBacking::None
         };
-        tile.align(Align::Center, Align::Start)
-            .key(entry.path.clone())
+        tile_frame(
+            tile.key(entry.path.clone()).into(),
+            alone.then_some(cell_h),
+            backing,
+        )
+        .align(Align::Center, Align::Start)
+        .key(("tile-frame", entry.path.clone()))
     }
 }
 
-/// A chosen tile's backing under its soft accent wash: opaque `paint::WINDOW`
-/// in a file manager window so an expanded name covers tiles below; over the
-/// wallpaper, a frosted floating card (`Tier::Menu`) when an expanded name
-/// overflows onto lower tiles, or a soft translucent lift otherwise.
-pub(crate) fn chosen_tile(
+/// Optional backing card drawn behind a selected or expanded grid/desktop tile.
+#[derive(Clone, Copy)]
+pub(crate) enum TileBacking {
+    None,
+    Window,
+    WallpaperLift { light: bool },
+    WallpaperCard,
+}
+
+/// Stable frame around a grid or desktop tile so selection and single-item
+/// expansion preserve the interactive tile's `NodeId` during touch drags.
+pub(crate) fn tile_frame(
     tile: View<Message>,
     cell_height: Option<f32>,
-    on_wallpaper: bool,
-    wallpaper_light: bool,
-    overflowing: bool,
+    backing: TileBacking,
 ) -> View<Message> {
-    let backing = if on_wallpaper && overflowing {
-        empty().radius(12.0).part(Tier::Menu)
-    } else if on_wallpaper {
-        let lift = if wallpaper_light {
-            [0.0, 0.0, 0.0, 0.06]
-        } else {
-            [1.0, 1.0, 1.0, 0.12]
-        };
-        empty().background(lift).radius(12.0)
-    } else {
-        empty().background(paint::WINDOW).radius(12.0)
+    let backing = match backing {
+        TileBacking::None => None,
+        TileBacking::Window => Some(
+            empty()
+                .background(paint::WINDOW)
+                .radius(12.0)
+                .key("backing"),
+        ),
+        TileBacking::WallpaperCard => Some(empty().radius(12.0).part(Tier::Menu).key("backing")),
+        TileBacking::WallpaperLift { light } => {
+            let lift = if light {
+                [0.0, 0.0, 0.0, 0.06]
+            } else {
+                [1.0, 1.0, 1.0, 0.12]
+            };
+            Some(empty().background(lift).radius(12.0).key("backing"))
+        }
     };
-    let tile = overlay![backing, tile.align(Align::Fill, Align::Start)];
+    let frame = overlay![..backing, tile.align(Align::Fill, Align::Start)];
     match cell_height {
-        Some(height) => tile.visible_height(height).input_overflow().into(),
-        None => tile.into(),
+        Some(height) => frame.visible_height(height).input_overflow().into(),
+        None => frame.into(),
     }
 }
 
