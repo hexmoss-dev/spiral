@@ -54,6 +54,11 @@ pub(crate) fn classify_dir_fd(
     Some((dev, paced))
 }
 
+/// Covers kernel `/proc/self/mountinfo` tables with thousands of mounts.
+const MAX_MOUNTINFO_BYTES: u64 = 4 * 1024 * 1024;
+/// Covers 4 KiB, 16 KiB, and 64 KiB Linux kernel sysfs page sizes.
+const MAX_SYSFS_ATTR_BYTES: u64 = 64 * 1024;
+
 fn detect_paced_fd(fd: BorrowedFd<'_>, dev: u64) -> bool {
     let Ok(statfs) = rustix::fs::fstatfs(fd) else {
         return false;
@@ -68,7 +73,11 @@ fn detect_paced_fd(fd: BorrowedFd<'_>, dev: u64) -> bool {
     }
     let major = libc::major(dev);
     let minor = libc::minor(dev);
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok();
+    let mountinfo = spiral_vfs_common::read_to_string_bounded(
+        Path::new("/proc/self/mountinfo"),
+        MAX_MOUNTINFO_BYTES,
+    )
+    .ok();
     let mount_entry = mountinfo
         .as_deref()
         .and_then(|text| mount_info_for_dev(text, major, minor));
@@ -218,12 +227,20 @@ fn is_removable_node(node: &Path) -> bool {
 }
 
 fn read_removable_flag(node: &Path) -> bool {
-    let direct = fs::read_to_string(node.join("removable")).ok();
+    let direct =
+        spiral_vfs_common::read_to_string_bounded(&node.join("removable"), MAX_SYSFS_ATTR_BYTES)
+            .ok();
     if direct.as_deref().map(str::trim) == Some("1") {
         return true;
     }
     node.parent()
-        .and_then(|parent| fs::read_to_string(parent.join("removable")).ok())
+        .and_then(|parent| {
+            spiral_vfs_common::read_to_string_bounded(
+                &parent.join("removable"),
+                MAX_SYSFS_ATTR_BYTES,
+            )
+            .ok()
+        })
         .as_deref()
         .map(str::trim)
         == Some("1")
@@ -246,7 +263,8 @@ fn has_external_bus_component(path: &Path) -> bool {
 }
 
 fn read_dev_numbers(node: &Path) -> Option<(u32, u32)> {
-    let raw = fs::read_to_string(node.join("dev")).ok()?;
+    let raw =
+        spiral_vfs_common::read_to_string_bounded(&node.join("dev"), MAX_SYSFS_ATTR_BYTES).ok()?;
     let (maj, min) = raw.trim().split_once(':')?;
     Some((maj.parse().ok()?, min.parse().ok()?))
 }

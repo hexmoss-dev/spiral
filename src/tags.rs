@@ -15,6 +15,8 @@ use crate::lines::Lines;
 
 const XATTR_NAME: &str = "user.xdg.tags";
 const XATTR_NAME_C: &CStr = c"user.xdg.tags";
+/// Holds ~100k tagged file URI index lines while bounding corrupted files.
+const MAX_TAG_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub const COLORS: [&str; 7] = ["red", "orange", "yellow", "green", "blue", "purple", "gray"];
 pub const MAX: usize = 7;
@@ -176,7 +178,8 @@ fn index_path() -> PathBuf {
 }
 
 fn load_index() -> Lines {
-    let text = std::fs::read_to_string(index_path()).unwrap_or_default();
+    let text = spiral_vfs_common::read_to_string_bounded(&index_path(), MAX_TAG_INDEX_BYTES)
+        .unwrap_or_default();
     Lines::new(
         text.lines()
             .filter(|l| !l.is_empty())

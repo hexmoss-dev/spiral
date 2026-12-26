@@ -16,6 +16,8 @@ pub enum Place {
 
 const SPECIAL_GROUP: &str = " special";
 const DISPLAY: &str = "display ";
+/// Bounds persisted desktop icon coordinate tables across displays and resolutions.
+const MAX_POSITIONS_BYTES: u64 = 4 * 1024 * 1024;
 
 pub struct Positions {
     path: PathBuf,
@@ -28,7 +30,7 @@ impl Positions {
     }
 
     pub fn open(path: &Path) -> Self {
-        let groups = match std::fs::read_to_string(path) {
+        let groups = match spiral_vfs_common::read_to_string_bounded(path, MAX_POSITIONS_BYTES) {
             Ok(text) => parse_ini(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => {

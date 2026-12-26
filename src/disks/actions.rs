@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use meridian_drives::{
@@ -68,6 +67,9 @@ pub async fn mount_device(object_path: &str) -> Result<PathBuf, MountError> {
         .map_err(|err| MountError::Drive(err.to_string()))
 }
 
+/// Single `/proc/<pid>/comm` process name fits within one memory page.
+const MAX_PROC_COMM_BYTES: u64 = 4 * 1024;
+
 pub(super) fn resolve_holder_names(pids: Vec<u32>) -> Vec<String> {
     let own = std::process::id();
     let mut names = Vec::new();
@@ -75,7 +77,10 @@ pub(super) fn resolve_holder_names(pids: Vec<u32>) -> Vec<String> {
         let name = if pid == own {
             "Spiral".to_owned()
         } else {
-            let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            let comm_path = std::path::PathBuf::from(format!("/proc/{pid}/comm"));
+            let Ok(raw) =
+                spiral_vfs_common::read_to_string_bounded(&comm_path, MAX_PROC_COMM_BYTES)
+            else {
                 continue;
             };
             raw.trim().to_owned()

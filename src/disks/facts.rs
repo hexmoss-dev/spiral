@@ -18,10 +18,19 @@ pub struct OsSummary {
     pub pretty_os: String,
 }
 
+/// System identification files (`/etc/os-release`, `/etc/hostname`, `/etc/machine-info`) are small key-value texts.
+const MAX_OS_INFO_BYTES: u64 = 64 * 1024;
+
 pub fn os_summary() -> OsSummary {
-    let os_release = fs::read_to_string("/etc/os-release")
-        .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
-        .unwrap_or_default();
+    let os_release =
+        spiral_vfs_common::read_to_string_bounded(Path::new("/etc/os-release"), MAX_OS_INFO_BYTES)
+            .or_else(|_| {
+                spiral_vfs_common::read_to_string_bounded(
+                    Path::new("/usr/lib/os-release"),
+                    MAX_OS_INFO_BYTES,
+                )
+            })
+            .unwrap_or_default();
     let mut pretty_os = "Linux".to_owned();
     for line in os_release.lines() {
         if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
@@ -31,21 +40,24 @@ pub fn os_summary() -> OsSummary {
             }
         }
     }
-    let hostname = fs::read_to_string("/etc/machine-info")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("PRETTY_HOSTNAME="))
-                .map(|v| v.trim_matches('"').trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-        .or_else(|| {
-            fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| tr!("computer"));
+    let hostname = spiral_vfs_common::read_to_string_bounded(
+        Path::new("/etc/machine-info"),
+        MAX_OS_INFO_BYTES,
+    )
+    .ok()
+    .and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("PRETTY_HOSTNAME="))
+            .map(|v| v.trim_matches('"').trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+    .or_else(|| {
+        spiral_vfs_common::read_to_string_bounded(Path::new("/etc/hostname"), MAX_OS_INFO_BYTES)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or_else(|| tr!("computer"));
     OsSummary {
         logo: system_logo(&os_release),
         hostname,

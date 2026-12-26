@@ -14,6 +14,9 @@ use percent_encoding::percent_decode_str;
 
 use crate::entry::{self, FileEntry};
 
+/// Single `.trashinfo` files only carry a `Path=` and `DeletionDate=` line.
+const MAX_TRASHINFO_BYTES: u64 = 64 * 1024;
+
 pub fn folders() -> Vec<PathBuf> {
     mtrash::folders(&mtrash::drive_tops())
 }
@@ -251,7 +254,7 @@ fn parse_trashinfo(
     info_path: &Path,
     drive_top: Option<&Path>,
 ) -> (Option<PathBuf>, Option<Timestamp>) {
-    let Ok(text) = fs::read_to_string(info_path) else {
+    let Ok(text) = spiral_vfs_common::read_to_string_bounded(info_path, MAX_TRASHINFO_BYTES) else {
         return (None, None);
     };
     let mut original = None;

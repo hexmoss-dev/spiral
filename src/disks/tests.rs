@@ -1287,3 +1287,28 @@ fn remote_space_flag_skips_statvfs_on_network_mounts_when_false() {
     assert_eq!(net_dev.free_bytes, None);
     assert_eq!(net_dev.total_bytes, None);
 }
+
+#[test]
+fn mtp_sysfs_discovery_handles_64k_page_size_attributes() {
+    let dir = tempfile::Builder::new()
+        .prefix("spiral-sysfs-page-")
+        .tempdir()
+        .unwrap();
+    let iface = dir.path().join("1-1:1.0");
+    fs::create_dir_all(&iface).unwrap();
+
+    // Linux sysfs reports st_size = PAGE_SIZE (16 KiB or 64 KiB on non-4K ARM64 kernels).
+    let mut padded_class = b"06\n".to_vec();
+    padded_class.resize(64 * 1024, b' ');
+    fs::write(iface.join("bInterfaceClass"), &padded_class).unwrap();
+    let mut padded_sub = b"01\n".to_vec();
+    padded_sub.resize(16 * 1024, b' ');
+    fs::write(iface.join("bInterfaceSubClass"), &padded_sub).unwrap();
+    fs::write(iface.join("bInterfaceProtocol"), "01\n").unwrap();
+
+    assert!(discovery::has_connected_mtp_usb_in(dir.path()));
+
+    padded_class.push(b' ');
+    fs::write(iface.join("bInterfaceClass"), &padded_class).unwrap();
+    assert!(!discovery::has_connected_mtp_usb_in(dir.path()));
+}

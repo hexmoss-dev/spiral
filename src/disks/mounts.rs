@@ -28,9 +28,17 @@ impl Mount {
     }
 }
 
+/// Covers `/proc/self/mounts` and `/etc/fstab` tables with thousands of mounts.
+const MAX_MOUNT_TABLE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_proc_mounts() -> Option<String> {
+    spiral_vfs_common::read_to_string_bounded(Path::new("/proc/self/mounts"), MAX_MOUNT_TABLE_BYTES)
+        .ok()
+}
+
 /// The mount `path` is under: the one mounted deepest of those it is in.
 pub fn mount_of(path: &Path) -> Option<Mount> {
-    mount_in(&fs::read_to_string("/proc/self/mounts").ok()?, path)
+    mount_in(&read_proc_mounts()?, path)
 }
 
 /// The mount `path` is under in the mount table `mounts`.
@@ -112,7 +120,7 @@ pub(crate) fn is_managed_path(path: &Path) -> bool {
     if root.as_deref().is_some_and(|r| is_path_within(path, r)) {
         return true;
     }
-    let mounts = fs::read_to_string("/proc/self/mounts").ok();
+    let mounts = read_proc_mounts();
     is_managed_path_with(path, mounts.as_deref(), None)
 }
 
@@ -202,7 +210,7 @@ pub(crate) fn is_local_path(path: &Path) -> bool {
             Err(_) => std::borrow::Cow::Borrowed(path),
         }
     };
-    let mounts = fs::read_to_string("/proc/self/mounts").ok();
+    let mounts = read_proc_mounts();
     is_local_following_links(&abs, mounts.as_deref(), root.as_deref(), |target| {
         fs::read_link(target)
     })
@@ -227,7 +235,7 @@ pub(crate) struct XattrScope {
 impl XattrScope {
     pub(crate) fn new() -> Self {
         Self {
-            mounts: fs::read_to_string("/proc/self/mounts").ok(),
+            mounts: read_proc_mounts(),
             managed_root: managed_mount_root(),
             cwd: std::env::current_dir().ok(),
             by_dev: HashMap::new(),
@@ -296,7 +304,7 @@ pub(super) fn should_empty_trash_on_unmount_with(
 
 pub(super) fn should_empty_trash_on_unmount(device: &DiskDevice) -> bool {
     let root = managed_mount_root();
-    let mounts = fs::read_to_string("/proc/self/mounts").ok();
+    let mounts = read_proc_mounts();
     should_empty_trash_on_unmount_with(device, mounts.as_deref(), root.as_deref())
 }
 
@@ -308,7 +316,7 @@ pub(super) struct ProcMount {
 }
 
 pub(super) fn parse_proc_mounts() -> Vec<ProcMount> {
-    let Ok(text) = fs::read_to_string("/proc/self/mounts") else {
+    let Some(text) = read_proc_mounts() else {
         return Vec::new();
     };
     text.lines()
@@ -398,7 +406,11 @@ impl Places {
         Self {
             home: meridian_dirs::home(),
             user: user_name(),
-            fstab: fs::read_to_string("/etc/fstab").unwrap_or_default(),
+            fstab: spiral_vfs_common::read_to_string_bounded(
+                Path::new("/etc/fstab"),
+                MAX_MOUNT_TABLE_BYTES,
+            )
+            .unwrap_or_default(),
         }
     }
 

@@ -428,3 +428,22 @@ fn stamp_replaces_png_atomically_with_private_permissions() {
     let mode = fs::metadata(&png).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+fn stamp_ignores_preexisting_predictable_temp_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("thumb.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0x77, 0x88, 0x99, 0xff]))
+        .save(&png)
+        .unwrap();
+    let predictable = dir
+        .path()
+        .join(format!(".spiral-tmp-{}-0.stamp.png", std::process::id()));
+    fs::write(&predictable, b"squatter").unwrap();
+
+    assert!(
+        stamp(&png, "file:///x.png", 101),
+        "stamp must not fail when a predictable temp name already exists"
+    );
+    assert_eq!(thumb_mtime(&png), Some(101));
+}
