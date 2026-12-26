@@ -1312,3 +1312,17 @@ fn mtp_sysfs_discovery_handles_64k_page_size_attributes() {
     fs::write(iface.join("bInterfaceClass"), &padded_class).unwrap();
     assert!(!discovery::has_connected_mtp_usb_in(dir.path()));
 }
+
+#[test]
+fn unmount_command_redirects_stdio_to_dev_null() {
+    let status = actions::unmount_command("sh")
+        .args([
+            "-c",
+            "test \"$(readlink /proc/$$/fd/0)\" = /dev/null && \
+             test \"$(readlink /proc/$$/fd/1)\" = /dev/null && \
+             test \"$(readlink /proc/$$/fd/2)\" = /dev/null",
+        ])
+        .status()
+        .expect("run sh");
+    assert!(status.success(), "unmount_command must null all stdio fds");
+}

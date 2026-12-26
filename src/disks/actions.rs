@@ -186,6 +186,14 @@ pub async fn lock_device(device: &DiskDevice, force: bool) -> Result<(), Unmount
     }
 }
 
+pub(super) fn unmount_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
 async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, UnmountError> {
     let Some(mp) = device.mount_point.clone() else {
         return Err(UnmountError::Failed(tr!("device-is-not-mounted")));
@@ -193,7 +201,7 @@ async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, Unmount
     let is_fuse = device.fs_type.starts_with("fuse.");
     blocking::unblock(move || {
         let fuse_ok = is_fuse
-            && std::process::Command::new("fusermount3")
+            && unmount_command("fusermount3")
                 .arg("-u")
                 .arg(&mp)
                 .status()
@@ -201,7 +209,7 @@ async fn unmount_fallback(device: &DiskDevice) -> Result<UnmountOutcome, Unmount
         if fuse_ok {
             return Ok(UnmountOutcome::Unmounted);
         }
-        let status = std::process::Command::new("umount")
+        let status = unmount_command("umount")
             .arg(&mp)
             .status()
             .map_err(|e| UnmountError::Failed(e.to_string()))?;
