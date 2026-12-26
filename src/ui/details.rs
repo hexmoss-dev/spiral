@@ -1,14 +1,20 @@
 //! Right info sidebar (Details panel, toggled with F8).
 
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
-    Align, Axis, Font, Insets, Paint, Role, Spring, View, Widget, WidgetAccess, WidgetInput,
-    WidgetLayout, WidgetLook, WidgetMotion, button, column, empty, fitted_picture, icon_button,
-    label, overlay, row, scroll, swatch, themed_icon, wrap_box,
+    Align, Axis, Density, Font, Insets, Paint, Role, Selection, Spring, View, Widget, WidgetAccess,
+    WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, column, empty, fitted_picture,
+    icon_button, label, memo, overlay, row, scroll, swatch, themed_icon, wrap_box,
 };
 
 use crate::entry::FileEntry;
+use crate::location::Location;
+use crate::metadata::Facts;
 use crate::tags;
 use crate::ui::state::{Message, WindowId, WindowState};
 
@@ -16,28 +22,98 @@ use crate::ui::state::{Message, WindowId, WindowState};
 /// several files is half that.
 const ICON: f32 = 128.0;
 
+struct OpenDetailsKey {
+    win_id: WindowId,
+    location: Location,
+    entries: Rc<Vec<FileEntry>>,
+    selection: Rc<Selection>,
+    details_path: Option<PathBuf>,
+    details_facts: Option<Arc<Facts>>,
+    thumb_gen: u64,
+    thumbnails: crate::thumbnails::ThumbnailStore,
+    prefs_gen: u64,
+    icon_gen: u64,
+    clock_24h: bool,
+    density: Density,
+}
+
+impl PartialEq for OpenDetailsKey {
+    fn eq(&self, other: &Self) -> bool {
+        let facts_eq = match (&self.details_facts, &other.details_facts) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.win_id == other.win_id
+            && self.location == other.location
+            && Rc::ptr_eq(&self.entries, &other.entries)
+            && Rc::ptr_eq(&self.selection, &other.selection)
+            && self.details_path == other.details_path
+            && facts_eq
+            && self.thumb_gen == other.thumb_gen
+            && self.prefs_gen == other.prefs_gen
+            && self.icon_gen == other.icon_gen
+            && self.clock_24h == other.clock_24h
+            && self.density == other.density
+    }
+}
+
+#[derive(PartialEq)]
+enum DetailsKey {
+    Closed,
+    Open(Box<OpenDetailsKey>),
+}
+
 pub fn build(
     win: &WindowState,
     thumbnails: &crate::thumbnails::ThumbnailStore,
     clock_24h: bool,
 ) -> View<Message> {
-    let win_id = win.id;
+    if !win.details_visible {
+        return memo(DetailsKey::Closed, render_details);
+    }
     let pane = win.pane();
-    let selected = pane.selected_entries();
+    let key = DetailsKey::Open(Box::new(OpenDetailsKey {
+        win_id: win.id,
+        location: pane.location.clone(),
+        entries: pane.visible_entries_rc(),
+        selection: Rc::clone(&pane.selection),
+        details_path: win.details_path.clone(),
+        details_facts: win.details_facts.clone(),
+        thumb_gen: pane.thumb_gen,
+        thumbnails: thumbnails.clone(),
+        prefs_gen: crate::prefs::generation(),
+        icon_gen: crate::custom_icon::generation(),
+        clock_24h,
+        density: meridian_toolkit::density(),
+    }));
+    memo(key, render_details)
+}
+
+fn render_details(key: &DetailsKey) -> View<Message> {
+    let DetailsKey::Open(key) = key else {
+        return empty();
+    };
+    let win_id = key.win_id;
+    let selected: Vec<&FileEntry> = key
+        .selection
+        .chosen()
+        .filter_map(|i| key.entries.get(i))
+        .collect();
 
     let content: View<Message> = match selected.as_slice() {
-        [] => folder_summary(pane),
+        [] => folder_summary(&key.location, &key.entries),
         [entry] => single_entry(
             win_id,
             entry,
-            thumbnails,
-            win.details_facts.as_deref(),
-            clock_24h,
+            &key.thumbnails,
+            key.details_facts.as_deref(),
+            key.clock_24h,
         ),
         many => multi_summary(many),
     };
 
-    let has_props = !selected.is_empty() || pane.location.as_path().is_some();
+    let has_props = !selected.is_empty() || key.location.as_path().is_some();
     let props_footer = has_props.then(|| {
         column![
             divider(),
@@ -56,22 +132,18 @@ pub fn build(
     .into()
 }
 
-fn folder_summary(pane: &crate::ui::state::PaneState) -> View<Message> {
+fn folder_summary(location: &Location, entries: &[FileEntry]) -> View<Message> {
     // The Computer page lists drives, not files: its name is all there is
     // to say of it.
-    let counted = pane.location != crate::location::Location::Computer;
-    let entries = pane.visible_entries();
+    let counted = *location != Location::Computer;
     let count = entries.len() as u32;
     let count_text = tr!("count-item", count = count);
     let total_size: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
 
     column![
-        themed_icon(
-            [pane.location.icon_name().to_owned(), "folder".to_owned()],
-            ICON
-        )
-        .align(Align::Center, Align::Start),
-        label(pane.location.display_name())
+        themed_icon([location.icon_name().to_owned(), "folder".to_owned()], ICON)
+            .align(Align::Center, Align::Start),
+        label(location.display_name())
             .font(Font::TITLE)
             .wrap()
             .centered()
