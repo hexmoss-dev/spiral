@@ -158,6 +158,7 @@ pub enum WindowDialog {
         sources: Vec<PathBuf>,
         current: PathBuf,
         entries: Vec<FileEntry>,
+        error: Option<String>,
         selected: Option<usize>,
         loading: bool,
         generation: u64,

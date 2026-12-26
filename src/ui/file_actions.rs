@@ -615,7 +615,10 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
         }
-        crate::launch::open_with_entry(entry, paths);
+        let sender = self.sender.clone();
+        crate::launch::open_with_entry(entry, paths, move |err| {
+            sender.send(Message::ShowToast(wid, err));
+        });
     }
 
     pub(super) fn on_create_from_template(&mut self, wid: WindowId, template: PathBuf) {

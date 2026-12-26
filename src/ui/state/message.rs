@@ -482,6 +482,7 @@ pub enum Message {
         generation: u64,
         dir: PathBuf,
         entries: Vec<FileEntry>,
+        error: Option<String>,
     },
     FolderChooserSelect(WindowId, usize),
     ConfirmFolderChooser(WindowId),

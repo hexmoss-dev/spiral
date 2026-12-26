@@ -140,6 +140,7 @@ fn folder_chooser_rows_follow_density_tiers() {
                     Choosing::CopyTo,
                     Path::new("/tmp"),
                     &entries,
+                    None,
                     Some(0),
                     false,
                 )

@@ -478,10 +478,19 @@ fn build_dialog(
             purpose,
             current,
             entries,
+            error,
             selected,
             loading,
             ..
-        } => folder_chooser_dialog(win_id, *purpose, current, entries, *selected, *loading),
+        } => folder_chooser_dialog(
+            win_id,
+            *purpose,
+            current,
+            entries,
+            error.as_deref(),
+            *selected,
+            *loading,
+        ),
         _ => build_secondary_dialog(win_id, dlg),
     }
 }

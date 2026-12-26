@@ -78,6 +78,7 @@ pub fn open_with_default_async(
         };
         if let Err(err) = launch(&app, &[target], &opts).await {
             tracing::warn!("failed to open with {}: {err}", app.id());
+            on_error(format!("{}: {err}", tr!("file-operation-failed")));
         }
     })
     .detach();
@@ -108,7 +109,11 @@ pub fn open_with_default(path: &Path) -> Result<(), LaunchError> {
 }
 
 /// Open files with a specific desktop entry.
-pub fn open_with_entry(app: DesktopEntry, paths: Vec<PathBuf>) {
+pub fn open_with_entry(
+    app: DesktopEntry,
+    paths: Vec<PathBuf>,
+    on_error: impl FnOnce(String) + 'static,
+) {
     let targets: Vec<Target> = paths.into_iter().map(Target::Path).collect();
     meridian_loop::Task::start(async move {
         let term = blocking::unblock(|| {
@@ -122,6 +127,7 @@ pub fn open_with_entry(app: DesktopEntry, paths: Vec<PathBuf>) {
         };
         if let Err(err) = launch(&app, &targets, &opts).await {
             tracing::warn!("failed to launch {}: {err}", app.id());
+            on_error(format!("{}: {err}", tr!("file-operation-failed")));
         }
     })
     .detach();
@@ -140,7 +146,7 @@ pub fn run_program(path: &Path) -> Result<(), LaunchError> {
         if let Some(entry) = DesktopEntry::load(id, path)
             && entry.kind().as_deref() == Some("Application")
         {
-            open_with_entry(entry, Vec::new());
+            open_with_entry(entry, Vec::new(), |_| {});
             return Ok(());
         }
     }
