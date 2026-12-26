@@ -70,6 +70,8 @@ pub struct Displays {
 const HOMES: &str = "homes";
 const SPECIAL_HOMES: &str = "homes special";
 const DISPLAY: &str = "display ";
+/// Bounds persisted monitor records and desktop icon display assignments.
+const MAX_DISPLAYS_BYTES: u64 = 1024 * 1024;
 
 impl Displays {
     pub fn default_path() -> PathBuf {
@@ -77,7 +79,7 @@ impl Displays {
     }
 
     pub fn open(path: &Path) -> Self {
-        let groups = match std::fs::read_to_string(path) {
+        let groups = match spiral_vfs_common::read_to_string_bounded(path, MAX_DISPLAYS_BYTES) {
             Ok(text) => parse_ini(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => {

@@ -272,26 +272,38 @@ pub(super) fn has_connected_mtp_usb_in(root: &Path) -> bool {
     })
 }
 
+/// Covers 4 KiB, 16 KiB, and 64 KiB Linux kernel sysfs page sizes.
+const MAX_SYSFS_ATTR_BYTES: u64 = 64 * 1024;
+
 fn is_probable_mtp_sysfs_interface(path: &Path) -> bool {
-    let Ok(class_raw) = fs::read_to_string(path.join("bInterfaceClass")) else {
+    let Ok(class_raw) = spiral_vfs_common::read_to_string_bounded(
+        &path.join("bInterfaceClass"),
+        MAX_SYSFS_ATTR_BYTES,
+    ) else {
         return false;
     };
     let Ok(class) = u8::from_str_radix(class_raw.trim(), 16) else {
         return false;
     };
     if class == 0x06 {
-        let sub = fs::read_to_string(path.join("bInterfaceSubClass"))
-            .ok()
-            .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
-        let proto = fs::read_to_string(path.join("bInterfaceProtocol"))
-            .ok()
-            .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
+        let sub = spiral_vfs_common::read_to_string_bounded(
+            &path.join("bInterfaceSubClass"),
+            MAX_SYSFS_ATTR_BYTES,
+        )
+        .ok()
+        .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
+        let proto = spiral_vfs_common::read_to_string_bounded(
+            &path.join("bInterfaceProtocol"),
+            MAX_SYSFS_ATTR_BYTES,
+        )
+        .ok()
+        .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
         if sub == Some(0x01) && proto == Some(0x01) {
             return true;
         }
     }
     matches!(class, 0x06 | 0xff)
-        && fs::read_to_string(path.join("interface"))
+        && spiral_vfs_common::read_to_string_bounded(&path.join("interface"), MAX_SYSFS_ATTR_BYTES)
             .is_ok_and(|label| label.to_ascii_lowercase().contains("mtp"))
 }
 

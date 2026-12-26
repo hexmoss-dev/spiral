@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use meridian_desktop::exec::path_of_uri;
 
+/// Bounds `recently-used.xbel` parsing even on long-lived desktops.
+const MAX_XBEL_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct RecentItem {
     pub path: PathBuf,
@@ -14,7 +17,7 @@ pub struct RecentItem {
 /// Local files from `recently-used.xbel`, most recent first.
 pub fn list() -> Vec<RecentItem> {
     let xbel = meridian_dirs::data_home().join("recently-used.xbel");
-    let Ok(text) = std::fs::read_to_string(&xbel) else {
+    let Ok(text) = spiral_vfs_common::read_to_string_bounded(&xbel, MAX_XBEL_BYTES) else {
         return Vec::new();
     };
     parse_xbel(&text)

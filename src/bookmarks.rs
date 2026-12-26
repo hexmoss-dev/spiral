@@ -8,6 +8,9 @@ use crate::location::Location;
 
 pub type Entry = (Location, Option<String>);
 
+/// Ample for thousands of sidebar bookmark entries while bounding malformed files.
+const MAX_BOOKMARKS_BYTES: u64 = 1024 * 1024;
+
 #[cfg(not(test))]
 pub fn path() -> PathBuf {
     meridian_dirs::config_home()
@@ -46,7 +49,7 @@ pub fn load() -> Vec<Entry> {
 }
 
 fn read() -> Vec<Entry> {
-    std::fs::read_to_string(path())
+    spiral_vfs_common::read_to_string_bounded(&path(), MAX_BOOKMARKS_BYTES)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| {

@@ -177,6 +177,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 syntect.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -188,7 +189,6 @@ zbus.workspace = true
 [dev-dependencies]
 fluent-syntax = "0.12"
 meridian-toolkit = { version = "0.9.0", features = ["testing"] }
-tempfile = "3.27"
 
 [lints]
 workspace = true

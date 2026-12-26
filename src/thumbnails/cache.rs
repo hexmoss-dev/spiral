@@ -1,11 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 use md5::{Digest, Md5};
-
-use super::SEQ;
 
 /// The eight bytes every PNG starts with.
 pub(super) const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -119,21 +116,18 @@ pub(super) fn remember_failure(uri: &str, mtime: u64) {
     if encoded.is_ok()
         && let Some(note) = with_text(&blank, uri, mtime)
     {
-        let _ = replace_private(&png, "fail.png", &note);
+        let _ = replace_private(&png, &note);
     }
 }
 
-fn replace_private(target: &Path, suffix: &str, bytes: &[u8]) -> bool {
+fn replace_private(target: &Path, bytes: &[u8]) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".spiral-tmp-{}-{seq}.{suffix}", std::process::id()));
-    if write_new(&tmp, bytes) && fs::rename(&tmp, target).is_ok() {
-        return true;
-    }
-    let _ = fs::remove_file(&tmp);
-    false
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) else {
+        return false;
+    };
+    std::io::Write::write_all(temp.as_file_mut(), bytes).is_ok() && temp.persist(target).is_ok()
 }
 
 /// Whether `png` is a thumbnail carrying the `Thumb::MTime` of a file last changed at
@@ -181,7 +175,7 @@ pub(super) fn thumb_mtime(png: &Path) -> Option<u64> {
 pub(super) fn stamp(png: &Path, uri: &str, mtime: u64) -> bool {
     crate::sandbox::read_output(png, MAX_STAMP_PNG_BYTES)
         .and_then(|bytes| with_text(&bytes, uri, mtime))
-        .is_some_and(|stamped| replace_private(png, "stamp.png", &stamped))
+        .is_some_and(|stamped| replace_private(png, &stamped))
 }
 
 /// `bytes` with the two text chunks put in after the header, or None if it does not begin

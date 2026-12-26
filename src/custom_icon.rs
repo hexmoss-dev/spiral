@@ -446,6 +446,9 @@ struct KeptState {
     trashed: Vec<(String, String)>,
 }
 
+/// Bounds the custom folder icon fallback index to tens of thousands of URI pairs.
+const MAX_CUSTOM_ICONS_BYTES: u64 = 16 * 1024 * 1024;
+
 impl Kept {
     fn new(file: PathBuf) -> Self {
         Self {
@@ -469,7 +472,9 @@ impl Kept {
                 .and_then(|meta| meta.modified())
                 .ok();
             if written != state.read_at {
-                let text = std::fs::read_to_string(&self.file).unwrap_or_default();
+                let text =
+                    spiral_vfs_common::read_to_string_bounded(&self.file, MAX_CUSTOM_ICONS_BYTES)
+                        .unwrap_or_default();
                 state.icons = (text.lines())
                     .filter_map(|line| line.split_once('\t'))
                     .map(|(folder, picture)| (folder.to_owned(), picture.to_owned()))

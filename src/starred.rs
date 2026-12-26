@@ -7,6 +7,9 @@ use meridian_desktop::exec::{path_of_uri, uri_of_path};
 
 use crate::lines::Lines;
 
+/// Holds ~100k starred file URI lines while bounding corrupted files.
+const MAX_STARRED_BYTES: u64 = 16 * 1024 * 1024;
+
 #[cfg(not(test))]
 fn path() -> PathBuf {
     meridian_dirs::data_home().join("spiral").join("starred")
@@ -24,7 +27,8 @@ static TRASHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn list() -> &'static Lines {
     LIST.get_or_init(|| {
-        let text = std::fs::read_to_string(path()).unwrap_or_default();
+        let text = spiral_vfs_common::read_to_string_bounded(&path(), MAX_STARRED_BYTES)
+            .unwrap_or_default();
         Lines::new(
             text.lines()
                 .filter(|l| !l.is_empty())

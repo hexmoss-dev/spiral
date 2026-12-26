@@ -390,6 +390,9 @@ pub(crate) struct ReadMeter {
     tool: Option<u32>,
 }
 
+/// Bounds `/proc/<pid>/{io,children,comm}` status reads for a sandboxed child.
+const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
+
 impl ReadMeter {
     pub(crate) fn new(root: u32) -> Self {
         Self { root, tool: None }
@@ -401,7 +404,8 @@ impl ReadMeter {
         if self.tool.is_none() {
             self.tool = descendant(self.root, 0);
         }
-        rchar(&std::fs::read_to_string(format!("/proc/{}/io", self.tool?)).ok()?)
+        let io_path = std::path::PathBuf::from(format!("/proc/{}/io", self.tool?));
+        rchar(&spiral_vfs_common::read_to_string_bounded(&io_path, MAX_PROC_STATUS_BYTES).ok()?)
     }
 }
 
@@ -411,12 +415,16 @@ fn descendant(pid: u32, depth: u32) -> Option<u32> {
     if depth > 4 {
         return None;
     }
-    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+    let children_path = std::path::PathBuf::from(format!("/proc/{pid}/task/{pid}/children"));
+    let children =
+        spiral_vfs_common::read_to_string_bounded(&children_path, MAX_PROC_STATUS_BYTES).ok()?;
     for child in children
         .split_ascii_whitespace()
         .filter_map(|p| p.parse().ok())
     {
-        let comm = std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
+        let comm_path = std::path::PathBuf::from(format!("/proc/{child}/comm"));
+        let comm = spiral_vfs_common::read_to_string_bounded(&comm_path, MAX_PROC_STATUS_BYTES)
+            .unwrap_or_default();
         if comm.trim() != "bwrap" {
             return Some(child);
         }
