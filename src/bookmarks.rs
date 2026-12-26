@@ -4,6 +4,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
+use meridian_files::{WriteOptions, write_whole};
+
 use crate::location::Location;
 
 pub type Entry = (Location, Option<String>);
@@ -75,9 +77,9 @@ fn save(entries: &[Entry]) {
         })
         .collect();
     let p = path();
-    let _ = p.parent().map(std::fs::create_dir_all);
-    if let Err(e) = std::fs::write(&p, text) {
+    if let Err(e) = write_whole(&p, text.as_bytes(), WriteOptions::DEFAULT_SYNCED) {
         tracing::warn!("cannot save bookmarks: {e}");
+        return;
     }
     CACHE.with(|c| c.replace(Some(entries.to_vec())));
     GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
@@ -167,3 +169,6 @@ pub fn relocate(from: &Path, to: &Path) {
         save(&entries);
     }
 }
+
+#[cfg(test)]
+mod tests;
