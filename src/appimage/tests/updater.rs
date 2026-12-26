@@ -68,7 +68,7 @@ pub(super) fn build_type2_elf_with_sections(machine: u16, upd_info: Option<&[u8]
     buf
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
@@ -79,13 +79,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[derive(Clone)]
-struct MockResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(super) struct MockResponse {
+    pub(super) status: u16,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
 }
 
-fn spawn_mock_http(
+pub(super) fn spawn_mock_http(
     build_routes: impl FnOnce(&str) -> HashMap<(String, String), MockResponse>,
     expected_requests: usize,
 ) -> (String, thread::JoinHandle<()>) {
@@ -741,7 +741,7 @@ fn updater_rejects_invalid_payloads_without_modifying_installed_appimage() {
     let leftovers = fs::read_dir(&paths.applications_dir)
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".spiral-update-"))
+        .filter(|e| e.file_name() != "Keep.AppImage")
         .count();
     assert_eq!(leftovers, 0, "failed downloads must delete temp files");
 }

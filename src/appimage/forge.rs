@@ -1,16 +1,14 @@
 //! HTTP transport, redirect safety, and release API parsers for GitHub, GitLab,
 //! Codeberg, and direct HTTPS `AppImage` URLs.
 
-use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 use ureq::Agent;
 use ureq::config::Config;
 use ureq::http::Response;
@@ -388,54 +386,38 @@ pub(crate) fn download_to_sibling_temp(
     url: &Url,
     applications_dir: &Path,
     policy: HttpPolicy,
-) -> Result<(PathBuf, String), UpdateError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+) -> Result<(NamedTempFile, String), UpdateError> {
     let mut response = request_with_redirects(agent, "GET", url, &[], policy)?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(UpdateError::HttpStatus(status));
     }
-    let temp = applications_dir.join(format!(
-        ".spiral-update-{}-{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|err| UpdateError::Io(err.to_string()))?;
+    let mut temp =
+        NamedTempFile::new_in(applications_dir).map_err(|err| UpdateError::Io(err.to_string()))?;
 
     let mut reader = response.body_mut().as_reader();
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     let mut total = 0u64;
-    let stream_res = (|| -> Result<(), UpdateError> {
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|err| UpdateError::Http(err.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > MAX_DOWNLOAD_BYTES {
-                return Err(UpdateError::ResponseTooLarge);
-            }
-            hasher.update(&buf[..n]);
-            file.write_all(&buf[..n])
-                .map_err(|err| UpdateError::Io(err.to_string()))?;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| UpdateError::Http(err.to_string()))?;
+        if n == 0 {
+            break;
         }
-        file.sync_all()
-            .map_err(|err| UpdateError::Io(err.to_string()))
-    })();
-    drop(file);
-    if let Err(err) = stream_res {
-        let _ = fs::remove_file(&temp);
-        return Err(err);
+        total = total.saturating_add(n as u64);
+        if total > MAX_DOWNLOAD_BYTES {
+            return Err(UpdateError::ResponseTooLarge);
+        }
+        hasher.update(&buf[..n]);
+        temp.as_file_mut()
+            .write_all(&buf[..n])
+            .map_err(|err| UpdateError::Io(err.to_string()))?;
     }
+    temp.as_file()
+        .sync_all()
+        .map_err(|err| UpdateError::Io(err.to_string()))?;
 
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);

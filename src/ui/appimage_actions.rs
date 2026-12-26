@@ -503,10 +503,10 @@ impl SpiralApp {
         generation: u64,
         apps_dir: PathBuf,
         version: String,
-        result: Result<(), UpdateError>,
+        result: Result<crate::appimage::UpdateApplyOutcome, UpdateError>,
     ) {
         match result {
-            Ok(()) => {
+            Ok(crate::appimage::UpdateApplyOutcome::Updated) => {
                 self.reload_panes_in(&[apps_dir]);
                 self.refresh_trash_async();
                 self.edit_appimage_settings(wid, |state| {
@@ -515,6 +515,14 @@ impl SpiralApp {
                             state.config.current_version.clone_from(&version);
                         }
                         state.status = AppImageUpdateStatus::Updated(version);
+                    }
+                });
+            }
+            Ok(crate::appimage::UpdateApplyOutcome::Unchanged) => {
+                self.edit_appimage_settings(wid, |state| {
+                    if state.generation == generation {
+                        state.status =
+                            AppImageUpdateStatus::UpToDate(state.config.current_version.clone());
                     }
                 });
             }

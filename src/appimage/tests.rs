@@ -1,3 +1,4 @@
+mod scheduler;
 mod updater;
 
 use std::fs;

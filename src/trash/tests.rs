@@ -143,3 +143,14 @@ fn parse_trashinfo_resolves_relative_home_path_against_home_dir() {
         Some(meridian_dirs::home().join("Documents/report 1.txt"))
     );
 }
+
+#[test]
+fn parse_trashinfo_rejects_oversized_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = dir.path().join("huge.txt.trashinfo");
+    let mut content =
+        String::from("[Trash Info]\nPath=/home/user/huge.txt\nDeletionDate=2026-10-15T14:30:00\n#");
+    content.push_str(&"a".repeat(128 * 1024));
+    fs::write(&info, content).unwrap();
+    assert_eq!(parse_trashinfo(&info, None), (None, None));
+}
