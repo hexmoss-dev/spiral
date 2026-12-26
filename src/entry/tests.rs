@@ -140,3 +140,80 @@ fn trusted_desktop_launcher_icon_names_omit_same_form_mime_fallbacks() {
         Some("text-x-generic")
     );
 }
+
+#[test]
+fn is_path_locked_matches_read_write_and_parent_writability_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let writable_parent = dir.path().join("writable");
+    let readonly_parent = dir.path().join("readonly");
+    fs::create_dir(&writable_parent).unwrap();
+    fs::create_dir(&readonly_parent).unwrap();
+
+    let make = |parent: &Path, name: &str, mode: u32| {
+        let p = parent.join(name);
+        fs::write(&p, b"data").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        p
+    };
+
+    let writable_file = make(&writable_parent, "rw.txt", 0o644);
+    let readonly_in_writable = make(&writable_parent, "ro.txt", 0o444);
+    let writeonly_file = make(&writable_parent, "wo.txt", 0o222);
+    let readonly_in_readonly = make(&readonly_parent, "ro.txt", 0o444);
+    let broken = writable_parent.join("broken");
+    std::os::unix::fs::symlink(writable_parent.join("missing"), &broken).unwrap();
+    fs::set_permissions(&readonly_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+    assert!(!is_path_locked(&writable_file, false, Some(true)));
+    assert!(!is_path_locked(&writable_file, false, Some(false)));
+    assert!(!is_path_locked(&writable_file, false, None));
+
+    assert!(is_path_locked(&readonly_in_writable, false, Some(true)));
+    assert!(!is_path_locked(&readonly_in_writable, false, Some(false)));
+    assert!(is_path_locked(&readonly_in_writable, false, None));
+
+    assert!(is_path_locked(&writeonly_file, false, Some(true)));
+    assert!(is_path_locked(&writeonly_file, false, Some(false)));
+    assert!(is_path_locked(&writeonly_file, false, None));
+
+    assert!(!is_path_locked(&readonly_in_readonly, false, Some(false)));
+    assert!(!is_path_locked(&readonly_in_readonly, false, None));
+
+    assert!(!is_path_locked(&broken, true, Some(true)));
+    assert!(!is_path_locked(&broken, true, None));
+
+    let _ = fs::set_permissions(&readonly_parent, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&writeonly_file, fs::Permissions::from_mode(0o644));
+    let _ = fs::set_permissions(&readonly_in_writable, fs::Permissions::from_mode(0o644));
+    let _ = fs::set_permissions(&readonly_in_readonly, fs::Permissions::from_mode(0o644));
+}
+
+#[test]
+fn inspect_dir_entry_prechecked_with_snapshot_matches_inspect_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("folder");
+    let file = dir.path().join("sample.txt");
+    fs::create_dir(&sub).unwrap();
+    fs::write(&file, b"hello").unwrap();
+
+    let db = mime_db();
+    let snapshot = user_dirs_snapshot();
+    for path in [&sub, &file] {
+        let direct = inspect_path(path, false).unwrap();
+        let prechecked = inspect_dir_entry_prechecked(
+            path,
+            true,
+            false,
+            Some(false),
+            &db,
+            None,
+            None,
+            Some(&snapshot),
+        )
+        .unwrap();
+        assert_eq!(prechecked.display_name, direct.display_name);
+        assert_eq!(prechecked.icon_name, direct.icon_name);
+        assert_eq!(prechecked.is_locked, direct.is_locked);
+        assert_eq!(prechecked.mime_type, direct.mime_type);
+    }
+}

@@ -331,11 +331,13 @@ fn cancel_guard_cancels_worker_flag_when_last_handle_drops_and_aborts_content_re
     content.extend_from_slice(b"needle");
     fs::write(&large, content).unwrap();
     let mut scratch = Vec::new();
+    let mut chunk = vec![0u8; READ_CHUNK];
     assert!(!content_contains_buf(
         &large,
         "needle",
         &worker_flag,
-        &mut scratch
+        &mut scratch,
+        &mut chunk,
     ));
 }
 
@@ -349,18 +351,37 @@ fn streaming_content_search_matches_across_chunk_boundary_with_bounded_scratch()
     fs::write(&boundary, payload).unwrap();
 
     let mut scratch = Vec::new();
+    let mut chunk = vec![0u8; READ_CHUNK];
     let cancel = AtomicBool::new(false);
     assert!(content_contains_buf(
         &boundary,
         "needle",
         &cancel,
-        &mut scratch
+        &mut scratch,
+        &mut chunk,
     ));
     assert!(
         scratch.capacity() <= READ_CHUNK * 2,
         "streaming ASCII content search must keep scratch bounded, got {}",
         scratch.capacity()
     );
+
+    let unicode = dir.path().join("unicode.txt");
+    fs::write(&unicode, "Привіт світ — перевірка").unwrap();
+    assert!(content_contains_buf(
+        &unicode,
+        "перевірка",
+        &cancel,
+        &mut scratch,
+        &mut chunk,
+    ));
+    assert!(!content_contains_buf(
+        &unicode,
+        "absent",
+        &cancel,
+        &mut scratch,
+        &mut chunk,
+    ));
 }
 
 #[test]
