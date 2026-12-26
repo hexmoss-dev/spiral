@@ -207,6 +207,7 @@ fn folder_chooser_loads_asynchronously_and_ignores_stale_results() {
         generation: stale_gen,
         dir: sub_b.clone(),
         entries: vec![stale_entry],
+        error: None,
     });
     assert!(driver.with(|app| {
         matches!(
@@ -252,4 +253,78 @@ fn default_app_save_runs_off_thread_and_toasts_on_error() {
         ran_off_main.load(Ordering::Relaxed),
         "default app save must execute off the UI thread"
     );
+}
+
+#[test]
+fn folder_chooser_shows_error_and_empty_states() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty_sub = dir.path().join("empty");
+    let blocked_sub = dir.path().join("blocked");
+    fs::create_dir(&empty_sub).unwrap();
+    fs::create_dir(&blocked_sub).unwrap();
+    fs::write(dir.path().join("sample.txt"), "hello").unwrap();
+    fs::set_permissions(&blocked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (mut driver, wid) = driven_sized(dir.path(), 0, 900.0, 500.0);
+    driver.send(Message::SelectAll(wid));
+    driver.send(Message::OpenFolderChooser(wid, Choosing::CopyTo));
+    driver.send(Message::FolderChooserOpen(wid, empty_sub.clone()));
+    driver.run_until("empty folder loaded", |d| {
+        d.with(|app| {
+            matches!(
+                &app.windows[0].dialog,
+                Some(WindowDialog::FolderChooser {
+                    current,
+                    loading: false,
+                    ..
+                }) if *current == empty_sub
+            )
+        })
+    });
+    let shows_empty = driver.shows(&tr!("folder-is-empty"));
+
+    driver.send(Message::FolderChooserOpen(wid, blocked_sub.clone()));
+    driver.run_until("blocked folder loaded", |d| {
+        d.with(|app| {
+            matches!(
+                &app.windows[0].dialog,
+                Some(WindowDialog::FolderChooser {
+                    current,
+                    loading: false,
+                    ..
+                }) if *current == blocked_sub
+            )
+        })
+    });
+    let shows_error = driver.shows(&tr!("could-not-open-folder"));
+    let _ = fs::set_permissions(&blocked_sub, fs::Permissions::from_mode(0o755));
+
+    assert!(shows_empty, "empty folder chooser must show empty state");
+    assert!(
+        shows_error,
+        "unreadable folder chooser must show could-not-open-folder error"
+    );
+}
+
+#[test]
+fn open_with_pick_toasts_when_launch_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop_path = dir.path().join("broken-launch.desktop");
+    fs::write(
+        &desktop_path,
+        "[Desktop Entry]\nType=Application\nName=Broken Launch\nExec=/nonexistent-spiral-launch-bin %u\n",
+    )
+    .unwrap();
+    let entry = meridian_desktop::DesktopEntry::load("broken-launch.desktop", &desktop_path)
+        .expect("desktop entry parses");
+
+    let (mut driver, wid) = driven_sized(dir.path(), 1, 900.0, 500.0);
+    driver.send(Message::SelectAll(wid));
+    driver.send(Message::OpenWithPick(wid, Box::new(entry)));
+
+    driver.run_until("failed Open With launch displays an error toast", |d| {
+        d.with(|app| app.win(wid).and_then(|w| w.toast.as_ref()).is_some())
+    });
 }

@@ -457,6 +457,7 @@ pub(super) fn folder_chooser_dialog(
     purpose: Choosing,
     current: &Path,
     entries: &[FileEntry],
+    error: Option<&str>,
     selected: Option<usize>,
     loading: bool,
 ) -> View<Message> {
@@ -505,6 +506,25 @@ pub(super) fn folder_chooser_dialog(
         overlay![spinner().align(Align::Center, Align::Center)]
             .min_size(0.0, 120.0)
             .into()
+    } else if let Some(err) = error {
+        overlay![
+            column![
+                label(tr!("could-not-open-folder")).font(Font::HEADING),
+                label(err.to_owned()).font(Font::SMALL).opacity(DIM).wrap(),
+            ]
+            .spacing(4.0)
+            .align(Align::Center, Align::Center)
+        ]
+        .min_size(0.0, 120.0)
+        .into()
+    } else if dir_rows.is_empty() {
+        overlay![
+            label(tr!("folder-is-empty"))
+                .opacity(DIM)
+                .align(Align::Center, Align::Center)
+        ]
+        .min_size(0.0, 120.0)
+        .into()
     } else {
         scroll(Axis::Down, column(dir_rows).spacing(2.0))
             .max_content_size(300.0)

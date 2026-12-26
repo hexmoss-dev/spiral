@@ -350,6 +350,7 @@ impl SpiralApp {
                 generation,
                 dir,
                 entries: listing.entries,
+                error: listing.error,
             });
         })
         .detach();
@@ -380,6 +381,7 @@ impl SpiralApp {
                 sources,
                 current,
                 entries: Vec::new(),
+                error: None,
                 selected: None,
                 loading: true,
                 generation,
@@ -399,6 +401,7 @@ impl SpiralApp {
             && let Some(WindowDialog::FolderChooser {
                 current,
                 entries,
+                error,
                 selected,
                 loading,
                 generation: slot_gen,
@@ -407,6 +410,7 @@ impl SpiralApp {
         {
             *current = dir;
             entries.clear();
+            *error = None;
             *selected = None;
             *loading = true;
             *slot_gen = generation;
@@ -419,11 +423,13 @@ impl SpiralApp {
         generation: u64,
         dir: &Path,
         loaded_entries: Vec<FileEntry>,
+        loaded_error: Option<String>,
     ) {
         if let Some(w) = self.win_mut(wid)
             && let Some(WindowDialog::FolderChooser {
                 current,
                 entries,
+                error,
                 loading,
                 generation: slot_gen,
                 ..
@@ -432,6 +438,7 @@ impl SpiralApp {
             && *current == dir
         {
             *entries = loaded_entries;
+            *error = loaded_error;
             *loading = false;
         }
     }
@@ -560,7 +567,10 @@ impl SpiralApp {
             });
         }
         if !paths.is_empty() {
-            launch::open_with_entry(app, paths);
+            let sender = self.sender.clone();
+            launch::open_with_entry(app, paths, move |err| {
+                sender.send(Message::ShowToast(wid, err));
+            });
         }
     }
 
