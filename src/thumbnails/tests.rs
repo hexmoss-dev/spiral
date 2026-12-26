@@ -347,3 +347,84 @@ fn thumbnail_store_validates_mtime_and_preserves_directory_custom_icons() {
     };
     assert_eq!(store.thumbnail_for(&dir), Some(custom));
 }
+
+#[test]
+fn stamp_rejects_fifo_and_symlink_without_blocking() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("thumb.fifo");
+    let cname = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    #[expect(unsafe_code, reason = "mkfifo is only reached through libc")]
+    // SAFETY: `cname` is a valid NUL-terminated path inside our temporary directory.
+    let rc = unsafe { libc::mkfifo(cname.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo_for_thread = fifo.clone();
+    let handle = std::thread::spawn(move || {
+        let ok = stamp(&fifo_for_thread, "file:///x.png", 1);
+        let _ = tx.send(ok);
+    });
+    if let Ok(ok) = rx.recv_timeout(Duration::from_millis(500)) {
+        handle.join().unwrap();
+        assert!(!ok, "stamp must reject a FIFO");
+    } else {
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo),
+        );
+        let _ = handle.join();
+        panic!("stamp blocked on FIFO");
+    }
+
+    let real = dir.path().join("real.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0x11, 0x22, 0x33, 0xff]))
+        .save(&real)
+        .unwrap();
+    let link = dir.path().join("link.png");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(!stamp(&link, "file:///x.png", 5));
+    assert_eq!(thumb_mtime(&real), None);
+}
+
+#[test]
+fn stamp_rejects_oversized_png_without_modifying_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("huge.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0x44, 0x55, 0x66, 0xff]))
+        .save(&png)
+        .unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&png).unwrap();
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+
+    assert!(!stamp(&png, "file:///huge.png", 42));
+    assert_eq!(thumb_mtime(&png), None);
+}
+
+#[test]
+fn stamp_replaces_png_atomically_with_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("thumb.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0x77, 0x88, 0x99, 0xff]))
+        .save(&png)
+        .unwrap();
+    fs::set_permissions(&png, fs::Permissions::from_mode(0o644)).unwrap();
+    let alias = dir.path().join("alias.png");
+    fs::hard_link(&png, &alias).unwrap();
+
+    assert!(stamp(&png, "file:///x.png", 99));
+    assert_eq!(thumb_mtime(&png), Some(99));
+    assert_eq!(
+        thumb_mtime(&alias),
+        None,
+        "stamp must replace the file atomically instead of writing in place"
+    );
+    let mode = fs::metadata(&png).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
