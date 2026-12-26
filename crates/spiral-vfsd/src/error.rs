@@ -12,6 +12,7 @@ pub const DEVICE_BUSY_ERROR_NAME: &str = "org.hexmoss.Spiral.Vfs1.Error.DeviceBu
 pub enum ErrorKind {
     InvalidArgs,
     AccessDenied,
+    LimitsExceeded,
     DeviceBusy,
     Failed,
 }
@@ -28,6 +29,7 @@ impl From<SharedError> for fdo::Error {
         match err.kind {
             ErrorKind::InvalidArgs => Self::InvalidArgs(err.message),
             ErrorKind::AccessDenied => Self::AccessDenied(err.message),
+            ErrorKind::LimitsExceeded => Self::LimitsExceeded(err.message),
             ErrorKind::DeviceBusy | ErrorKind::Failed => Self::Failed(err.message),
         }
     }
@@ -70,9 +72,10 @@ impl From<SharedError> for VfsdDbusError {
     fn from(err: SharedError) -> Self {
         match err.kind {
             ErrorKind::DeviceBusy => Self::DeviceBusy(err.message),
-            ErrorKind::InvalidArgs | ErrorKind::AccessDenied | ErrorKind::Failed => {
-                Self::Fdo(err.into())
-            }
+            ErrorKind::InvalidArgs
+            | ErrorKind::AccessDenied
+            | ErrorKind::LimitsExceeded
+            | ErrorKind::Failed => Self::Fdo(err.into()),
         }
     }
 }
@@ -123,6 +126,8 @@ pub enum VfsdError {
     ChangedHostKey,
     #[error("operation canceled before completion")]
     Canceled,
+    #[error("too many concurrent {0} requests")]
+    TooManyRequests(&'static str),
 }
 
 impl VfsdError {
@@ -133,6 +138,7 @@ impl VfsdError {
             | Self::ExportsUnsupported { .. }
             | Self::UnknownMount(_)
             | Self::InvalidHostKey(_) => ErrorKind::InvalidArgs,
+            Self::TooManyRequests(_) => ErrorKind::LimitsExceeded,
             Self::DeviceBusy { .. } => ErrorKind::DeviceBusy,
             Self::Worker { code, .. } if code == "permission_denied" || code == "auth" => {
                 ErrorKind::AccessDenied

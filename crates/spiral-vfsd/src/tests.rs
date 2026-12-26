@@ -963,3 +963,36 @@ fn fusermount_busy_stderr_maps_to_device_busy_dbus_error() {
         "org.freedesktop.DBus.Error.Failed"
     );
 }
+
+#[test]
+fn begin_or_join_mount_rejects_past_max_active_mounts() {
+    let mut state = SupervisorState::default();
+    for idx in 0..32 {
+        let res = state.begin_or_join_mount(&format!("mount-{idx}"));
+        assert!(res.is_ok(), "mount {idx} within cap must succeed");
+    }
+    let over = state.begin_or_join_mount("mount-overflow");
+    assert!(
+        over.is_err(),
+        "mount exceeding MAX_ACTIVE_MOUNTS (32) must be rejected"
+    );
+
+    // Joining an already in-flight mount must still succeed when at capacity.
+    assert!(state.begin_or_join_mount("mount-0").is_ok());
+
+    for idx in 0..8 {
+        assert!(
+            state.try_begin_export().is_ok(),
+            "export {idx} within cap must succeed"
+        );
+    }
+    assert!(
+        matches!(
+            state.try_begin_export(),
+            Err(VfsdError::TooManyRequests("export listing"))
+        ),
+        "export listing exceeding MAX_IN_FLIGHT_EXPORTS must be rejected"
+    );
+    state.finish_export();
+    assert!(state.try_begin_export().is_ok());
+}

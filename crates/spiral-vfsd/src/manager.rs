@@ -59,12 +59,18 @@ impl ActivitySnapshot {
     }
 }
 
+/// Maximum concurrent active + in-flight remote mounts managed by `spiral-vfsd`.
+pub(crate) const MAX_ACTIVE_MOUNTS: usize = 32;
+/// Maximum concurrent `ListExports` worker processes spawned by `spiral-vfsd`.
+pub(crate) const MAX_IN_FLIGHT_EXPORTS: usize = 8;
+
 #[derive(Default)]
 pub(crate) struct SupervisorState {
     mounts: HashMap<String, ActiveMount>,
     in_flight_mounts: HashMap<String, Vec<oneshot::Sender<Result<MountInfo, SharedError>>>>,
     unmounting: HashSet<String>,
     in_flight_ops: usize,
+    in_flight_exports: usize,
     spawning_workers: HashMap<u32, u64>,
 }
 
@@ -88,9 +94,26 @@ impl SupervisorState {
             waiters.push(tx);
             return Ok((stale, Some(MountWaiter::Pending(rx))));
         }
+        if self.mounts.len() + self.in_flight_mounts.len() >= MAX_ACTIVE_MOUNTS {
+            return Err(VfsdError::TooManyRequests("mount").to_shared());
+        }
         self.in_flight_mounts
             .insert(mount_id.to_owned(), Vec::new());
         Ok((stale, None))
+    }
+
+    pub(crate) fn try_begin_export(&mut self) -> Result<(), VfsdError> {
+        if self.in_flight_exports >= MAX_IN_FLIGHT_EXPORTS {
+            return Err(VfsdError::TooManyRequests("export listing"));
+        }
+        self.in_flight_exports += 1;
+        self.in_flight_ops += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish_export(&mut self) {
+        self.in_flight_exports = self.in_flight_exports.saturating_sub(1);
+        self.in_flight_ops = self.in_flight_ops.saturating_sub(1);
     }
 
     pub(crate) fn remove_matching_mount(&mut self, record: &MountRecord) -> bool {
@@ -222,7 +245,7 @@ impl Supervisor {
             });
         }
         let host_uri = parsed.host_only_uri();
-        let _op_guard = OpActivityGuard::new(Arc::clone(self));
+        let _op_guard = ExportOpGuard::try_new(Arc::clone(self))?;
         let saved = self.secrets.lookup(&host_uri).await;
         let initial_user = saved.as_ref().map(|item| item.username.clone());
         let payload = BootstrapPayload {
@@ -594,23 +617,21 @@ impl Drop for UnmountGuard<'_> {
     }
 }
 
-struct OpActivityGuard {
+struct ExportOpGuard {
     supervisor: Arc<Supervisor>,
 }
 
-impl OpActivityGuard {
-    fn new(supervisor: Arc<Supervisor>) -> Self {
-        supervisor.lock_state().in_flight_ops += 1;
+impl ExportOpGuard {
+    fn try_new(supervisor: Arc<Supervisor>) -> Result<Self, VfsdError> {
+        supervisor.lock_state().try_begin_export()?;
         supervisor.notify_activity();
-        Self { supervisor }
+        Ok(Self { supervisor })
     }
 }
 
-impl Drop for OpActivityGuard {
+impl Drop for ExportOpGuard {
     fn drop(&mut self) {
-        let mut guard = self.supervisor.lock_state();
-        guard.in_flight_ops = guard.in_flight_ops.saturating_sub(1);
-        drop(guard);
+        self.supervisor.lock_state().finish_export();
         self.supervisor.notify_activity();
     }
 }
