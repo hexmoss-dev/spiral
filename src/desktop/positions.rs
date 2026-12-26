@@ -174,12 +174,15 @@ impl Positions {
 
     pub fn save(&self) {
         let text = format_ini(&self.groups);
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, &text).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+        if let Err(e) = meridian_files::write_whole(
+            &self.path,
+            text.as_bytes(),
+            meridian_files::WriteOptions::DEFAULT_SYNCED,
+        ) {
+            tracing::warn!(
+                "could not save desktop positions to {}: {e}",
+                self.path.display()
+            );
         }
     }
 }
@@ -276,3 +279,6 @@ fn number(v: f64) -> String {
         format!("{rounded:.2}")
     }
 }
+
+#[cfg(test)]
+mod tests;

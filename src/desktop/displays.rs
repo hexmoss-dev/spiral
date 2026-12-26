@@ -209,12 +209,18 @@ impl Displays {
             groups.insert(SPECIAL_HOMES.into(), special_homes);
         }
         let text = format_ini(&groups);
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, &text).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+        if let Err(e) = meridian_files::write_whole(
+            &self.path,
+            text.as_bytes(),
+            meridian_files::WriteOptions::DEFAULT_SYNCED,
+        ) {
+            tracing::warn!(
+                "could not save desktop displays to {}: {e}",
+                self.path.display()
+            );
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
