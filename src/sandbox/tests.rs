@@ -12,8 +12,8 @@ fn what_a_process_has_read() {
 /// Only a regular file is read back: a link or a pipe left in its place is refused.
 #[test]
 fn output_is_read_only_from_a_regular_file() {
-    let dir = std::env::temp_dir().join(format!("spiral-output-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     let (plain, link, pipe) = (dir.join("plain"), dir.join("link"), dir.join("pipe"));
     std::fs::write(&plain, b"pixels").unwrap();
     std::os::unix::fs::symlink(&plain, &link).unwrap();
@@ -27,8 +27,7 @@ fn output_is_read_only_from_a_regular_file() {
     assert_eq!(read_output(&plain, 3), None, "larger than the limit");
     assert_eq!(read_output(&link, 64), None);
     assert_eq!(read_output(&pipe, 64), None);
-    assert_eq!(read_output(&dir, 64), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(read_output(dir, 64), None);
 }
 
 #[test]
