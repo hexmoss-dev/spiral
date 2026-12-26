@@ -14,7 +14,9 @@ first in place. It needs a Wayland compositor with `wlr-layer-shell`, on which i
 the bottom layer of each display, under the windows and inside the room panels and docks
 keep for themselves. When "AppImage Management" is enabled in Preferences, `spiral-desktop`
 also watches `~/Applications` with `inotify` to create, refresh, or remove managed desktop
-entries whenever executable Type 2 AppImages change.
+entries whenever executable Type 2 AppImages change, and checks AppImages with
+per-application auto-update enabled once every 24 hours over unmetered networks, applying
+verified HTTPS updates and posting a desktop notification.
 
 ## Using it
 

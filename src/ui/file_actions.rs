@@ -107,7 +107,12 @@ impl SpiralApp {
             return;
         }
         if entry.is_executable {
-            if let Err(e) = crate::launch::run_program(&entry.path) {
+            if crate::prefs::manage_appimages()
+                && entry.is_type2_appimage
+                && crate::appimage::is_in_applications_dir(&entry.path)
+            {
+                self.run_installed_appimage(win_id, entry.path);
+            } else if let Err(e) = crate::launch::run_program(&entry.path) {
                 self.toast(win_id, e.to_string(), None);
             }
         } else if let Some(w) = self.win_mut(win_id) {

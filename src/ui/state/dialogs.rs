@@ -176,6 +176,7 @@ pub enum WindowDialog {
         path: PathBuf,
         name: String,
     },
+    AppImageSettings(Box<crate::ui::dialogs::appimage_settings::AppImageSettingsState>),
     ConfirmUninstallAppImage {
         path: PathBuf,
         name: String,

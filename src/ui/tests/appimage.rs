@@ -1,17 +1,13 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::appimage::elf::{EM_X86_64, host_elf_machine};
+use crate::appimage::tests::{remove_trashed_file, synthetic_type2_elf_with_sections};
 use crate::appimage::{AppImagePaths, appimage_id};
 use crate::ui::dialogs::item_menu::item_menu;
 
 fn synthetic_type2_elf() -> Vec<u8> {
-    let mut buf = vec![0u8; 128];
-    buf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-    buf[8..11].copy_from_slice(b"AI\x02");
-    buf[0x28..0x30].copy_from_slice(&128u64.to_le_bytes());
-    buf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
-    buf[0x3c..0x3e].copy_from_slice(&0u16.to_le_bytes());
-    buf
+    synthetic_type2_elf_with_sections(host_elf_machine().unwrap_or(EM_X86_64), None)
 }
 
 fn isolated_paths(root: &Path) -> AppImagePaths {
@@ -20,17 +16,7 @@ fn isolated_paths(root: &Path) -> AppImagePaths {
         desktop_dir: root.join("share/applications"),
         icons_dir: root.join("share/spiral/appimage-icons"),
         lock_path: root.join("state/spiral/appimages.lock"),
-    }
-}
-
-fn remove_trashed_file(trashed: &Path) {
-    let _ = fs::remove_file(trashed);
-    if let (Some(files_dir), Some(name)) = (trashed.parent(), trashed.file_name())
-        && let Some(trash_dir) = files_dir.parent()
-    {
-        let mut info = name.to_os_string();
-        info.push(".trashinfo");
-        let _ = fs::remove_file(trash_dir.join("info").join(info));
+        config_path: root.join("config/org.hexmoss.Spiral/appimages.toml"),
     }
 }
 
@@ -58,6 +44,7 @@ fn appimage_management_defaults_off_with_no_menu_or_dialog_changes() {
         ))
     });
     assert!(!labels.contains(&tr!("install-to-applications")));
+    assert!(!labels.contains(&tr!("appimage-settings-menu")));
     assert!(!labels.contains(&tr!("uninstall-appimage-menu")));
 
     driver.send(Message::ItemActivate(wid, 0, 0));
@@ -107,6 +94,7 @@ fn appimage_management_opt_in_drives_open_dialog_install_and_uninstall() {
         ))
     });
     assert!(outside_labels.contains(&tr!("install-to-applications")));
+    assert!(!outside_labels.contains(&tr!("appimage-settings-menu")));
     assert!(!outside_labels.contains(&tr!("uninstall-appimage-menu")));
 
     // Activating outside ~/Applications opens the Install and Run / Run Once / Cancel dialog.
@@ -153,6 +141,7 @@ fn appimage_management_opt_in_drives_open_dialog_install_and_uninstall() {
             false,
         ))
     });
+    assert!(inside_labels.contains(&tr!("appimage-settings-menu")));
     assert!(inside_labels.contains(&tr!("uninstall-appimage-menu")));
     assert!(!inside_labels.contains(&tr!("install-to-applications")));
 
@@ -242,4 +231,179 @@ fn appimage_open_dialog_stacks_full_width_action_buttons_across_widths() {
             "Run Once should stack below Install and Run"
         );
     }
+}
+
+#[test]
+fn appimage_settings_dialog_prefills_upd_info_validates_and_writes_exec() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::prefs::use_folder(settings.path());
+    let env_root = tempfile::tempdir().unwrap();
+    let paths = isolated_paths(env_root.path());
+    let _paths_guard = crate::appimage::integrate::use_paths(paths.clone());
+
+    fs::create_dir_all(&paths.applications_dir).unwrap();
+    let installed = paths.applications_dir.join("Writer.AppImage");
+    let raw_upd = b"gh-releases-zsync|hexmoss-dev|writer|latest|Writer-*x86_64*.AppImage.zsync\0";
+    fs::write(
+        &installed,
+        synthetic_type2_elf_with_sections(host_elf_machine().unwrap_or(EM_X86_64), Some(raw_upd)),
+    )
+    .unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+
+    crate::prefs::change_general(|g| g.manage_appimages = true);
+    let (mut driver, wid) = driven(&paths.applications_dir, &[]);
+
+    driver.send(Message::OpenAppImageSettings(wid, installed.clone()));
+    driver.run_until("settings dialog loaded", |d| {
+        d.with(|app| {
+            matches!(
+                app.windows[0].dialog,
+                Some(WindowDialog::AppImageSettings(_))
+            )
+        })
+    });
+
+    driver.with(|app| {
+        let Some(WindowDialog::AppImageSettings(state)) = &app.windows[0].dialog else {
+            panic!("expected AppImageSettings dialog");
+        };
+        assert_eq!(
+            state.config.update_url,
+            "https://github.com/hexmoss-dev/writer"
+        );
+        assert_eq!(state.config.asset_pattern, "Writer-*x86_64*.AppImage");
+        assert!(!state.config.auto_update);
+    });
+    assert!(driver.shows(&tr!("appimage-check-for-updates")));
+    assert!(driver.shows(&tr!("appimage-auto-update")));
+
+    let url_pill = driver
+        .drawn_background_of_key("appimage-update-url")
+        .expect("Update URL entry rendered");
+    assert!(
+        url_pill.rect.width >= 340.0,
+        "Update URL entry should be wide enough for forge URLs: {}",
+        url_pill.rect.width
+    );
+
+    // Invalid HTTP URL shows validation error and blocks Save.
+    driver.send(Message::AppImageSettingsUpdateUrl(
+        wid,
+        "http://insecure.example/repo".to_owned(),
+    ));
+    assert!(driver.shows(&tr!("appimage-error-https-only")));
+    driver.send(Message::SaveAppImageSettings(wid));
+    assert!(driver.with(|app| matches!(
+        app.windows[0].dialog,
+        Some(WindowDialog::AppImageSettings(_))
+    )));
+
+    // Restore valid HTTPS URL, enable auto-update, add launch args & env vars, and Save.
+    driver.send(Message::AppImageSettingsUpdateUrl(
+        wid,
+        "https://github.com/hexmoss-dev/writer".to_owned(),
+    ));
+    driver.send(Message::AppImageSettingsToggleAutoUpdate(wid));
+    driver.send(Message::AppImageSettingsLaunchArgs(
+        wid,
+        "--ozone-platform=wayland".to_owned(),
+    ));
+    driver.send(Message::AppImageSettingsEnvVars(
+        wid,
+        "APP_MODE=fast".to_owned(),
+    ));
+    driver.send(Message::SaveAppImageSettings(wid));
+
+    let id = appimage_id(installed.file_name().unwrap());
+    let desktop_file = paths.desktop_file(&id);
+    driver.run_until("settings persisted and desktop entry updated", |_| {
+        paths.config_path.is_file() && desktop_file.is_file()
+    });
+    assert!(driver.with(|app| app.windows[0].dialog.is_none()));
+
+    let desktop_text = fs::read_to_string(&desktop_file).unwrap();
+    assert!(desktop_text.contains("env APP_MODE=fast"));
+    assert!(desktop_text.contains("--ozone-platform=wayland"));
+
+    let store = crate::appimage::config::load_store(&paths.config_path).unwrap();
+    let saved = store.apps.get("Writer.AppImage").expect("saved config");
+    assert!(saved.auto_update);
+    assert_eq!(saved.launch_args, "--ozone-platform=wayland");
+    assert_eq!(saved.env_vars, "APP_MODE=fast");
+}
+
+#[test]
+fn appimage_update_errors_render_localized_sentences() {
+    use crate::appimage::UpdateError;
+    use crate::ui::dialogs::appimage_settings::update_error_message;
+
+    let cases = [
+        UpdateError::NonHttpsUrl,
+        UpdateError::InvalidUrl("bad".to_owned()),
+        UpdateError::TooManyRedirects,
+        UpdateError::Http("connection timed out".to_owned()),
+        UpdateError::HttpStatus(404),
+        UpdateError::HttpStatus(503),
+        UpdateError::ResponseTooLarge,
+        UpdateError::InvalidMetadata("eof".to_owned()),
+        UpdateError::NoMatchingAsset,
+        UpdateError::InvalidAppImage,
+        UpdateError::WrongArchitecture,
+        UpdateError::ChecksumMismatch,
+        UpdateError::Io("disk full".to_owned()),
+    ];
+    for err in &cases {
+        let msg = update_error_message(err);
+        let first = msg.chars().next().expect("non-empty error message");
+        assert!(
+            first.is_uppercase(),
+            "update error message must be sentence-cased: {msg:?}"
+        );
+        assert!(
+            msg.ends_with('.'),
+            "update error message must end with a period: {msg:?}"
+        );
+    }
+    assert_eq!(
+        update_error_message(&UpdateError::HttpStatus(404)),
+        tr!("appimage-update-error-not-found")
+    );
+    assert_eq!(
+        update_error_message(&UpdateError::HttpStatus(503)),
+        tr!("appimage-update-error-http", status = 503)
+    );
+
+    let settings = tempfile::tempdir().unwrap();
+    crate::prefs::use_folder(settings.path());
+    let env_root = tempfile::tempdir().unwrap();
+    let paths = isolated_paths(env_root.path());
+    let _paths_guard = crate::appimage::integrate::use_paths(paths.clone());
+
+    fs::create_dir_all(&paths.applications_dir).unwrap();
+    let installed = paths.applications_dir.join("Check.AppImage");
+    fs::write(&installed, synthetic_type2_elf()).unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::prefs::change_general(|g| g.manage_appimages = true);
+
+    let (mut driver, wid) = driven(&paths.applications_dir, &[]);
+    driver.send(Message::OpenAppImageSettings(wid, installed));
+    driver.run_until("settings dialog loaded", |d| {
+        d.with(|app| {
+            matches!(
+                app.windows[0].dialog,
+                Some(WindowDialog::AppImageSettings(_))
+            )
+        })
+    });
+    let gen_id = driver.with(|app| match &app.windows[0].dialog {
+        Some(WindowDialog::AppImageSettings(state)) => state.generation,
+        _ => panic!("expected AppImageSettings dialog"),
+    });
+    driver.send(Message::AppImageUpdateChecked {
+        win: wid,
+        generation: gen_id,
+        result: Err(UpdateError::HttpStatus(404)),
+    });
+    assert!(driver.shows(&tr!("appimage-update-error-not-found")));
 }

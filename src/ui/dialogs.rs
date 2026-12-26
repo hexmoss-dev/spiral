@@ -1,6 +1,7 @@
 //! Dialogs (Preferences, Properties, Space Preview, Rename, Batch Rename, Compress,
 //! Folder Chooser, Open With, Unlock, Conflict, Jobs) and context menus.
 
+pub mod appimage_settings;
 pub(super) mod context_menus;
 pub mod file_forms;
 pub(super) mod item_menu;
@@ -163,6 +164,7 @@ fn dialog_tag(dlg: &WindowDialog) -> &'static str {
         | WindowDialog::AppImageOpen { .. }
         | WindowDialog::ConfirmUninstallAppImage { .. }
         | WindowDialog::RemoveTag { .. } => "confirm",
+        WindowDialog::AppImageSettings(_) => "appimage-settings",
         WindowDialog::OpenWith { .. } => "open-with",
         WindowDialog::UnlockDevice { .. } => "unlock",
         WindowDialog::DeviceBusy { .. } => "device-busy",
@@ -196,6 +198,12 @@ fn dialog_title(dlg: &WindowDialog) -> String {
         WindowDialog::ConfirmEmptyTrash => tr!("empty-trash-2"),
         WindowDialog::TrustExecutable { .. } => tr!("run-program"),
         WindowDialog::AppImageOpen { name, .. } => tr!("open-appimage-title", name = name.as_str()),
+        WindowDialog::AppImageSettings(state) => {
+            tr!(
+                "appimage-settings-title",
+                name = state.display_name.as_str()
+            )
+        }
         WindowDialog::ConfirmUninstallAppImage { name, .. } => {
             tr!("uninstall-appimage-title", name = name.as_str())
         }

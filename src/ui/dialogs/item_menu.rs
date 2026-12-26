@@ -132,15 +132,18 @@ fn item_open_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
             tr!("run-as-a-program"),
             Message::RunSelected(win_id),
         ));
-        if ctx.general.manage_appimages
-            && !ctx.in_trash
-            && entry.is_type2_appimage
-            && !crate::appimage::is_in_applications_dir(&entry.path)
-        {
-            open.push(MenuItem::new(
-                tr!("install-to-applications"),
-                Message::InstallAppImage(win_id, entry.path.clone(), false),
-            ));
+        if ctx.general.manage_appimages && !ctx.in_trash && entry.is_type2_appimage {
+            if crate::appimage::is_in_applications_dir(&entry.path) {
+                open.push(MenuItem::new(
+                    tr!("appimage-settings-menu"),
+                    Message::OpenAppImageSettings(win_id, entry.path.clone()),
+                ));
+            } else {
+                open.push(MenuItem::new(
+                    tr!("install-to-applications"),
+                    Message::InstallAppImage(win_id, entry.path.clone(), false),
+                ));
+            }
         }
     }
     open

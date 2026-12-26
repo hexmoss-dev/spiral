@@ -5,7 +5,9 @@ use std::path::Path;
 
 use meridian_desktop::keyfile::KeyFile;
 
-use super::integrate::{FileFingerprint, LaunchExec, MANAGED_KEY, MTIME_KEY, SIZE_KEY, SOURCE_KEY};
+use super::integrate::{
+    EXEC_HASH_KEY, FileFingerprint, LaunchExec, MANAGED_KEY, MTIME_KEY, SIZE_KEY, SOURCE_KEY,
+};
 
 pub(crate) const DESKTOP_GROUP: &str = "Desktop Entry";
 const FALLBACK_ICON: &str = "application-x-executable";
@@ -18,6 +20,7 @@ pub(crate) fn build_desktop_entry(
     icon_path: Option<&Path>,
     fingerprint: FileFingerprint,
     launch: &LaunchExec,
+    exec_hash: &str,
 ) -> String {
     let text = bundled.and_then(|bytes| std::str::from_utf8(bytes).ok());
     let keyfile = text.map(KeyFile::parse);
@@ -60,6 +63,7 @@ pub(crate) fn build_desktop_entry(
     lines.push(format!("{SOURCE_KEY}={}", keyfile_escape(&source_str)));
     lines.push(format!("{MTIME_KEY}={}", fingerprint.format_mtime()));
     lines.push(format!("{SIZE_KEY}={}", fingerprint.size));
+    lines.push(format!("{EXEC_HASH_KEY}={exec_hash}"));
     lines.push(String::new());
     lines.join("\n")
 }
@@ -150,7 +154,7 @@ fn append_sanitized_metadata(lines: &mut Vec<String>, kf: &KeyFile, raw_text: Op
     }
 }
 
-fn fallback_app_name(path: &Path) -> String {
+pub(crate) fn fallback_app_name(path: &Path) -> String {
     let raw = path.file_name().map_or_else(
         || "AppImage".to_owned(),
         |n| n.to_string_lossy().into_owned(),

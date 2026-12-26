@@ -105,10 +105,11 @@ both held ask.
 
 `manage-appimages` enables opt-in Type 2 AppImage desktop integration in `~/Applications`.
 When enabled, Spiral prompts to install or run AppImages opened outside `~/Applications`,
-adds Install and Uninstall actions to their context menus, writes sanitized `.desktop`
-entries under `~/.local/share/applications/spiral-appimage-*.desktop` with extracted PNG
-icons in `~/.local/share/spiral/appimage-icons/`, and keeps them in sync with the
-executable bit of files in `~/Applications`.
+adds Install, Settings, and Uninstall actions to their context menus, writes sanitized
+`.desktop` entries under `~/.local/share/applications/spiral-appimage-*.desktop` with
+extracted PNG icons in `~/.local/share/spiral/appimage-icons/`, keeps them in sync with
+the executable bit of files in `~/Applications`, and stores per-AppImage update and launch
+settings in `~/.config/org.hexmoss.Spiral/appimages.toml`.
 
 `item-menu-drop-ins` overrides whether installed file context-menu entries (from
 `spiral/item-menu/`) appear in the menu, keyed by `.desktop` filename. Entries without an

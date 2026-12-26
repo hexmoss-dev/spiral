@@ -1,9 +1,14 @@
 //! Type 2 `AppImage` detection, thumbnail rendering, sandboxed metadata extraction,
 //! desktop integration, and live `~/Applications` monitoring.
 
+pub(crate) mod config;
 pub(crate) mod desktop;
+pub(crate) mod elf;
 pub(crate) mod extract;
+pub(crate) mod forge;
 pub(crate) mod integrate;
+pub(crate) mod scheduler;
+pub(crate) mod update;
 pub(crate) mod watch;
 
 use std::ffi::OsStr;
@@ -15,7 +20,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+pub use config::AppImageConfig;
 pub(crate) use integrate::{AppImagePaths, install_appimage, sync_all, uninstall_appimage};
+pub use update::{AvailableUpdate, UpdateCheckOutcome, UpdateError};
 
 pub const APPLICATIONS_DIR_NAME: &str = "Applications";
 
@@ -66,6 +73,8 @@ pub enum AppImageError {
     UnsquashfsStatus(std::process::ExitStatus),
     #[error("failed to move AppImage to Trash: {0}")]
     Trash(String),
+    #[error("AppImage settings error: {0}")]
+    Config(String),
     #[error(transparent)]
     Svg(#[from] resvg::usvg::Error),
     #[error("pixmap allocation failed")]
@@ -239,4 +248,4 @@ pub fn render_icon_to_png(bytes: &[u8], output: &Path, size: u32) -> Result<(), 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
