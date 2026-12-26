@@ -23,6 +23,7 @@ impl SpiralApp {
         if !chosen_display.is_empty() && !displays.contains(&chosen_display) {
             displays.push(chosen_display);
         }
+        let item_drop_ins = crate::drop_ins::discover(crate::drop_ins::ITEM_MENU);
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
             w.dialog = Some(WindowDialog::Preferences {
@@ -30,6 +31,7 @@ impl SpiralApp {
                 query: String::new(),
                 terminals,
                 displays,
+                item_drop_ins,
             });
         }
     }
@@ -166,6 +168,13 @@ impl SpiralApp {
             }
             Message::PrefShowMoveTo => {
                 crate::prefs::change_general(|g| g.show_move_to = !g.show_move_to);
+            }
+            Message::PrefItemMenuDropIn {
+                id,
+                enabled,
+                default_disabled,
+            } => {
+                crate::prefs::set_item_menu_drop_in_enabled(&id, enabled, default_disabled);
             }
             Message::PrefTerminal(term) => {
                 crate::prefs::change_general(|g| g.terminal = term);

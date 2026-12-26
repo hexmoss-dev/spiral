@@ -242,13 +242,20 @@ fn item_drop_ins_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
         return Vec::new();
     }
     let mimes: Vec<String> = ctx.entries.iter().map(|e| e.mime_type.clone()).collect();
-    crate::drop_ins::for_selection(&mimes)
+    let make_item = |act: meridian_desktop::DesktopEntry| {
+        MenuItem::new(
+            act.name(),
+            Message::RunDropIn(ctx.win.id, Box::new(act), ctx.paths.to_vec()),
+        )
+    };
+    crate::drop_ins::group_entries(crate::drop_ins::for_selection(&mimes))
         .into_iter()
-        .map(|act| {
-            MenuItem::new(
-                act.name(),
-                Message::RunDropIn(ctx.win.id, Box::new(act), ctx.paths.to_vec()),
-            )
+        .map(|group| match group {
+            crate::drop_ins::MenuGroup::Item(act) => make_item(act),
+            crate::drop_ins::MenuGroup::Submenu { label, entries } => MenuItem::submenu(
+                label,
+                vec![entries.into_iter().map(&make_item).collect::<Vec<_>>()],
+            ),
         })
         .collect()
 }

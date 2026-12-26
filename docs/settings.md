@@ -29,6 +29,7 @@ immediately to open windows.
 | general | `item-counts` | `local`, `always`, `never` | `local` | Count Items in Folders |
 | general | `compression-format` | `zip`, `tar.xz`, `tar.zst`, `7z`, `tar.gz` | `zip` | |
 | general | `ask-on-drop` | bool | true | Ask on Drag and Drop |
+| general | `item-menu-drop-ins` | desktop filename to bool | empty | Application Actions |
 | views | `view-mode` | `grid`, `list`, `columns` | `grid` | |
 | views | `sort-key` | `name`, `size`, `type`, `modified` | `name` | |
 | views | `sort-reversed` | bool | false | |
@@ -100,6 +101,11 @@ there next time, provided the tools for it are still installed.
 `ask-on-drop` on asks at every drop of files whether to copy, move or link them; off,
 a drop within Spiral moves, one from another app copies, Ctrl copies and Shift moves, and
 both held ask.
+
+`item-menu-drop-ins` overrides whether installed file context-menu entries (from
+`spiral/item-menu/`) appear in the menu, keyed by `.desktop` filename. Entries without an
+override follow their own default: enabled unless the entry sets
+`X-Spiral-DefaultDisabled=true`.
 
 `tags` holds every tag, seven at most, as a name and a color, the color one of `red`,
 `orange`, `yellow`, `green`, `blue`, `purple`, `gray` or a `#rrggbb` of your own. Empty, which is how it starts, stands

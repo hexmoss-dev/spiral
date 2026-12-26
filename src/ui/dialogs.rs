@@ -408,7 +408,8 @@ fn build_dialog(
             query,
             terminals,
             displays,
-        } => build_preferences(win_id, *page, query, terminals, displays),
+            item_drop_ins,
+        } => build_preferences(win_id, *page, query, terminals, displays, item_drop_ins),
         WindowDialog::Properties {
             entry,
             page,

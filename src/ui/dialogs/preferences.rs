@@ -11,9 +11,11 @@ use crate::enums::StartLocation;
 use crate::tr;
 use crate::ui::state::Message;
 use crate::ui::state::WindowId;
+use meridian_desktop::DesktopEntry;
 use meridian_toolkit::Section;
 use meridian_toolkit::Steps;
 use meridian_toolkit::View;
+use meridian_toolkit::Widget;
 use meridian_toolkit::combo_row;
 use meridian_toolkit::section;
 use meridian_toolkit::settings_dialog;
@@ -166,10 +168,52 @@ fn preferences_context_menu_section(general: &crate::prefs::General) -> Section<
     ])
 }
 
+fn application_actions_section(
+    general: &crate::prefs::General,
+    item_drop_ins: &[DesktopEntry],
+) -> Section<Message> {
+    let rows = item_drop_ins.iter().map(|entry| {
+        let default_disabled = crate::drop_ins::is_default_disabled(entry);
+        let enabled = crate::prefs::item_menu_drop_in_enabled(
+            &general.item_menu_drop_ins,
+            entry.id(),
+            default_disabled,
+        );
+        let localized = entry.name();
+        let base_title = if localized.trim().is_empty() {
+            entry.id().to_owned()
+        } else {
+            localized
+        };
+        let title = match crate::drop_ins::submenu(entry) {
+            Some((_, submenu_label)) => format!("{submenu_label}: {base_title}"),
+            None => base_title,
+        };
+        let mut row = switch_row(
+            title,
+            enabled,
+            Message::PrefItemMenuDropIn {
+                id: entry.id().to_owned(),
+                enabled: !enabled,
+                default_disabled,
+            },
+        );
+        if let Some(comment) = entry.comment().filter(|text| !text.trim().is_empty()) {
+            row = row.subtitle(comment);
+        }
+        View::from(row).key(entry.id().to_owned())
+    });
+
+    section(tr!("application-actions"))
+        .description(tr!("application-actions-description"))
+        .rows(rows)
+}
+
 fn preferences_behaviour_sections(
     general: &crate::prefs::General,
     terminals: &[(String, String)],
-) -> [Section<Message>; 3] {
+    item_drop_ins: &[DesktopEntry],
+) -> Vec<Section<Message>> {
     let scope_labels = vec![tr!("local-files-only"), tr!("always"), tr!("never")];
     let scope_idx = |s: Scope| match s {
         Scope::Local => 0,
@@ -197,7 +241,7 @@ fn preferences_behaviour_sections(
         .position(|id| id == &general.terminal)
         .unwrap_or(0);
 
-    [
+    let mut groups = vec![
         section(tr!("interaction")).rows([
             View::from(combo_row(
                 tr!("open-items-with"),
@@ -253,7 +297,11 @@ fn preferences_behaviour_sections(
             )),
         ]),
         preferences_context_menu_section(general),
-    ]
+    ];
+    if !item_drop_ins.is_empty() {
+        groups.push(application_actions_section(general, item_drop_ins));
+    }
+    groups
 }
 
 fn preferences_desktop_items_section(
@@ -391,6 +439,7 @@ pub(super) fn build_preferences(
     query: &str,
     terminals: &[(String, String)],
     displays: &[String],
+    item_drop_ins: &[DesktopEntry],
 ) -> View<Message> {
     let general = crate::prefs::general();
     let views = crate::prefs::views();
@@ -401,7 +450,7 @@ pub(super) fn build_preferences(
         .page(tr!("sidebar"), preferences_sidebar_sections(&views))
         .page(
             tr!("behaviour"),
-            preferences_behaviour_sections(&general, terminals),
+            preferences_behaviour_sections(&general, terminals, item_drop_ins),
         )
         .page(
             tr!("desktop"),
@@ -412,3 +461,6 @@ pub(super) fn build_preferences(
         .no_scrim()
         .into()
 }
+
+#[cfg(test)]
+mod tests;
