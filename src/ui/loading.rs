@@ -245,6 +245,9 @@ impl SpiralApp {
 
         let sender = self.sender.clone();
         if let Some(dir) = location.as_path().map(Path::to_path_buf) {
+            if crate::prefs::manage_appimages() && crate::appimage::is_applications_dir(&dir) {
+                Self::sync_appimages_async();
+            }
             Self::spawn_pane_dir_loader(
                 sender,
                 win_id,
@@ -598,6 +601,20 @@ impl SpiralApp {
             }
         }
         dirs
+    }
+
+    pub(super) fn on_dir_watched_changed(&mut self, dir: PathBuf) -> bool {
+        if dir == meridian_dirs::home() {
+            self.refresh_user_dirs_async();
+        }
+        if crate::prefs::manage_appimages() && crate::appimage::is_applications_dir(&dir) {
+            Self::sync_appimages_async();
+        }
+        let active_changed = self.reload_matching_panes(&[dir]);
+        if active_changed {
+            self.refresh_trash_async();
+        }
+        active_changed
     }
 
     pub(super) fn sync_watched_dirs(&mut self) {

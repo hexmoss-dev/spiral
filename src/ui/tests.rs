@@ -12,6 +12,7 @@ pub(super) use crate::ui::state::{
     StripMenuTarget, TabState, WindowDialog,
 };
 
+mod appimage;
 mod desktop;
 mod devices_and_vfs;
 mod dialogs_and_prefs;

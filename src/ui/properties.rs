@@ -52,6 +52,9 @@ impl SpiralApp {
         {
             *shown = mode;
         }
+        if crate::prefs::manage_appimages() && crate::appimage::is_in_applications_dir(path) {
+            Self::sync_appimages_async();
+        }
     }
 
     pub(super) fn on_folder_mode_refreshed(&mut self, folder: &Path, new_mode: u32) {

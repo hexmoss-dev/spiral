@@ -141,6 +141,8 @@ impl Location {
                     friendly
                 } else if *p == meridian_dirs::home() {
                     tr!("home")
+                } else if crate::appimage::is_applications_dir(p) {
+                    tr!("applications")
                 } else if *p == Path::new("/") {
                     tr!("file-system")
                 } else {
@@ -167,6 +169,8 @@ impl Location {
                     friendly
                 } else if *p == Path::new("/") {
                     "drive-harddisk-symbolic"
+                } else if crate::appimage::is_applications_dir(p) {
+                    "folder-applications-symbolic"
                 } else {
                     user::icon_of(p).unwrap_or("folder-symbolic")
                 }
@@ -195,6 +199,7 @@ impl Location {
     /// Full-colour folder icon for large overview tiles where available.
     pub fn tile_icon_name(&self) -> &'static str {
         match self {
+            Self::Path(p) if crate::appimage::is_applications_dir(p) => "folder-applications",
             Self::Path(p) if *p != Path::new("/") => user::icon_of(p).unwrap_or("folder"),
             _ => self.icon_name(),
         }
@@ -237,11 +242,12 @@ impl Location {
                     let mut acc = home;
                     for comp in rel.components() {
                         acc.push(comp);
-                        out.push((
-                            None,
-                            comp.as_os_str().to_string_lossy().into_owned(),
-                            Self::Path(acc.clone()),
-                        ));
+                        let label = if crate::appimage::is_applications_dir(&acc) {
+                            tr!("applications")
+                        } else {
+                            comp.as_os_str().to_string_lossy().into_owned()
+                        };
+                        out.push((None, label, Self::Path(acc.clone())));
                     }
                     out
                 } else {
@@ -254,11 +260,12 @@ impl Location {
                     if let Ok(rel) = p.strip_prefix("/") {
                         for comp in rel.components() {
                             acc.push(comp);
-                            out.push((
-                                None,
-                                comp.as_os_str().to_string_lossy().into_owned(),
-                                Self::Path(acc.clone()),
-                            ));
+                            let label = if crate::appimage::is_applications_dir(&acc) {
+                                tr!("applications")
+                            } else {
+                                comp.as_os_str().to_string_lossy().into_owned()
+                            };
+                            out.push((None, label, Self::Path(acc.clone())));
                         }
                     }
                     out

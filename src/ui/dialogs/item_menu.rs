@@ -132,6 +132,16 @@ fn item_open_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
             tr!("run-as-a-program"),
             Message::RunSelected(win_id),
         ));
+        if ctx.general.manage_appimages
+            && !ctx.in_trash
+            && entry.is_type2_appimage
+            && !crate::appimage::is_in_applications_dir(&entry.path)
+        {
+            open.push(MenuItem::new(
+                tr!("install-to-applications"),
+                Message::InstallAppImage(win_id, entry.path.clone(), false),
+            ));
+        }
     }
     open
 }
@@ -324,6 +334,24 @@ fn item_remove_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
         remove.push(
             MenuItem::new(tr!("move-to-trash"), Message::TrashSelected(win_id))
                 .enabled(n > 0 && !ctx.in_trash && ctx.can_delete),
+        );
+    }
+    if ctx.general.manage_appimages
+        && !ctx.in_trash
+        && let [entry] = ctx.entries.as_slice()
+        && entry.is_type2_appimage
+        && crate::appimage::is_in_applications_dir(&entry.path)
+    {
+        remove.push(
+            MenuItem::new(
+                tr!("uninstall-appimage-menu"),
+                Message::AskUninstallAppImage(
+                    win_id,
+                    entry.path.clone(),
+                    entry.display_name.clone(),
+                ),
+            )
+            .destructive(),
         );
     }
     if n > 0

@@ -1,19 +1,132 @@
-//! The icon an `AppImage` carries, read without running it via `unsquashfs`, rendered
-//! to PNG using `image` (raster) or `resvg` (SVG).
+//! Type 2 `AppImage` detection, thumbnail rendering, sandboxed metadata extraction,
+//! desktop integration, and live `~/Applications` monitoring.
 
+pub(crate) mod desktop;
+pub(crate) mod extract;
+pub(crate) mod integrate;
+pub(crate) mod watch;
+
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+pub(crate) use integrate::{AppImagePaths, install_appimage, sync_all, uninstall_appimage};
+
+pub const APPLICATIONS_DIR_NAME: &str = "Applications";
 
 const ICON_BYTES: u64 = 16 << 20;
+const ELF_HEADER_BYTES: usize = 64;
+const TYPE2_MAGIC: [u8; 3] = *b"AI\x02";
 const UNSQUASHFS: [&str; 2] = ["/usr/bin/unsquashfs", "/usr/sbin/unsquashfs"];
+const IGNORED_SUFFIXES: [&str; 3] = [".part", ".crdownload", ".tmp"];
 
-pub(crate) fn readable(content_type: &str) -> bool {
-    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    content_type == "application/vnd.appimage"
-        && *INSTALLED.get_or_init(|| UNSQUASHFS.iter().any(|p| Path::new(p).exists()))
+/// Cloneable error wrapper for asynchronous `AppImage` UI actions.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum AppImageActionError {
+    #[error("{0}")]
+    AppImage(#[from] std::sync::Arc<AppImageError>),
+    #[error("{0}")]
+    Launch(#[from] std::sync::Arc<crate::launch::LaunchError>),
 }
 
-fn image_offset(head: &[u8]) -> Option<u64> {
+impl From<AppImageError> for AppImageActionError {
+    fn from(err: AppImageError) -> Self {
+        Self::AppImage(std::sync::Arc::new(err))
+    }
+}
+
+impl From<crate::launch::LaunchError> for AppImageActionError {
+    fn from(err: crate::launch::LaunchError) -> Self {
+        Self::Launch(std::sync::Arc::new(err))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppImageError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("not a local Type 2 AppImage")]
+    NotType2AppImage,
+    #[error("AppImage is not installed in Applications")]
+    NotInstalled,
+    #[error("no ELF header")]
+    MissingElfHeader,
+    #[error("unsquashfs: {0}")]
+    UnsquashfsSpawn(#[source] std::io::Error),
+    #[error("unsquashfs: no output")]
+    UnsquashfsNoOutput,
+    #[error("the icon is over {0} bytes")]
+    IconTooLarge(u64),
+    #[error("unsquashfs: {0}")]
+    UnsquashfsStatus(std::process::ExitStatus),
+    #[error("failed to move AppImage to Trash: {0}")]
+    Trash(String),
+    #[error(transparent)]
+    Svg(#[from] resvg::usvg::Error),
+    #[error("pixmap allocation failed")]
+    PixmapAllocation,
+    #[error("{0}")]
+    PngEncode(String),
+    #[error(transparent)]
+    Image(#[from] image::ImageError),
+}
+
+pub(crate) fn unsquashfs_installed() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        UNSQUASHFS.iter().any(|p| Path::new(p).exists())
+            || crate::launch::find_program_in_path("unsquashfs").is_some()
+    })
+}
+
+pub(crate) fn readable(content_type: &str) -> bool {
+    content_type == "application/vnd.appimage" && unsquashfs_installed()
+}
+
+/// Standard `~/Applications` folder path (or the test override when isolated).
+pub fn applications_dir() -> PathBuf {
+    AppImagePaths::current().applications_dir
+}
+
+/// Whether `path` is the `~/Applications` folder.
+pub fn is_applications_dir(path: &Path) -> bool {
+    path == applications_dir()
+}
+
+/// Whether `path` is a direct top-level entry inside `~/Applications`.
+pub fn is_in_applications_dir(path: &Path) -> bool {
+    path.parent() == Some(applications_dir().as_path())
+}
+
+/// Whether `name` is hidden or carries a partial-download suffix.
+pub fn is_ignored_filename(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    IGNORED_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Stable 16-hex-character identifier derived from an `AppImage` filename in `~/Applications`.
+pub fn appimage_id(file_name: &OsStr) -> String {
+    let digest = Sha256::digest(file_name.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Compute the byte offset where an ELF runtime ends and an embedded `SquashFS` image begins.
+pub(crate) fn image_offset(head: &[u8]) -> Option<u64> {
     if head.get(..4)? != b"\x7fELF" {
         return None;
     }
@@ -34,65 +147,62 @@ fn image_offset(head: &[u8]) -> Option<u64> {
         2 => (number(0x28, 8)?, number(0x3a, 2)?, number(0x3c, 2)?),
         _ => return None,
     };
-    table.checked_add(entry * entries)
+    let section_table_bytes = entry.checked_mul(entries)?;
+    table.checked_add(section_table_bytes)
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum AppImageError {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error("no ELF header")]
-    MissingElfHeader,
-    #[error("unsquashfs: {0}")]
-    UnsquashfsSpawn(#[source] std::io::Error),
-    #[error("unsquashfs: no output")]
-    UnsquashfsNoOutput,
-    #[error("the icon is over {0} bytes")]
-    IconTooLarge(u64),
-    #[error("unsquashfs: {0}")]
-    UnsquashfsStatus(std::process::ExitStatus),
-    #[error(transparent)]
-    Svg(#[from] resvg::usvg::Error),
-    #[error("pixmap allocation failed")]
-    PixmapAllocation,
-    #[error("{0}")]
-    PngEncode(String),
-    #[error(transparent)]
-    Image(#[from] image::ImageError),
+/// Whether `head` carries a valid ELF header with Type 2 `AppImage` (`AI\x02`) magic.
+pub fn is_type2_header(head: &[u8]) -> bool {
+    head.get(8..11) == Some(&TYPE2_MAGIC) && image_offset(head).is_some()
+}
+
+/// Inspect `path` without following symlinks or blocking on FIFOs to check whether it is
+/// a top-level regular Type 2 `AppImage` file.
+pub fn is_type2_appimage(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if is_ignored_filename(name) {
+        return false;
+    }
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut head = [0u8; ELF_HEADER_BYTES];
+    let mut read = 0;
+    while read < head.len() {
+        match file.read(&mut head[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    let head = &head[..read];
+    is_type2_header(head) && image_offset(head).is_some_and(|offset| meta.len() >= offset)
+}
+
+/// Whether `path` is a local regular Type 2 `AppImage` eligible for management.
+pub fn is_local_type2_appimage(path: &Path) -> bool {
+    crate::disks::is_local_path(path) && is_type2_appimage(path)
 }
 
 /// Render the icon of the `AppImage` at `input` into a PNG at `output`, fitting within `size`.
 pub fn thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), AppImageError> {
-    let mut head = [0; 64];
+    let mut head = [0; ELF_HEADER_BYTES];
     std::fs::File::open(input).and_then(|mut file| file.read_exact(&mut head))?;
     let offset = image_offset(&head).ok_or(AppImageError::MissingElfHeader)?;
-    let mut unsquashfs = std::process::Command::new("unsquashfs")
-        .arg("-offset")
-        .arg(offset.to_string())
-        .arg("-cat")
-        .arg(input)
-        .arg(".DirIcon")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(AppImageError::UnsquashfsSpawn)?;
-    let mut icon = Vec::new();
-    let read = unsquashfs
-        .stdout
-        .take()
-        .ok_or(AppImageError::UnsquashfsNoOutput)?
-        .take(ICON_BYTES + 1)
-        .read_to_end(&mut icon);
-    if read.is_err() || icon.len() as u64 > ICON_BYTES {
-        let _ = unsquashfs.kill();
-        let _ = unsquashfs.wait();
-        read?;
-        return Err(AppImageError::IconTooLarge(ICON_BYTES));
-    }
-    let status = unsquashfs.wait()?;
-    if !status.success() {
-        return Err(AppImageError::UnsquashfsStatus(status));
-    }
+    let icon = extract::unsquashfs_cat(input, offset, ".DirIcon", ICON_BYTES)?;
     render_icon_to_png(&icon, output, size)
 }
 

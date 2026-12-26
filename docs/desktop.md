@@ -12,7 +12,9 @@ The session starts `spiral-desktop` and keeps it running; it opens no window of 
 and exits only when the session ends. Only one runs at a time: a second start leaves the
 first in place. It needs a Wayland compositor with `wlr-layer-shell`, on which it takes
 the bottom layer of each display, under the windows and inside the room panels and docks
-keep for themselves.
+keep for themselves. When "AppImage Management" is enabled in Preferences, `spiral-desktop`
+also watches `~/Applications` with `inotify` to create, refresh, or remove managed desktop
+entries whenever executable Type 2 AppImages change.
 
 ## Using it
 

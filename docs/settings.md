@@ -29,6 +29,7 @@ immediately to open windows.
 | general | `item-counts` | `local`, `always`, `never` | `local` | Count Items in Folders |
 | general | `compression-format` | `zip`, `tar.xz`, `tar.zst`, `7z`, `tar.gz` | `zip` | |
 | general | `ask-on-drop` | bool | true | Ask on Drag and Drop |
+| general | `manage-appimages` | bool | false | AppImage Management |
 | general | `item-menu-drop-ins` | desktop filename to bool | empty | Application Actions |
 | views | `view-mode` | `grid`, `list`, `columns` | `grid` | |
 | views | `sort-key` | `name`, `size`, `type`, `modified` | `name` | |
@@ -101,6 +102,13 @@ there next time, provided the tools for it are still installed.
 `ask-on-drop` on asks at every drop of files whether to copy, move or link them; off,
 a drop within Spiral moves, one from another app copies, Ctrl copies and Shift moves, and
 both held ask.
+
+`manage-appimages` enables opt-in Type 2 AppImage desktop integration in `~/Applications`.
+When enabled, Spiral prompts to install or run AppImages opened outside `~/Applications`,
+adds Install and Uninstall actions to their context menus, writes sanitized `.desktop`
+entries under `~/.local/share/applications/spiral-appimage-*.desktop` with extracted PNG
+icons in `~/.local/share/spiral/appimage-icons/`, and keeps them in sync with the
+executable bit of files in `~/Applications`.
 
 `item-menu-drop-ins` overrides whether installed file context-menu entries (from
 `spiral/item-menu/`) appear in the menu, keyed by `.desktop` filename. Entries without an

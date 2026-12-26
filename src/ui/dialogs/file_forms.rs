@@ -25,6 +25,7 @@ use meridian_toolkit::WidgetInput;
 use meridian_toolkit::WidgetLayout;
 use meridian_toolkit::WidgetLook;
 use meridian_toolkit::alert;
+use meridian_toolkit::button;
 use meridian_toolkit::column;
 use meridian_toolkit::combo_row;
 use meridian_toolkit::entry;
@@ -100,6 +101,43 @@ pub(super) fn trust_executable_dialog(
             tr!("run"),
             Answer::Suggested,
             Message::ConfirmTrustExecutable(win_id, path.to_path_buf()),
+        )
+        .no_scrim()
+        .into()
+}
+
+pub(super) fn appimage_open_dialog(win_id: WindowId, path: &Path, name: &str) -> View<Message> {
+    let folder = tr!("applications");
+    let actions = column![
+        button(tr!("install-and-run"))
+            .large()
+            .suggested()
+            .expand_width()
+            .on_press(Message::InstallAppImage(win_id, path.to_path_buf(), true))
+            .key("appimage-install-and-run"),
+        button(tr!("run-once"))
+            .large()
+            .expand_width()
+            .on_press(Message::RunAppImageOnce(win_id, path.to_path_buf()))
+            .key("appimage-run-once"),
+    ]
+    .spacing(10.0);
+    alert(tr!("open-appimage-title", name = name))
+        .body(tr!("open-appimage-body", name = name, folder = &folder))
+        .content(actions)
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+        .no_scrim()
+        .into()
+}
+
+pub(super) fn confirm_uninstall_appimage_dialog(win_id: WindowId, name: &str) -> View<Message> {
+    alert(tr!("uninstall-appimage-title", name = name))
+        .body(tr!("uninstall-appimage-body", name = name))
+        .answer(tr!("cancel"), Answer::Plain, Message::DismissDialog(win_id))
+        .answer(
+            tr!("uninstall-appimage"),
+            Answer::Destructive,
+            Message::ConfirmUninstallAppImage(win_id),
         )
         .no_scrim()
         .into()

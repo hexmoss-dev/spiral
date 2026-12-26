@@ -1,5 +1,6 @@
 //! File manager UI built on `meridian-toolkit` (`Component` + `AppWindow`).
 
+mod appimage_actions;
 mod desktop;
 mod desktop_actions;
 pub mod details;
@@ -180,6 +181,7 @@ struct BackgroundWatches {
     theme_watch: Option<meridian_loop::Source>,
     vfs_watch_task: Option<meridian_loop::Task>,
     device_watch: Option<disks::DeviceWatch>,
+    appimage_monitor: Option<crate::appimage::watch::AppImageMonitor>,
 }
 
 /// Entry point for the `spiral` file manager binary.
@@ -237,6 +239,7 @@ impl SpiralApp {
             ),
         ));
         app.sync_desktop_specials();
+        app.sync_appimage_monitor();
         app
     }
 
@@ -368,6 +371,7 @@ impl SpiralApp {
             theme_watch,
             vfs_watch_task: Some(vfs_watch_task),
             device_watch,
+            appimage_monitor: None,
         };
         app.refresh_devices_async();
         app.refresh_trash_async();
@@ -520,13 +524,7 @@ impl SpiralApp {
     }
 
     fn update_dir_watched(&mut self, dir: PathBuf) -> bool {
-        if dir == meridian_dirs::home() {
-            self.refresh_user_dirs_async();
-        }
-        let active_changed = self.reload_matching_panes(&[dir]);
-        if active_changed {
-            self.refresh_trash_async();
-        }
+        let active_changed = self.on_dir_watched_changed(dir);
         self.sync_watched_dirs();
         active_changed
     }

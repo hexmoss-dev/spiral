@@ -33,6 +33,8 @@ struct UserDirsCache {
     mtime: Option<SystemTime>,
     folders: [Option<PathBuf>; 8],
     existing: [bool; 8],
+    applications_dir: Option<PathBuf>,
+    applications_exists: bool,
     icons: HashMap<PathBuf, &'static str>,
 }
 
@@ -97,6 +99,15 @@ fn reload_user_dirs_cache(cache: &mut UserDirsCache, home: PathBuf, cfg: PathBuf
             changed = true;
         }
     }
+    let apps_dir = crate::appimage::applications_dir();
+    let apps_exists = apps_dir.is_dir();
+    if cache.applications_dir.as_ref() != Some(&apps_dir)
+        || cache.applications_exists != apps_exists
+    {
+        cache.applications_dir = Some(apps_dir);
+        cache.applications_exists = apps_exists;
+        changed = true;
+    }
     if changed {
         USER_DIRS_GEN.fetch_add(1, AtomicOrdering::Relaxed);
     }
@@ -141,6 +152,23 @@ pub fn existing_user_folder(folder: user::Folder) -> Option<PathBuf> {
     with_user_dirs(|c| c.existing[slot].then(|| c.folders[slot].clone()).flatten())
 }
 
+/// Lookup of `~/Applications` when it exists as a directory on disk.
+pub fn existing_applications_dir() -> Option<PathBuf> {
+    let dir = crate::appimage::applications_dir();
+    let matches_cached = with_user_dirs(|c| {
+        if c.applications_dir.as_ref() == Some(&dir) {
+            Some(c.applications_exists)
+        } else {
+            None
+        }
+    });
+    match matches_cached {
+        Some(true) => Some(dir),
+        Some(false) => None,
+        None => dir.is_dir().then_some(dir),
+    }
+}
+
 /// Cached lookup of the special icon for home or an XDG user folder.
 pub fn user_folder_icon(path: &Path) -> Option<&'static str> {
     with_user_dirs(|c| c.icons.get(path).copied())
@@ -166,6 +194,7 @@ pub struct FileEntry {
     pub mime_type: String,
     pub icon_name: String,
     pub is_launcher_icon: bool,
+    pub is_type2_appimage: bool,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -420,22 +449,15 @@ fn inspect_path_inner(
                     .is_some_and(|dir| may(dir, rustix::fs::Access::WRITE_OK))
             }) && !may(path, rustix::fs::Access::WRITE_OK)));
 
-    let mime_type = if is_dir {
-        meridian_desktop::mime::FOLDER.to_owned()
-    } else if is_broken_symlink {
-        meridian_desktop::mime::UNKNOWN.to_owned()
-    } else if let Some(known) = known_mime {
-        known
-    } else if meta.is_file() {
-        let mut by_name = db.by_name(&name);
-        if by_name.len() == 1 {
-            by_name.pop().expect("length checked")
-        } else {
-            db.guess_file(path)
-        }
-    } else {
-        db.guess_file(path)
-    };
+    let mime_type = resolve_mime_type(
+        path,
+        &name,
+        &meta,
+        is_dir,
+        is_broken_symlink,
+        known_mime,
+        db,
+    );
     let icon_name = icon_for(path, is_dir, is_broken_symlink, &mime_type, db);
     let tags = if read_tags {
         crate::tags::read_xattr_unchecked(path)
@@ -454,9 +476,20 @@ fn inspect_path_inner(
         })
         .flatten();
 
+    let display_name = if is_dir && crate::appimage::is_applications_dir(path) {
+        tr!("applications")
+    } else {
+        name.clone()
+    };
+    let is_type2_appimage = !is_dir
+        && !is_broken_symlink
+        && meta.is_file()
+        && mime_type == "application/vnd.appimage"
+        && crate::appimage::is_local_type2_appimage(path);
+
     let mut entry = FileEntry {
         path: path.to_path_buf(),
-        display_name: name.clone(),
+        display_name,
         name,
         is_dir,
         is_symlink,
@@ -471,6 +504,7 @@ fn inspect_path_inner(
         mime_type,
         icon_name,
         is_launcher_icon: false,
+        is_type2_appimage,
         mode,
         uid: meta.uid(),
         gid: meta.gid(),
@@ -487,6 +521,33 @@ fn inspect_path_inner(
     };
     apply_desktop_launcher(&mut entry, &meta);
     Some(entry)
+}
+
+fn resolve_mime_type(
+    path: &Path,
+    name: &str,
+    meta: &fs::Metadata,
+    is_dir: bool,
+    is_broken_symlink: bool,
+    known_mime: Option<String>,
+    db: &MimeDb,
+) -> String {
+    if is_dir {
+        return meridian_desktop::mime::FOLDER.to_owned();
+    }
+    if is_broken_symlink {
+        return meridian_desktop::mime::UNKNOWN.to_owned();
+    }
+    if let Some(known) = known_mime {
+        return known;
+    }
+    if meta.is_file() {
+        let mut by_name = db.by_name(name);
+        if by_name.len() == 1 {
+            return by_name.pop().expect("length checked");
+        }
+    }
+    db.guess_file(path)
 }
 
 fn apply_desktop_launcher(entry: &mut FileEntry, meta: &fs::Metadata) {
@@ -540,6 +601,9 @@ pub fn icon_for(
         return "dialog-warning".to_owned();
     }
     if is_dir {
+        if crate::appimage::is_applications_dir(path) {
+            return "folder-applications".to_owned();
+        }
         if let Some(special) = user_folder_icon(path) {
             return special.to_owned();
         }

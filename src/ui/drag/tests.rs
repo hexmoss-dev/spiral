@@ -23,6 +23,7 @@ fn sample_entry(name: &str) -> FileEntry {
         mime_type: "text/plain".to_owned(),
         icon_name: "text-x-generic".to_owned(),
         is_launcher_icon: false,
+        is_type2_appimage: false,
         mode: 0o644,
         uid: 1000,
         gid: 1000,

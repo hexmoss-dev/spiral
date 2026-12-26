@@ -308,6 +308,15 @@ nothing downloaded or sent is, asks first, with the command a desktop entry runs
 or a server starts this way. In Favorites, "Open Item Location" jumps to the
 folder holding the item and selects it there.
 
+When "AppImage Management" is turned on in Preferences under Behavior, opening a local
+Type 2 AppImage outside `~/Applications` offers "Install and Run" (moves it into
+`~/Applications`, marks it executable, writes a sanitized desktop launcher and extracted
+icon without executing the bundle, and launches it) or "Run Once". Installed AppImages in
+`~/Applications` start directly on click and offer "Uninstall…" in their context menu to
+move the bundle to Trash and remove its managed desktop launcher and icon. Clearing or
+setting the executable bit on an AppImage in `~/Applications` removes or recreates its
+launcher entry automatically.
+
 ## Touch
 
 On a touchscreen a tap follows the click policy in Preferences (double-tap to open by
