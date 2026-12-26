@@ -753,8 +753,9 @@ impl SpiralApp {
             && let Some(results) = p.search_results.as_ref()
         {
             let kept = p.selected_paths();
+            let gone_lookup = crate::ui::state::PathLookup::new(gone);
             let left: Vec<FileEntry> = (results.iter())
-                .filter(|e| !gone.contains(&e.path))
+                .filter(|e| !gone_lookup.contains(&e.path))
                 .cloned()
                 .collect();
             p.search_results = Some(Rc::new(left));

@@ -70,3 +70,50 @@ fn leave_caps_cached_search_results_by_count_and_size() {
     assert!(pane.left[&4].search.as_ref().unwrap().results.is_some());
     assert!(pane.left[&5].search.as_ref().unwrap().results.is_some());
 }
+
+#[test]
+fn select_paths_and_end_search_preserve_large_selections() {
+    let root = PathBuf::from("/tmp/big-folder");
+    let mut pane = PaneState::new(Location::Path(root.clone()));
+    pane.loading = false;
+    let entries: Vec<FileEntry> = (0..2000)
+        .map(|i| {
+            let name = format!("item-{i:04}.txt");
+            FileEntry {
+                path: root.join(&name),
+                name: name.clone(),
+                display_name: name,
+                ..FileEntry::default()
+            }
+        })
+        .collect();
+    let expected: Vec<PathBuf> = entries
+        .iter()
+        .step_by(2)
+        .map(|entry| entry.path.clone())
+        .collect();
+    pane.entries = Rc::new(entries.clone());
+
+    pane.select_paths(&expected);
+    assert_eq!(pane.selected_paths(), expected);
+
+    // Search results pointing at nested paths under the root fold back to their
+    // immediate top-level child without duplicates when ending search.
+    let nested_results: Vec<FileEntry> = (0..200)
+        .map(|i| FileEntry {
+            path: root
+                .join(format!("item-{:04}.txt", (i % 50) * 2))
+                .join(format!("child-{i}.txt")),
+            ..FileEntry::default()
+        })
+        .collect();
+    pane.search_open = true;
+    pane.search_results = Some(Rc::new(nested_results));
+    let all_nested: Vec<usize> = (0..200).collect();
+    pane.selection_mut().press(0, Modifiers::default());
+    pane.selection_mut().band(all_nested, Modifiers::default());
+
+    pane.end_search();
+    assert_eq!(pane.selected_paths().len(), 50);
+    assert_eq!(pane.cursor, Some(root.join("item-0000.txt")));
+}
