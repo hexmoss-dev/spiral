@@ -1,6 +1,8 @@
 //! The XDG Templates folder (`XDG_TEMPLATES_DIR`), which fills the "New Document" menu.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use meridian_files::user::{self, Folder};
 
@@ -12,6 +14,17 @@ pub enum Entry {
 
 const PER_FOLDER: usize = 30;
 const MAX_DEPTH: u32 = 5;
+const CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedTemplates {
+    root: PathBuf,
+    checked_at: Instant,
+    items: Vec<TemplateItem>,
+}
+
+thread_local! {
+    static TEMPLATES_CACHE: RefCell<Option<CachedTemplates>> = const { RefCell::new(None) };
+}
 
 fn folder() -> Option<PathBuf> {
     let path = user::folder(Folder::Templates)?;
@@ -25,41 +38,62 @@ pub struct TemplateItem {
 }
 
 pub fn list() -> Vec<TemplateItem> {
-    fn collect(items: &[Entry], prefix: &str, out: &mut Vec<TemplateItem>) {
-        for item in items {
-            match item {
-                Entry::File { name, path } => {
-                    let label = if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{prefix}/{name}")
-                    };
-                    out.push(TemplateItem {
-                        label,
-                        path: path.clone(),
-                    });
-                }
-                Entry::Folder { name, children } => {
-                    let next = if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{prefix}/{name}")
-                    };
-                    collect(children, &next, out);
-                }
+    list_at(folder(), Instant::now(), |root| scan(root, MAX_DEPTH))
+}
+
+fn list_at(
+    root: Option<PathBuf>,
+    now: Instant,
+    loader: impl FnOnce(&Path) -> Vec<Entry>,
+) -> Vec<TemplateItem> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let cached = TEMPLATES_CACHE.with(|cache| {
+        cache.borrow().as_ref().and_then(|entry| {
+            (entry.root == root && now.saturating_duration_since(entry.checked_at) < CACHE_TTL)
+                .then(|| entry.items.clone())
+        })
+    });
+    if let Some(items) = cached {
+        return items;
+    }
+    let mut items = Vec::new();
+    collect_items(&loader(&root), "", &mut items);
+    TEMPLATES_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some(CachedTemplates {
+            root,
+            checked_at: now,
+            items: items.clone(),
+        });
+    });
+    items
+}
+
+fn collect_items(items: &[Entry], prefix: &str, out: &mut Vec<TemplateItem>) {
+    for item in items {
+        match item {
+            Entry::File { name, path } => {
+                let label = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                out.push(TemplateItem {
+                    label,
+                    path: path.clone(),
+                });
+            }
+            Entry::Folder { name, children } => {
+                let next = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                collect_items(children, &next, out);
             }
         }
     }
-    let mut out = Vec::new();
-    collect(&entries(), "", &mut out);
-    out
-}
-
-pub fn entries() -> Vec<Entry> {
-    let Some(root) = folder() else {
-        return Vec::new();
-    };
-    scan(&root, MAX_DEPTH)
 }
 
 fn scan(dir: &Path, depth: u32) -> Vec<Entry> {
@@ -96,3 +130,6 @@ fn scan(dir: &Path, depth: u32) -> Vec<Entry> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;
