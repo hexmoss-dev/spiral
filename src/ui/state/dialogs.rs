@@ -97,6 +97,7 @@ pub enum WindowDialog {
         query: String,
         terminals: Vec<(String, String)>,
         displays: Vec<String>,
+        item_drop_ins: Vec<DesktopEntry>,
     },
     Properties {
         entry: FileEntry,

@@ -83,3 +83,84 @@ fn invalidate_keeps_cached_views_while_async_write_is_in_flight() {
         Dummy
     });
 }
+
+#[test]
+fn item_menu_drop_in_overrides_persist_across_reloads_and_prune_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    use_folder(dir.path());
+
+    let opt_in = "org.example.OptIn.desktop";
+    let regular = "org.example.Regular.desktop";
+
+    assert!(!item_menu_drop_in_enabled(
+        &general().item_menu_drop_ins,
+        opt_in,
+        true,
+    ));
+    assert!(item_menu_drop_in_enabled(
+        &general().item_menu_drop_ins,
+        regular,
+        false,
+    ));
+
+    set_item_menu_drop_in_enabled(opt_in, true, true);
+    set_item_menu_drop_in_enabled(regular, false, false);
+    flush_writes();
+
+    use_folder(dir.path());
+    let reloaded = general();
+    assert_eq!(reloaded.item_menu_drop_ins.get(opt_in), Some(&true));
+    assert_eq!(reloaded.item_menu_drop_ins.get(regular), Some(&false));
+    assert!(item_menu_drop_in_enabled(
+        &reloaded.item_menu_drop_ins,
+        opt_in,
+        true,
+    ));
+    assert!(!item_menu_drop_in_enabled(
+        &reloaded.item_menu_drop_ins,
+        regular,
+        false,
+    ));
+
+    set_item_menu_drop_in_enabled(opt_in, false, true);
+    set_item_menu_drop_in_enabled(regular, true, false);
+    flush_writes();
+    use_folder(dir.path());
+    let restored = general();
+    assert!(restored.item_menu_drop_ins.is_empty());
+    assert!(!item_menu_drop_in_enabled(
+        &restored.item_menu_drop_ins,
+        opt_in,
+        true,
+    ));
+    assert!(item_menu_drop_in_enabled(
+        &restored.item_menu_drop_ins,
+        regular,
+        false,
+    ));
+}
+
+#[test]
+fn item_menu_drop_in_respects_explicit_toml_override_matching_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let general_toml = dir.path().join("config").join("general.toml");
+    std::fs::create_dir_all(general_toml.parent().unwrap()).unwrap();
+    std::fs::write(
+        &general_toml,
+        "[item-menu-drop-ins]\n\"opt-in.desktop\" = false\n\"regular.desktop\" = true\n",
+    )
+    .unwrap();
+
+    use_folder(dir.path());
+    let loaded = general();
+    assert!(!item_menu_drop_in_enabled(
+        &loaded.item_menu_drop_ins,
+        "opt-in.desktop",
+        true,
+    ));
+    assert!(item_menu_drop_in_enabled(
+        &loaded.item_menu_drop_ins,
+        "regular.desktop",
+        false,
+    ));
+}

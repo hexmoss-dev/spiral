@@ -52,6 +52,8 @@ pub struct General {
     pub compression_format: String,
     /// Ask whether to copy or move dropped files.
     pub ask_on_drop: bool,
+    /// Per-entry enable/disable overrides for `item-menu` drop-ins, keyed by `.desktop` filename.
+    pub item_menu_drop_ins: BTreeMap<String, bool>,
 }
 
 impl Default for General {
@@ -74,6 +76,7 @@ impl Default for General {
             thumbnail_limit: 50,
             compression_format: "zip".to_owned(),
             ask_on_drop: true,
+            item_menu_drop_ins: BTreeMap::new(),
         }
     }
 }
@@ -345,6 +348,15 @@ pub fn settings() -> Settings {
     SETTINGS.with(|s| s.borrow().clone())
 }
 
+#[cfg(test)]
+pub(crate) fn flush_writes() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    settings().change(move |_: &mut General| {
+        let _ = tx.send(());
+    });
+    rx.recv().expect("settings writer flushed");
+}
+
 macro_rules! cached_group {
     ($fn_name:ident, $cell:ident, $ty:ty) => {
         pub fn $fn_name<R>(f: impl FnOnce(&$ty) -> R) -> R {
@@ -465,6 +477,28 @@ pub fn date(timestamp: &jiff::Timestamp, clock_24h: bool) -> String {
 
 pub fn ask_on_drop() -> bool {
     with_general(|g| g.ask_on_drop)
+}
+
+/// Whether the `item-menu` drop-in `id` is enabled given `overrides` and its
+/// `default_disabled` flag.
+pub fn item_menu_drop_in_enabled(
+    overrides: &BTreeMap<String, bool>,
+    id: &str,
+    default_disabled: bool,
+) -> bool {
+    overrides.get(id).copied().unwrap_or(!default_disabled)
+}
+
+/// Persists an enable/disable override for the `item-menu` drop-in `id`,
+/// removing the entry when it matches the drop-in's default state.
+pub fn set_item_menu_drop_in_enabled(id: &str, enabled: bool, default_disabled: bool) {
+    change_general(|general| {
+        if enabled == default_disabled {
+            general.item_menu_drop_ins.insert(id.to_owned(), enabled);
+        } else {
+            general.item_menu_drop_ins.remove(id);
+        }
+    });
 }
 
 pub fn folders_first() -> bool {

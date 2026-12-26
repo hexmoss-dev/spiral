@@ -531,6 +531,11 @@ pub enum Message {
     PrefShowOpenNewWindow,
     PrefShowCopyTo,
     PrefShowMoveTo,
+    PrefItemMenuDropIn {
+        id: String,
+        enabled: bool,
+        default_disabled: bool,
+    },
     PrefTerminal(String),
     PrefDesktopArrangement(Arrangement),
     PrefDesktopSortKey(SortKey),

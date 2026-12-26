@@ -100,6 +100,16 @@ offers none.
     TryExec=example-settings
     MimeType=image/*;
 
+An entry with `X-Spiral-DefaultDisabled=true` stays hidden until enabled under Application
+Actions in Preferences. Entries without that key are enabled by default and can be turned
+off in the same section, with per-entry overrides stored in `item-menu-drop-ins` in
+`general.toml`.
+
+Entries that share an `X-Spiral-Submenu` value are grouped into a single submenu in the
+file context menu; localized variants (`X-Spiral-Submenu[uk]`, `X-Spiral-Submenu[ru]`)
+supply the displayed submenu title, and the unlocalized value is the grouping key. An
+integer `X-Spiral-Order` key (default `0`) orders entries before sorting ties by filename.
+
 ## org.freedesktop.FileManager1
 
 Spiral owns `org.freedesktop.FileManager1` while running and is D-Bus activatable for it
