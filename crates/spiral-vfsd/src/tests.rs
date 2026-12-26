@@ -22,8 +22,8 @@ use crate::discovery::{
 };
 use crate::error::VfsdError;
 use crate::known_hosts::{
-    format_hashed_entry, format_host_pattern, hmac_sha1, record_accepted_host_key,
-    sha256_fingerprint,
+    MAX_KNOWN_HOSTS_BYTES, format_hashed_entry, format_host_pattern, hmac_sha1,
+    record_accepted_host_key, sha256_fingerprint,
 };
 use crate::manager::SupervisorState;
 use crate::manager::lifecycle::{
@@ -995,4 +995,81 @@ fn begin_or_join_mount_rejects_past_max_active_mounts() {
     );
     state.finish_export();
     assert!(state.try_begin_export().is_ok());
+}
+
+#[test]
+fn known_hosts_rejects_fifo_without_blocking() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ssh_dir = dir.path().join(".ssh");
+    ensure_private_dir(&ssh_dir).expect("ssh dir");
+    let kh_path = ssh_dir.join("known_hosts");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &kh_path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("create known_hosts fifo");
+
+    let fp = sha256_fingerprint(TEST_KEY_BYTES);
+    let ssh_worker = ssh_dir.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let outcome = record_accepted_host_key(
+            &ssh_worker,
+            "fifo.example.org",
+            22,
+            HostKeyStatus::Unknown,
+            "ssh-ed25519",
+            TEST_KEY_B64,
+            &fp,
+        );
+        let _ = tx.send(outcome);
+    });
+
+    let outcome = rx.recv_timeout(Duration::from_millis(500));
+    if outcome.is_err() {
+        let _unblock = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&kh_path);
+        panic!("record_accepted_host_key blocked on FIFO known_hosts");
+    }
+    worker.join().expect("worker thread");
+    assert!(matches!(
+        outcome.expect("channel result"),
+        Err(VfsdError::Io { .. })
+    ));
+}
+
+#[test]
+fn known_hosts_rejects_oversized_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ssh_dir = dir.path().join(".ssh");
+    ensure_private_dir(&ssh_dir).expect("ssh dir");
+    let kh_path = ssh_dir.join("known_hosts");
+    let oversized = File::create(&kh_path).expect("create oversized known_hosts");
+    oversized
+        .set_len(MAX_KNOWN_HOSTS_BYTES + 1)
+        .expect("set oversized len");
+
+    let fp = sha256_fingerprint(TEST_KEY_BYTES);
+    let outcome = record_accepted_host_key(
+        &ssh_dir,
+        "oversized.example.org",
+        22,
+        HostKeyStatus::Unknown,
+        "ssh-ed25519",
+        TEST_KEY_B64,
+        &fp,
+    );
+    assert!(
+        matches!(outcome, Err(VfsdError::Io { .. })),
+        "oversized known_hosts must be rejected, got {outcome:?}"
+    );
 }
