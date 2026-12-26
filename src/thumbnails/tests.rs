@@ -1,10 +1,10 @@
 use super::*;
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("spiral-thumbnails-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("spiral-thumbnails-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 /// What a thumbnail shows is for its user alone, the cache made before included.
@@ -36,7 +36,8 @@ fn the_cache_is_the_user_s_alone() {
 /// thumbnail is made again on the next start.
 #[test]
 fn a_stamped_png_says_when_its_file_was_written() {
-    let png = scratch("stamp").join("thumb.png");
+    let dir = scratch("stamp");
+    let png = dir.path().join("thumb.png");
     image::RgbaImage::from_pixel(4, 4, image::Rgba([0x33, 0x66, 0x99, 0xff]))
         .save(&png)
         .unwrap();
@@ -52,7 +53,8 @@ fn a_stamped_png_says_when_its_file_was_written() {
 
 #[test]
 fn what_is_not_a_png_is_not_stamped() {
-    let file = scratch("not-png").join("thumb.png");
+    let dir = scratch("not-png");
+    let file = dir.path().join("thumb.png");
     fs::write(
         &file,
         b"GIF89a not a png at all, but long enough to have a header",
@@ -81,7 +83,8 @@ fn field_codes_are_expanded_once() {
 
 #[test]
 fn thumbnailer_entries_are_read_by_name_with_those_whose_program_is_missing_left_out() {
-    let dir = scratch("entries");
+    let temp = scratch("entries");
+    let dir = temp.path();
     let entry = |name: &str, exec: &str, try_exec: Option<&str>, types: &str| {
         let try_exec = try_exec
             .map(|t| format!("TryExec={t}\n"))
@@ -113,7 +116,7 @@ fn thumbnailer_entries_are_read_by_name_with_those_whose_program_is_missing_left
     )
     .unwrap();
 
-    let found = load_thumbnailers(&[dir]);
+    let found = load_thumbnailers(&[dir.to_path_buf()]);
     let programs: Vec<&str> = found.iter().map(|t| t.argv[0].as_str()).collect();
     assert_eq!(programs, ["first one", "second", "third"]);
     assert_eq!(found[0].argv, ["first one", "%i", "%o"]);
@@ -122,7 +125,8 @@ fn thumbnailer_entries_are_read_by_name_with_those_whose_program_is_missing_left
 
 #[test]
 fn a_failure_note_stands_for_the_version_of_the_file_it_was_made_for() {
-    let png = scratch("note").join("note.png");
+    let dir = scratch("note");
+    let png = dir.path().join("note.png");
     let mut blank = Vec::new();
     image::RgbaImage::new(1, 1)
         .write_to(
@@ -137,7 +141,8 @@ fn a_failure_note_stands_for_the_version_of_the_file_it_was_made_for() {
 
 #[test]
 fn a_file_is_still_as_read_only_while_its_time_and_length_are() {
-    let file = scratch("still").join("file");
+    let dir = scratch("still");
+    let file = dir.path().join("file");
     fs::write(&file, b"four").unwrap();
     let meta = fs::metadata(&file).unwrap();
     let mtime = std::os::unix::fs::MetadataExt::mtime(&meta) as u64;
@@ -208,7 +213,11 @@ fn serve_waiting_eviction_notifies_picture_callbacks_with_none() {
 #[test]
 fn render_video_thumbnail_fails_on_missing_input() {
     let dir = scratch("missing-video");
-    let err = render_video_thumbnail(&dir.join("absent.mp4"), &dir.join("out.png"), 256);
+    let err = render_video_thumbnail(
+        &dir.path().join("absent.mp4"),
+        &dir.path().join("out.png"),
+        256,
+    );
     assert!(err.is_err());
 }
 
