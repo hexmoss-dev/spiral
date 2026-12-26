@@ -471,20 +471,42 @@ pub(crate) fn read_output(path: &std::path::Path, limit: u64) -> Option<Vec<u8>>
     Some(bytes)
 }
 
-/// A new directory in the temporary one that only this user can enter: what is written
-/// there is drawn from the user's own files. Not `create_dir_all`: a name another process
-/// got to first is refused, not adopted.
-pub(crate) fn private_dir(prefix: &str) -> Option<std::path::PathBuf> {
+/// Caps collision retries when creating a private temporary directory.
+const MAX_PRIVATE_DIR_ATTEMPTS: usize = 32;
+
+fn random_dir_token() -> u64 {
+    use std::io::Read as _;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(&dir)
-        .ok()?;
-    Some(dir)
+
+    let mut buf = [0_u8; 8];
+    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom")
+        && urandom.read_exact(&mut buf).is_ok()
+    {
+        return u64::from_ne_bytes(buf);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    nanos ^ (u64::from(std::process::id()) << 32) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// A directory that only this user can enter under the per-user runtime directory
+/// (falling back to the system temporary directory). Uses random names with bounded
+/// collision retries so pre-created paths cannot block sandboxed helpers.
+pub(crate) fn private_dir(prefix: &str) -> Option<std::path::PathBuf> {
+    let base = meridian_dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    let mut builder = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for _ in 0..MAX_PRIVATE_DIR_ATTEMPTS {
+        let dir = base.join(format!("{prefix}-{:016x}", random_dir_token()));
+        match builder.create(&dir) {
+            Ok(()) => return Some(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// What a bounded run left behind.
