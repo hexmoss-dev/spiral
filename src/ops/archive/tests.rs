@@ -193,3 +193,65 @@ fn compress_preserves_duplicate_basenames_from_different_folders() {
         "from-b"
     );
 }
+
+#[test]
+fn read_lines_bounds_overlong_lines_and_keeps_following_lines() {
+    let mut payload = vec![b'x'; 256 * 1024];
+    payload.extend_from_slice(b"\n50%\n");
+    let rx = read_lines(std::io::Cursor::new(payload));
+    let lines: Vec<String> = rx.into_iter().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].len() <= 16 * 1024,
+        "overlong line must be capped, got {} bytes",
+        lines[0].len()
+    );
+    assert_eq!(lines[1], "50%");
+}
+
+#[test]
+fn work_dir_cleanup_removes_readonly_nested_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = WorkDir::create(dir.path(), EXTRACT_WORK).unwrap();
+    let work_path = work.0.clone();
+    let nested = work_path.join("ro-dir");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("inner.txt"), "data").unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+
+    drop(work);
+    let gone = !work_path.exists();
+    if !gone {
+        let _ = fs::set_permissions(&nested, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&work_path);
+    }
+    assert!(
+        gone,
+        "WorkDir::drop must remove read-only extracted subdirectories"
+    );
+}
+
+#[test]
+fn place_does_not_follow_single_symlink_extension_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let dest = dir.path().join("dest");
+    let outside = dir.path().join("outside.txt");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(&outside, "target").unwrap();
+
+    // Existing entry at dest/link.bak forces unique_name to use base/ext split.
+    // A symlink is not a regular file, so place must not follow it with Path::is_file().
+    fs::write(dest.join("link.bak"), "taken").unwrap();
+    std::os::unix::fs::symlink(&outside, work.join("link.bak")).unwrap();
+
+    let placed = place(&work, &dest, "arc.tar").unwrap();
+    assert_eq!(
+        placed.file_name().unwrap().to_string_lossy(),
+        "link.bak (2)",
+        "symlink must not be treated as a regular file by following its target"
+    );
+}

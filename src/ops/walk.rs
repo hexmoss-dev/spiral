@@ -44,7 +44,7 @@ use pacing::PacingState;
 use pacing::handle_range_write_outcome;
 
 pub use fs_ops::image_extension;
-pub(crate) use fs_ops::rename_noreplace;
+pub(crate) use fs_ops::{remove_tree_writable, rename_noreplace};
 
 /// How often progress is told at most: about fifteen times a second.
 const REPORT_EVERY: Duration = Duration::from_millis(66);

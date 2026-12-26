@@ -198,13 +198,43 @@ pub(super) fn restore_parked_at(parent: BorrowedFd<'_>, parked: &OsStr, dest_nam
     }
 }
 
-pub(super) fn remove_tree_best_effort_at(parent: BorrowedFd<'_>, name: &OsStr) {
-    if let Some(dir) = opened_folder(parent, name) {
+fn ensure_dir_writable_at(parent: BorrowedFd<'_>, name: &OsStr) -> Option<OwnedFd> {
+    let dir = opened_folder(parent, name).or_else(|| {
+        let node = rustix::fs::openat(
+            parent,
+            name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let stat = rustix::fs::fstat(&node).ok()?;
+        let _ = chmod_opened(&node, (stat.st_mode & 0o7777) | 0o700);
+        opened_folder(parent, name)
+    })?;
+    if let Ok(stat) = rustix::fs::fstat(&dir)
+        && (stat.st_mode & 0o700) != 0o700
+    {
+        let _ = rustix::fs::fchmod(&dir, Mode::from_raw_mode((stat.st_mode & 0o7777) | 0o700));
+    }
+    Some(dir)
+}
+
+fn remove_tree_writable_at(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    if let Some(dir) = ensure_dir_writable_at(parent, name) {
         for child in names_in(&dir) {
-            remove_tree_best_effort_at(dir.as_fd(), &child);
+            let _ = remove_tree_writable_at(dir.as_fd(), &child);
         }
     }
-    let _ = remove_at(parent, name);
+    remove_at(parent, name)
+}
+
+pub(crate) fn remove_tree_writable(path: &Path) -> io::Result<()> {
+    let (parent, name) = opened_parent(path)?;
+    remove_tree_writable_at(parent.as_fd(), &name)
+}
+
+pub(super) fn remove_tree_best_effort_at(parent: BorrowedFd<'_>, name: &OsStr) {
+    let _ = remove_tree_writable_at(parent, name);
 }
 
 pub(super) fn commit_temp_at(
@@ -256,8 +286,24 @@ pub(super) fn copy_symlink_at(
     if replace == ReplaceTarget::Fresh {
         rustix::fs::symlinkat(target, dest_parent, dest_name).map_err(io::Error::from)
     } else {
-        let temp = unique_temp_name(".spiral-link");
-        rustix::fs::symlinkat(target, dest_parent, &temp)?;
+        let mut temp = None;
+        for _ in 0..64 {
+            let candidate = unique_temp_name(".spiral-link");
+            match rustix::fs::symlinkat(target, dest_parent, &candidate) {
+                Ok(()) => {
+                    temp = Some(candidate);
+                    break;
+                }
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let temp = temp.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate temporary name",
+            )
+        })?;
         if let Err(err) = commit_temp_at(dest_parent, &temp, dest_name, replace) {
             let _ = rustix::fs::unlinkat(dest_parent, &temp, AtFlags::empty());
             return Err(err);
@@ -375,7 +421,21 @@ pub(super) fn create_file(file: &Path, template: Option<&Path>) -> io::Result<()
     let mut out = File::create_new(file)?;
     let written = (|| {
         if let Some(template) = template {
-            let mut input = File::open(template)?;
+            let fd = rustix::fs::open(
+                template,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let stat = rustix::fs::fstat(&fd)?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                != rustix::fs::FileType::RegularFile
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "template must be a regular file",
+                ));
+            }
+            let mut input = File::from(fd);
             io::copy(&mut input, &mut out)?;
         }
         close_checked(out)
