@@ -226,8 +226,11 @@ fn save_index(list: &Lines) {
         let _ = writeln!(text, "{line}");
     }
     let p = index_path();
-    let _ = p.parent().map(std::fs::create_dir_all);
-    if let Err(e) = std::fs::write(&p, text) {
+    if let Err(e) = meridian_files::write_whole(
+        &p,
+        text.as_bytes(),
+        meridian_files::WriteOptions::DEFAULT_SYNCED,
+    ) {
         tracing::warn!("cannot save tag index: {e}");
     }
 }
