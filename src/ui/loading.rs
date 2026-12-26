@@ -25,7 +25,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Per-directory coalescing window so burst writes emit one leading and one trailing reload.
+const WATCH_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 
 struct DirLoadSpec {
     dir: PathBuf,
@@ -40,33 +43,52 @@ struct DirLoadSpec {
 pub(super) struct DirWatcher {
     pub(super) watch: Rc<RefCell<meridian_files::Watch>>,
     pub(super) dirs: BTreeSet<PathBuf>,
+    watched: Rc<RefCell<BTreeSet<PathBuf>>>,
+    pending: Rc<RefCell<BTreeSet<PathBuf>>>,
     _source: Option<meridian_loop::Source>,
+    _coalesce_task: Option<meridian_loop::Task>,
 }
 
 impl DirWatcher {
     pub(super) fn new(sender: Option<Sender<Message>>) -> Option<Self> {
         let watch = Rc::new(RefCell::new(meridian_files::Watch::new().ok()?));
-        let source = match sender {
+        let watched = Rc::new(RefCell::new(BTreeSet::new()));
+        let pending = Rc::new(RefCell::new(BTreeSet::new()));
+        let (source, coalesce_task) = match sender {
             Some(tx) => {
                 let fd = watch.borrow().as_fd().try_clone_to_owned().ok()?;
                 let watch_for_cb = Rc::clone(&watch);
-                Some(
-                    meridian_loop::readable(fd, move || {
-                        let changes = watch_for_cb.borrow_mut().changes();
+                let watched_for_cb = Rc::clone(&watched);
+                let pending_for_cb = Rc::clone(&pending);
+                let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+                let source = meridian_loop::readable(fd, move || {
+                    let changes = watch_for_cb.borrow_mut().changes();
+                    if !changes.is_empty() {
+                        let watched_dirs = watched_for_cb.borrow();
+                        let mut queued = pending_for_cb.borrow_mut();
                         for changed in changes {
-                            tx.send(Message::DirWatchedChanged(changed));
+                            queued.insert(watched_dir_for(changed, &watched_dirs));
                         }
-                        true
-                    })
-                    .ok()?,
-                )
+                        let _ = wake_tx.try_send(());
+                    }
+                    true
+                })
+                .ok()?;
+                let pending_for_task = Rc::clone(&pending);
+                let task = meridian_loop::Task::start(async move {
+                    coalesce_dir_changes(wake_rx, pending_for_task, tx).await;
+                });
+                (Some(source), Some(task))
             }
-            None => None,
+            None => (None, None),
         };
         Some(Self {
             watch,
             dirs: BTreeSet::new(),
+            watched,
+            pending,
             _source: source,
+            _coalesce_task: coalesce_task,
         })
     }
 
@@ -82,8 +104,74 @@ impl DirWatcher {
             let _ = watch.folder(path);
             added += 1;
         }
+        self.pending.borrow_mut().retain(|dir| wanted.contains(dir));
+        self.watched.borrow_mut().clone_from(&wanted);
         self.dirs = wanted;
         (added, removed)
+    }
+}
+
+fn watched_dir_for(path: PathBuf, watched: &BTreeSet<PathBuf>) -> PathBuf {
+    if watched.contains(&path) {
+        return path;
+    }
+    if let Some(parent) = path.parent()
+        && watched.contains(parent)
+    {
+        return parent.to_path_buf();
+    }
+    path
+}
+
+fn drain_ready_dirs(
+    pending: &RefCell<BTreeSet<PathBuf>>,
+    last_emitted: &mut HashMap<PathBuf, Instant>,
+    now: Instant,
+) -> (Vec<PathBuf>, Option<Duration>) {
+    last_emitted.retain(|_, sent| now.saturating_duration_since(*sent) < WATCH_COALESCE_WINDOW);
+    let mut ready = Vec::new();
+    let mut next_wait: Option<Duration> = None;
+    let mut queued = pending.borrow_mut();
+    for dir in queued.iter() {
+        let remaining = last_emitted.get(dir).and_then(|sent| {
+            WATCH_COALESCE_WINDOW.checked_sub(now.saturating_duration_since(*sent))
+        });
+        if let Some(wait) = remaining {
+            next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+        } else {
+            ready.push(dir.clone());
+        }
+    }
+    for dir in &ready {
+        queued.remove(dir);
+        last_emitted.insert(dir.clone(), now);
+    }
+    (ready, next_wait)
+}
+
+async fn coalesce_dir_changes(
+    wake_rx: async_channel::Receiver<()>,
+    pending: Rc<RefCell<BTreeSet<PathBuf>>>,
+    tx: Sender<Message>,
+) {
+    let mut last_emitted = HashMap::new();
+    while wake_rx.recv().await.is_ok() {
+        loop {
+            let (ready, next_wait) = drain_ready_dirs(&pending, &mut last_emitted, Instant::now());
+            for dir in ready {
+                tx.send(Message::DirWatchedChanged(dir));
+            }
+            let Some(wait) = next_wait else {
+                break;
+            };
+            let next = wake_rx.recv();
+            let timer = meridian_loop::sleep(wait);
+            if let futures_util::future::Either::Left((Err(_), _)) =
+                futures_util::future::select(std::pin::pin!(next), std::pin::pin!(timer)).await
+            {
+                return;
+            }
+        }
     }
 }
 

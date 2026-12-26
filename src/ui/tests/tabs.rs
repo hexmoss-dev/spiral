@@ -633,3 +633,38 @@ fn refused_tab_drag_does_not_panic_when_source_window_tabs_are_empty() {
     assert!(app.tab_drag.is_none());
     assert_eq!(app.windows[0].active_tab, 0);
 }
+
+#[test]
+fn dir_watcher_coalesces_burst_writes_into_bounded_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _wid) = driven(dir.path(), &["seed.txt"]);
+    let sender = driver.sender();
+    let watched_path = dir.path().to_path_buf();
+    let mut watcher = crate::ui::loading::DirWatcher::new(Some(sender))
+        .expect("inotify watcher available in test");
+    watcher.sync(std::collections::BTreeSet::from([watched_path]));
+
+    let reads_before = driver.with(|app| app.folder_reads);
+    let writer_dir = dir.path().to_path_buf();
+    let writer = std::thread::spawn(move || {
+        for idx in 0..12 {
+            fs::write(writer_dir.join(format!("burst-{idx}.txt")), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+
+    driver.run_until("final burst file appears in pane", |d| {
+        d.with(|app| {
+            let pane = app.windows[0].pane();
+            !pane.loading && pane.entries.iter().any(|e| e.name == "burst-11.txt")
+        })
+    });
+    writer.join().unwrap();
+    drop(watcher);
+
+    let reloads = driver.with(|app| app.folder_reads) - reads_before;
+    assert!(
+        reloads <= 3,
+        "12 writes within 60ms must coalesce into at most 3 reloads, got {reloads}"
+    );
+}
