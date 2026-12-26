@@ -64,6 +64,9 @@ pub(super) fn build_secondary_dialog(win_id: WindowId, dlg: &WindowDialog) -> Vi
             trust_executable_dialog(win_id, path, name, runs.as_deref())
         }
         WindowDialog::AppImageOpen { path, name } => appimage_open_dialog(win_id, path, name),
+        WindowDialog::AppImageSettings(state) => {
+            super::appimage_settings::appimage_settings_dialog(win_id, state)
+        }
         WindowDialog::ConfirmUninstallAppImage { name, .. } => {
             confirm_uninstall_appimage_dialog(win_id, name)
         }

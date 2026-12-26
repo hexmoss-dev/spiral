@@ -182,6 +182,7 @@ struct BackgroundWatches {
     vfs_watch_task: Option<meridian_loop::Task>,
     device_watch: Option<disks::DeviceWatch>,
     appimage_monitor: Option<crate::appimage::watch::AppImageMonitor>,
+    appimage_scheduler: Option<crate::appimage::scheduler::AppImageScheduler>,
 }
 
 /// Entry point for the `spiral` file manager binary.
@@ -350,7 +351,9 @@ impl SpiralApp {
             })
         });
 
-        let notifier = (file_manager && display.is_some()).then(|| Notifier::new(APP_ID, "Spiral"));
+        let notifier = display
+            .is_some()
+            .then(|| Notifier::new(if file_manager { APP_ID } else { DESKTOP_APP_ID }, "Spiral"));
         let (transfers, transfers_task, transfers_rx_task) = if display.is_some() {
             let app_id = if file_manager { APP_ID } else { DESKTOP_APP_ID };
             let (client, rx, task) = transfers::start(file_manager, app_id);
@@ -372,6 +375,7 @@ impl SpiralApp {
             vfs_watch_task: Some(vfs_watch_task),
             device_watch,
             appimage_monitor: None,
+            appimage_scheduler: None,
         };
         app.refresh_devices_async();
         app.refresh_trash_async();

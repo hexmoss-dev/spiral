@@ -312,10 +312,16 @@ When "AppImage Management" is turned on in Preferences under Behavior, opening a
 Type 2 AppImage outside `~/Applications` offers "Install and Run" (moves it into
 `~/Applications`, marks it executable, writes a sanitized desktop launcher and extracted
 icon without executing the bundle, and launches it) or "Run Once". Installed AppImages in
-`~/Applications` start directly on click and offer "Uninstall…" in their context menu to
-move the bundle to Trash and remove its managed desktop launcher and icon. Clearing or
-setting the executable bit on an AppImage in `~/Applications` removes or recreates its
-launcher entry automatically.
+`~/Applications` start directly on click and offer "Settings…" and "Uninstall…" in their
+context menu. "Settings…" configures an HTTPS update source (GitHub, GitLab, or Codeberg
+Releases, or a direct `.AppImage` URL, pre-filled from embedded `.upd_info` metadata when
+present), an optional asset filename filter, per-app auto-update opt-in, manual update
+checks, and custom launch arguments and environment variables serialized into the managed
+launcher. Applying an update verifies Type 2 magic, host CPU architecture, and published
+SHA-256 checksums before moving the previous version to Trash and swapping the updated
+bundle into place. "Uninstall…" moves the bundle to Trash and removes its managed desktop
+launcher, icon, and saved settings. Clearing or setting the executable bit on an AppImage
+in `~/Applications` removes or recreates its launcher entry automatically.
 
 ## Touch
 

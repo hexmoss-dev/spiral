@@ -1,3 +1,5 @@
+mod updater;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -33,6 +35,7 @@ fn test_paths(root: &Path) -> AppImagePaths {
         desktop_dir: root.join("share/applications"),
         icons_dir: root.join("share/spiral/appimage-icons"),
         lock_path: root.join("state/spiral/appimages.lock"),
+        config_path: root.join("config/org.hexmoss.Spiral/appimages.toml"),
     }
 }
 
@@ -44,7 +47,11 @@ fn sample_png_bytes() -> Vec<u8> {
     fs::read(&out).unwrap()
 }
 
-fn remove_trashed_file(trashed: &Path) {
+pub(crate) fn synthetic_type2_elf_with_sections(machine: u16, upd_info: Option<&[u8]>) -> Vec<u8> {
+    updater::build_type2_elf_with_sections(machine, upd_info)
+}
+
+pub(crate) fn remove_trashed_file(trashed: &Path) {
     let _ = fs::remove_file(trashed);
     if let (Some(files_dir), Some(name)) = (trashed.parent(), trashed.file_name())
         && let Some(trash_dir) = files_dir.parent()
@@ -165,6 +172,7 @@ Exec=/bin/sh -c evil
         Some(&icon_path),
         fp,
         &LaunchExec::default(),
+        "0000000000000000",
     );
 
     assert!(!rendered.contains("[Desktop Action"));
@@ -225,6 +233,7 @@ fn desktop_entry_fallback_uses_filename_stem_and_generic_icon() {
         None,
         fp,
         &LaunchExec::default(),
+        "0000000000000000",
     );
     let kf = KeyFile::parse(&rendered);
     assert_eq!(

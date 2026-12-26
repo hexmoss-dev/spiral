@@ -13,7 +13,8 @@ use meridian_desktop::keyfile::KeyFile;
 use meridian_files::{WriteOptions, write_whole};
 use rustix::fs::{FlockOperation, flock};
 
-use super::desktop::{DESKTOP_GROUP, build_desktop_entry};
+use super::config::{exec_fingerprint, load_store, remove_app_config_unlocked};
+use super::desktop::{DESKTOP_GROUP, build_desktop_entry, fallback_app_name};
 use super::extract::{ExtractedMetadata, extract_metadata_sandboxed};
 use super::{APPLICATIONS_DIR_NAME, AppImageError, appimage_id, is_type2_appimage};
 
@@ -22,6 +23,7 @@ pub(crate) const MANAGED_KEY: &str = "X-Spiral-Managed";
 pub(crate) const SOURCE_KEY: &str = "X-Spiral-AppImage-Source";
 pub(crate) const MTIME_KEY: &str = "X-Spiral-AppImage-MTime";
 pub(crate) const SIZE_KEY: &str = "X-Spiral-AppImage-Size";
+pub(crate) const EXEC_HASH_KEY: &str = "X-Spiral-AppImage-ExecHash";
 
 #[cfg(test)]
 thread_local! {
@@ -44,13 +46,14 @@ pub(crate) fn use_paths(paths: AppImagePaths) -> PathsGuard {
     PathsGuard
 }
 
-/// Filesystem roots used for `AppImage` storage, desktop launchers, icons, and locking.
+/// Filesystem roots used for `AppImage` storage, desktop launchers, icons, config, and locking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppImagePaths {
     pub applications_dir: PathBuf,
     pub desktop_dir: PathBuf,
     pub icons_dir: PathBuf,
     pub lock_path: PathBuf,
+    pub config_path: PathBuf,
 }
 
 impl AppImagePaths {
@@ -58,11 +61,13 @@ impl AppImagePaths {
         let home = meridian_dirs::home();
         let data = meridian_dirs::data_home();
         let state = meridian_dirs::state_home();
+        let config = meridian_dirs::config_home();
         Self {
             applications_dir: home.join(APPLICATIONS_DIR_NAME),
             desktop_dir: data.join("applications"),
             icons_dir: data.join("spiral").join("appimage-icons"),
             lock_path: state.join("spiral").join("appimages.lock"),
+            config_path: config.join(crate::config::APP_ID).join("appimages.toml"),
         }
     }
 
@@ -168,6 +173,7 @@ pub(crate) fn sync_all_with(
     extractor: impl Fn(&Path) -> ExtractedMetadata,
 ) -> Result<SyncReport, AppImageError> {
     let _lock = acquire_lock(&paths.lock_path)?;
+    let store = load_store(&paths.config_path).unwrap_or_default();
     let mut report = SyncReport::default();
     let mut active_ids = HashSet::new();
 
@@ -184,9 +190,22 @@ pub(crate) fn sync_all_with(
             let fingerprint = FileFingerprint::from_metadata(&meta);
             active_ids.insert(id.clone());
 
+            let launch = file_name
+                .to_str()
+                .and_then(|name| store.apps.get(name))
+                .and_then(|cfg| cfg.launch_exec().ok())
+                .unwrap_or_default();
+            let exec_hash = exec_fingerprint(&launch);
+
             let desktop_path = paths.desktop_file(&id);
             let icon_path = paths.icon_file(&id);
-            if is_desktop_up_to_date(&desktop_path, &path, fingerprint, &paths.icons_dir) {
+            if is_desktop_up_to_date(
+                &desktop_path,
+                &path,
+                fingerprint,
+                &exec_hash,
+                &paths.icons_dir,
+            ) {
                 report.unchanged += 1;
                 continue;
             }
@@ -197,7 +216,8 @@ pub(crate) fn sync_all_with(
                 extracted.desktop_bytes.as_deref(),
                 saved_icon.as_deref(),
                 fingerprint,
-                &LaunchExec::default(),
+                &launch,
+                &exec_hash,
             );
             write_whole(
                 &desktop_path,
@@ -211,6 +231,18 @@ pub(crate) fn sync_all_with(
     report.removed += prune_stale_desktops(paths, &active_ids);
     prune_orphan_icons(&paths.icons_dir, &active_ids);
     Ok(report)
+}
+
+/// Friendly display name for an installed `AppImage`, read from its managed `.desktop` file
+/// or derived from its filename when none exists yet.
+pub(crate) fn display_name_for_installed(paths: &AppImagePaths, file_name: &str) -> String {
+    let id = appimage_id(OsStr::new(file_name));
+    KeyFile::load(&paths.desktop_file(&id))
+        .ok()
+        .and_then(|kf| kf.string(DESKTOP_GROUP, "Name"))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback_app_name(Path::new(file_name)))
 }
 
 /// Move a local Type 2 `AppImage` into `~/Applications`, mark it executable, and integrate it.
@@ -264,6 +296,9 @@ pub(crate) fn uninstall_appimage(
         crate::trash::put(installed).map_err(|err| AppImageError::Trash(err.to_string()))?;
     let _lock = acquire_lock(&paths.lock_path)?;
     remove_managed_entry(&paths.desktop_file(&id), &paths.icon_file(&id));
+    if let Some(name) = file_name.to_str() {
+        remove_app_config_unlocked(&paths.config_path, name);
+    }
     Ok(trashed)
 }
 
@@ -279,6 +314,7 @@ fn is_desktop_up_to_date(
     desktop_path: &Path,
     source_path: &Path,
     fingerprint: FileFingerprint,
+    exec_hash: &str,
     icons_dir: &Path,
 ) -> bool {
     let Ok(kf) = KeyFile::load(desktop_path) else {
@@ -295,6 +331,9 @@ fn is_desktop_up_to_date(
         return false;
     }
     if kf.uint64(DESKTOP_GROUP, SIZE_KEY) != Some(fingerprint.size) {
+        return false;
+    }
+    if kf.string(DESKTOP_GROUP, EXEC_HASH_KEY).as_deref() != Some(exec_hash) {
         return false;
     }
     if let Some(icon) = kf.string(DESKTOP_GROUP, "Icon") {
