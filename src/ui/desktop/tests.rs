@@ -541,3 +541,39 @@ fn desktop_settings_card_window_locks_resize_while_preview_stays_resizable() {
     assert!(preview_options.resizable);
     assert!(!preview_options.modal);
 }
+
+#[test]
+fn desktop_banded_returns_exact_file_indices_and_special_ids() {
+    let state = tempfile::tempdir().unwrap();
+    let output = test_output("HEADLESS-1", 0);
+    let mut desktop = Desktop::new(
+        WindowId(1),
+        vec![output],
+        Displays::open(&state.path().join("displays")),
+        Positions::open(&state.path().join("positions")),
+    );
+    desktop.specials = vec![SpecialItem {
+        id: "home".into(),
+        label: "Home".into(),
+        icon_name: "user-home".into(),
+        location: Some(Location::Path(PathBuf::from("/tmp"))),
+        removable: false,
+        locked: false,
+        spinning: false,
+        dimmed: false,
+        device_id: None,
+    }];
+    let entries: Vec<FileEntry> = ["alpha.txt", "beta.txt", "gamma.txt"]
+        .into_iter()
+        .map(|name| FileEntry {
+            path: PathBuf::from("/tmp").join(name),
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            ..FileEntry::default()
+        })
+        .collect();
+
+    let (files, places) = desktop.banded(&entries, "HEADLESS-1", (0.0, 0.0), (1920.0, 1080.0));
+    assert_eq!(files, vec![0, 1, 2]);
+    assert_eq!(places, vec!["home".to_owned()]);
+}
