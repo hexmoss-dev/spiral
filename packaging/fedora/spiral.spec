@@ -263,7 +263,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.desktop
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.Desktop.desktop
 desktop-file-validate %{buildroot}%{_datadir}/applications/xdg-desktop-portal-spiral.desktop
 test -s %{buildroot}%{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
-appstreamcli validate --no-net %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
+appstreamcli validate --no-net --pedantic %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
 for program in spiral spiral-desktop; do
   test -x "%{buildroot}%{_bindir}/${program}"
 done

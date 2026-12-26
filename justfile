@@ -54,7 +54,7 @@ check:
     test -s data/autostart/{{app_id}}.Desktop.desktop
     sed 's|@libexecdir@|/usr/libexec|' data/xdg-desktop-portal-spiral.desktop.in > {{check_dir}}/portal.desktop && desktop-file-validate {{check_dir}}/portal.desktop
     for svc in data/{{app_id}}.FileManager1.service.in data/org.freedesktop.impl.portal.desktop.spiral.service.in data/org.hexmoss.Spiral.Vfs1.service.in; do grep -q '^\[D-BUS Service\]$' "$svc" && grep -q '^Exec=' "$svc"; done
-    appstreamcli validate --no-net data/{{app_id}}.metainfo.xml
+    appstreamcli validate --no-net --pedantic data/{{app_id}}.metainfo.xml
 
 # Unit tests.
 test:
