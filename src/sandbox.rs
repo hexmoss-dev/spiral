@@ -454,7 +454,12 @@ pub(crate) fn read_output(path: &std::path::Path, limit: u64) -> Option<Vec<u8>>
         return None;
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(limit).read_to_end(&mut bytes).ok()?;
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
     Some(bytes)
 }
 
