@@ -1,4 +1,5 @@
-pub(crate) mod appimage;
+#[doc(hidden)]
+pub mod appimage;
 pub(crate) mod bookmarks;
 pub(crate) mod config;
 pub(crate) mod custom_icon;

@@ -86,6 +86,17 @@ pub(crate) fn places(trash_full: bool) -> Vec<(&'static str, String, Location)> 
 pub(crate) fn bookmarked() -> Vec<(&'static str, String, Location, bool)> {
     let home = meridian_dirs::home();
     let mut rows: Vec<(&'static str, String, Location, bool)> = Vec::new();
+    if crate::prefs::manage_appimages()
+        && let Some(apps_dir) = crate::entry::existing_applications_dir()
+        && apps_dir != home
+    {
+        rows.push((
+            "folder-applications-symbolic",
+            tr!("applications"),
+            Location::Path(apps_dir),
+            false,
+        ));
+    }
     for (folder, icon_name) in [
         (Folder::Documents, "folder-documents-symbolic"),
         (Folder::Downloads, "folder-download-symbolic"),

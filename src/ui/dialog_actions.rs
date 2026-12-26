@@ -573,8 +573,13 @@ impl SpiralApp {
         }
         if let Err(e) = launch::mark_executable(path) {
             self.toast(wid, e.to_string(), None);
-        } else if let Err(e) = launch::run_program(path) {
-            self.toast(wid, e.to_string(), None);
+        } else {
+            if crate::prefs::manage_appimages() && crate::appimage::is_in_applications_dir(path) {
+                Self::sync_appimages_async();
+            }
+            if let Err(e) = launch::run_program(path) {
+                self.toast(wid, e.to_string(), None);
+            }
         }
     }
 

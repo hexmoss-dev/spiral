@@ -100,6 +100,20 @@ pub fn thumbnailer() -> ExitCode {
             }
         };
     }
+    if let [_, flag, input, out_dir] = args.as_slice()
+        && flag == "--appimage-meta"
+    {
+        return match crate::appimage::extract::extract_in_sandbox(
+            Path::new(input),
+            Path::new(out_dir),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("spiral-thumbnailer: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [_, flag, input, output, size] = args.as_slice()
         && flag == "--video"
     {

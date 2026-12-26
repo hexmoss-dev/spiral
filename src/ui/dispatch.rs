@@ -194,12 +194,7 @@ impl SpiralApp {
                 self.on_trash_full_refreshed(full);
             }
             Message::DirWatchedChanged(dir) => {
-                if dir == meridian_dirs::home() {
-                    self.refresh_user_dirs_async();
-                }
-                if self.reload_matching_panes(&[dir]) {
-                    self.refresh_trash_async();
-                }
+                let _ = self.on_dir_watched_changed(dir);
             }
             other => return Some(other),
         }
@@ -764,6 +759,7 @@ impl SpiralApp {
         let message = self.route_compress(message)?;
         let message = self.route_folder_chooser(message)?;
         let message = self.route_open_with_and_unlock(message)?;
+        let message = self.route_appimage_actions(message)?;
         let message = self.route_view_dialogs(message)?;
         Some(message)
     }

@@ -94,6 +94,18 @@ impl SpiralApp {
             self.toast(win_id, tr!("cannot-run-remote-program"), None);
             return;
         }
+        if crate::prefs::manage_appimages()
+            && entry.is_type2_appimage
+            && !crate::appimage::is_in_applications_dir(&entry.path)
+        {
+            if let Some(w) = self.win_mut(win_id) {
+                w.dialog = Some(WindowDialog::AppImageOpen {
+                    path: entry.path,
+                    name: entry.display_name,
+                });
+            }
+            return;
+        }
         if entry.is_executable {
             if let Err(e) = crate::launch::run_program(&entry.path) {
                 self.toast(win_id, e.to_string(), None);

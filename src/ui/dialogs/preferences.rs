@@ -260,6 +260,14 @@ fn preferences_behaviour_sections(
                 general.ask_on_drop,
                 Message::PrefAskOnDrop,
             )),
+            View::from(
+                switch_row(
+                    tr!("appimage-management"),
+                    general.manage_appimages,
+                    Message::PrefManageAppImages,
+                )
+                .subtitle(tr!("appimage-management-description")),
+            ),
             View::from(combo_row(
                 tr!("terminal"),
                 &term_labels,

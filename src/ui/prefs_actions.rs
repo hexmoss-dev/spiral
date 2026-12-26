@@ -74,6 +74,7 @@ impl SpiralApp {
 
     fn on_settings_reloaded(&mut self) {
         crate::prefs::invalidate();
+        self.sync_appimage_monitor();
         if let Some(id) = self.desktop.as_ref().map(|desktop| desktop.win) {
             self.sync_desktop_specials();
             let prefs = crate::prefs::desktop();
@@ -142,6 +143,7 @@ impl SpiralApp {
             Message::PrefAskOnDrop => {
                 crate::prefs::change_general(|g| g.ask_on_drop = !g.ask_on_drop);
             }
+            Message::PrefManageAppImages => self.on_pref_manage_appimages(),
             other => return Some(other),
         }
         None

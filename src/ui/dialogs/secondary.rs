@@ -1,8 +1,10 @@
 //! Secondary modal dialogs: Open With, Unlock, device notices, view options, and tags.
 
 use super::dlg_insets;
+use super::file_forms::appimage_open_dialog;
 use super::file_forms::confirm_delete_dialog;
 use super::file_forms::confirm_empty_trash_dialog;
+use super::file_forms::confirm_uninstall_appimage_dialog;
 use super::file_forms::remove_tag_dialog;
 use super::file_forms::trust_executable_dialog;
 use crate::disks::DiskDevice;
@@ -60,6 +62,10 @@ pub(super) fn build_secondary_dialog(win_id: WindowId, dlg: &WindowDialog) -> Vi
         WindowDialog::ConfirmEmptyTrash => confirm_empty_trash_dialog(win_id),
         WindowDialog::TrustExecutable { path, name, runs } => {
             trust_executable_dialog(win_id, path, name, runs.as_deref())
+        }
+        WindowDialog::AppImageOpen { path, name } => appimage_open_dialog(win_id, path, name),
+        WindowDialog::ConfirmUninstallAppImage { name, .. } => {
+            confirm_uninstall_appimage_dialog(win_id, name)
         }
         WindowDialog::OpenWith {
             search,

@@ -409,7 +409,15 @@ impl SpiralApp {
         {
             self.mark_landed_in_panes(wid, &landed);
         }
-        self.reload_panes_in(&changed_folders(&ended.kind, &ended.outcome));
+        let changed = changed_folders(&ended.kind, &ended.outcome);
+        if crate::prefs::manage_appimages()
+            && changed
+                .iter()
+                .any(|dir| crate::appimage::is_applications_dir(dir))
+        {
+            Self::sync_appimages_async();
+        }
+        self.reload_panes_in(&changed);
         let aborted_device_windows = self.advance_pending_device_actions(ended);
         if let JobKind::SetPermissions { folder, .. } = &ended.kind {
             self.refresh_folder_mode_async(folder.clone());

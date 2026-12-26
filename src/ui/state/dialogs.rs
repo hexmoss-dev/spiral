@@ -172,6 +172,14 @@ pub enum WindowDialog {
         /// The command line a launcher starts, shown before it is trusted.
         runs: Option<String>,
     },
+    AppImageOpen {
+        path: PathBuf,
+        name: String,
+    },
+    ConfirmUninstallAppImage {
+        path: PathBuf,
+        name: String,
+    },
     OpenWith {
         paths: Vec<PathBuf>,
         mime: String,

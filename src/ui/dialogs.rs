@@ -160,6 +160,8 @@ fn dialog_tag(dlg: &WindowDialog) -> &'static str {
         WindowDialog::ConfirmDelete { .. }
         | WindowDialog::ConfirmEmptyTrash
         | WindowDialog::TrustExecutable { .. }
+        | WindowDialog::AppImageOpen { .. }
+        | WindowDialog::ConfirmUninstallAppImage { .. }
         | WindowDialog::RemoveTag { .. } => "confirm",
         WindowDialog::OpenWith { .. } => "open-with",
         WindowDialog::UnlockDevice { .. } => "unlock",
@@ -193,6 +195,10 @@ fn dialog_title(dlg: &WindowDialog) -> String {
         WindowDialog::ConfirmDelete { .. } => tr!("delete-permanently-2"),
         WindowDialog::ConfirmEmptyTrash => tr!("empty-trash-2"),
         WindowDialog::TrustExecutable { .. } => tr!("run-program"),
+        WindowDialog::AppImageOpen { name, .. } => tr!("open-appimage-title", name = name.as_str()),
+        WindowDialog::ConfirmUninstallAppImage { name, .. } => {
+            tr!("uninstall-appimage-title", name = name.as_str())
+        }
         WindowDialog::OpenWith { .. } => tr!("open-with"),
         WindowDialog::UnlockDevice { .. } => tr!("unlock-drive"),
         WindowDialog::DeviceBusy { device, .. } => {
