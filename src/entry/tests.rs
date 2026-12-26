@@ -9,3 +9,134 @@ fn pre_epoch_system_time_converts_without_error() {
     assert_eq!(ts.as_second(), -1);
     assert_eq!(ts.subsec_nanosecond(), -500_000_000);
 }
+
+#[test]
+fn trusted_desktop_entry_uses_localized_name_and_icon_while_untrusted_keeps_raw_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let badge = dir.path().join("badge.png");
+    fs::write(&badge, b"png").unwrap();
+
+    let write_desktop = |filename: &str, contents: &str, mode: u32| {
+        let path = dir.path().join(filename);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+
+    let trusted = write_desktop(
+        "trusted.desktop",
+        "[Desktop Entry]\nType=Application\nName=Music Player\nIcon=org.hexmoss.Pulse\nExec=pulse %U\n",
+        0o755,
+    );
+    let untrusted = write_desktop(
+        "untrusted.desktop",
+        "[Desktop Entry]\nType=Application\nName=Music Player\nIcon=org.hexmoss.Pulse\nExec=pulse %U\n",
+        0o644,
+    );
+    let link = write_desktop(
+        "link.desktop",
+        "[Desktop Entry]\nType=Link\nName=Website\nIcon=web-browser\nURL=https://example.com\n",
+        0o755,
+    );
+    let pictured = write_desktop(
+        "pictured.desktop",
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Custom Picture App\nIcon={}\nExec=true\n",
+            badge.display()
+        ),
+        0o755,
+    );
+
+    let trusted_entry = inspect_path(&trusted, false).unwrap();
+    assert_eq!(trusted_entry.name, "trusted.desktop");
+    assert_eq!(trusted_entry.display_name, "Music Player");
+    assert_eq!(trusted_entry.icon_name, "org.hexmoss.Pulse");
+    assert_eq!(trusted_entry.thumbnail, None);
+
+    let untrusted_entry = inspect_path(&untrusted, false).unwrap();
+    assert_eq!(untrusted_entry.name, "untrusted.desktop");
+    assert_eq!(untrusted_entry.display_name, "untrusted.desktop");
+    assert_eq!(untrusted_entry.icon_name, "application-x-desktop");
+    assert_eq!(untrusted_entry.thumbnail, None);
+
+    let link_entry = inspect_path(&link, false).unwrap();
+    assert_eq!(link_entry.name, "link.desktop");
+    assert_eq!(link_entry.display_name, "link.desktop");
+
+    let pictured_entry = inspect_path(&pictured, false).unwrap();
+    assert_eq!(pictured_entry.name, "pictured.desktop");
+    assert_eq!(pictured_entry.display_name, "Custom Picture App");
+    assert_eq!(pictured_entry.thumbnail.as_deref(), Some(badge.as_path()));
+}
+
+#[test]
+fn trusted_desktop_launcher_icon_names_omit_same_form_mime_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let write_desktop = |filename: &str, contents: &str, mode: u32| {
+        let path = dir.path().join(filename);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+
+    let full_color = write_desktop(
+        "frame.desktop",
+        "[Desktop Entry]\nType=Application\nName=Frame\nIcon=org.hexmoss.Frame\nExec=frame %U\n",
+        0o755,
+    );
+    let symbolic = write_desktop(
+        "tool.desktop",
+        "[Desktop Entry]\nType=Application\nName=Tool\nIcon=org.hexmoss.Tool-symbolic\nExec=tool\n",
+        0o755,
+    );
+    let no_icon = write_desktop(
+        "plain.desktop",
+        "[Desktop Entry]\nType=Application\nName=Plain\nExec=true\n",
+        0o755,
+    );
+    let untrusted = write_desktop(
+        "untrusted.desktop",
+        "[Desktop Entry]\nType=Application\nName=Frame\nIcon=org.hexmoss.Frame\nExec=frame %U\n",
+        0o644,
+    );
+
+    let full_entry = inspect_path(&full_color, false).unwrap();
+    assert_eq!(
+        full_entry.icon_names(),
+        vec![
+            "org.hexmoss.Frame".to_owned(),
+            "application-x-executable-symbolic".to_owned(),
+        ]
+    );
+
+    let symbolic_entry = inspect_path(&symbolic, false).unwrap();
+    assert_eq!(
+        symbolic_entry.icon_names(),
+        vec![
+            "org.hexmoss.Tool-symbolic".to_owned(),
+            "application-x-executable".to_owned(),
+        ]
+    );
+
+    let no_icon_entry = inspect_path(&no_icon, false).unwrap();
+    let no_icon_names = no_icon_entry.icon_names();
+    assert_eq!(
+        no_icon_names.first().map(String::as_str),
+        Some("application-x-desktop")
+    );
+    assert_eq!(
+        no_icon_names.last().map(String::as_str),
+        Some("text-x-generic")
+    );
+
+    let untrusted_entry = inspect_path(&untrusted, false).unwrap();
+    let untrusted_names = untrusted_entry.icon_names();
+    assert_eq!(
+        untrusted_names.first().map(String::as_str),
+        Some("application-x-desktop")
+    );
+    assert_eq!(
+        untrusted_names.last().map(String::as_str),
+        Some("text-x-generic")
+    );
+}
