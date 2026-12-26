@@ -487,3 +487,84 @@ fn inotify_watch_tracks_applications_creation_attrib_and_removal() {
     assert!(watch.poll_needs_sync());
     assert_eq!(watch.target(), WatchTarget::HomeDir);
 }
+
+#[test]
+fn thumbnail_rejects_fifo_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe.AppImage");
+    let out = dir.path().join("out.png");
+    let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    #[expect(unsafe_code, reason = "mkfifo is only reached through libc")]
+    // SAFETY: `cpath` is a valid NUL-terminated path inside our temporary directory.
+    let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo_clone = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(thumbnail(&fifo_clone, &out, 64));
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("thumbnail must not block on FIFO");
+    assert!(matches!(outcome, Err(AppImageError::Io(_))));
+}
+
+fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc = !crc;
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+#[test]
+fn render_icon_rejects_png_bomb_and_blocks_svg_file_href() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_bomb = dir.path().join("bomb.png");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&16_384_u32.to_be_bytes());
+    ihdr.extend_from_slice(&16_384_u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut bomb = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+    bomb.extend_from_slice(&png_chunk(*b"IHDR", &ihdr));
+    bomb.extend_from_slice(&png_chunk(*b"IEND", &[]));
+
+    let err = render_icon_to_png(&bomb, &out_bomb, 64)
+        .expect_err("16384x16384 PNG must fail dimension limits");
+    assert!(
+        matches!(err, AppImageError::Image(image::ImageError::Limits(_))),
+        "expected image Limits error, got {err:?}"
+    );
+
+    // SVG referencing an external local PNG via file:// must not load it.
+    let secret = dir.path().join("secret.png");
+    let red_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#ff0000"/></svg>"##;
+    render_icon_to_png(red_svg, &secret, 32).unwrap();
+
+    let attack_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><image href="{}" width="32" height="32"/></svg>"#,
+        secret.display()
+    );
+    let out_svg = dir.path().join("svg-out.png");
+    render_icon_to_png(attack_svg.as_bytes(), &out_svg, 32).unwrap();
+    let rendered = image::open(&out_svg).unwrap().to_rgba8();
+    assert!(
+        rendered.pixels().all(|px| px[0] < 200 || px[3] == 0),
+        "SVG external image href must not render local file pixels"
+    );
+}

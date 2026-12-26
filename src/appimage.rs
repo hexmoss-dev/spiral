@@ -27,6 +27,10 @@ pub use update::{AvailableUpdate, UpdateApplyOutcome, UpdateCheckOutcome, Update
 pub const APPLICATIONS_DIR_NAME: &str = "Applications";
 
 const ICON_BYTES: u64 = 16 << 20;
+/// Caps raster icon source dimensions to prevent decompression bombs.
+const MAX_ICON_IMAGE_DIM: u32 = 4096;
+/// Caps decoded raster icon memory (4096x4096 RGBA8).
+const MAX_ICON_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 const ELF_HEADER_BYTES: usize = 64;
 const TYPE2_MAGIC: [u8; 3] = *b"AI\x02";
 const UNSQUASHFS: [&str; 2] = ["/usr/bin/unsquashfs", "/usr/sbin/unsquashfs"];
@@ -209,7 +213,18 @@ pub fn is_local_type2_appimage(path: &Path) -> bool {
 /// Render the icon of the `AppImage` at `input` into a PNG at `output`, fitting within `size`.
 pub fn thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), AppImageError> {
     let mut head = [0; ELF_HEADER_BYTES];
-    std::fs::File::open(input).and_then(|mut file| file.read_exact(&mut head))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(input)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "AppImage path is not a regular file",
+        )
+        .into());
+    }
+    file.read_exact(&mut head)?;
     let offset = image_offset(&head).ok_or(AppImageError::MissingElfHeader)?;
     let icon = extract::unsquashfs_cat(input, offset, ".DirIcon", ICON_BYTES)?;
     render_icon_to_png(&icon, output, size)
@@ -222,7 +237,8 @@ pub fn render_icon_to_png(bytes: &[u8], output: &Path, size: u32) -> Result<(), 
         .position(|&b| !b.is_ascii_whitespace())
         .map_or(bytes, |i| &bytes[i..]);
     if trimmed.starts_with(b"<") {
-        let opt = resvg::usvg::Options::default();
+        let mut opt = resvg::usvg::Options::default();
+        opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
         let tree = resvg::usvg::Tree::from_data(bytes, &opt)?;
         let svg_size = tree.size();
         let max_dim = svg_size.width().max(svg_size.height()).max(1.0);
@@ -240,7 +256,14 @@ pub fn render_icon_to_png(bytes: &[u8], output: &Path, size: u32) -> Result<(), 
             .save_png(output)
             .map_err(|e| AppImageError::PngEncode(e.to_string()))
     } else {
-        let img = image::load_from_memory(bytes)?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_ICON_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_ICON_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_ICON_DECODE_ALLOC);
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+        reader.limits(limits);
+        let img = reader.decode()?;
         let scaled = img.thumbnail(size, size);
         scaled.save_with_format(output, image::ImageFormat::Png)?;
         Ok(())
