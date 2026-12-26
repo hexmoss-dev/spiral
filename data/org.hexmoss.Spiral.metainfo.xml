@@ -78,6 +78,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.28.0" date="2026-12-26">
+      <description>
+        <p>Files adds opt-in AppImage Management in Behavior preferences to install AppImages into Applications with sandboxed icon extraction, sanitized desktop entries, live synchronization when files change, and Trash-based uninstall. Installed AppImages gain a Settings dialog for custom launch arguments, environment variables, and HTTPS update checks across release hosting services and direct release URLs with checksum verification and optional background checks on unmetered connections.</p>
+        <p xml:lang="uk">«Файли» додають необов’язкове керування AppImage у параметрах поведінки для встановлення AppImage до теки «Програми» з ізольованим видобуванням піктограм, очищеними файлами запуску, автоматичною синхронізацією під час змін і видаленням у смітник. Встановлені AppImage мають діалог «Параметри» для власних аргументів запуску, змінних середовища та перевірки оновлень через HTTPS на сервісах публікації випусків і за прямими посиланнями з перевіркою контрольних сум та опційною фоновою перевіркою в безлімітних мережах.</p>
+        <p xml:lang="ru">«Файлы» добавляют опциональное управление AppImage в настройках поведения для установки AppImage в папку «Приложения» с изолированным извлечением значков, очищенными файлами запуска, автоматической синхронизацией при изменениях и удалением в корзину. Установленные AppImage получают диалог «Параметры» для пользовательских аргументов запуска, переменных окружения и проверки обновлений по HTTPS с сервисов публикации релизов и прямых ссылок с проверкой контрольных сумм и опциональной фоновой проверкой в безлимитных сетях.</p>
+        <p>Context menu drop-ins support preferences toggles, submenus, and explicit ordering, and trusted desktop launchers show their localized names and icons. Desktop icons follow the configured surface area and keep drag tile keys intact, emptying Trash scans folders off the UI thread, thumbnail reads stay bounded, refused tab drags guard empty tab lists, and Files builds against meridian-toolkit 0.9.0.</p>
+        <p xml:lang="uk">Додаткові пункти контекстного меню підтримують перемикачі в параметрах, підменю й порядок показу, а довірені файли запуску показують локалізовані назви та піктограми. Піктограми стільниці дотримуються налаштованої робочої області й зберігають ключі плиток під час перетягування, очищення смітника перелічує теки поза потоком інтерфейсу, читання мініатюр обмежене, відхилене перетягування вкладки захищає порожній список вкладок, а «Файли» збираються з meridian-toolkit 0.9.0.</p>
+        <p xml:lang="ru">Дополнительные пункты контекстного меню поддерживают переключатели в настройках, подменю и порядок показа, а доверенные файлы запуска отображают локализованные названия и значки. Значки рабочего стола учитывают настроенную область поверхности и сохраняют ключи плиток при перетаскивании, очистка корзины перечисляет папки вне потока интерфейса, чтение миниатюр ограничено, отклонённое перетаскивание вкладки защищает пустой список вкладок, а «Файлы» собираются с meridian-toolkit 0.9.0.</p>
+      </description>
+    </release>
     <release version="0.27.2" date="2026-12-24">
       <description>
         <p>Files builds against meridian-toolkit 0.8.3.</p>

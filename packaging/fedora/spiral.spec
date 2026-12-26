@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.27.2
+Version:        0.28.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Sat Dec 26 2026 sachesi <xsachesi@pm.me> - 0.28.0-1
+- Add opt-in AppImage desktop integration, settings dialog, and HTTPS updater
+- Add preferences, submenus, and ordering for context menu drop-ins and localized trusted launchers
+- Keep desktop icon surface areas, drag tile keys, bounded thumbnails, off-thread trash, and meridian 0.9.0
+
 * Thu Dec 24 2026 sachesi <xsachesi@pm.me> - 0.27.2-1
 - Build against meridian-* 0.8.3
 
