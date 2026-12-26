@@ -1,6 +1,5 @@
 use std::env;
 use std::ffi::OsString;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -127,12 +126,15 @@ pub fn default_identity_files(home: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Bounds `~/.ssh/config` reads so malformed or huge files cannot exhaust memory.
+const MAX_SSH_CONFIG_BYTES: u64 = 1024 * 1024;
+
 pub fn load_ssh_config(host_alias: &str, home: Option<&Path>) -> VfsResult<SshHostConfig> {
     let Some(base) = home else {
         return Ok(SshHostConfig::default());
     };
     let path = base.join(".ssh").join("config");
-    let contents = match fs::read_to_string(&path) {
+    let contents = match spiral_vfs_common::read_to_string_bounded(&path, MAX_SSH_CONFIG_BYTES) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SshHostConfig::default()),
         Err(err) => return Err(VfsError::from_io(&err)),

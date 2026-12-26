@@ -51,3 +51,27 @@ fn parses_proc_stat_with_spaces_and_parens_in_comm() {
     assert_eq!(parse_proc_stat_start_ticks(fake), Some(556_677));
     assert!(process_start_ticks(std::process::id()).is_ok());
 }
+
+#[test]
+fn read_mount_record_rejects_oversized_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join(".state");
+    let uri = RemoteUri::parse("smb://nas.local/media").expect("uri");
+    let record = MountRecord {
+        id: uri.mount_id(),
+        pid: 4242,
+        start_ticks: 987_654,
+        uri,
+        mount_path: PathBuf::from("/run/user/1000/spiral-vfs/smb-nas-local-media-1234"),
+        control_socket: PathBuf::from("/run/user/1000/spiral-vfs/.state/ctl.sock"),
+    };
+    let path = write_mount_record(&state, &record).expect("write record");
+    let mut oversized = fs::read_to_string(&path).expect("read record");
+    oversized.push_str("\n# ");
+    oversized.push_str(&"x".repeat(128 * 1024));
+    fs::write(&path, oversized).expect("write oversized record");
+    assert!(matches!(
+        read_mount_record(&path),
+        Err(StateError::Io { .. })
+    ));
+}

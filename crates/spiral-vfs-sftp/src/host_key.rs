@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -287,6 +286,9 @@ fn store_rejection(slot: &Arc<StdMutex<Option<VfsError>>>, err: VfsError) {
     }
 }
 
+/// Bounds SSH `known_hosts` reads while accommodating large host registries.
+const MAX_KNOWN_HOSTS_BYTES: u64 = 16 * 1024 * 1024;
+
 pub fn check_known_hosts_file(
     path: Option<&Path>,
     host: &str,
@@ -296,11 +298,12 @@ pub fn check_known_hosts_file(
     let Some(known_hosts) = path else {
         return Ok(HostKeyDecision::Unknown);
     };
-    let contents = match fs::read_to_string(known_hosts) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(HostKeyDecision::Unknown),
-        Err(err) => return Err(VfsError::from_io(&err)),
-    };
+    let contents =
+        match spiral_vfs_common::read_to_string_bounded(known_hosts, MAX_KNOWN_HOSTS_BYTES) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(HostKeyDecision::Unknown),
+            Err(err) => return Err(VfsError::from_io(&err)),
+        };
     Ok(verify_known_hosts(&contents, host, port, presented))
 }
 

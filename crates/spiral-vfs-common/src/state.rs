@@ -91,11 +91,19 @@ pub fn write_mount_record(state_dir: &Path, record: &MountRecord) -> Result<Path
     Ok(target)
 }
 
+/// Single serialized mount record TOML fits well under 64 KiB.
+const MAX_MOUNT_RECORD_BYTES: u64 = 64 * 1024;
+/// Single `/proc/<pid>/stat` line fits well under 64 KiB.
+const MAX_PROC_STAT_BYTES: u64 = 64 * 1024;
+
 pub fn read_mount_record(path: &Path) -> Result<MountRecord, StateError> {
-    let text = fs::read_to_string(path).map_err(|source| StateError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let text =
+        crate::paths::read_to_string_bounded(path, MAX_MOUNT_RECORD_BYTES).map_err(|source| {
+            StateError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
     toml::from_str(&text).map_err(|source| StateError::Deserialize {
         path: path.to_path_buf(),
         source,
@@ -141,7 +149,8 @@ pub fn list_mount_records(state_dir: &Path) -> Result<Vec<MountRecord>, StateErr
 
 pub fn process_start_ticks(pid: u32) -> Result<u64, StateError> {
     let path = PathBuf::from(format!("/proc/{pid}/stat"));
-    let stat = fs::read_to_string(&path).map_err(|source| StateError::Io { path, source })?;
+    let stat = crate::paths::read_to_string_bounded(&path, MAX_PROC_STAT_BYTES)
+        .map_err(|source| StateError::Io { path, source })?;
     parse_proc_stat_start_ticks(&stat).ok_or(StateError::MalformedProcStat { pid })
 }
 

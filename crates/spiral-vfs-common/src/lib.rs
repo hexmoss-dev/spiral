@@ -22,7 +22,10 @@ pub use ipc::{
     create_bootstrap_socketpair, decode_frame, encode_frame, parse_bootstrap_fd, parse_frame_len,
     read_frame, set_cloexec, write_frame,
 };
-pub use paths::{PathError, ensure_private_dir, is_remote_path, mount_root, spool_root, state_dir};
+pub use paths::{
+    PathError, ensure_private_dir, is_remote_path, mount_root, read_to_string_bounded, spool_root,
+    state_dir,
+};
 pub use scheme::{
     FSTYPE_DAV, FSTYPE_DAVS, FSTYPE_MTP, FSTYPE_NFS, FSTYPE_SFTP, FSTYPE_SMB, Scheme,
     SchemeParseError, is_managed_fstype, scheme_from_fstype, tag_from_fstype,

@@ -22,6 +22,8 @@ use crate::worker_spawn::{read_async_frame, write_async_frame};
 
 const FUSERMOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Covers kernel `/proc/self/mountinfo` tables with thousands of mounts.
+const MAX_MOUNTINFO_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn is_record_process_alive(record: &MountRecord) -> bool {
     is_pid_instance_alive(record.pid, record.start_ticks)
@@ -42,7 +44,10 @@ pub fn is_enotconn(path: &Path) -> bool {
 }
 
 pub fn is_path_mounted(target: &Path) -> bool {
-    match fs::read_to_string("/proc/self/mountinfo") {
+    match spiral_vfs_common::read_to_string_bounded(
+        Path::new("/proc/self/mountinfo"),
+        MAX_MOUNTINFO_BYTES,
+    ) {
         Ok(contents) => parse_mountinfo_has_path(&contents, target),
         Err(err) => {
             warn!(%err, "failed to read /proc/self/mountinfo");
