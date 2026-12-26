@@ -94,17 +94,14 @@ pub(super) fn captions(prefs: &DesktopPrefs) -> Rc<[String]> {
         .collect()
 }
 
-/// The room icons have on `output`, and the grid of cells of `cell` size
+/// The room icons have within `size`, and the grid of cells of `cell` size
 /// on it.
 pub(super) fn grid_on(
-    output: &DesktopOutput,
+    size: (f64, f64),
     cell: (f32, f32),
     prefs: &DesktopPrefs,
 ) -> (Point, placement::Grid) {
-    let area = Point::new(
-        f64::from(output.width).max(f64::from(cell.0)),
-        f64::from(output.height).max(f64::from(cell.1)),
-    );
+    let area = Point::new(size.0.max(f64::from(cell.0)), size.1.max(f64::from(cell.1)));
     let spacing = f64::from(prefs.icon_spacing);
     let grid = placement::Grid::new(
         area,
@@ -222,7 +219,7 @@ impl Desktop {
         cell: (f32, f32),
         prefs: &DesktopPrefs,
     ) -> (Point, placement::Grid, HashMap<Place, Point>) {
-        let (area, grid) = grid_on(output, cell, prefs);
+        let (area, grid) = grid_on(self.surface_size(output), cell, prefs);
         let arrangement = arrangement_of(prefs);
         let keys: Vec<Place> = items.iter().map(Item::place).collect();
         let kept = self.kept_on(output, area, &grid);
@@ -459,7 +456,7 @@ impl Desktop {
             let Some(output) = self.outputs.iter().find(|output| output.name == name) else {
                 continue;
             };
-            let (area, grid) = grid_on(output, cell, &prefs);
+            let (area, grid) = grid_on(self.surface_size(output), cell, &prefs);
             let keys: Vec<Place> = items.iter().map(Item::place).collect();
             let lined =
                 placement::arrange(&grid, placement::Arrangement::Auto, &keys, &HashMap::new());

@@ -834,6 +834,231 @@ fn desktop_on_noop_and_moved_drag_skip_update_changed_redraws() {
             &mut app,
             Message::DesktopBehind("HEADLESS-1".into(), 0.2)
         ));
+        assert!(Component::update_changed(
+            &mut app,
+            Message::DesktopSurfaceSized("HEADLESS-1".into(), 1440.0, 788.0)
+        ));
+        assert!(!Component::update_changed(
+            &mut app,
+            Message::DesktopSurfaceSized("HEADLESS-1".into(), 1440.2, 788.0)
+        ));
+        assert!(!Component::update_changed(
+            &mut app,
+            Message::DesktopSurfaceSized("HEADLESS-1".into(), 0.0, 788.0)
+        ));
+        assert!(Component::update_changed(
+            &mut app,
+            Message::DesktopSurfaceSized("HEADLESS-1".into(), 1440.0, 620.0)
+        ));
         app
     });
+}
+
+fn sized_desktop_driver(
+    dir: &Path,
+    state: &Path,
+    output: DesktopOutput,
+    surface_size: (f32, f32),
+    configure: impl FnOnce(&mut desktop::Desktop) + 'static,
+) -> (meridian_toolkit::testing::Driver<SpiralApp>, WindowId) {
+    let root = dir.to_path_buf();
+    let kept = state.to_path_buf();
+    let mut driver = meridian_toolkit::testing::Driver::with_size(
+        surface_size.0,
+        surface_size.1,
+        move |sender| {
+            let mut app = SpiralApp::for_test(sender, Location::Path(root));
+            app.windows[0].kind = WindowKind::Desktop;
+            let mut desk = desktop::Desktop::new(
+                app.windows[0].id,
+                vec![output],
+                crate::desktop::displays::Displays::open(&kept.join("displays")),
+                crate::desktop::positions::Positions::open(&kept.join("positions")),
+            );
+            configure(&mut desk);
+            app.desktop = Some(desk);
+            app
+        },
+    );
+    let wid = driver.with(|app| app.windows[0].id);
+    let listing = crate::folder::load(
+        &Location::Path(dir.to_path_buf()),
+        false,
+        SortKey::Name,
+        false,
+    );
+    let generation = driver.with(|app| app.windows[0].pane().load_gen);
+    driver.send(Message::FolderLoaded {
+        win: wid,
+        tab: 0,
+        pane: 0,
+        generation,
+        entries: listing.entries,
+        error: None,
+        finished: true,
+    });
+    (driver, wid)
+}
+
+#[test]
+fn desktop_layer_uses_configured_usable_height_so_icons_wrap_above_dock() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..11).map(|i| format!("f{i:02}.txt")).collect();
+    for name in &names {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    let output = DesktopOutput {
+        name: "DSI-1".to_owned(),
+        description: String::new(),
+        x: 0,
+        y: 0,
+        width: 1440,
+        height: 900,
+    };
+    let (mut driver, wid) =
+        sized_desktop_driver(dir.path(), state.path(), output, (1440.0, 788.0), |_| {});
+
+    let prefs = crate::prefs::desktop();
+    let (_, cell_h) = views::grid::grid_cell(prefs.icon_size.clamp(32, 128) as f32, 0.0);
+
+    let check_bounds = |driver: &mut meridian_toolkit::testing::Driver<SpiralApp>,
+                        surface_h: f32| {
+        let mut cols = HashSet::new();
+        for idx in 0..names.len() {
+            driver.send(Message::DesktopOn(
+                "DSI-1".to_owned(),
+                Box::new(Message::ItemClick(wid, 0, idx, Modifiers::default())),
+            ));
+            let (cx, cy) = driver.with(|app| {
+                app.desktop
+                    .as_ref()
+                    .unwrap()
+                    .menu_anchor(app.windows[0].pane().visible_entries(), true)
+                    .unwrap()
+            });
+            cols.insert(cx.round() as i32);
+            assert!(
+                cy + cell_h / 2.0 <= surface_h,
+                "icon {idx} bottom {} clips past usable surface height {surface_h}",
+                cy + cell_h / 2.0
+            );
+        }
+        assert!(
+            cols.len() >= 2,
+            "11 desktop icons must wrap into multiple columns within height {surface_h}"
+        );
+        let center = driver.with(|app| {
+            app.desktop
+                .as_ref()
+                .unwrap()
+                .menu_anchor(app.windows[0].pane().visible_entries(), false)
+        });
+        assert_eq!(center, Some((720.0, surface_h / 2.0)));
+    };
+
+    check_bounds(&mut driver, 788.0);
+    driver.resize(1440.0, 620.0);
+    check_bounds(&mut driver, 620.0);
+}
+
+#[test]
+fn touch_long_press_then_drag_lifts_unselected_desktop_file_and_special_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), "hello").unwrap();
+    let home_dir = dir.path().to_path_buf();
+    let output = DesktopOutput {
+        name: "HEADLESS-1".to_owned(),
+        description: String::new(),
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 800,
+    };
+    let (mut driver, wid) = sized_desktop_driver(
+        dir.path(),
+        state.path(),
+        output,
+        (1280.0, 800.0),
+        move |desk| {
+            desk.specials.push(crate::desktop::specials::SpecialItem {
+                id: "home".to_owned(),
+                label: "Home".to_owned(),
+                icon_name: "user-home".to_owned(),
+                location: Some(Location::Path(home_dir)),
+                dimmed: false,
+                locked: false,
+                removable: false,
+                spinning: false,
+                device_id: None,
+            });
+        },
+    );
+
+    let anchor = |driver: &meridian_toolkit::testing::Driver<SpiralApp>| {
+        driver.with(|app| {
+            app.desktop
+                .as_ref()
+                .unwrap()
+                .menu_anchor(app.windows[0].pane().visible_entries(), true)
+                .unwrap()
+        })
+    };
+    driver.send(desktop_on(Message::ItemClick(
+        wid,
+        0,
+        0,
+        Modifiers::default(),
+    )));
+    let (fx, fy) = anchor(&driver);
+    driver.send(desktop_on(Message::DesktopSpecialClick(
+        wid,
+        "home".to_owned(),
+        Modifiers::default(),
+    )));
+    let (hx, hy) = anchor(&driver);
+    driver.send(desktop_on(Message::ClearSelection(wid)));
+
+    let file_uri = uri_of_path(&dir.path().join("note.txt"));
+    let t0 = std::time::Instant::now();
+    driver.touch_down(1, fx, fy - 24.0, t0);
+    driver.tick_at(t0 + Duration::from_millis(600));
+    assert!(driver.with(|app| {
+        matches!(app.windows[0].context_menu, Some(ContextMenu::Item { .. }))
+            && app.windows[0].pane().selection.is_chosen(0)
+    }));
+    driver.touch_move(1, fx - 48.0, fy, t0 + Duration::from_millis(650));
+    assert!(
+        driver.with(|app| {
+            let desktop = app.desktop.as_ref().unwrap();
+            desktop.grabbed.is_some()
+                && app.dragging_uris().contains(&file_uri)
+                && app.windows[0].context_menu.is_none()
+        }),
+        "long-press then touch drag on an unselected desktop file must lift it and close the menu"
+    );
+    driver.touch_up(1, t0 + Duration::from_millis(700));
+    driver.send(desktop_on(Message::ClearSelection(wid)));
+
+    let t1 = t0 + Duration::from_secs(2);
+    driver.touch_down(2, hx, hy - 24.0, t1);
+    driver.tick_at(t1 + Duration::from_millis(600));
+    assert!(driver.with(|app| {
+        matches!(
+            app.windows[0].context_menu,
+            Some(ContextMenu::DesktopPlace { .. })
+        ) && app.desktop.as_ref().unwrap().chosen.contains("home")
+    }));
+    driver.touch_move(2, hx - 48.0, hy, t1 + Duration::from_millis(650));
+    assert!(
+        driver.with(|app| {
+            let desktop = app.desktop.as_ref().unwrap();
+            desktop.grabbed.is_some()
+                && desktop.dragging_specials.contains("home")
+                && app.windows[0].context_menu.is_none()
+        }),
+        "long-press then touch drag on an unselected desktop special item must lift it and close the menu"
+    );
+    driver.touch_up(2, t1 + Duration::from_millis(700));
 }

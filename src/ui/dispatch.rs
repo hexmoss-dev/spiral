@@ -693,6 +693,9 @@ impl SpiralApp {
                     let _ = desktop.set_behind(output, light);
                 }
             }
+            Message::DesktopSurfaceSized(output, width, height) => {
+                let _ = self.on_desktop_surface_sized(output, width, height);
+            }
             Message::QuestionName(name) => self.edit_question(|asking| asking.rename = name),
             Message::QuestionApplyAll => {
                 self.edit_question(|asking| asking.apply_all = !asking.apply_all);

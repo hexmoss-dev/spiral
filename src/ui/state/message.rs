@@ -316,6 +316,8 @@ pub enum Message {
     DesktopContextMenuKey(WindowId),
     /// Luminance of the wallpaper behind a desktop layer surface, 0..=1.
     DesktopBehind(String, f32),
+    /// Configured logical size of a desktop layer surface on this output.
+    DesktopSurfaceSized(String, f32, f32),
     /// Letters typed on the desktop, to jump to the name they start.
     DesktopType(WindowId, String),
     SetDesktopArrangement(WindowId, crate::enums::Arrangement),

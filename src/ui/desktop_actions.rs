@@ -299,6 +299,17 @@ impl SpiralApp {
         true
     }
 
+    pub(super) fn on_desktop_surface_sized(
+        &mut self,
+        output: String,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        self.desktop
+            .as_mut()
+            .is_some_and(|desktop| desktop.set_surface_size(output, width, height))
+    }
+
     pub(super) fn on_desktop_places_dropped(&mut self, wid: WindowId, at: (f32, f32)) {
         let names: Vec<String> = self
             .win(wid)

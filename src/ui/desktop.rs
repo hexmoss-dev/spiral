@@ -92,6 +92,8 @@ pub(crate) struct Desktop {
     pub(crate) preview_size: Option<(f32, f32)>,
     /// Whether the wallpaper behind each output is light (true => dark ink).
     shades: HashMap<String, bool>,
+    /// Configured logical layer surface size per output, excluding compositor panels/docks.
+    surface_sizes: HashMap<String, (f64, f64)>,
     /// Last static density tier observed in `surfaces()`, kept for `update()` placement math.
     density: Cell<meridian_toolkit::Density>,
 }
@@ -158,6 +160,7 @@ impl Desktop {
             facts: HashMap::new(),
             preview_size: None,
             shades: HashMap::new(),
+            surface_sizes: HashMap::new(),
             density: Cell::new(meridian_toolkit::Density::Default),
         };
         desktop.set_outputs(outputs);
@@ -183,6 +186,33 @@ impl Desktop {
         true
     }
 
+    /// Records the configured logical layer surface size for `output`, returning
+    /// whether the tracked usable area changed.
+    pub(crate) fn set_surface_size(&mut self, output: String, width: f32, height: f32) -> bool {
+        if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+            return false;
+        }
+        let next = (f64::from(width), f64::from(height));
+        if self
+            .surface_sizes
+            .get(&output)
+            .is_some_and(|prev| (prev.0 - next.0).abs() < 0.5 && (prev.1 - next.1).abs() < 0.5)
+        {
+            return false;
+        }
+        self.surface_sizes.insert(output, next);
+        true
+    }
+
+    /// Usable logical dimensions of `output`: its configured layer surface size when
+    /// known, falling back to the full output mode size before the first configure.
+    pub(super) fn surface_size(&self, output: &DesktopOutput) -> (f64, f64) {
+        self.surface_sizes
+            .get(&output.name)
+            .copied()
+            .unwrap_or((f64::from(output.width), f64::from(output.height)))
+    }
+
     /// Anchor point for a keyboard-invoked context menu (`Menu` / `Shift+F10`):
     /// the focused icon's center when something is selected, or the display's center.
     pub(crate) fn menu_anchor(
@@ -203,7 +233,8 @@ impl Desktop {
             return Some(((at.x + size.x / 2.0) as f32, (at.y + size.y / 2.0) as f32));
         }
         let shown = self.outputs.iter().find(|o| o.name == output)?;
-        Some((shown.width as f32 / 2.0, shown.height as f32 / 2.0))
+        let (width, height) = self.surface_size(shown);
+        Some((width as f32 / 2.0, height as f32 / 2.0))
     }
 
     /// An overlay layer surface for a desktop toast so it stays visible above
@@ -226,6 +257,8 @@ impl Desktop {
 
     pub(crate) fn set_outputs(&mut self, outputs: Vec<DesktopOutput>) {
         self.outputs = outputs;
+        self.surface_sizes
+            .retain(|name, _| self.outputs.iter().any(|o| o.name == *name));
         let monitors = self.monitors();
         self.keys = self.displays.recognise(&monitors);
         self.displays.save();
@@ -412,10 +445,14 @@ impl Desktop {
             .filter(|band| band.output == output.name)
             .map(|band| band_view(band.from, band.to));
         let name = output.name.clone();
+        let sized_name = output.name.clone();
         let root = overlay![background, ..icons, ..band, ..over]
             .expand()
             .on_key(move |keystroke| desktop_key(win_id, keystroke))
-            .map(move |message| Message::DesktopOn(name.clone(), Box::new(message)));
+            .map(move |message| Message::DesktopOn(name.clone(), Box::new(message)))
+            .on_sized(move |width, height| {
+                Message::DesktopSurfaceSized(sized_name.clone(), width, height)
+            });
         let options = LayerOptions::new()
             .layer(Layer::Bottom)
             .anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right)

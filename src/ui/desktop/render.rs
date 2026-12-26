@@ -20,7 +20,7 @@ use crate::location::Location;
 use crate::ui::dialogs::DesktopCard;
 use crate::ui::drag::{self, PileFellow};
 use crate::ui::state::{Message, WindowId};
-use crate::ui::views::grid::{chosen_tile, grid_tile_min_width};
+use crate::ui::views::grid::{TileBacking, grid_tile_min_width, tile_frame};
 use crate::ui::views::{
     DRAGGING, drop_highlight, file_icon, grid_tile_padding, may_truncate, takes_files,
     wallpaper_ink, wallpaper_tile,
@@ -341,29 +341,32 @@ pub(super) fn special_tile(
             }
         })
         .accessible_name(special.label.clone());
-    let tile = if let Some(dest) = special.location.clone() {
+    let tile: View<Message> = if let Some(dest) = special.location.clone() {
         drop_highlight(takes_files(tile, win_id, dest, None)).into()
     } else {
         tile.into()
     };
-    let tile = if chosen {
-        chosen_tile(
-            tile,
-            alone.then_some(height),
-            true,
-            wallpaper_light,
-            overflowing,
-        )
+    let backing = if chosen && overflowing {
+        TileBacking::WallpaperCard
+    } else if chosen {
+        TileBacking::WallpaperLift {
+            light: wallpaper_light,
+        }
     } else {
-        tile
+        TileBacking::None
     };
+    let tile = tile_frame(
+        tile.key(("special", special.id.clone())),
+        alone.then_some(height),
+        backing,
+    );
     let tile = if dragged {
         tile.opacity(DRAGGING)
     } else {
         tile
     };
     tile.align(Align::Center, Align::Start)
-        .key(("special", special.id.clone()))
+        .key(("special-frame", special.id.clone()))
 }
 
 pub(super) fn card_window_options(card: &DesktopCard) -> (bool, WindowOptions) {
