@@ -4,14 +4,26 @@ use crate::tr;
 use meridian_style::DIM;
 use meridian_toolkit::{
     Align, Crumb, Insets, MenuItem, Page, PillAction, Role, Side, Spring, TabItem, View, Widget,
-    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule, entry,
-    first_fitting, icon, icon_button, overlay, path_bar_with, pill, row, tab_bar_items,
+    WidgetAccess, WidgetInput, WidgetLayout, WidgetLook, WidgetMotion, button, capsule, empty,
+    entry, first_fitting, icon, icon_button, overlay, path_bar_with, pill, row, tab_bar_items,
 };
 
 use crate::enums::{SortKey, ViewMode};
 use crate::location::Location;
 use crate::ops::JobManager;
 use crate::ui::state::{Message, PaneState, WindowId, WindowState};
+
+const SEARCH_MAX_WIDTH: f32 = 420.0;
+const SEARCH_FIELD_WIDTH: f32 = 405.0;
+const LOCATION_FIELD_WIDTH: f32 = 400.0;
+
+fn field_width_sizer<M>(preferred: f32, height: f32) -> View<M> {
+    first_fitting([
+        empty().min_size(preferred, height),
+        empty().min_size(0.0, height),
+    ])
+    .key("field-sizer")
+}
 
 /// Toolbar search input pill shared by the file manager and portal chooser.
 pub(crate) fn search_pill<M: Clone + 'static>(
@@ -23,47 +35,56 @@ pub(crate) fn search_pill<M: Clone + 'static>(
     key: impl std::hash::Hash,
 ) -> View<M> {
     let clear_size = meridian_toolkit::density_metrics().small_button;
-    let clear = (!text.is_empty()).then(|| {
+    let has_text = !text.is_empty();
+    let clear = has_text.then(|| {
         icon_button("edit-clear-symbolic", tr!("clear"))
             .on_toolbar()
             .focusable(false)
             .on_press(clear_msg)
             .fade_scaled(Spring::QUICK, 0.75)
+            .align(Align::End, Align::Center)
             .key("clear")
     });
-    let clear_slot = overlay![..clear]
-        .min_size(clear_size, clear_size)
-        .align(Align::Center, Align::Center)
-        .key("clear-slot");
-    let field = row![
+    let field_right = if has_text { clear_size + 6.0 } else { 9.0 };
+    let input = entry(text)
+        .placeholder(placeholder)
+        .role(Role::SearchInput)
+        .on_input(on_input)
+        .autofocus()
+        .expand_width()
+        .align(Align::Fill, Align::Center)
+        .margin(Insets {
+            left: 22.0,
+            right: field_right,
+            ..Insets::default()
+        })
+        .key("field");
+    let content = overlay![
+        field_width_sizer(SEARCH_FIELD_WIDTH, clear_size),
         icon("system-search-symbolic", 16.0)
             .opacity(DIM)
-            .align(Align::Center, Align::Center),
-        entry(text)
-            .placeholder(placeholder)
-            .role(Role::SearchInput)
-            .on_input(on_input)
-            .autofocus()
-            .expand_width()
-            .align(Align::Fill, Align::Center)
-            .key("field"),
-        clear_slot,
-    ]
-    .spacing(6.0);
-    pill(
-        field,
+            .align(Align::Start, Align::Center),
+        input,
+        ..clear,
+    ];
+    let bar = pill(
+        content,
         Insets {
             left: 12.0,
-            right: 3.0,
-            top: 3.0,
-            bottom: 3.0,
+            ..Insets::all(3.0)
         },
     )
-    .max_width(420.0)
-    .min_width(200.0)
+    .max_width(SEARCH_MAX_WIDTH)
     .focus_within()
     .shortcut("Escape", escape_msg)
-    .key(key)
+    .key(key);
+    // Wrapping the pill leaves the middle lane's minimum width at zero so
+    // centered_row keeps the search field mounted and focused during narrow resizes.
+    overlay![bar]
+        .max_width(SEARCH_MAX_WIDTH)
+        .align(Align::Center, Align::Center)
+        .key("search-bar-row")
+        .into()
 }
 
 /// Toolbar location-edit pill and cancel toggle shared by the file manager and portal chooser.
@@ -75,42 +96,34 @@ pub(crate) fn location_edit_row<M: Clone + 'static>(
     on_cancel: M,
     key: impl std::hash::Hash,
 ) -> View<M> {
-    let min_capsule = meridian_toolkit::density_metrics().capsule_height;
     let completion = completion.unwrap_or_default();
-    let on_input = std::rc::Rc::new(on_input);
-    let field = |least: f32| {
-        let input_cb = std::rc::Rc::clone(&on_input);
-        let typed = entry(text)
-            .placeholder(tr!("enter-location"))
-            .completion(completion)
-            .on_input(move |t| input_cb(t))
-            .on_submit(on_submit.clone())
-            .align(Align::Fill, Align::Center)
-            .autofocus()
-            .shortcut("Escape", on_cancel.clone());
-        pill(
-            typed,
-            Insets {
-                left: 12.0,
-                ..Insets::all(3.0)
-            },
-        )
-        .min_width(least.max(min_capsule))
-        .expand_width()
-        .focus_within()
-    };
+    let typed = entry(text)
+        .placeholder(tr!("enter-location"))
+        .completion(completion)
+        .on_input(on_input)
+        .on_submit(on_submit)
+        .align(Align::Fill, Align::Center)
+        .autofocus()
+        .shortcut("Escape", on_cancel.clone());
+    let field = pill(
+        overlay![field_width_sizer(LOCATION_FIELD_WIDTH, 0.0), typed],
+        Insets {
+            left: 12.0,
+            ..Insets::all(3.0)
+        },
+    )
+    .expand_width()
+    .focus_within()
+    .key(key);
     let done = icon_button("document-edit-symbolic", tr!("edit-location"))
         .active(true)
-        .on_press(on_cancel.clone());
-    row![
-        first_fitting([field(LOCATION_ROOMY), field(LOCATION_WIDE), field(0.0)]).key(key),
-        capsule([done])
-    ]
-    .spacing(8.0)
-    .max_width(460.0)
-    .align(Align::Center, Align::Center)
-    .key("location-edit-row")
-    .into()
+        .on_press(on_cancel);
+    row![field, capsule([done])]
+        .spacing(8.0)
+        .max_width(460.0)
+        .align(Align::Center, Align::Center)
+        .key("location-edit-row")
+        .into()
 }
 
 /// The key of a window's search entry pill.
@@ -122,10 +135,6 @@ pub(crate) fn search_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
 pub(crate) fn location_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
     ("location-bar", win_id)
 }
-
-/// How wide a typed location's field is on wide and medium toolbars.
-pub(crate) const LOCATION_ROOMY: f32 = 400.0;
-pub(crate) const LOCATION_WIDE: f32 = 240.0;
 
 /// Top gap below the toolbar before the floating tab strip begins.
 pub(crate) const TABS_STRIP_TOP: f32 = 4.0;
