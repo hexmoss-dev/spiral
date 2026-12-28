@@ -504,6 +504,11 @@ search-files = Шукати файли…
 card-view = У вигляді карток
 operations-percent = Операції ({ $percent }%)
 view = Перегляд
+file = Файл
+edit = Редагування
+go = Перехід
+window = Вікно
+details = Подробиці
 split-view = Двопанельний режим
 switch-pane = Перемкнути панель
 grid = Сітка
@@ -524,7 +529,6 @@ could-not-change-the-permissions = Не вдалося змінити права
 drive-ejected = Диск витягнуто
 drive-locked = «{ $name }» заблоковано
 untitled-document = Документ без назви
-restore-closed-tab = Відновити закриту вкладку
 count-item-selected =
     { $count ->
         [one] Вибрано { $count } об’єкт

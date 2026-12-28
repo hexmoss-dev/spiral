@@ -485,6 +485,11 @@ search-files = Search files…
 card-view = Card View
 operations-percent = Operations ({ $percent }%)
 view = View
+file = File
+edit = Edit
+go = Go
+window = Window
+details = Details
 split-view = Split View
 switch-pane = Switch Pane
 grid = Grid
@@ -505,7 +510,6 @@ could-not-change-the-permissions = Could not change the permissions
 drive-ejected = Drive ejected
 drive-locked = “{ $name }” locked
 untitled-document = Untitled Document
-restore-closed-tab = Restore Closed Tab
 count-item-selected =
     { $count ->
         [one] { $count } item selected

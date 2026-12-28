@@ -13,7 +13,7 @@ new tab whatever the menu carries. Alt and a digit goes to that tab, wherever th
 is in the window.
 Right-clicking a tab offers moving it left, right or into a window of its own and closing
 the other tabs; dragging a tab out of the tab bar also gives it a window. Ctrl+Shift+T
-brings back the last closed tab. Ctrl+Shift+O, or "Show All Tabs" in the window menu, shows
+brings back the last closed tab. Ctrl+Shift+O, or "Show All Tabs" in the Window menu, shows
 every tab of the window as a tile to go to or close, with a button for a new tab; in a narrow
 window the tab count beside the location opens it too. The last tab leaving closes the window. Window size is
 remembered, tabs are not.

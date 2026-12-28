@@ -6,6 +6,7 @@ use super::details;
 use super::dialogs;
 use super::launch;
 use super::loading::is_hidden_path;
+use super::menu_bar;
 use super::sidebar;
 use super::toolbar;
 use super::views;
@@ -22,7 +23,6 @@ use crate::ui::state::WindowKind;
 use crate::ui::state::WindowState;
 use meridian_toolkit::Body;
 use meridian_toolkit::ExtraWindow;
-use meridian_toolkit::MenuItem;
 use meridian_toolkit::Page;
 use meridian_toolkit::ShortcutSection;
 use meridian_toolkit::surface::Surface;
@@ -406,27 +406,6 @@ impl SpiralApp {
         surfaces
     }
 
-    fn window_app_menu(&self, win: &WindowState) -> Vec<Vec<MenuItem<Message>>> {
-        let wid = win.id;
-        vec![
-            vec![
-                MenuItem::new(tr!("new-window"), Message::NewWindow(None)),
-                MenuItem::new(tr!("new-tab"), Message::NewTab(wid, None)),
-                MenuItem::new(tr!("show-all-tabs"), Message::OpenTabOverview(wid)),
-                MenuItem::new(tr!("restore-closed-tab"), Message::RestoreClosedTab(wid))
-                    .enabled(!win.closed_tabs.is_empty()),
-            ],
-            vec![
-                MenuItem::new(tr!("undo"), Message::Undo(wid)).enabled(self.jobs.can_undo()),
-                MenuItem::new(tr!("redo"), Message::Redo(wid)).enabled(self.jobs.can_redo()),
-            ],
-            vec![MenuItem::new(
-                tr!("preferences"),
-                Message::OpenPreferences(wid),
-            )],
-        ]
-    }
-
     fn file_window_body(&self, win: &WindowState) -> Body<Message> {
         let (wid, narrow) = (win.id, win.narrow);
         let taking_tab = self.tab_drag.is_some_and(|drag| drag.detached != Some(wid));
@@ -496,7 +475,8 @@ impl SpiralApp {
             Body::sidebar(sidebar_view, page)
                 .info(details_view)
                 .info_open(win.details_visible, Message::ToggleDetails(wid))
-                .menu(self.window_app_menu(win))
+                .menu_bar(menu_bar::build(win, &self.jobs))
+                .app_menu_preferences(menu_bar::app_menu_preferences(wid))
                 .on_close(Message::CloseWindow(wid))
                 .on_window_change(move |geom| Message::WindowChanged {
                     win: wid,

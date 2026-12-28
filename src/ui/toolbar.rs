@@ -8,7 +8,7 @@ use meridian_toolkit::{
     entry, first_fitting, icon, icon_button, overlay, path_bar_with, pill, row, tab_bar_items,
 };
 
-use crate::enums::{SortKey, ViewMode};
+use crate::enums::SortKey;
 use crate::location::Location;
 use crate::ops::JobManager;
 use crate::ui::state::{Message, PaneState, WindowId, WindowState};
@@ -380,55 +380,7 @@ fn toolbar_actions(
     page
 }
 
-fn toolbar_view_sections(
-    win_id: WindowId,
-    pane: &PaneState,
-    files: bool,
-) -> Vec<Vec<MenuItem<Message>>> {
-    let modes: Vec<MenuItem<Message>> = [
-        (tr!("grid"), ViewMode::Grid),
-        (tr!("list"), ViewMode::List),
-        (tr!("columns"), ViewMode::Columns),
-    ]
-    .into_iter()
-    .filter(|(_, mode)| *mode != ViewMode::Columns || (files && crate::prefs::column_view()))
-    .map(|(label, mode)| {
-        let checked = if files {
-            pane.view_mode == mode
-        } else {
-            match mode {
-                ViewMode::Grid => !pane.computer_list_mode,
-                ViewMode::List => pane.computer_list_mode,
-                ViewMode::Columns => false,
-            }
-        };
-        MenuItem::new(label, Message::SetViewMode(win_id, mode)).checked(checked)
-    })
-    .collect();
-    let mut view_sections = vec![modes];
-    if !files {
-        return view_sections;
-    }
-    view_sections.push(vec![
-        MenuItem::new(tr!("larger-icons"), Message::ZoomIn(win_id)),
-        MenuItem::new(tr!("smaller-icons"), Message::ZoomOut(win_id)),
-        MenuItem::new(tr!("normal-size"), Message::ZoomReset(win_id)),
-    ]);
-    match pane.view_mode {
-        ViewMode::List => view_sections.push(vec![MenuItem::new(
-            tr!("visible-columns-2"),
-            Message::OpenVisibleColumns(win_id),
-        )]),
-        ViewMode::Grid => view_sections.push(vec![MenuItem::new(
-            tr!("captions-2"),
-            Message::OpenCaptions(win_id),
-        )]),
-        ViewMode::Columns => {}
-    }
-    view_sections
-}
-
-fn toolbar_sort_items(win_id: WindowId, pane: &PaneState) -> Vec<MenuItem<Message>> {
+pub(crate) fn sort_menu_items(win_id: WindowId, pane: &PaneState) -> Vec<MenuItem<Message>> {
     [
         (tr!("a-z"), SortKey::Name, false),
         (tr!("z-a"), SortKey::Name, true),
@@ -442,7 +394,7 @@ fn toolbar_sort_items(win_id: WindowId, pane: &PaneState) -> Vec<MenuItem<Messag
         let on = pane.sort_key == key
             && (pane.sort_reversed == reversed
                 || !matches!(key, SortKey::Name | SortKey::Modified));
-        MenuItem::new(label, Message::SetSort(win_id, key, reversed)).checked(on)
+        MenuItem::new(label, Message::SetSort(win_id, key, reversed)).radio(on)
     })
     .collect()
 }
@@ -480,14 +432,16 @@ fn toolbar_page_menu(win: &WindowState, narrow: bool, has_parent: bool) -> Vec<M
         toolbar_navigation_menu(win_id, pane, narrow, has_parent, edit_in_menu)
             .into_iter()
             .collect();
-    page_menu.push(MenuItem::submenu(
-        tr!("view"),
-        toolbar_view_sections(win_id, pane, files),
-    ));
+    if pane.location.as_path().is_some() {
+        page_menu.push(MenuItem::new(
+            tr!("new-folder-2"),
+            Message::OpenNewFolder(win_id),
+        ));
+    }
     if files {
         page_menu.push(MenuItem::submenu(
             tr!("sort"),
-            vec![toolbar_sort_items(win_id, pane)],
+            vec![sort_menu_items(win_id, pane)],
         ));
         page_menu.push(
             MenuItem::new(tr!("show-hidden-files"), Message::ToggleHidden(win_id))
