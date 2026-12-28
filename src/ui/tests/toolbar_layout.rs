@@ -422,3 +422,129 @@ fn tabs_strip_and_search_filters_clear_toolbar_in_split_pane() {
         .rect;
     assert!(pane1_scrolled.y < split_tab_bottom);
 }
+
+fn assert_toolbar_field_fits(
+    driver: &mut meridian_toolkit::testing::AppDriver<SpiralApp>,
+    key: impl std::hash::Hash + Copy,
+    widths: &[f32],
+    min_width: f32,
+    toolbar_h: f32,
+) {
+    for &width in widths {
+        driver.resize(width, 520.0);
+        let pill = driver
+            .drawn_background_of_key(key)
+            .unwrap_or_else(|| panic!("toolbar field pill missing at width {width}"))
+            .rect;
+        assert!(
+            pill.width >= min_width,
+            "toolbar field pill squeezed to {} px at width {width}",
+            pill.width
+        );
+        assert!(
+            pill.x >= 0.0 && pill.x + pill.width <= width + 0.5,
+            "toolbar field pill ({pill:?}) overflowed width {width}"
+        );
+        assert!(
+            pill.y + pill.height <= toolbar_h + 0.5,
+            "toolbar field pill ({pill:?}) left toolbar ({toolbar_h}) at width {width}"
+        );
+    }
+}
+
+#[test]
+fn narrow_window_keeps_search_bar_visible_across_breakpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, wid) = driven_sized(dir.path(), 4, 360.0, 520.0);
+    let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+
+    driver.send(Message::ToggleSearch(wid));
+    assert_toolbar_field_fits(
+        &mut driver,
+        toolbar::search_bar_key(wid),
+        &[360.0, 400.0, 420.0, 480.0, 520.0, 600.0, 640.0, 920.0],
+        100.0,
+        toolbar_h,
+    );
+}
+
+#[test]
+fn resizing_window_to_narrow_keeps_search_focus_and_clear_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, wid) = driven_sized(dir.path(), 4, 920.0, 560.0);
+
+    driver.send(Message::ToggleSearch(wid));
+    driver.shortcut("i");
+    driver.shortcut("t");
+    assert_eq!(
+        driver.with(|app| app.windows[0].pane().search.text.clone()),
+        "it"
+    );
+
+    driver.resize(360.0, 520.0);
+    let narrowed_pill = driver
+        .drawn_background_of_key(toolbar::search_bar_key(wid))
+        .expect("search pill must stay drawn after resizing from wide to 360x520")
+        .rect;
+    assert!(
+        narrowed_pill.width >= 100.0,
+        "search pill squeezed to {} px after narrowing to 360x520",
+        narrowed_pill.width
+    );
+    driver.shortcut("e");
+    driver.shortcut("m");
+    assert_eq!(
+        driver.with(|app| app.windows[0].pane().search.text.clone()),
+        "item",
+        "search field must keep accepting typed input after narrowing to 360x520"
+    );
+    let typed_pill = driver
+        .drawn_background_of_key(toolbar::search_bar_key(wid))
+        .expect("search pill stays drawn while typing at 360x520")
+        .rect;
+    assert_eq!(
+        typed_pill, narrowed_pill,
+        "typing at 360x520 must not shift or resize search pill"
+    );
+
+    driver.click_at(
+        typed_pill.x + typed_pill.width - 17.0,
+        typed_pill.y + typed_pill.height / 2.0,
+    );
+    assert!(
+        driver.with(|app| app.windows[0].pane().search.text.is_empty()),
+        "clicking clear button at 360x520 must empty search text"
+    );
+    driver.shortcut("a");
+    assert_eq!(
+        driver.with(|app| app.windows[0].pane().search.text.clone()),
+        "a",
+        "search field must keep focus after clearing at 360x520"
+    );
+}
+
+#[test]
+fn narrow_and_resized_window_keeps_location_bar_visible_and_editable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, wid) = driven_sized(dir.path(), 2, 920.0, 560.0);
+    let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+
+    driver.send(Message::StartEditLocation(wid));
+    assert_toolbar_field_fits(
+        &mut driver,
+        toolbar::location_bar_key(wid),
+        &[920.0, 640.0, 600.0, 520.0, 420.0, 360.0],
+        80.0,
+        toolbar_h,
+    );
+
+    driver.type_into_key(toolbar::location_bar_key(wid), "/tm");
+    driver.resize(920.0, 560.0);
+    driver.resize(360.0, 520.0);
+    driver.shortcut("p");
+    assert_eq!(
+        driver.with(|app| app.windows[0].pane().location_input.clone()),
+        "/tmp",
+        "location bar must keep focus and caret when resized from wide to 360x520"
+    );
+}

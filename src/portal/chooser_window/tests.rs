@@ -1684,3 +1684,45 @@ fn chooser_preloads_only_on_initial_open_not_navigation() {
         })
     });
 }
+
+#[test]
+fn narrow_chooser_keeps_search_bar_visible_and_editable() {
+    use ashpd::desktop::file_chooser::OpenFileOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("report.txt"), b"ok").unwrap();
+
+    let mut driver = chooser_driver(
+        meridian_toolkit::Density::Default,
+        Kind::Open(
+            OpenFileOptions::default().set_current_folder(crate::portal::file_path(dir.path())),
+        ),
+        |session| {
+            session.search_open = true;
+        },
+    );
+    for width in [360.0_f32, 420.0, 520.0, 600.0] {
+        driver.resize(width, 520.0);
+        let pill = driver
+            .drawn_background_of_key(("search-bar", 1_u64))
+            .unwrap_or_else(|| panic!("chooser search pill missing at width {width}"))
+            .rect;
+        assert!(
+            pill.width >= 100.0,
+            "chooser search pill squeezed to {} px at width {width}",
+            pill.width
+        );
+        assert!(
+            pill.x >= 0.0 && pill.x + pill.width <= width + 0.5,
+            "chooser search pill ({pill:?}) overflowed width {width}"
+        );
+    }
+
+    driver.resize(360.0, 520.0);
+    driver.type_into_key(("search-bar", 1_u64), "rep");
+    assert_eq!(
+        driver.with(|app| app.inner.sessions[0].search_text.clone()),
+        "rep",
+        "narrow chooser search pill must accept typed input"
+    );
+}

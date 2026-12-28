@@ -49,7 +49,7 @@ impl Component for ProbeView {
                 ..Insets::all(3.0)
             },
         )
-        .min_width(LOCATION_WIDE.max(min_capsule))
+        .min_width(240.0_f32.max(min_capsule))
         .on_placed(Probe::Field);
         let content = row![
             field,
@@ -275,4 +275,108 @@ fn search_pill_clear_button_uses_clear_accessible_name() {
         !driver.shows(&tr!("cancel")),
         "search clear button must not expose Cancel"
     );
+}
+
+struct NarrowToolbarApp {
+    density: meridian_toolkit::Density,
+    search_open: bool,
+    location_editing: bool,
+    search_text: String,
+    location_text: String,
+}
+
+impl meridian_toolkit::App for NarrowToolbarApp {
+    type Message = Message;
+
+    fn choices(&self, session: meridian_style::Choices) -> meridian_style::Choices {
+        meridian_style::Choices {
+            density: self.density,
+            ..session
+        }
+    }
+
+    fn update(&mut self, message: Message) {
+        match message {
+            Message::SearchInput(_, text) => self.search_text = text,
+            Message::EditLocationInput(_, text) => self.location_text = text,
+            _ => {}
+        }
+    }
+
+    fn body(&self, _: &Context) -> meridian_toolkit::Body<Message> {
+        use crate::ui::state::TabState;
+        let mut tab = TabState::new(Location::Path(std::path::PathBuf::from("/tmp")));
+        tab.pane_mut().search_open = self.search_open;
+        tab.pane_mut().search.text = self.search_text.clone();
+        tab.pane_mut().location_editing = self.location_editing;
+        tab.pane_mut().location_input = self.location_text.clone();
+        let mut win = WindowState::test_window(tab, (360.0, 520.0));
+        win.narrow = true;
+        let jobs = JobManager::new();
+        let page = decorate(Page::new(meridian_toolkit::empty()), &win, &jobs, true);
+        meridian_toolkit::Body::sidebar(meridian_toolkit::empty(), page)
+    }
+}
+
+fn assert_narrow_toolbar_field(
+    density: meridian_toolkit::Density,
+    search_open: bool,
+    key: impl std::hash::Hash + Copy,
+    min_width: f32,
+    typed: &str,
+) {
+    let metrics = density.metrics();
+    let mut driver =
+        meridian_toolkit::testing::AppDriver::with_size(360.0, 520.0, move |_| NarrowToolbarApp {
+            density,
+            search_open,
+            location_editing: !search_open,
+            search_text: String::new(),
+            location_text: if search_open {
+                String::new()
+            } else {
+                "/tmp".into()
+            },
+        });
+    let pill = driver
+        .drawn_background_of_key(key)
+        .unwrap_or_else(|| panic!("{density:?}: toolbar field pill missing at 360x520"))
+        .rect;
+    assert!(
+        pill.width >= min_width,
+        "{density:?}: toolbar field pill too narrow at 360x520: {pill:?}"
+    );
+    assert!(
+        (pill.height - metrics.capsule_height).abs() < 0.5,
+        "{density:?}: pill height {} != capsule_height {}",
+        pill.height,
+        metrics.capsule_height
+    );
+    assert!(
+        pill.x >= 0.0 && pill.x + pill.width <= 360.5,
+        "{density:?}: toolbar field pill out of bounds at 360x520: {pill:?}"
+    );
+    driver.type_into_key(key, typed);
+    let actual = driver.with(|app| {
+        if search_open {
+            app.search_text.clone()
+        } else {
+            app.location_text.clone()
+        }
+    });
+    assert_eq!(actual, typed, "{density:?}: narrow field must accept input");
+}
+
+#[test]
+fn narrow_toolbar_search_pill_stays_visible_and_accepts_input_across_densities() {
+    for density in meridian_toolkit::Density::ALL {
+        assert_narrow_toolbar_field(density, true, search_bar_key(WindowId(1)), 100.0, "report");
+    }
+}
+
+#[test]
+fn narrow_toolbar_location_bar_stays_visible_and_accepts_input_across_densities() {
+    for density in meridian_toolkit::Density::ALL {
+        assert_narrow_toolbar_field(density, false, location_bar_key(WindowId(1)), 75.0, "/var");
+    }
 }
