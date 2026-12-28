@@ -13,6 +13,7 @@ mod file_actions;
 mod jobs;
 mod launch;
 mod loading;
+mod menu_bar;
 mod navigation;
 mod prefs_actions;
 pub mod preview;

@@ -7,7 +7,7 @@ Ctrl+? shows this list inside the application.
 | Ctrl+N | New window |
 | Ctrl+T | New tab |
 | Ctrl+W | Close tab |
-| Ctrl+Shift+T | Restore closed tab |
+| Ctrl+Shift+T | Reopen closed tab |
 | Ctrl+Shift+O | Show all tabs |
 | Ctrl+Shift+W | Close window |
 | Ctrl+, | Preferences |
@@ -18,7 +18,7 @@ Ctrl+? shows this list inside the application.
 | Backspace | Parent folder; back to the search in a folder opened from its results |
 | Alt+Home | Home |
 | Ctrl+L | Type a location |
-| F10 | Window menu, with the current folder's actions |
+| F10 | Menu bar, or the window menu when no global menu is shown |
 | Ctrl+F | Search the folder |
 | F5, Ctrl+R | Reload |
 | Esc | Stop reading the folder or the search, keeping what has arrived; otherwise end the search |
