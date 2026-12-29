@@ -845,3 +845,7 @@ appimage-update-error-checksum = SHA-256 checksum verification failed for the do
 appimage-update-error-io = Could not install the update: { $detail }.
 appimage-updated-notification-title = Updated “{ $name }”
 appimage-updated-notification-body = Updated to { $version }. The previous version was moved to Trash.
+send-to-device = Send to Device
+send-to-device-unavailable = Could not send to “{ $device }”: Connectivity is unavailable.
+send-to-device-no-local-files = Only local files and folders can be sent to a device.
+send-to-device-failed = Could not send to “{ $device }”: { $detail }

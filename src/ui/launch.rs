@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use meridian_toolkit::{OpenTarget, Sender};
 
+use crate::dbus::connect;
 use crate::dbus::transfers;
 use crate::location::Location;
 use crate::ui::SpiralApp;
@@ -125,6 +126,18 @@ pub(super) fn spawn_transfers_rx_task(
         sender.send(Message::TransferEvent(transfers::TransferEvent::Shown(
             false,
         )));
+    })
+}
+
+pub(super) fn spawn_connect_rx_task(
+    rx: async_channel::Receiver<connect::ConnectEvent>,
+    sender: Sender<Message>,
+) -> meridian_loop::Task {
+    meridian_loop::Task::start(async move {
+        while let Ok(connect::ConnectEvent::DevicesUpdated(devices)) = rx.recv().await {
+            sender.send(Message::ConnectDevicesChanged(devices));
+        }
+        sender.send(Message::ConnectDevicesChanged(Vec::new()));
     })
 }
 

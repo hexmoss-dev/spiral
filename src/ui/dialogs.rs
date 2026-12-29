@@ -9,6 +9,7 @@ mod preferences;
 mod properties;
 pub(crate) mod secondary;
 
+use crate::dbus::connect::ConnectDevice;
 use crate::disks::DiskDevice;
 use crate::entry::FileEntry;
 use crate::naming::Verdict;
@@ -90,6 +91,7 @@ pub fn overlays(
     win: &WindowState,
     asking: Option<&Asking>,
     devices: &[DiskDevice],
+    connect_devices: &[ConnectDevice],
     trash_full: bool,
     clock_24h: bool,
 ) -> Vec<View<Message>> {
@@ -97,7 +99,13 @@ pub fn overlays(
     let win_id = win.id;
 
     if let Some(menu_state) = &win.context_menu {
-        out.push(build_context_menu(win, menu_state, devices, trash_full));
+        out.push(build_context_menu(
+            win,
+            menu_state,
+            devices,
+            connect_devices,
+            trash_full,
+        ));
     }
 
     // A preview waits a moment for its file before it shows.
@@ -236,6 +244,7 @@ pub fn desktop_parts(
     win: &WindowState,
     asking: Option<&Asking>,
     devices: &[DiskDevice],
+    connect_devices: &[ConnectDevice],
     trash_full: bool,
     preview_size: Option<(f32, f32)>,
     clock_24h: bool,
@@ -243,7 +252,13 @@ pub fn desktop_parts(
     let win_id = win.id;
     let mut over = Vec::new();
     if let Some(menu_state) = &win.context_menu {
-        over.push(build_context_menu(win, menu_state, devices, trash_full));
+        over.push(build_context_menu(
+            win,
+            menu_state,
+            devices,
+            connect_devices,
+            trash_full,
+        ));
     }
     let toast = win.toast.as_ref().map(|notice| toast_view(win_id, notice));
     let mut cards = Vec::new();

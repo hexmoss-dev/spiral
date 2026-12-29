@@ -13,6 +13,7 @@ pub(super) use crate::ui::state::{
 };
 
 mod appimage;
+mod connect;
 mod desktop;
 mod devices_and_vfs;
 mod dialogs_and_prefs;

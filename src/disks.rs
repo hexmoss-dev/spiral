@@ -46,11 +46,11 @@ pub use actions::{
 pub(crate) use discovery::unique_device_key;
 pub use discovery::{list_devices, list_devices_async};
 pub use facts::{DISK_TOOL, DiskFacts, OsSummary, disk_facts, os_summary, space};
-pub use mounts::{Mount, mount_of};
 pub(crate) use mounts::{
-    XattrScope, is_local_path, is_managed_path, is_mobile_fstype, normalize_lexical,
-    supports_xattrs,
+    LocalPathChecker, XattrScope, is_local_path, is_managed_path, is_mobile_fstype,
+    normalize_lexical, supports_xattrs,
 };
+pub use mounts::{Mount, mount_of};
 pub use watch::{DeviceWatch, watch_devices};
 
 /// Last successful UDisks2 managed-object snapshot, kept so transient bus errors

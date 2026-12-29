@@ -342,7 +342,7 @@ fn desktop_finger_menu_omits_select_and_ignores_selection_mode() {
         else {
             return false;
         };
-        dialogs::item_menu::item_menu(win, paths, &app.devices, *by_finger)
+        dialogs::item_menu::item_menu(win, paths, &app.devices, &app.connect_devices, *by_finger)
             .into_iter()
             .flatten()
             .any(|item| item.label() == tr!("select"))
@@ -422,6 +422,7 @@ fn desktop_item_menu_hides_preview_on_folders_and_open_in_new_tab() {
             &app.windows[0],
             std::slice::from_ref(&folder),
             &app.devices,
+            &app.connect_devices,
             false,
         )
         .into_iter()
@@ -437,6 +438,7 @@ fn desktop_item_menu_hides_preview_on_folders_and_open_in_new_tab() {
             &app.windows[0],
             std::slice::from_ref(&file),
             &app.devices,
+            &app.connect_devices,
             false,
         )
         .into_iter()
@@ -546,8 +548,15 @@ fn desktop_parts_returns_titled_cards_and_overlay_toast() {
     driver.send(Message::OpenNewFolder(wid));
     driver.with(|app| {
         let win = &app.windows[0];
-        let (over, toast, cards) =
-            dialogs::desktop_parts(win, None, &app.devices, app.trash_full, None, true);
+        let (over, toast, cards) = dialogs::desktop_parts(
+            win,
+            None,
+            &app.devices,
+            &app.connect_devices,
+            app.trash_full,
+            None,
+            true,
+        );
         assert!(over.is_empty());
         assert!(toast.is_some());
         assert_eq!(cards.len(), 1);
@@ -564,6 +573,7 @@ fn desktop_parts_returns_titled_cards_and_overlay_toast() {
                 &app.windows[0],
                 None,
                 &app.devices,
+                &app.connect_devices,
                 app.trash_full,
                 None,
                 true,
@@ -580,6 +590,7 @@ fn desktop_parts_returns_titled_cards_and_overlay_toast() {
             &app.windows[0],
             None,
             &app.devices,
+            &app.connect_devices,
             app.trash_full,
             Some((900.0, 680.0)),
             true,
@@ -750,6 +761,7 @@ fn desktop_window_renders_named_lock_toast_and_tracks_busy_spinner() {
             &app.windows[0],
             None,
             &app.devices,
+            &app.connect_devices,
             app.trash_full,
             None,
             true,

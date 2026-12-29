@@ -40,6 +40,7 @@ fn appimage_management_defaults_off_with_no_menu_or_dialog_changes() {
             &app.windows[0],
             std::slice::from_ref(&app_file),
             &app.devices,
+            &app.connect_devices,
             false,
         ))
     });
@@ -90,6 +91,7 @@ fn appimage_management_opt_in_drives_open_dialog_install_and_uninstall() {
             &app.windows[0],
             std::slice::from_ref(&app_file),
             &app.devices,
+            &app.connect_devices,
             false,
         ))
     });
@@ -138,6 +140,7 @@ fn appimage_management_opt_in_drives_open_dialog_install_and_uninstall() {
             &app.windows[0],
             std::slice::from_ref(&installed_path),
             &app.devices,
+            &app.connect_devices,
             false,
         ))
     });
