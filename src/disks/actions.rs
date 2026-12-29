@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use meridian_drives::{
     DriveError, LockOutcome, RemoveOutcome, Volume as ExternalVolume, VolumeState,
 };
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use crate::tr;
 

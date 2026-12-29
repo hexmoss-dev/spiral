@@ -11,8 +11,7 @@ use futures_util::future::{Either, select};
 use meridian_desktop::exec::uri_of_path;
 use zbus::fdo::DBusProxy;
 use zbus::names::{BusName, MemberName, UniqueName};
-use zbus::zvariant::Value;
-use zbus::{MatchRule, MessageStream};
+use zbus::{MatchRule, MessageStream, Variant};
 
 use crate::ops::job::{JobId, JobSnapshot, JobStatus, MAX_REPORTED_TARGETS};
 use crate::tr;
@@ -121,18 +120,18 @@ impl TransferReport {
         }
     }
 
-    pub fn to_properties(&self) -> HashMap<&'static str, Value<'_>> {
+    pub fn to_properties(&self) -> HashMap<&'static str, Variant<'_>> {
         let mut props = HashMap::with_capacity(9);
-        props.insert("title", Value::from(self.title.as_str()));
-        props.insert("detail", Value::from(self.detail.as_str()));
-        props.insert("progress", Value::from(self.progress));
-        props.insert("state", Value::from(self.state.as_str()));
-        props.insert("pausable", Value::from(self.pausable));
-        props.insert("cancellable", Value::from(self.cancellable));
-        props.insert("can-open", Value::from(self.can_open));
-        props.insert("app-id", Value::from(self.app_id));
+        props.insert("title", Variant::from(self.title.as_str()));
+        props.insert("detail", Variant::from(self.detail.as_str()));
+        props.insert("progress", Variant::from(self.progress));
+        props.insert("state", Variant::from(self.state.as_str()));
+        props.insert("pausable", Variant::from(self.pausable));
+        props.insert("cancellable", Variant::from(self.cancellable));
+        props.insert("can-open", Variant::from(self.can_open));
+        props.insert("app-id", Variant::from(self.app_id));
         if !self.targets.is_empty() {
-            props.insert("targets", Value::from(self.targets.clone()));
+            props.insert("targets", Variant::from(self.targets.clone()));
         }
         props
     }
@@ -376,7 +375,7 @@ enum TransfersRpc {
 }
 
 impl TransfersRpc {
-    async fn report(&self, id: &str, props: HashMap<&'static str, Value<'_>>) -> bool {
+    async fn report(&self, id: &str, props: HashMap<&'static str, Variant<'_>>) -> bool {
         match self {
             Self::Bus(conn) => match conn
                 .call_method(
@@ -564,9 +563,9 @@ async fn connect_streams(
         .await?;
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .path(OBJECT_PATH)?
-        .interface(INTERFACE)?
-        .build();
+        .path(OBJECT_PATH)
+        .interface(INTERFACE)
+        .build()?;
     let signal_stream = MessageStream::for_match_rule(rule, conn, None).await?;
     Ok((shell_owner, owner_stream, signal_stream))
 }

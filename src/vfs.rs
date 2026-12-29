@@ -44,22 +44,11 @@ pub enum VfsError {
 
 impl From<zbus::Error> for VfsError {
     fn from(err: zbus::Error) -> Self {
-        match err {
-            zbus::Error::MethodError(_, Some(detail), _) => Self::Method(detail),
-            other => Self::Bus(other.to_string()),
+        if let Some(detail) = meridian_loop::bus::error_message(&err) {
+            Self::Method(detail.to_owned())
+        } else {
+            Self::Bus(err.to_string())
         }
-    }
-}
-
-impl From<zbus::names::Error> for VfsError {
-    fn from(err: zbus::names::Error) -> Self {
-        Self::Bus(err.to_string())
-    }
-}
-
-impl From<zbus::zvariant::Error> for VfsError {
-    fn from(err: zbus::zvariant::Error) -> Self {
-        Self::Bus(err.to_string())
     }
 }
 

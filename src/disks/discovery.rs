@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use meridian_drives::{Volume as ExternalVolume, VolumeState};
 use meridian_loop::bus::Objects;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use crate::tr;
 
@@ -17,7 +17,7 @@ use super::mounts::{
 use super::{DeviceGroup, DiskDevice, LAST_OBJECTS};
 
 static LAST_UDISKS: Mutex<Option<(Vec<DiskDevice>, HashSet<PathBuf>)>> = Mutex::new(None);
-static SYSTEM_CONN: Mutex<Option<zbus::blocking::Connection>> = Mutex::new(None);
+static SYSTEM_CONN: Mutex<Option<zbus::Connection>> = Mutex::new(None);
 
 /// Discover mounted and unmounted disks from `/proc/self/mounts` and UDisks2.
 pub fn list_devices() -> Vec<DiskDevice> {
@@ -214,21 +214,21 @@ fn append_proc_mounts(
     }
 }
 
-fn system_blocking_connection() -> zbus::Result<zbus::blocking::Connection> {
+fn system_connection() -> zbus::Result<zbus::Connection> {
     let mut guard = SYSTEM_CONN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(conn) = guard.as_ref()
-        && !conn.inner().is_closed()
+        && !conn.is_closed()
     {
         return Ok(conn.clone());
     }
-    let fresh = zbus::blocking::Connection::system()?;
+    let fresh = zbus::block_on(zbus::Connection::system())?;
     *guard = Some(fresh.clone());
     Ok(fresh)
 }
 
-fn drop_system_blocking_connection() {
+fn drop_system_connection() {
     let mut guard = SYSTEM_CONN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -236,22 +236,26 @@ fn drop_system_blocking_connection() {
 }
 
 fn fetch_udisks2_objects() -> zbus::Result<Objects> {
-    let call = |conn: &zbus::blocking::Connection| -> zbus::Result<Objects> {
-        let reply = conn.call_method(
-            Some(meridian_drives::UDISKS_SERVICE),
-            meridian_drives::UDISKS_ROOT,
-            Some("org.freedesktop.DBus.ObjectManager"),
-            "GetManagedObjects",
-            &(),
-        )?;
-        reply.body().deserialize()
+    let call = |conn: &zbus::Connection| -> zbus::Result<Objects> {
+        zbus::block_on(async {
+            let reply = conn
+                .call_method(
+                    Some(meridian_drives::UDISKS_SERVICE),
+                    meridian_drives::UDISKS_ROOT,
+                    Some("org.freedesktop.DBus.ObjectManager"),
+                    "GetManagedObjects",
+                    &(),
+                )
+                .await?;
+            reply.body().deserialize()
+        })
     };
-    let conn = system_blocking_connection()?;
+    let conn = system_connection()?;
     if let Ok(objects) = call(&conn) {
         Ok(objects)
     } else {
-        drop_system_blocking_connection();
-        let fresh = system_blocking_connection()?;
+        drop_system_connection();
+        let fresh = system_connection()?;
         call(&fresh)
     }
 }

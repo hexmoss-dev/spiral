@@ -29,11 +29,11 @@ fn report_payload_maps_progress_states_and_desktop_flags() {
         DESKTOP_APP_ID,
     );
     let props = waiting.to_properties();
-    assert_eq!(props.get("state"), Some(&Value::from("waiting")));
-    assert_eq!(props.get("progress"), Some(&Value::from(0.4)));
-    assert_eq!(props.get("can-open"), Some(&Value::from(false)));
-    assert_eq!(props.get("cancellable"), Some(&Value::from(true)));
-    assert_eq!(props.get("app-id"), Some(&Value::from(DESKTOP_APP_ID)));
+    assert_eq!(props.get("state"), Some(&Variant::from("waiting")));
+    assert_eq!(props.get("progress"), Some(&Variant::from(0.4)));
+    assert_eq!(props.get("can-open"), Some(&Variant::from(false)));
+    assert_eq!(props.get("cancellable"), Some(&Variant::from(true)));
+    assert_eq!(props.get("app-id"), Some(&Variant::from(DESKTOP_APP_ID)));
     assert!(!props.contains_key("targets"));
 
     let done = TransferReport::from_snapshot(&snapshot(3, 0.9, JobStatus::Done), &[], true, APP_ID);
@@ -164,9 +164,7 @@ fn client_skips_dbus_rpcs_without_shell_owner_and_republishes_active_only_on_app
 #[test]
 fn parse_signal_authenticates_shell_owner_and_decodes_cancel_and_open() {
     let cancel = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Cancel")
-        .unwrap()
         .sender(":1.50")
-        .unwrap()
         .build(&("42",))
         .unwrap();
     assert_eq!(
@@ -177,9 +175,7 @@ fn parse_signal_authenticates_shell_owner_and_decodes_cancel_and_open() {
     assert_eq!(parse_signal(&cancel, None), None);
 
     let open = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Open")
-        .unwrap()
         .sender(":1.50")
-        .unwrap()
         .build(&("42", "tok-abc"))
         .unwrap();
     assert_eq!(
@@ -188,9 +184,7 @@ fn parse_signal_authenticates_shell_owner_and_decodes_cancel_and_open() {
     );
 
     let open_empty = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Open")
-        .unwrap()
         .sender(":1.50")
-        .unwrap()
         .build(&("42", ""))
         .unwrap();
     assert_eq!(
@@ -220,8 +214,8 @@ fn report_encodes_paused_state_pausable_flag_and_republishes_paused_entries() {
     assert!(report.pausable);
     assert!(report.cancellable);
     let props = report.to_properties();
-    assert_eq!(props.get("state"), Some(&Value::from("paused")));
-    assert_eq!(props.get("pausable"), Some(&Value::from(true)));
+    assert_eq!(props.get("state"), Some(&Variant::from("paused")));
+    assert_eq!(props.get("pausable"), Some(&Variant::from(true)));
 
     let mut non_pausable = snapshot(21, 0.3, JobStatus::Running);
     non_pausable.pausable = false;
@@ -229,7 +223,7 @@ fn report_encodes_paused_state_pausable_flag_and_republishes_paused_entries() {
     assert!(!non_pausable_report.pausable);
     assert_eq!(
         non_pausable_report.to_properties().get("pausable"),
-        Some(&Value::from(false))
+        Some(&Variant::from(false))
     );
 
     let mut finished = snapshot(22, 1.0, JobStatus::Done);
@@ -285,9 +279,7 @@ fn report_encodes_bounded_file_uri_targets_preserving_non_utf8() {
 #[test]
 fn parse_signal_authenticates_shell_owner_and_decodes_pause_and_resume() {
     let pause = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Pause")
-        .unwrap()
         .sender(":1.50")
-        .unwrap()
         .build(&("7",))
         .unwrap();
     assert_eq!(
@@ -298,9 +290,7 @@ fn parse_signal_authenticates_shell_owner_and_decodes_pause_and_resume() {
     assert_eq!(parse_signal(&pause, None), None);
 
     let resume = zbus::Message::signal(OBJECT_PATH, INTERFACE, "Resume")
-        .unwrap()
         .sender(":1.50")
-        .unwrap()
         .build(&("7",))
         .unwrap();
     assert_eq!(

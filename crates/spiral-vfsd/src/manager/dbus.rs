@@ -14,8 +14,7 @@ use tracing::{debug, warn};
 use zbus::fdo::{self, DBusProxy};
 use zbus::names::{BusName, OwnedUniqueName};
 use zbus::object_server::SignalEmitter;
-use zbus::{Connection, interface};
-use zvariant::ObjectPath;
+use zbus::{Connection, ObjectPath, OwnedObjectPath, interface};
 
 use super::Supervisor;
 use crate::error::VfsdDbusError;
@@ -206,7 +205,7 @@ fn require_unique_sender(header: &zbus::message::Header<'_>) -> fdo::Result<Owne
 pub(super) async fn relay_prompt(
     connection: Connection,
     sender: OwnedUniqueName,
-    prompt_path: zvariant::OwnedObjectPath,
+    prompt_path: OwnedObjectPath,
     request: PromptRequest,
 ) -> PromptReply {
     if prompt_path.as_str() == "/" {

@@ -47,7 +47,7 @@ impl DBusError for VfsdDbusError {
     fn create_reply(&self, msg: &zbus::message::Header<'_>) -> zbus::Result<zbus::Message> {
         match self {
             Self::DeviceBusy(detail) => {
-                zbus::Message::error(msg, DEVICE_BUSY_ERROR_NAME)?.build(&(detail.as_str(),))
+                zbus::Message::error(msg, DEVICE_BUSY_ERROR_NAME).build(&(detail.as_str(),))
             }
             Self::Fdo(err) => err.create_reply(msg),
         }
