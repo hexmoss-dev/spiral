@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.28.0
+Version:        0.29.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Tue Dec 29 2026 sachesi <xsachesi@pm.me> - 0.29.0-1
+- Publish File, Edit, View, Go, and Window menus through the global menu bar
+- Keep toolbar search and location bars visible and focused in narrow windows
+- Write bookmarks, tags, favorites, and desktop state atomically, bound VFS/archive/chooser operations, and build against meridian-* 0.10.0 and zbus 6.9
+
 * Sat Dec 26 2026 sachesi <xsachesi@pm.me> - 0.28.0-1
 - Add opt-in AppImage desktop integration, settings dialog, and HTTPS updater
 - Add preferences, submenus, and ordering for context menu drop-ins and localized trusted launchers
