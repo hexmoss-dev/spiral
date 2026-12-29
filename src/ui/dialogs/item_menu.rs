@@ -1,5 +1,6 @@
 //! File and folder item context menu sections.
 
+use crate::dbus::connect::{self, ConnectDevice};
 use crate::disks::DiskDevice;
 use crate::entry::FileEntry;
 use crate::location::Location;
@@ -283,6 +284,68 @@ fn item_make_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
     make
 }
 
+fn sendable_local_paths(ctx: &ItemMenuCtx<'_>) -> Vec<PathBuf> {
+    if ctx.paths.is_empty()
+        || matches!(
+            ctx.win.pane().location,
+            Location::Trash
+                | Location::Computer
+                | Location::Network
+                | Location::RemoteHost(_)
+                | Location::Remote(_)
+        )
+    {
+        return Vec::new();
+    }
+    let entries_by_path: HashMap<&Path, &FileEntry> = ctx
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_path(), *entry))
+        .collect();
+    let checker = crate::disks::LocalPathChecker::new();
+    let candidates = ctx.paths.iter().filter_map(|path| {
+        if let Some(entry) = entries_by_path.get(path.as_path())
+            && (entry.target_uri.is_some()
+                || entry.trash_original.is_some()
+                || entry.trash_info.is_some()
+                || entry.is_broken_symlink)
+        {
+            return None;
+        }
+        Some(path.as_path())
+    });
+    connect::filter_local_paths(candidates, |path| checker.is_local(path))
+}
+
+fn item_send_section(
+    ctx: &ItemMenuCtx<'_>,
+    connect_devices: &[ConnectDevice],
+) -> Vec<MenuItem<Message>> {
+    if connect_devices.is_empty() {
+        return Vec::new();
+    }
+    let send_paths = sendable_local_paths(ctx);
+    if send_paths.is_empty() {
+        return Vec::new();
+    }
+    let win_id = ctx.win.id;
+    let peers: Vec<MenuItem<Message>> = connect_devices
+        .iter()
+        .map(|device| {
+            MenuItem::new(
+                device.menu_label(),
+                Message::SendToDevice {
+                    win: win_id,
+                    device_id: device.id.clone(),
+                    device_name: device.name.clone(),
+                    paths: send_paths.clone(),
+                },
+            )
+        })
+        .collect();
+    vec![MenuItem::submenu(tr!("send-to-device"), vec![peers])]
+}
+
 fn item_drop_ins_section(ctx: &ItemMenuCtx<'_>) -> Vec<MenuItem<Message>> {
     if ctx.in_trash {
         return Vec::new();
@@ -464,6 +527,7 @@ pub(in crate::ui) fn item_menu(
     win: &WindowState,
     paths: &[PathBuf],
     devices: &[DiskDevice],
+    connect_devices: &[ConnectDevice],
     by_finger: bool,
 ) -> Vec<Vec<MenuItem<Message>>> {
     let ctx = ItemMenuCtx::new(win, paths);
@@ -492,6 +556,7 @@ pub(in crate::ui) fn item_menu(
         select,
         item_transfer_section(&ctx),
         item_make_section(&ctx),
+        item_send_section(&ctx, connect_devices),
         item_drop_ins_section(&ctx),
         item_favorites_section(&ctx),
         item_remove_section(&ctx),

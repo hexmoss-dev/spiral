@@ -5,6 +5,7 @@ use super::item_menu::push_lock_device_item;
 use super::item_menu::unmount_action_label;
 use super::item_menu::writable;
 use super::preferences::DESKTOP_PREFERENCES;
+use crate::dbus::connect::ConnectDevice;
 use crate::disks::DiskDevice;
 use crate::enums::Arrangement;
 use crate::enums::SortKey;
@@ -546,6 +547,7 @@ fn context_menu_sections(
     win: &WindowState,
     ctx: &ContextMenu,
     devices: &[DiskDevice],
+    connect_devices: &[ConnectDevice],
     trash_full: bool,
 ) -> ((f32, f32), Vec<Vec<MenuItem<Message>>>) {
     let win_id = win.id;
@@ -554,7 +556,10 @@ fn context_menu_sections(
             at,
             paths,
             by_finger,
-        } => (*at, item_menu(win, paths, devices, *by_finger)),
+        } => (
+            *at,
+            item_menu(win, paths, devices, connect_devices, *by_finger),
+        ),
         ContextMenu::Background { at, dir } if win.kind == WindowKind::Desktop => {
             (*at, desktop_background_menu(win, dir.as_deref()))
         }
@@ -610,8 +615,9 @@ pub(super) fn build_context_menu(
     win: &WindowState,
     ctx: &ContextMenu,
     devices: &[DiskDevice],
+    connect_devices: &[ConnectDevice],
     trash_full: bool,
 ) -> View<Message> {
-    let (at, sections) = context_menu_sections(win, ctx, devices, trash_full);
+    let (at, sections) = context_menu_sections(win, ctx, devices, connect_devices, trash_full);
     menu_at(at, true, menu(sections), Message::DismissMenu(win.id))
 }

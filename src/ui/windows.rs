@@ -376,6 +376,7 @@ impl SpiralApp {
             win,
             asking,
             &self.devices,
+            &self.connect_devices,
             self.trash_full,
             preview_size,
             clock_24h,
@@ -459,8 +460,14 @@ impl SpiralApp {
             .asking
             .front()
             .filter(|_| self.asking_window() == Some(wid));
-        let overlays =
-            dialogs::overlays(win, asking, &self.devices, self.trash_full, self.clock_24h);
+        let overlays = dialogs::overlays(
+            win,
+            asking,
+            &self.devices,
+            &self.connect_devices,
+            self.trash_full,
+            self.clock_24h,
+        );
         let sidebar_drag = self.sidebar_drag.as_ref().filter(|d| d.win == wid);
         let sidebar_view = sidebar::build(
             win,

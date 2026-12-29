@@ -50,16 +50,27 @@ fn the_catalogue_has_every_message_asked_for_and_no_other() {
 }
 
 #[test]
-fn translations_have_only_the_english_messages_and_their_variables() {
+fn translations_match_every_english_message_and_its_variables() {
     let english = messages(&Path::new(ROOT).join("locale/en-US/spiral.ftl"));
     let mut problems = Vec::new();
     for entry in fs::read_dir(Path::new(ROOT).join("locale")).expect("the catalogues") {
         let path = entry.expect("a language").path().join("spiral.ftl");
-        for (id, variables) in messages(&path) {
-            match english.get(&id) {
+        let translated = messages(&path);
+        for (id, variables) in &translated {
+            match english.get(id) {
                 None => problems.push(format!("{}: {id} is not in the English", path.display())),
                 Some(known) if !variables.is_subset(known) => problems.push(format!(
                     "{}: {id} uses {variables:?}, the English {known:?}",
+                    path.display()
+                )),
+                Some(_) => {}
+            }
+        }
+        for (id, known) in &english {
+            match translated.get(id) {
+                None => problems.push(format!("{}: missing {id}", path.display())),
+                Some(variables) if variables != known => problems.push(format!(
+                    "{}: {id} uses {variables:?}, expected {known:?}",
                     path.display()
                 )),
                 Some(_) => {}

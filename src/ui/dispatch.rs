@@ -716,6 +716,27 @@ impl SpiralApp {
         None
     }
 
+    fn route_connectivity(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::ConnectDevicesChanged(devices) => {
+                let _ = self.on_connect_devices_changed(devices);
+            }
+            Message::SendToDevice {
+                win,
+                device_id,
+                device_name,
+                paths,
+            } => self.on_send_to_device(win, device_id, device_name, &paths),
+            Message::ConnectSendFinished {
+                win,
+                device_name,
+                result,
+            } => self.on_connect_send_finished(win, &device_name, result),
+            other => return Some(other),
+        }
+        None
+    }
+
     fn route_file_manager1(&mut self, message: Message) -> Option<Message> {
         match message {
             Message::FileManager1(req) => self.on_file_manager1(req),
@@ -771,6 +792,7 @@ impl SpiralApp {
         let message = self.route_desktop_preferences(message)?;
         let message = self.route_desktop_events(message)?;
         let message = self.route_desktop_menus_and_jobs(message)?;
+        let message = self.route_connectivity(message)?;
         let message = self.route_file_manager1(message)?;
         Some(message)
     }

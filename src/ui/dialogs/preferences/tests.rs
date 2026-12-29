@@ -36,11 +36,17 @@ fn spawn_app(folder: &Path) -> (AppDriver<SpiralApp>, WindowId) {
 fn item_menu_labels(driver: &AppDriver<SpiralApp>, path: &Path) -> Vec<String> {
     let paths = vec![path.to_path_buf()];
     driver.with(|app| {
-        item_menu(&app.windows()[0], &paths, &app.devices, false)
-            .into_iter()
-            .flatten()
-            .map(|item| item.label().to_owned())
-            .collect()
+        item_menu(
+            &app.windows()[0],
+            &paths,
+            &app.devices,
+            &app.connect_devices,
+            false,
+        )
+        .into_iter()
+        .flatten()
+        .map(|item| item.label().to_owned())
+        .collect()
     })
 }
 

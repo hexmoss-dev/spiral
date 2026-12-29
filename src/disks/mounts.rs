@@ -195,6 +195,47 @@ where
     !is_non_local_lexical(&resolved, mounts, managed_root)
 }
 
+/// Reusable snapshot of `/proc/self/mounts` and the managed VFS mount root
+/// for checking multiple paths without rereading procfs per path.
+pub(crate) struct LocalPathChecker {
+    mounts: Option<String>,
+    managed_root: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+}
+
+impl LocalPathChecker {
+    pub(crate) fn new() -> Self {
+        Self {
+            mounts: read_proc_mounts(),
+            managed_root: managed_mount_root(),
+            cwd: std::env::current_dir().ok(),
+        }
+    }
+
+    pub(crate) fn is_local(&self, path: &Path) -> bool {
+        if self
+            .managed_root
+            .as_deref()
+            .is_some_and(|root| is_path_within(path, root))
+        {
+            return false;
+        }
+        let abs = if path.is_absolute() {
+            std::borrow::Cow::Borrowed(path)
+        } else if let Some(cwd) = &self.cwd {
+            std::borrow::Cow::Owned(cwd.join(path))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+        is_local_following_links(
+            &abs,
+            self.mounts.as_deref(),
+            self.managed_root.as_deref(),
+            |target| fs::read_link(target),
+        )
+    }
+}
+
 /// Whether `path` resides on a native local mount rather than a network or managed VFS mount,
 /// following local symlinks incrementally without touching non-local mounts.
 pub(crate) fn is_local_path(path: &Path) -> bool {

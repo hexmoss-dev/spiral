@@ -2,6 +2,7 @@
 
 use super::SpiralApp;
 use super::desktop;
+use crate::dbus::connect::{self, ConnectDevice, SendFilesError};
 use crate::entry::FileEntry;
 use crate::location::Location;
 use crate::ops::JobKind;
@@ -649,6 +650,77 @@ impl SpiralApp {
             w.context_menu = None;
         }
         self.drop_as(wid, dest, sources, choice);
+    }
+
+    pub(super) fn on_connect_devices_changed(&mut self, devices: Vec<ConnectDevice>) -> bool {
+        if *self.connect_devices == devices {
+            return false;
+        }
+        self.connect_devices = Rc::new(devices);
+        self.windows.iter().any(|w| {
+            matches!(
+                w.context_menu,
+                Some(crate::ui::state::ContextMenu::Item { .. })
+            )
+        })
+    }
+
+    pub(super) fn on_send_to_device(
+        &mut self,
+        wid: WindowId,
+        device_id: String,
+        device_name: String,
+        paths: &[PathBuf],
+    ) {
+        self.close_menu(wid);
+        let checker = crate::disks::LocalPathChecker::new();
+        let local_paths = connect::filter_local_paths(paths.iter().map(PathBuf::as_path), |path| {
+            checker.is_local(path)
+        });
+        if local_paths.is_empty() {
+            self.toast(
+                wid,
+                SendFilesError::NoLocalPaths.toast_message(&device_name),
+                None,
+            );
+            return;
+        }
+        let Some(client) = self.connect.clone() else {
+            self.toast(
+                wid,
+                SendFilesError::Unavailable.toast_message(&device_name),
+                None,
+            );
+            return;
+        };
+        let sender = self.sender.clone();
+        let request = client.send_files(device_id, local_paths);
+        meridian_loop::Task::start(async move {
+            let result = request.await;
+            sender.send(Message::ConnectSendFinished {
+                win: wid,
+                device_name,
+                result,
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn on_connect_send_finished(
+        &mut self,
+        wid: WindowId,
+        device_name: &str,
+        result: Result<String, SendFilesError>,
+    ) {
+        match result {
+            Ok(transfer_id) => {
+                tracing::debug!("started connectivity transfer {transfer_id} to {device_name}");
+            }
+            Err(error) => {
+                tracing::warn!("connectivity send to {device_name} failed: {error}");
+                self.toast(wid, error.toast_message(device_name), None);
+            }
+        }
     }
 }
 

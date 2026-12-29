@@ -519,7 +519,7 @@ fn desktop_settings_card_window_locks_resize_while_preview_stays_resizable() {
         displays: Vec::new(),
         item_drop_ins: Vec::new(),
     });
-    let (_, _, cards) = crate::ui::dialogs::desktop_parts(&win, None, &[], false, None, true);
+    let (_, _, cards) = crate::ui::dialogs::desktop_parts(&win, None, &[], &[], false, None, true);
     assert_eq!(cards.len(), 1);
     let (resizable, options) = card_window_options(&cards[0]);
     assert!(!resizable);

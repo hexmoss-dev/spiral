@@ -514,7 +514,7 @@ fn unlocked_luks_desktop_and_item_menus_offer_lock() {
         assert!(menu_labels(desk_u).contains(&tr!("lock")));
         assert!(!menu_labels(desk_l).contains(&tr!("lock")));
         assert!(
-            menu_labels(dialogs::item_menu::item_menu(win, &[mp], &all, false))
+            menu_labels(dialogs::item_menu::item_menu(win, &[mp], &all, &[], false))
                 .contains(&tr!("lock"))
         );
     });

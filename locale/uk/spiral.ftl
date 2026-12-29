@@ -908,3 +908,7 @@ appimage-update-error-checksum = Перевірка контрольної су�
 appimage-update-error-io = Не вдалося встановити оновлення: { $detail }.
 appimage-updated-notification-title = Оновлено «{ $name }»
 appimage-updated-notification-body = Оновлено до версії { $version }. Попередню версію переміщено до смітника.
+send-to-device = Надіслати на пристрій
+send-to-device-unavailable = Не вдалося надіслати на «{ $device }»: З'єднання недоступне.
+send-to-device-no-local-files = На пристрій можна надсилати лише локальні файли й теки.
+send-to-device-failed = Не вдалося надіслати на «{ $device }»: { $detail }

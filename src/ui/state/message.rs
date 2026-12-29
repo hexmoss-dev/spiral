@@ -7,6 +7,7 @@ use meridian_desktop::DesktopEntry;
 use meridian_toolkit::video::VideoEvent;
 use meridian_toolkit::{DragPhase, Modifiers, Secret};
 
+use crate::dbus::connect::{ConnectDevice, SendFilesError};
 use crate::dbus::file_manager1::FileManager1Request;
 use crate::dbus::transfers::TransferEvent;
 use crate::disks::{DiskDevice, UnmountError, UnmountOutcome};
@@ -616,6 +617,18 @@ pub enum Message {
     JobEventReceived(Arc<std::sync::Mutex<Option<JobEvent>>>),
     TransferEvent(TransferEvent),
     TransfersFlushed,
+    ConnectDevicesChanged(Vec<ConnectDevice>),
+    SendToDevice {
+        win: WindowId,
+        device_id: String,
+        device_name: String,
+        paths: Vec<PathBuf>,
+    },
+    ConnectSendFinished {
+        win: WindowId,
+        device_name: String,
+        result: Result<String, SendFilesError>,
+    },
     NotificationAction(meridian_toolkit::notifications::NotificationAction),
     BackgroundNotifyDone,
     FileManager1(FileManager1Request),

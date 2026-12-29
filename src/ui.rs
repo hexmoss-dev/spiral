@@ -34,6 +34,7 @@ mod windows;
 use crate::config::APP_ID;
 use crate::config::DESKTOP_APP_ID;
 use crate::config::VERSION;
+use crate::dbus::connect::{self, ConnectClient, ConnectDevice};
 use crate::dbus::file_manager1;
 use crate::dbus::transfers;
 use crate::dbus::transfers::TransfersClient;
@@ -133,6 +134,8 @@ pub struct SpiralApp {
     pending_bg_notifies: usize,
     transfers: Option<TransfersClient>,
     transfers_shown: bool,
+    connect: Option<ConnectClient>,
+    connect_devices: Rc<Vec<ConnectDevice>>,
     quit_flushing: bool,
     quit_requested: bool,
     clock_24h: bool,
@@ -179,6 +182,8 @@ struct BackgroundWatches {
     fm1_rx_task: Option<meridian_loop::Task>,
     transfers_task: Option<meridian_loop::Task>,
     transfers_rx_task: Option<meridian_loop::Task>,
+    connect_task: Option<meridian_loop::Task>,
+    connect_rx_task: Option<meridian_loop::Task>,
     theme_watch: Option<meridian_loop::Source>,
     vfs_watch_task: Option<meridian_loop::Task>,
     device_watch: Option<disks::DeviceWatch>,
@@ -273,6 +278,8 @@ impl SpiralApp {
             pending_bg_notifies: 0,
             transfers: None,
             transfers_shown: false,
+            connect: None,
+            connect_devices: Rc::new(Vec::new()),
             quit_flushing: false,
             quit_requested: false,
             clock_24h: true,
@@ -363,15 +370,25 @@ impl SpiralApp {
         } else {
             (None, None, None)
         };
+        let (connect, connect_task, connect_rx_task) = if display.is_some() {
+            let (client, rx, task) = connect::start();
+            let rx_task = launch::spawn_connect_rx_task(rx, sender.clone());
+            (Some(client), Some(task), Some(rx_task))
+        } else {
+            (None, None, None)
+        };
         let mut app = Self::default_fields(sender, display, jobs);
         app.notifier = notifier;
         app.transfers = transfers;
+        app.connect = connect;
         app.jobs_rx_task = Some(jobs_rx_task);
         app.background_watches = BackgroundWatches {
             fm1_task,
             fm1_rx_task,
             transfers_task,
             transfers_rx_task,
+            connect_task,
+            connect_rx_task,
             theme_watch,
             vfs_watch_task: Some(vfs_watch_task),
             device_watch,
@@ -613,6 +630,7 @@ impl App for SpiralApp {
                 }
                 changed
             }
+            Message::ConnectDevicesChanged(devices) => self.on_connect_devices_changed(devices),
             Message::DesktopPlaceFacts(facts) => self.on_desktop_place_facts(facts),
             Message::ThumbnailsReady(batch) => self.on_thumbnails_ready(&batch),
             Message::TabOver(wid, before) => {
