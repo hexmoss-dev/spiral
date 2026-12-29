@@ -12,8 +12,8 @@ use futures_util::future::{Either, select};
 use spiral_vfs_common::{
     BUS_NAME, DiscoveredEntry, ExportEntry, MountInfo, OBJECT_PATH, PromptReply, PromptRequest,
 };
+use zbus::OwnedObjectPath;
 use zbus::names::BusName;
-use zbus::zvariant::OwnedObjectPath;
 
 use super::cache::{cached_mounts, set_cached_discovered, set_cached_mounts};
 use super::{PromptHandler, VfsError, remember_server};

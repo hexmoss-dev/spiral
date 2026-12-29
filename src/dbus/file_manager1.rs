@@ -72,7 +72,7 @@ pub fn start() -> (
         if let Err(err) = bus
             .request_name_with_flags(
                 "org.freedesktop.FileManager1",
-                RequestNameFlags::AllowReplacement.into(),
+                RequestNameFlags::ALLOW_REPLACEMENT,
             )
             .await
         {

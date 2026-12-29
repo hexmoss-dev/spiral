@@ -2,7 +2,9 @@ pub(crate) mod dbus;
 pub(crate) mod lifecycle;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use zbus::Connection;
 use zbus::fdo::DBusProxy;
 use zbus::names::{BusName, OwnedUniqueName};
 use zbus::object_server::SignalEmitter;
-use zvariant::ObjectPath;
+use zbus::{ObjectPath, OwnedObjectPath};
 
 use self::dbus::{VfsManager, relay_prompt};
 use self::lifecycle::{build_mount_info, empty_mount_record, parse_mountable_uri};
@@ -139,6 +141,7 @@ impl SupervisorState {
 }
 
 type ActivityHook = Arc<dyn Fn(ActivitySnapshot) + Send + Sync>;
+type SpawnHook = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>) + Send + Sync>;
 
 pub struct Supervisor {
     paths: RuntimePaths,
@@ -147,6 +150,7 @@ pub struct Supervisor {
     secrets: CredentialStore,
     state: Mutex<SupervisorState>,
     on_activity: ActivityHook,
+    spawn_task: SpawnHook,
 }
 
 impl Supervisor {
@@ -155,6 +159,7 @@ impl Supervisor {
         connection: Connection,
         discovery: Arc<DiscoveryHub>,
         on_activity: ActivityHook,
+        spawn_task: SpawnHook,
     ) -> Arc<Self> {
         Arc::new(Self {
             paths,
@@ -163,7 +168,12 @@ impl Supervisor {
             secrets: CredentialStore::new(),
             state: Mutex::new(SupervisorState::default()),
             on_activity,
+            spawn_task,
         })
+    }
+
+    pub(super) fn spawn_background(&self, future: impl Future<Output = ()> + Send + 'static) {
+        (self.spawn_task)(Box::pin(future));
     }
 
     pub fn activity_snapshot(&self) -> ActivitySnapshot {
@@ -257,7 +267,7 @@ impl Supervisor {
         let binary = resolve_worker_binary(host_uri.scheme().worker_binary());
         let (mut child, mut stream) = spawn_worker_process(&binary)?;
         let _spawn_guard = self.track_spawning(&child);
-        let owned_path: zvariant::OwnedObjectPath = prompt_path.to_owned().into();
+        let owned_path: OwnedObjectPath = prompt_path.to_owned().into();
         let conn = self.connection.clone();
         let report = run_bootstrap_session(&mut stream, payload, WORKER_HANDSHAKE_TIMEOUT, |req| {
             relay_prompt(conn.clone(), sender.clone(), owned_path.clone(), req)
@@ -334,7 +344,7 @@ impl Supervisor {
         self: &Arc<Self>,
         uri: RemoteUri,
         options: BTreeMap<String, String>,
-        prompt_path: zvariant::OwnedObjectPath,
+        prompt_path: OwnedObjectPath,
         sender: OwnedUniqueName,
     ) -> Result<MountInfo, VfsdError> {
         let (mount_id, mount_path, control_socket, spool_dir) = self.prepare_mount_paths(&uri)?;

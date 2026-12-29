@@ -1,8 +1,8 @@
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zbus::{Signature, Type};
 use zeroize::{Zeroize, ZeroizeOnDrop};
-use zvariant::{Signature, Type};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct MountInfo {
@@ -39,7 +39,7 @@ pub struct ExportEntry {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type, Zeroize,
 )]
-#[zvariant(signature = "s")]
+#[zbus(signature = "s")]
 #[serde(rename_all = "snake_case")]
 pub enum AuthScope {
     #[default]
@@ -49,7 +49,7 @@ pub enum AuthScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
-#[zvariant(signature = "s")]
+#[zbus(signature = "s")]
 #[serde(rename_all = "snake_case")]
 pub enum PromptKind {
     Credentials,
@@ -59,7 +59,7 @@ pub enum PromptKind {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
-#[zvariant(signature = "s")]
+#[zbus(signature = "s")]
 #[serde(rename_all = "snake_case")]
 pub enum HostKeyStatus {
     #[default]
@@ -265,7 +265,7 @@ impl From<PromptRequestWire> for PromptRequest {
     }
 }
 
-// Flat tuple wire shape keeps D-Bus signatures unambiguous across zbus 5 and JSON framing.
+// Flat tuple wire shape keeps D-Bus signatures unambiguous across zbus and JSON framing.
 impl Type for PromptRequest {
     const SIGNATURE: &'static Signature = PromptRequestWire::SIGNATURE;
 }
@@ -326,7 +326,7 @@ impl fmt::Debug for PromptReply {
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Type)]
-#[zvariant(signature = "s")]
+#[zbus(signature = "s")]
 #[serde(rename_all = "snake_case")]
 enum PromptReplyTag {
     Credentials,

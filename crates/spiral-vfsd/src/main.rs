@@ -14,10 +14,13 @@ mod wsdd;
 #[cfg(test)]
 mod tests;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use calloop::channel::{self, Event as ChannelEvent};
+use calloop::futures::{Scheduler, executor};
 use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle, RegistrationToken};
@@ -33,12 +36,16 @@ use crate::usb_mtp::run_usb_mtp_monitor;
 
 const IDLE_SHUTDOWN_TIMEOUT: Duration = Duration::from_mins(1);
 
+type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 enum LoopEvent {
     Activity(ActivitySnapshot),
+    Spawn(BoxedTask),
 }
 
 struct LoopState {
     handle: LoopHandle<'static, Self>,
+    scheduler: Scheduler<()>,
     idle_timer: Option<RegistrationToken>,
     should_exit: bool,
     exit_reason: &'static str,
@@ -78,14 +85,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spool_root: spool_root()?,
     };
     let mut event_loop: EventLoop<'static, LoopState> = EventLoop::try_new()?;
+    let (exec, scheduler) = executor::<()>()?;
     let (event_tx, event_rx) = channel::channel::<LoopEvent>();
     let (usb_stop_tx, usb_stop_rx) = async_channel::bounded::<()>(1);
     let (connection, supervisor) = async_io::block_on(start_service(paths, event_tx, usb_stop_rx))?;
 
     let handle = event_loop.handle();
+    handle.insert_source(exec, |(), (), _| {})?;
     register_loop_sources(&handle, event_rx)?;
     let mut state = LoopState {
         handle,
+        scheduler,
         idle_timer: None,
         should_exit: false,
         exit_reason: "",
@@ -120,41 +130,39 @@ async fn start_service(
     let discovery = DiscoveryHub::new(Arc::new(move || {
         let _ = disc_tx.try_send(());
     }));
-    let connection = Builder::session()?.build().await?;
+    let connection = Builder::session().build().await?;
+    let activity_tx = event_tx.clone();
+    let spawn_tx = event_tx.clone();
     let supervisor = Supervisor::new(
         paths,
         connection.clone(),
         Arc::clone(&discovery),
         Arc::new(move |snapshot| {
-            let _ = event_tx.send(LoopEvent::Activity(snapshot));
+            let _ = activity_tx.send(LoopEvent::Activity(snapshot));
+        }),
+        Arc::new(move |task| {
+            let _ = spawn_tx.send(LoopEvent::Spawn(task));
         }),
     );
     supervisor.recover_mounts().await;
 
     let owner_conn = connection.clone();
     let owner_sup = Arc::clone(&supervisor);
-    connection
-        .executor()
-        .spawn(watch_name_owners(owner_conn, owner_sup), "vfsd-name-owners")
-        .detach();
+    let _ = event_tx.send(LoopEvent::Spawn(Box::pin(watch_name_owners(
+        owner_conn, owner_sup,
+    ))));
 
     let disc_conn = connection.clone();
-    connection
-        .executor()
-        .spawn(
-            async move {
-                while disc_rx.recv().await.is_ok() {
-                    emit_discovery_changed(&disc_conn).await;
-                }
-            },
-            "vfsd-discovery-signals",
-        )
-        .detach();
+    let _ = event_tx.send(LoopEvent::Spawn(Box::pin(async move {
+        while disc_rx.recv().await.is_ok() {
+            emit_discovery_changed(&disc_conn).await;
+        }
+    })));
 
-    connection
-        .executor()
-        .spawn(run_usb_mtp_monitor(discovery, usb_stop_rx), "vfsd-usb-mtp")
-        .detach();
+    let _ = event_tx.send(LoopEvent::Spawn(Box::pin(run_usb_mtp_monitor(
+        discovery,
+        usb_stop_rx,
+    ))));
 
     connection
         .object_server()
@@ -179,6 +187,11 @@ fn register_loop_sources(
     })?;
     handle.insert_source(event_rx, |event, (), state| match event {
         ChannelEvent::Msg(LoopEvent::Activity(snapshot)) => state.update_idle(snapshot),
+        ChannelEvent::Msg(LoopEvent::Spawn(task)) => {
+            if let Err(err) = state.scheduler.schedule(task) {
+                error!(%err, "failed to schedule background task on event loop");
+            }
+        }
         ChannelEvent::Closed => {
             state.exit_reason = "event channel closed";
             state.should_exit = true;

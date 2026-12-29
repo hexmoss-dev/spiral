@@ -170,37 +170,25 @@ impl Supervisor {
 
     pub(super) fn spawn_child_watcher(self: &Arc<Self>, record: MountRecord, mut child: Child) {
         let supervisor = Arc::clone(self);
-        self.connection
-            .executor()
-            .spawn(
-                async move {
-                    let reason = match child.status().await {
-                        Ok(status) => format!("worker exited ({status})"),
-                        Err(err) => format!("worker wait failed: {err}"),
-                    };
-                    supervisor.handle_worker_exit(record, reason).await;
-                },
-                "vfsd-child-watcher",
-            )
-            .detach();
+        self.spawn_background(async move {
+            let reason = match child.status().await {
+                Ok(status) => format!("worker exited ({status})"),
+                Err(err) => format!("worker wait failed: {err}"),
+            };
+            supervisor.handle_worker_exit(record, reason).await;
+        });
     }
 
     fn spawn_adopted_watcher(self: &Arc<Self>, record: MountRecord) {
         let supervisor = Arc::clone(self);
         let pid = record.pid;
         let start_ticks = record.start_ticks;
-        self.connection
-            .executor()
-            .spawn(
-                async move {
-                    wait_adopted_process(pid, start_ticks).await;
-                    supervisor
-                        .handle_worker_exit(record, "worker exited".to_owned())
-                        .await;
-                },
-                "vfsd-adopted-watcher",
-            )
-            .detach();
+        self.spawn_background(async move {
+            wait_adopted_process(pid, start_ticks).await;
+            supervisor
+                .handle_worker_exit(record, "worker exited".to_owned())
+                .await;
+        });
     }
 
     async fn handle_worker_exit(&self, record: MountRecord, reason: String) {

@@ -1,4 +1,4 @@
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 use super::*;
 
@@ -356,8 +356,8 @@ fn bytes_nul(text: &str) -> Vec<u8> {
     out
 }
 
-fn val<T: Into<Value<'static>>>(v: T) -> OwnedValue {
-    OwnedValue::try_from(v.into()).unwrap()
+fn val<T: Into<Variant<'static>>>(v: T) -> OwnedVariant {
+    OwnedVariant::try_from(v.into()).unwrap()
 }
 
 fn sample_usb_ssd_objects() -> Objects {
@@ -715,7 +715,7 @@ fn insert_internal_drive(objects: &mut Objects, name: &str) -> OwnedObjectPath {
 fn insert_fs_block(
     objects: &mut Objects,
     object: &str,
-    block_props: Vec<(&str, OwnedValue)>,
+    block_props: Vec<(&str, OwnedVariant)>,
     mounts: &[&str],
 ) {
     let block = block_props
@@ -738,7 +738,7 @@ fn insert_fs_block(
 fn insert_luks_block(
     objects: &mut Objects,
     object: &str,
-    block_props: Vec<(&str, OwnedValue)>,
+    block_props: Vec<(&str, OwnedVariant)>,
     cleartext: Option<&OwnedObjectPath>,
 ) -> OwnedObjectPath {
     let path = obj_path(object);

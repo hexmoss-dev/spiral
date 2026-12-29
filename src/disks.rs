@@ -35,9 +35,9 @@ use mounts::{
 };
 #[cfg(test)]
 use watch::{UDEV_UEVENT_MAGIC, parse_usb_hotplug_uevent, watch_usb_uevent_fd};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 #[cfg(test)]
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 pub use actions::{
     MountError, UnmountError, UnmountOutcome, lock_device, mount_device, unlock_and_mount_device,

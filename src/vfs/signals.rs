@@ -84,9 +84,9 @@ pub fn watch_signals(on_event: impl Fn(VfsEvent) + 'static) -> meridian_loop::Ta
 
 async fn subscribe_signals(conn: &zbus::Connection) -> Result<Vec<TaggedStream>, VfsError> {
     let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(conn)
-        .destination(BUS_NAME)?
-        .path(OBJECT_PATH)?
-        .interface(MANAGER_INTERFACE)?
+        .destination(BUS_NAME)
+        .path(OBJECT_PATH)
+        .interface(MANAGER_INTERFACE)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;

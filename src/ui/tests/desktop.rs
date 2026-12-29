@@ -389,7 +389,7 @@ fn desktop_choices_use_shell_glass_and_window_uses_app_opaque() {
     assert!((desktop_choices.glass_tint - 1.0).abs() < f32::EPSILON);
     assert_eq!(
         desktop_choices.scheme,
-        meridian_toolkit::style::Scheme::Light
+        meridian_toolkit::style::Scheme::Dark
     );
     let solid_session = meridian_toolkit::style::Choices {
         glass: false,
@@ -397,6 +397,12 @@ fn desktop_choices_use_shell_glass_and_window_uses_app_opaque() {
     };
     let solid_desktop = desktop_driver.with(|app| Component::choices(app, solid_session));
     assert_eq!(solid_desktop.scheme, meridian_toolkit::style::Scheme::Dark);
+    let light_shell_session = meridian_toolkit::style::Choices {
+        shell_dark: false,
+        ..session
+    };
+    let light_desktop = desktop_driver.with(|app| Component::choices(app, light_shell_session));
+    assert_eq!(light_desktop.scheme, meridian_toolkit::style::Scheme::Light);
 }
 
 #[test]

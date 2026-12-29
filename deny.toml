@@ -6,9 +6,6 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [advisories]
 unmaintained = "workspace"
-ignore = [
-    { id = "RUSTSEC-2026-0370", reason = "zvariant 5.x is required by zbus 5.x and spiral-vfs-common until zbus 6.0 merges the wire module" },
-]
 
 [licenses]
 allow = [

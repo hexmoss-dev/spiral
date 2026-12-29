@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zvariant::Type;
+use zbus::Type;
 
 pub const FSTYPE_SMB: &str = "fuse.spiral-smb";
 pub const FSTYPE_SFTP: &str = "fuse.spiral-sftp";
@@ -19,7 +19,7 @@ pub struct SchemeParseError(pub String);
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Type,
 )]
-#[zvariant(signature = "s")]
+#[zbus(signature = "s")]
 #[serde(rename_all = "lowercase")]
 pub enum Scheme {
     Smb,

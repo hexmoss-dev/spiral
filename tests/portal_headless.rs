@@ -120,9 +120,12 @@ fn selected_uris(selected: &SelectedFiles) -> Vec<String> {
 }
 
 fn serialized_filter_label(selected: &SelectedFiles) -> Option<String> {
-    let ctx = zbus::zvariant::serialized::Context::new_dbus(zbus::zvariant::Endian::Little, 0);
-    let encoded = zbus::zvariant::to_bytes(ctx, selected).expect("serialize SelectedFiles");
-    let (dict, _): (HashMap<String, zbus::zvariant::OwnedValue>, _) = encoded
+    let ctx = ashpd::zbus::zvariant::serialized::Context::new_dbus(
+        ashpd::zbus::zvariant::Endian::Little,
+        0,
+    );
+    let encoded = ashpd::zbus::zvariant::to_bytes(ctx, selected).expect("serialize SelectedFiles");
+    let (dict, _): (HashMap<String, ashpd::zbus::zvariant::OwnedValue>, _) = encoded
         .deserialize()
         .expect("deserialize SelectedFiles dict");
     let filter_val = dict.get("current_filter")?;

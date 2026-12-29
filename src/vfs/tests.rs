@@ -202,3 +202,36 @@ fn discovered_file_entries_use_full_color_host_and_share_icons() {
     ];
     assert_eq!(icons, expected);
 }
+
+#[test]
+fn vfs_error_extracts_method_detail_from_fdo_and_custom_dbus_errors() {
+    let fdo_err = zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed("mount failed".into())));
+    assert_eq!(
+        VfsError::from(fdo_err),
+        VfsError::Method("mount failed".into())
+    );
+
+    let call = zbus::Message::method_call("/org/hexmoss/Spiral/Vfs1", "Unmount")
+        .interface("org.hexmoss.Spiral.Vfs1.Manager")
+        .build(&())
+        .expect("call message");
+    let reply = zbus::Message::error(&call.header(), "org.hexmoss.Spiral.Vfs1.Error.DeviceBusy")
+        .build(&("mount is busy",))
+        .expect("error message");
+    let custom_err = zbus::Error::MethodError(
+        zbus::names::OwnedErrorName::try_from("org.hexmoss.Spiral.Vfs1.Error.DeviceBusy")
+            .expect("valid error name"),
+        Some("mount is busy".into()),
+        reply,
+    );
+    assert_eq!(
+        VfsError::from(custom_err),
+        VfsError::Method("mount is busy".into())
+    );
+
+    let bus_err = zbus::Error::Failure("disconnected".into());
+    assert_eq!(
+        VfsError::from(bus_err),
+        VfsError::Bus("disconnected".into())
+    );
+}

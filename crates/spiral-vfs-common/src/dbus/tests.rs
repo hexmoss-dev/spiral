@@ -1,5 +1,5 @@
-use zvariant::serialized::Context;
-use zvariant::{LE, to_bytes};
+use zbus::wire::serialized::Context;
+use zbus::wire::{LE, to_bytes};
 
 use super::*;
 
@@ -7,7 +7,7 @@ fn assert_dbus_roundtrip<T>(value: &T)
 where
     T: Type + Serialize + for<'de> Deserialize<'de> + PartialEq + fmt::Debug,
 {
-    let context = Context::new_dbus(LE, 0);
+    let context = Context::new(LE, 0);
     let encoded = to_bytes(context, value).expect("encode dbus");
     let (decoded, _): (T, usize) = encoded.deserialize().expect("decode dbus");
     assert_eq!(&decoded, value);

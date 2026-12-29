@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use meridian_loop::bus::Objects;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 use crate::tr;
 
@@ -249,12 +249,12 @@ struct Drive {
     size: u64,
 }
 
-type Props = HashMap<String, OwnedValue>;
+type Props = HashMap<String, OwnedVariant>;
 
 fn prop_string(props: &Props, key: &str) -> Option<String> {
     props
         .get(key)
-        .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+        .and_then(|v| String::try_from(v.clone()).ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
@@ -263,7 +263,7 @@ fn prop_string(props: &Props, key: &str) -> Option<String> {
 fn prop_path(props: &Props, key: &str) -> Option<String> {
     props
         .get(key)
-        .and_then(|v| OwnedObjectPath::try_from(v.try_clone().ok()?).ok())
+        .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
         .map(|p| p.to_string())
         .filter(|p| p != "/")
 }
@@ -278,15 +278,19 @@ fn bytestring(bytes: &[u8]) -> Option<String> {
 /// not list, which is anything that is not a block device.
 fn volume_of(device: &str) -> zbus::Result<Option<Volume>> {
     const BLOCK: &str = "org.freedesktop.UDisks2.Block";
-    let conn = zbus::blocking::Connection::system()?;
-    let reply = conn.call_method(
-        Some("org.freedesktop.UDisks2"),
-        "/org/freedesktop/UDisks2",
-        Some("org.freedesktop.DBus.ObjectManager"),
-        "GetManagedObjects",
-        &(),
-    )?;
-    let objects: Objects = reply.body().deserialize()?;
+    let objects: Objects = zbus::block_on(async {
+        let conn = zbus::Connection::system().await?;
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.UDisks2"),
+                "/org/freedesktop/UDisks2",
+                Some("org.freedesktop.DBus.ObjectManager"),
+                "GetManagedObjects",
+                &(),
+            )
+            .await?;
+        reply.body().deserialize()
+    })?;
     let objects: HashMap<String, &HashMap<String, Props>> = objects
         .iter()
         .map(|(path, ifaces)| (path.to_string(), ifaces))
@@ -299,12 +303,12 @@ fn volume_of(device: &str) -> zbus::Result<Option<Volume>> {
         let one = |key: &str| {
             block
                 .get(key)
-                .and_then(|v| Vec::<u8>::try_from(v.try_clone().ok()?).ok())
+                .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
                 .and_then(|b| bytestring(&b))
         };
         let links = block
             .get("Symlinks")
-            .and_then(|v| Vec::<Vec<u8>>::try_from(v.try_clone().ok()?).ok())
+            .and_then(|v| Vec::<Vec<u8>>::try_from(v.clone()).ok())
             .unwrap_or_default();
         [one("Device"), one("PreferredDevice")]
             .into_iter()

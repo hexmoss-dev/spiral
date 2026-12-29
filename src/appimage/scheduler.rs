@@ -77,9 +77,7 @@ async fn check_network_manager() -> Option<bool> {
     let conn = meridian_loop::bus::system().await.ok()?;
     let proxy = zbus::fdo::PropertiesProxy::builder(&conn)
         .destination(NM_BUS)
-        .ok()?
         .path(NM_PATH)
-        .ok()?
         .build()
         .await
         .ok()?;
