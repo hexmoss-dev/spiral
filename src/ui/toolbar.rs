@@ -492,7 +492,6 @@ pub fn tabs_strip(
         return None;
     }
     let win_id = win.id;
-    let count = win.tabs.len();
     let active = win.active_tab;
     let items: Vec<TabItem<Message>> = win
         .tabs
@@ -516,19 +515,6 @@ pub fn tabs_strip(
     )
     .on_context_menu(move |idx, x, y| Message::OpenTabMenu(win_id, idx, (x, y)))
     .on_new_tab(Message::NewTab(win_id, None))
-    .on_wheel(move |dx, dy| {
-        if count <= 1 {
-            return Message::Noop;
-        }
-        let step = if dy == 0.0 { dx } else { dy };
-        if step > 0.0 {
-            Message::SelectTab(win_id, (active + 1) % count)
-        } else if step < 0.0 {
-            Message::SelectTab(win_id, (active + count - 1) % count)
-        } else {
-            Message::Noop
-        }
-    })
     .on_move(
         move |idx, phase| Message::DragTab(win_id, idx, phase),
         move |idx| Message::TabOver(win_id, idx),
