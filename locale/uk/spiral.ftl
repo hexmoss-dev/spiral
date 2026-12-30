@@ -912,3 +912,4 @@ send-to-device = Надіслати на пристрій
 send-to-device-unavailable = Не вдалося надіслати на «{ $device }»: З'єднання недоступне.
 send-to-device-no-local-files = На пристрій можна надсилати лише локальні файли й теки.
 send-to-device-failed = Не вдалося надіслати на «{ $device }»: { $detail }
+file-chooser = Вибір файлів

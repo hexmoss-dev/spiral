@@ -1726,3 +1726,164 @@ fn narrow_chooser_keeps_search_bar_visible_and_editable() {
         "narrow chooser search pill must accept typed input"
     );
 }
+
+struct MenuChooserApp(PortalApp);
+
+impl meridian_toolkit::App for MenuChooserApp {
+    type Message = Message;
+
+    fn update(&mut self, message: Message) {
+        self.0.update(message);
+    }
+
+    fn body(&self, cx: &Context) -> Body<Message> {
+        let Some(session) = self.0.sessions.first() else {
+            return Body::page(Page::new(empty()));
+        };
+        chooser_body(
+            session,
+            &self.0.devices,
+            &self.0.thumbnails,
+            cx.clock_24h(),
+            cx.style().corner_scale,
+        )
+    }
+}
+
+fn find_chooser_menu_item(
+    driver: &meridian_toolkit::testing::AppDriver<MenuChooserApp>,
+    menu_label: &str,
+    item_label: &str,
+) -> (u32, bool, Option<String>) {
+    let snapshot = driver
+        .app_menu_snapshot()
+        .expect("chooser global menu snapshot");
+    let menu = snapshot
+        .menus
+        .iter()
+        .find(|m| m.label == menu_label)
+        .unwrap_or_else(|| panic!("menu {menu_label:?} missing"));
+    let item = menu
+        .items
+        .iter()
+        .find(|i| i.label == item_label)
+        .unwrap_or_else(|| panic!("item {item_label:?} missing in {menu_label:?}"));
+    (item.id, item.enabled, item.accelerator.clone())
+}
+
+#[test]
+fn chooser_publishes_localized_name_and_global_menu_bar() {
+    use ashpd::desktop::file_chooser::OpenFileOptions;
+
+    assert_eq!(PortalApp::about().name, tr!("file-chooser"));
+    assert_eq!(PortalApp::shortcut_sections().len(), 2);
+
+    let desktop = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/data/org.hexmoss.Spiral.Chooser.desktop.in"
+    ))
+    .expect("chooser desktop entry template");
+    assert!(desktop.contains("Name=File Chooser\n"));
+    assert!(desktop.contains("StartupWMClass=org.hexmoss.Spiral.Chooser\n"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("report.txt");
+    std::fs::write(&report, b"body").unwrap();
+    let entry = crate::entry::inspect_path(&report, false).unwrap();
+
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    let req = Request {
+        kind: Kind::Open(
+            OpenFileOptions::default()
+                .set_multiple(true)
+                .set_current_folder(crate::portal::file_path(dir.path())),
+        ),
+        title: "Open Files".into(),
+        parent: None,
+        reply: reply_tx,
+    };
+    let mut session = build_session(1, req);
+    session.entries = Rc::new(vec![entry]);
+    session.refresh_visible();
+
+    let mut driver =
+        meridian_toolkit::testing::AppDriver::with_about(PortalApp::about(), 900.0, 600.0, |tx| {
+            let mut inner = PortalApp::headless(tx, None);
+            inner.sessions.push(session);
+            MenuChooserApp(inner)
+        });
+
+    let snapshot = driver
+        .app_menu_snapshot()
+        .expect("chooser global menu snapshot");
+    let headers: Vec<(&str, Option<char>)> = snapshot
+        .menus
+        .iter()
+        .map(|m| (m.label.as_str(), m.mnemonic))
+        .collect();
+    let expected = [
+        (tr!("file-chooser"), None),
+        (tr!("file"), Some('f')),
+        (tr!("edit"), Some('e')),
+        (tr!("view"), Some('v')),
+        (tr!("go"), Some('g')),
+    ];
+    let expected_refs: Vec<(&str, Option<char>)> = expected
+        .iter()
+        .map(|(label, mnemonic)| (label.as_str(), *mnemonic))
+        .collect();
+    assert_eq!(headers, expected_refs);
+
+    let accept_label = driver.with(|app| app.0.sessions[0].accept_label.clone());
+    assert!(!find_chooser_menu_item(&driver, &tr!("file"), &accept_label).1);
+    assert!(find_chooser_menu_item(&driver, &tr!("edit"), &tr!("select-all")).1);
+    assert!(!find_chooser_menu_item(&driver, &tr!("view"), &tr!("quick-preview")).1);
+
+    let (select_all_id, _, _) = find_chooser_menu_item(&driver, &tr!("edit"), &tr!("select-all"));
+    driver.activate_global_menu_item(select_all_id);
+    assert!(find_chooser_menu_item(&driver, &tr!("file"), &accept_label).1);
+    assert!(find_chooser_menu_item(&driver, &tr!("view"), &tr!("quick-preview")).1);
+
+    let (grid_id, _, grid_accel) = find_chooser_menu_item(&driver, &tr!("view"), &tr!("grid"));
+    assert_eq!(grid_accel.as_deref(), Some("Ctrl+1"));
+    driver.activate_global_menu_item(grid_id);
+    assert_eq!(
+        driver.with(|app| app.0.sessions[0].view_mode),
+        ViewMode::Grid
+    );
+
+    let (cancel_id, _, _) = find_chooser_menu_item(&driver, &tr!("file"), &tr!("cancel"));
+    driver.activate_global_menu_item(cancel_id);
+    assert!(driver.with(|app| app.0.sessions.is_empty()));
+    assert!(matches!(reply_rx.try_recv(), Ok(Some(Err(_)))));
+}
+
+#[test]
+fn save_chooser_global_menu_exposes_new_folder() {
+    use ashpd::desktop::file_chooser::SaveFileOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (save_tx, _save_rx) = oneshot::channel();
+    let save_req = Request {
+        kind: Kind::Save(
+            SaveFileOptions::default()
+                .set_current_name("draft.txt")
+                .set_current_folder(crate::portal::file_path(dir.path())),
+        ),
+        title: "Save File".into(),
+        parent: None,
+        reply: save_tx,
+    };
+    let mut save_session = build_session(2, save_req);
+    save_session.refresh_visible();
+    let save_driver =
+        meridian_toolkit::testing::AppDriver::with_about(PortalApp::about(), 900.0, 600.0, |tx| {
+            let mut inner = PortalApp::headless(tx, None);
+            inner.sessions.push(save_session);
+            MenuChooserApp(inner)
+        });
+    let (_, new_folder_enabled, new_folder_accel) =
+        find_chooser_menu_item(&save_driver, &tr!("file"), &tr!("new-folder-2"));
+    assert!(new_folder_enabled);
+    assert_eq!(new_folder_accel.as_deref(), Some("Ctrl+Shift+N"));
+}

@@ -299,7 +299,7 @@ pub(super) fn chooser_sidebar(s: &ChooserSession, devices: &Rc<Vec<DiskDevice>>)
         .into()
 }
 
-fn chooser_sort_items(s: &ChooserSession) -> Vec<MenuItem<Message>> {
+pub(super) fn chooser_sort_items(s: &ChooserSession) -> Vec<MenuItem<Message>> {
     let id = s.id;
     [
         (tr!("a-z"), SortKey::Name, false),
@@ -341,21 +341,6 @@ fn chooser_menu(s: &ChooserSession, has_parent: bool, can_forward: bool) -> Vec<
             Message::StartEditLocation(id),
         ));
     }
-    let modes = vec![
-        MenuItem::new(tr!("grid"), Message::SetViewMode(id, ViewMode::Grid))
-            .checked(s.view_mode == ViewMode::Grid),
-        MenuItem::new(tr!("list"), Message::SetViewMode(id, ViewMode::List))
-            .checked(s.view_mode != ViewMode::Grid),
-    ];
-    let mut view_sections = vec![modes];
-    if !computer {
-        view_sections.push(vec![
-            MenuItem::new(tr!("larger-icons"), Message::Zoom(id, true)),
-            MenuItem::new(tr!("smaller-icons"), Message::Zoom(id, false)),
-            MenuItem::new(tr!("normal-size"), Message::ZoomReset(id)),
-        ]);
-    }
-    menu.push(MenuItem::submenu(tr!("view"), view_sections));
     if !computer {
         menu.push(MenuItem::submenu(tr!("sort"), vec![chooser_sort_items(s)]));
     }
@@ -421,6 +406,9 @@ fn chooser_shortcuts(s: &ChooserSession, makes_folders: bool) -> Vec<(&'static s
         ("<Alt>Left", Message::GoBack(id)),
         ("<Alt>Right", Message::GoForward(id)),
         ("<Alt>Up", Message::GoUp(id)),
+        ("<Alt>Home", Message::Navigate(id, Location::home())),
+        ("<Control>1", Message::SetViewMode(id, ViewMode::Grid)),
+        ("<Control>2", Message::SetViewMode(id, ViewMode::List)),
         ("F5", Message::Reload(id)),
         ("<Control>r", Message::Reload(id)),
         ("<Control>plus", Message::Zoom(id, true)),
@@ -556,7 +544,8 @@ pub(super) fn chooser_body(
     if has_static_top {
         page = page.scrolled_past_top(false);
     }
-    let mut body = Body::sidebar(chooser_sidebar(s, devices), page);
+    let mut body = Body::sidebar(chooser_sidebar(s, devices), page)
+        .menu_bar(super::menu_bar::build(s, makes_folders));
     let overlays = chooser_overlays(s);
     if !overlays.is_empty() {
         body = body.over(overlays);
@@ -566,6 +555,22 @@ pub(super) fn chooser_body(
         .fold(body, |body, (accelerator, told)| {
             body.shortcut(accelerator, told)
         })
+}
+
+pub(super) fn chooser_can_accept(s: &ChooserSession) -> bool {
+    !matches!(
+        s.location,
+        Location::Computer | Location::Network | Location::RemoteHost(_) | Location::Remote(_)
+    ) && match &s.mode {
+        Mode::Open {
+            directory: false, ..
+        } => !s.selection.is_empty(),
+        Mode::Open {
+            directory: true, ..
+        } => s.location.as_path().is_some() || !s.selection.is_empty(),
+        Mode::Save => !s.save_name.trim().is_empty() && s.location.as_path().is_some(),
+        Mode::SaveFiles(names) => s.location.as_path().is_some() && !names.is_empty(),
+    }
 }
 
 pub(super) fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> View<Message> {
@@ -614,19 +619,7 @@ pub(super) fn chooser_footer_action_row(s: &ChooserSession, sel_mode: bool) -> V
             .on_press(Message::ExitSelectionMode(id))
             .align(Align::Start, Align::Center)
     });
-    let can_accept = !matches!(
-        s.location,
-        Location::Computer | Location::Network | Location::RemoteHost(_) | Location::Remote(_)
-    ) && match &s.mode {
-        Mode::Open {
-            directory: false, ..
-        } => !s.selection.is_empty(),
-        Mode::Open {
-            directory: true, ..
-        } => s.location.as_path().is_some() || !s.selection.is_empty(),
-        Mode::Save => !s.save_name.trim().is_empty() && s.location.as_path().is_some(),
-        Mode::SaveFiles(names) => s.location.as_path().is_some() && !names.is_empty(),
-    };
+    let can_accept = chooser_can_accept(s);
     let cancel_btn = button(tr!("cancel"))
         .on_press(Message::Cancel(id))
         .align(Align::Start, Align::Center)

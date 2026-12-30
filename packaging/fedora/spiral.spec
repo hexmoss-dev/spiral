@@ -216,8 +216,8 @@ install -Dpm 0644 data/%{app_id}.Desktop.desktop \
   %{buildroot}%{_datadir}/applications/%{app_id}.Desktop.desktop
 install -Dpm 0644 data/autostart/%{app_id}.Desktop.desktop \
   %{buildroot}%{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
-render_template data/xdg-desktop-portal-spiral.desktop.in \
-  %{buildroot}%{_datadir}/applications/xdg-desktop-portal-spiral.desktop
+render_template data/%{app_id}.Chooser.desktop.in \
+  %{buildroot}%{_datadir}/applications/%{app_id}.Chooser.desktop
 
 install -Dpm 0644 data/%{app_id}.metainfo.xml \
   %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
@@ -261,7 +261,7 @@ find %{buildroot} -type d -exec chmod 00755 {} +
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.desktop
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.Desktop.desktop
-desktop-file-validate %{buildroot}%{_datadir}/applications/xdg-desktop-portal-spiral.desktop
+desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.Chooser.desktop
 test -s %{buildroot}%{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
 appstreamcli validate --no-net --pedantic %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
 for program in spiral spiral-desktop; do
@@ -302,7 +302,7 @@ done
 %license LICENSE.dependencies
 %{_libexecdir}/xdg-desktop-portal-spiral
 %{_datadir}/xdg-desktop-portal/portals/spiral.portal
-%{_datadir}/applications/xdg-desktop-portal-spiral.desktop
+%{_datadir}/applications/%{app_id}.Chooser.desktop
 %{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
 
 %files vfs
