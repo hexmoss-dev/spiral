@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.29.0
+Version:        0.30.0
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,11 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Wed Dec 30 2026 sachesi <xsachesi@pm.me> - 0.30.0-1
+- Add Send to Device submenu in file manager and desktop icon context menus for online paired devices
+- Scroll overflowing tab strips with the mouse wheel instead of switching tabs
+- Build against meridian-* 0.11.0 and zbus 6.11
+
 * Tue Dec 29 2026 sachesi <xsachesi@pm.me> - 0.29.0-1
 - Publish File, Edit, View, Go, and Window menus through the global menu bar
 - Keep toolbar search and location bars visible and focused in narrow windows
