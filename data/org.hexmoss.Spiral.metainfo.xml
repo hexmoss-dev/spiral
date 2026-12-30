@@ -78,6 +78,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.30.0" date="2026-12-30">
+      <description>
+        <p>Files adds a Send to Device submenu in file manager and desktop icon context menus whenever Connectivity is enabled and a paired device is online, sending selected local files and folders while filtering out virtual and remote locations. Scrolling with a mouse wheel over the tab bar scrolls overflowing tab strips instead of switching tabs, and Files builds against meridian-toolkit 0.11.0 and zbus 6.11.</p>
+        <p xml:lang="uk">«Файли» додають підменю «Надіслати на пристрій» у контекстному меню файлів та значків стільниці, коли «З'єднання» увімкнено й принаймні один сполучений пристрій у мережі, надсилаючи вибрані локальні файли й теки та відфільтровуючи віртуальні й віддалені розташування. Прокручування коліщатком миші над панеллю вкладок прокручує переповнений рядок вкладок замість перемикання вкладок, а «Файли» збираються з meridian-toolkit 0.11.0 та zbus 6.11.</p>
+        <p xml:lang="ru">«Файлы» добавляют подменю «Отправить на устройство» в контекстном меню файлов и значков рабочего стола, когда «Связь» включена и хотя бы одно сопряжённое устройство в сети, отправляя выбранные локальные файлы и папки и отфильтровывая виртуальные и удалённые расположения. Прокрутка колёсиком мыши над панелью вкладок прокручивает переполненную полосу вкладок вместо переключения вкладок, а «Файлы» собираются с meridian-toolkit 0.11.0 и zbus 6.11.</p>
+      </description>
+    </release>
     <release version="0.29.0" date="2026-12-29">
       <description>
         <p>Files publishes File, Edit, View, Go, and Window menus to the global menu bar with Preferences in the application menu, mirroring keyboard shortcuts, selection states, radio view and sort groups, and checkboxes while folding into the window menu when no global menu host is active. The toolbar search bar and location entry stay visible and keep focus on narrow windows and narrow docked-sidebar layouts, with the clear button overlaid at the trailing edge so placeholders span the full field width.</p>
