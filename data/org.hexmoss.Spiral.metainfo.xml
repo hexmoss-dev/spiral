@@ -78,6 +78,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.31.0" date="2026-12-30">
+      <description>
+        <p>File Chooser installs a desktop entry under org.hexmoss.Spiral.Chooser with localized naming and StartupWMClass so the shell identifies chooser windows, publishes File, Edit, View, and Go menus through the global menu bar with chooser-specific About and Shortcuts metadata, and drops the redundant View submenu from the in-window menu. Files builds against meridian-toolkit 0.11.2 with inline submenu anchoring, centered tab close buttons, smooth scrolled toolbar transitions, and no underline on active tabs.</p>
+        <p xml:lang="uk">Діалог вибору файлів встановлює файл стільниці org.hexmoss.Spiral.Chooser із локалізованою назвою та StartupWMClass, щоб оболонка розпізнавала вікна вибору, публікує меню «Файл», «Змінити», «Вигляд» і «Перехід» у глобальній панелі меню з власними відомостями та клавіатурними скороченнями й прибирає дубльоване підменю «Вигляд» із меню вікна. «Файли» збираються з meridian-toolkit 0.11.2 із закріпленим розташуванням вбудованих підменю, відцентрованими кнопками закриття вкладок, плавним переходом прокручуваної панелі інструментів і без підкреслення активних вкладок.</p>
+        <p xml:lang="ru">Диалог выбора файлов устанавливает файл рабочего стола org.hexmoss.Spiral.Chooser с локализованным названием и StartupWMClass, чтобы оболочка распознавала окна выбора, публикует меню «Файл», «Правка», «Вид» и «Переход» в глобальной панели меню с собственными сведениями и сочетаниями клавиш и убирает дублирующее подменю «Вид» из меню окна. «Файлы» собираются с meridian-toolkit 0.11.2 с закреплённым положением встроенных подменю, отцентрированными кнопками закрытия вкладок, плавным переходом прокручиваемой панели инструментов и без подчёркивания активных вкладок.</p>
+      </description>
+    </release>
     <release version="0.30.0" date="2026-12-30">
       <description>
         <p>Files adds a Send to Device submenu in file manager and desktop icon context menus whenever Connectivity is enabled and a paired device is online, sending selected local files and folders while filtering out virtual and remote locations. Scrolling with a mouse wheel over the tab bar scrolls overflowing tab strips instead of switching tabs, and Files builds against meridian-toolkit 0.11.0 and zbus 6.11.</p>
