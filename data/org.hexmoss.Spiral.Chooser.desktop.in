@@ -1,11 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name[ru]=Выбор файлов Spiral
-Name[uk]=Вибір файлів Spiral
-Name=Spiral File Chooser
+Name[ru]=Выбор файлов
+Name[uk]=Вибір файлів
+Name=File Chooser
 Comment[ru]=Диалоги выбора файлов, показываемые от имени других приложений
 Comment[uk]=Вікна вибору файлів, показані від імені інших застосунків
 Comment=File chooser dialogs shown on behalf of other applications
 Exec=@libexecdir@/xdg-desktop-portal-spiral
 Icon=org.hexmoss.Spiral
+StartupWMClass=org.hexmoss.Spiral.Chooser
 NoDisplay=true

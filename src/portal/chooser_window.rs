@@ -3,6 +3,7 @@
 mod actions;
 mod chrome;
 mod loading;
+mod menu_bar;
 mod session;
 mod views;
 
@@ -13,12 +14,14 @@ use crate::entry::FileEntry;
 use crate::enums::SortKey;
 use crate::enums::ViewMode;
 use crate::location::Location;
+use crate::tr;
 use crate::ui::state::BandPick;
 use ashpd::desktop::file_chooser::Choice;
 use ashpd::desktop::file_chooser::FileFilter;
 use ashpd::desktop::file_chooser::SelectedFiles;
 use chrome::chooser_body;
 use futures_channel::oneshot;
+use meridian_toolkit::About;
 use meridian_toolkit::App;
 use meridian_toolkit::Body;
 use meridian_toolkit::Context;
@@ -30,6 +33,7 @@ use meridian_toolkit::Program;
 use meridian_toolkit::Secret;
 use meridian_toolkit::Selection;
 use meridian_toolkit::Sender;
+use meridian_toolkit::ShortcutSection;
 use meridian_toolkit::empty;
 use meridian_toolkit::surface::WindowOptions;
 use std::cell::Cell;
@@ -290,7 +294,9 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
     });
     let shown_on = display.clone();
     let _running = Program::new(format!("{APP_ID}.Chooser"))
-        .about(crate::ui::SpiralApp::about())
+        .name(tr!("file-chooser"))
+        .about(PortalApp::about())
+        .shortcuts(PortalApp::shortcut_sections())
         .keeps_running()
         .show_on(&display, move |sender, _display| {
             let thumbnails = sender.clone();
@@ -345,6 +351,38 @@ pub fn run(rx: async_channel::Receiver<Request>) -> ExitCode {
 }
 
 impl PortalApp {
+    pub(super) fn about() -> About {
+        crate::ui::SpiralApp::about().name(tr!("file-chooser"))
+    }
+
+    pub(super) fn shortcut_sections() -> Vec<ShortcutSection> {
+        vec![
+            ShortcutSection {
+                title: tr!("navigation"),
+                shortcuts: vec![
+                    (tr!("back"), vec!["<Alt>Left".into()]),
+                    (tr!("forward"), vec!["<Alt>Right".into()]),
+                    (tr!("parent-folder"), vec!["<Alt>Up".into()]),
+                    (tr!("home"), vec!["<Alt>Home".into()]),
+                    (tr!("edit-location"), vec!["<Control>l".into()]),
+                    (tr!("search"), vec!["<Control>f".into()]),
+                    (tr!("reload"), vec!["F5".into(), "<Control>r".into()]),
+                ],
+            },
+            ShortcutSection {
+                title: tr!("files"),
+                shortcuts: vec![
+                    (tr!("new-folder"), vec!["<Control><Shift>n".into()]),
+                    (tr!("quick-preview"), vec!["space".into()]),
+                    (tr!("select-all"), vec!["<Control>a".into()]),
+                    (tr!("grid-view"), vec!["<Control>1".into()]),
+                    (tr!("list-view"), vec!["<Control>2".into()]),
+                    (tr!("show-hidden-files"), vec!["<Control>h".into()]),
+                ],
+            },
+        ]
+    }
+
     #[doc(hidden)]
     pub fn headless(sender: Sender<Message>, rx: Option<async_channel::Receiver<Request>>) -> Self {
         let rx_task = rx.map(|rx| {

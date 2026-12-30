@@ -849,3 +849,4 @@ send-to-device = Send to Device
 send-to-device-unavailable = Could not send to “{ $device }”: Connectivity is unavailable.
 send-to-device-no-local-files = Only local files and folders can be sent to a device.
 send-to-device-failed = Could not send to “{ $device }”: { $detail }
+file-chooser = File Chooser

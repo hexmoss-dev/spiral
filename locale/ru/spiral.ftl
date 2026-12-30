@@ -912,3 +912,4 @@ send-to-device = Отправить на устройство
 send-to-device-unavailable = Не удалось отправить на «{ $device }»: Подключение недоступно.
 send-to-device-no-local-files = На устройство можно отправлять только локальные файлы и папки.
 send-to-device-failed = Не удалось отправить на «{ $device }»: { $detail }
+file-chooser = Выбор файлов
