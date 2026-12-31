@@ -694,19 +694,16 @@ fn switching_tabs_preserves_scroll_position_in_grid_list_and_columns_views() {
             "{mode:?}: file-00.txt must start visible at top"
         );
         driver.scroll_in("file-00.txt", 900.0);
+        let scrolled_y = driver.with(|app| app.windows[0].pane().scroll.y);
         assert!(
             !driver.shows("file-00.txt"),
-            "{mode:?}: scrolling down must move file-00.txt out of view (scroll_y={})",
-            driver.with(|app| app.windows[0].pane().scroll.y)
+            "{mode:?}: scrolling down must move file-00.txt out of view (scroll_y={scrolled_y})"
         );
         let visible_mid = (0..80)
             .map(|idx| format!("file-{idx:02}.txt"))
             .find(|name| driver.shows(name))
             .unwrap_or_else(|| {
-                panic!(
-                    "{mode:?}: expected a scrolled-to file in view (scroll_y={})",
-                    driver.with(|app| app.windows[0].pane().scroll.y)
-                )
+                panic!("{mode:?}: expected a scrolled-to file in view (scroll_y={scrolled_y})")
             });
 
         driver.send(Message::SelectTab(wid, 1));
@@ -715,6 +712,13 @@ fn switching_tabs_preserves_scroll_position_in_grid_list_and_columns_views() {
             !driver.shows("file-00.txt") && driver.shows(&visible_mid),
             "{mode:?}: returning to tab must preserve scroll position (kept {visible_mid} visible, file-00 hidden)"
         );
+        if matches!(mode, ViewMode::Grid | ViewMode::List) {
+            let restored_y = driver.with(|app| app.windows[0].pane().scroll.y);
+            assert!(
+                (restored_y - scrolled_y).abs() < 1.0,
+                "{mode:?}: returning to tab must restore offset {scrolled_y}, got {restored_y}"
+            );
+        }
 
         driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
         assert!(
