@@ -128,3 +128,14 @@ jobs:
       contents: read
     secrets:
       COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
+
+  obs:
+    name: OBS
+    # After the release, whose files the build downloads.
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: $/.github/workflows/obs.yml
+    permissions:
+      contents: read
+    secrets:
+      OBS_TOKEN: ${{ secrets.OBS_TOKEN }}
