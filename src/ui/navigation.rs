@@ -122,6 +122,9 @@ impl SpiralApp {
         pane.stop_search();
         pane.search_cancel = crate::search::CancelGuard::new();
         if !keep {
+            if pane.search_results.is_none() {
+                pane.scroll.reset();
+            }
             pane.search_results = Some(Rc::new(Vec::new()));
         }
         let generation = pane.search_gen;
@@ -173,7 +176,7 @@ impl SpiralApp {
                         #[expect(clippy::cast_precision_loss, reason = "clamped icon size")]
                         let icon_size = pane.list_zoom.clamp(16, 64) as f32;
                         let pitch = views::list_row_height(icon_size) + views::list_row_spacing();
-                        let first_visible = ((pane.list_scroll_y / pitch).ceil().max(0.0) as usize)
+                        let first_visible = ((pane.scroll.y / pitch).ceil().max(0.0) as usize)
                             .min(entries.len().saturating_sub(1));
                         entries.get(first_visible).map(|e| e.path.clone())
                     });

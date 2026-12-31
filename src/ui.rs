@@ -603,13 +603,10 @@ impl App for SpiralApp {
                 self.corner_scale = corner_scale;
                 changed
             }
-            Message::ListScrolled(wid, pane_idx, offset) => {
-                if let Some(pane) = self
-                    .win_mut(wid)
-                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
-                {
-                    pane.list_scroll_y = offset;
-                }
+            msg @ (Message::PaneScrolled(..)
+            | Message::StripScrolled(..)
+            | Message::StripColumnScrolled(..)) => {
+                let _ = self.record_pane_scroll(msg);
                 false
             }
             Message::DevicesChanged => {

@@ -70,6 +70,12 @@ impl TabState {
     pub fn title(&self) -> String {
         self.pane().location.display_name()
     }
+
+    pub fn prepare_scroll_restore(&mut self) {
+        for pane in &mut self.panes {
+            pane.scroll.prepare_restore(pane.stepped);
+        }
+    }
 }
 
 /// A sidebar section whose rows can be reordered by drag.

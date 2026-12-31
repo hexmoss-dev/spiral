@@ -47,6 +47,67 @@ impl<'a> PathLookup<'a> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PaneScroll {
+    pub y: f32,
+    pub strip_x: f32,
+    pub strip_columns: HashMap<PathBuf, f32>,
+    pub restore_y: f32,
+    pub restore_strip_x: f32,
+    pub restore_strip_columns: Rc<HashMap<PathBuf, f32>>,
+    pub restore_gen: u64,
+    pub suppressed_step: Option<u64>,
+}
+
+impl PaneScroll {
+    fn sanitize(offset: f32) -> f32 {
+        if offset.is_finite() {
+            offset.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn record_y(&mut self, offset: f32) {
+        self.y = Self::sanitize(offset);
+    }
+
+    pub fn record_strip_x(&mut self, offset: f32) {
+        self.strip_x = Self::sanitize(offset);
+    }
+
+    pub fn record_strip_column(&mut self, dir: PathBuf, offset: f32) {
+        let clamped = Self::sanitize(offset);
+        if clamped <= 0.5 {
+            self.strip_columns.remove(&dir);
+        } else {
+            self.strip_columns.insert(dir, clamped);
+        }
+    }
+
+    pub fn prepare_restore(&mut self, stepped: u64) {
+        self.restore_y = self.y;
+        self.restore_strip_x = self.strip_x;
+        self.restore_strip_columns = Rc::new(self.strip_columns.clone());
+        self.suppressed_step = (self.y > 0.5).then_some(stepped);
+        self.restore_gen += 1;
+    }
+
+    pub fn reset(&mut self) {
+        self.y = 0.0;
+        self.strip_x = 0.0;
+        self.strip_columns.clear();
+        self.restore_y = 0.0;
+        self.restore_strip_x = 0.0;
+        self.restore_strip_columns = Rc::new(HashMap::new());
+        self.suppressed_step = None;
+    }
+
+    pub fn suppresses_step(&self, stepped: u64) -> bool {
+        self.suppressed_step == Some(stepped)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PaneState {
     pub id: u64,
@@ -103,7 +164,7 @@ pub struct PaneState {
     pub cursor: Option<PathBuf>,
     /// Bumped each time the keys move, to bring the cursor into sight.
     pub stepped: u64,
-    pub list_scroll_y: f32,
+    pub scroll: PaneScroll,
     /// Whether the current folder read started from opening or switching folders.
     pub navigating: bool,
     /// Former cursor row index saved across an in-place reload when items move or vanish.
@@ -241,7 +302,7 @@ impl PaneState {
             resized_from: None,
             cursor: None,
             stepped: 0,
-            list_scroll_y: 0.0,
+            scroll: PaneScroll::default(),
             navigating: true,
             reload_anchor: None,
             load_gen: 0,
@@ -651,6 +712,7 @@ impl PaneState {
         if self.search_results.take().is_none() {
             return;
         }
+        self.scroll.reset();
         let mut keep: Vec<PathBuf> = Vec::new();
         if let Some(dir) = self.location.as_path() {
             let mut seen = HashSet::with_capacity(chosen.len());
@@ -723,7 +785,7 @@ impl PaneState {
         self.search_results = None;
         self.search = SearchQuery::default();
         self.cursor = None;
-        self.list_scroll_y = 0.0;
+        self.scroll.reset();
         self.cancel_location_edit();
         if !self.expanded_dirs.is_empty() {
             self.expanded_dirs = Rc::new(HashSet::new());

@@ -54,6 +54,7 @@ use meridian_toolkit::memo;
 use meridian_toolkit::overlay;
 use meridian_toolkit::row;
 use meridian_toolkit::scroll;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -92,6 +93,11 @@ struct StripKey {
     list_zoom: u32,
     cursor: Option<PathBuf>,
     stepped: u64,
+    restore_scroll_y: f32,
+    restore_strip_x: f32,
+    restore_strip_columns: Rc<HashMap<PathBuf, f32>>,
+    restore_gen: u64,
+    suppress_scroll_into_view: bool,
     strip: Vec<StripColumn>,
     strip_next: Option<StripColumn>,
     cut: Rc<HashSet<String>>,
@@ -122,6 +128,11 @@ impl PartialEq for StripKey {
             && self.list_zoom == other.list_zoom
             && self.cursor == other.cursor
             && self.stepped == other.stepped
+            && self.restore_scroll_y.to_bits() == other.restore_scroll_y.to_bits()
+            && self.restore_strip_x.to_bits() == other.restore_strip_x.to_bits()
+            && Rc::ptr_eq(&self.restore_strip_columns, &other.restore_strip_columns)
+            && self.restore_gen == other.restore_gen
+            && self.suppress_scroll_into_view == other.suppress_scroll_into_view
             && self.strip.len() == other.strip.len()
             && self
                 .strip
@@ -171,6 +182,11 @@ pub(super) fn build_strip(
         list_zoom: pane.list_zoom,
         cursor: pane.cursor.clone(),
         stepped: pane.stepped,
+        restore_scroll_y: pane.scroll.restore_y,
+        restore_strip_x: pane.scroll.restore_strip_x,
+        restore_strip_columns: Rc::clone(&pane.scroll.restore_strip_columns),
+        restore_gen: pane.scroll.restore_gen,
+        suppress_scroll_into_view: pane.scroll.suppresses_step(pane.stepped),
         strip: pane.strip.clone(),
         strip_next: pane.strip_next.clone(),
         cut: Rc::clone(marks.cut),
@@ -208,32 +224,14 @@ fn render_strip(key: &StripKey) -> View<Message> {
         .strip
         .iter()
         .zip(marks_path)
-        .map(|(column, mark)| {
-            strip_column(
-                win_id,
-                pane_idx,
-                column,
-                mark.as_deref(),
-                icon_size,
-                chrome,
-                key.filter_clearance,
-                marks,
-            )
-        })
+        .map(|(column, mark)| strip_column(key, column, mark.as_deref(), icon_size, chrome, marks))
         .collect();
     columns.push(here_column_from_key(key, chrome));
-    columns.extend(key.strip_next.iter().map(|column| {
-        strip_column(
-            win_id,
-            pane_idx,
-            column,
-            None,
-            icon_size,
-            chrome,
-            key.filter_clearance,
-            marks,
-        )
-    }));
+    columns.extend(
+        key.strip_next
+            .iter()
+            .map(|column| strip_column(key, column, None, icon_size, chrome, marks)),
+    );
     let mut strip: Vec<View<Message>> = Vec::new();
     for column in columns {
         if !strip.is_empty() {
@@ -250,7 +248,12 @@ fn render_strip(key: &StripKey) -> View<Message> {
     // A press beside the columns is on empty room, as beside a grid's or a
     // list's files: it lets go of what was chosen, and dragged it moves no
     // window.
-    scroll(Axis::Across, row(strip).expand_height())
+    let mut strip_scroller = scroll(Axis::Across, row(strip).expand_height())
+        .on_scrolled(move |offset| Message::StripScrolled(win_id, pane_idx, offset));
+    if key.restore_gen > 0 && key.restore_strip_x > 0.0 {
+        strip_scroller = strip_scroller.jump_to(key.restore_strip_x, key.restore_gen);
+    }
+    strip_scroller
         .expand()
         .on_press_with(move |keys| {
             Message::BandSelect(
@@ -368,8 +371,10 @@ fn strip_scroll(
     rows: impl IntoView<Message>,
     chrome: PaneChrome,
     filter_clearance: f32,
+    restore: Option<(f32, u64)>,
+    on_scrolled: impl Fn(f32) -> Message + 'static,
 ) -> View<Message> {
-    scroll(
+    let mut scroller = scroll(
         Axis::Down,
         rows.into().margin(Insets {
             top: 6.0 + filter_clearance,
@@ -379,10 +384,18 @@ fn strip_scroll(
         }),
     )
     .scroll_insets(chrome.top, chrome.bottom)
-    .min_size(STRIP_COLUMN, 0.0)
-    .max_width(STRIP_COLUMN)
-    .expand_height()
-    .into()
+    .on_scrolled(on_scrolled);
+    if let Some((offset, generation)) = restore
+        && generation > 0
+        && offset > 0.0
+    {
+        scroller = scroller.jump_to(offset, generation);
+    }
+    scroller
+        .min_size(STRIP_COLUMN, 0.0)
+        .max_width(STRIP_COLUMN)
+        .expand_height()
+        .into()
 }
 
 /// A folder beside the one being viewed: a press on a folder in it goes
@@ -511,20 +524,15 @@ impl StripColumnRowCtx {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "column builder forwards window, pane, icon, chrome, and file marks"
-)]
 fn strip_column(
-    win_id: WindowId,
-    pane_idx: usize,
+    key: &StripKey,
     column: &StripColumn,
     mark: Option<&Path>,
     icon_size: f32,
     chrome: PaneChrome,
-    filter_clearance: f32,
     marks: FileMarks<'_>,
 ) -> View<Message> {
+    let (win_id, pane_idx) = (key.win_id, key.pane_idx);
     let entries: Rc<Vec<FileEntry>> = column
         .entries
         .as_ref()
@@ -532,6 +540,12 @@ fn strip_column(
     let marked = mark.and_then(|mark| entries.iter().position(|entry| entry.path == mark));
     let dir = column.dir.clone();
     let count = entries.len();
+    let saved_offset = key
+        .restore_strip_columns
+        .get(&column.dir)
+        .copied()
+        .unwrap_or(0.0);
+    let restores_saved = key.restore_gen > 0 && saved_offset > 0.0;
     let row_ctx = StripColumnRowCtx {
         win_id,
         pane_idx,
@@ -555,12 +569,22 @@ fn strip_column(
     .spacing(2.0)
     .fit_columns(1, 1);
     let rows = match marked {
-        Some(at) => rows.scroll_into_view(at, at, mark.map(Path::to_path_buf)),
-        None => rows,
+        Some(at) if !restores_saved => rows.scroll_into_view(at, at, mark.map(Path::to_path_buf)),
+        _ => rows,
     };
     let bg_dir = column.dir.clone();
+    let scroll_dir = column.dir.clone();
     takes_files(
-        strip_scroll(rows, chrome, filter_clearance).on_secondary_press(move |x, y| {
+        strip_scroll(
+            rows,
+            chrome,
+            key.filter_clearance,
+            restores_saved.then_some((saved_offset, key.restore_gen)),
+            move |offset| {
+                Message::StripColumnScrolled(win_id, pane_idx, scroll_dir.clone(), offset)
+            },
+        )
+        .on_secondary_press(move |x, y| {
             Message::OpenStripMenu(Box::new(StripMenuTarget {
                 win: win_id,
                 pane: pane_idx,
@@ -574,7 +598,7 @@ fn strip_column(
         Location::Path(column.dir.clone()),
         None,
     )
-    .key(("strip", column.dir.clone()))
+    .key(("strip", key.pane_id, column.dir.clone()))
 }
 
 fn here_column_key(
@@ -668,13 +692,15 @@ fn here_column_from_key(key: &StripKey, chrome: PaneChrome) -> View<Message> {
         rows
     };
     let rows = match cursor {
-        Some(at) => rows.scroll_into_view(at, at, key.stepped),
-        None => rows,
+        Some(at) if !key.suppress_scroll_into_view => rows.scroll_into_view(at, at, key.stepped),
+        _ => rows,
     };
     strip_scroll(
         rows.key(pane_focus_key(win_id, pane_idx)),
         chrome,
         key.filter_clearance,
+        Some((key.restore_scroll_y, key.restore_gen)),
+        move |offset| Message::PaneScrolled(win_id, pane_idx, offset),
     )
     .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
     .key((

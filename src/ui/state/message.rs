@@ -69,7 +69,9 @@ pub enum Message {
     ToggleSplitPane(WindowId),
     FocusPane(WindowId, usize),
     InPane(WindowId, usize, Box<Message>),
-    ListScrolled(WindowId, usize, f32),
+    PaneScrolled(WindowId, usize, f32),
+    StripScrolled(WindowId, usize, f32),
+    StripColumnScrolled(WindowId, usize, PathBuf, f32),
     SplitSized(WindowId, f32),
     DragSplit(WindowId, DragStep),
 
