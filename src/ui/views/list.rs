@@ -627,7 +627,7 @@ fn build_list_table(
         Message::Step(win_id, pane_idx, to, keys)
     });
     let tbl = if key.restore_gen > 0 && key.restore_scroll_y > 0.0 {
-        tbl.scroll_to(key.restore_scroll_y, key.restore_gen)
+        tbl.jump_to(key.restore_scroll_y, key.restore_gen)
     } else {
         tbl
     };
