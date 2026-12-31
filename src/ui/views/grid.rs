@@ -470,6 +470,9 @@ struct GridKey {
     grid_zoom: u32,
     cursor: Option<PathBuf>,
     stepped: u64,
+    restore_scroll_y: f32,
+    restore_gen: u64,
+    suppress_scroll_into_view: bool,
     cut: Rc<HashSet<String>>,
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
@@ -499,6 +502,9 @@ impl PartialEq for GridKey {
             && self.grid_zoom == other.grid_zoom
             && self.cursor == other.cursor
             && self.stepped == other.stepped
+            && self.restore_scroll_y.to_bits() == other.restore_scroll_y.to_bits()
+            && self.restore_gen == other.restore_gen
+            && self.suppress_scroll_into_view == other.suppress_scroll_into_view
             && Rc::ptr_eq(&self.cut, &other.cut)
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
@@ -535,6 +541,9 @@ pub(super) fn build_grid(
         grid_zoom: pane.grid_zoom,
         cursor: pane.cursor.clone(),
         stepped: pane.stepped,
+        restore_scroll_y: pane.scroll.restore_y,
+        restore_gen: pane.scroll.restore_gen,
+        suppress_scroll_into_view: pane.scroll.suppresses_step(pane.stepped),
         cut: Rc::clone(marks.cut),
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
@@ -606,11 +615,13 @@ fn render_grid(key: &GridKey) -> View<Message> {
         grid_view
     };
     let grid_view = match cursor {
-        Some(at) => grid_view.scroll_into_view(at, at, key.stepped),
-        None => grid_view,
+        Some(at) if !key.suppress_scroll_into_view => {
+            grid_view.scroll_into_view(at, at, key.stepped)
+        }
+        _ => grid_view,
     };
 
-    scroll(
+    let mut scroller = scroll(
         Axis::Down,
         grid_view
             .key(pane_focus_key(win_id, pane_idx))
@@ -622,13 +633,18 @@ fn render_grid(key: &GridKey) -> View<Message> {
             }),
     )
     .scroll_insets(key.top_clearance, key.bottom_clearance)
-    .expand()
-    .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
-    .key((
-        "grid-scroll",
-        key.pane_id,
-        key.listed_at.clone(),
-        key.has_search_results,
-    ))
-    .into()
+    .on_scrolled(move |offset| Message::PaneScrolled(win_id, pane_idx, offset));
+    if key.restore_gen > 0 && key.restore_scroll_y > 0.0 {
+        scroller = scroller.jump_to(key.restore_scroll_y, key.restore_gen);
+    }
+    scroller
+        .expand()
+        .on_secondary_press(move |x, y| Message::OpenBgMenu(win_id, pane_idx, (x, y)))
+        .key((
+            "grid-scroll",
+            key.pane_id,
+            key.listed_at.clone(),
+            key.has_search_results,
+        ))
+        .into()
 }

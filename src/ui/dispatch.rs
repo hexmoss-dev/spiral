@@ -220,12 +220,35 @@ impl SpiralApp {
             }
             Message::ZoomPane(wid, pane_idx, steps) => self.on_zoom_pane(wid, pane_idx, steps),
             Message::ZoomReset(wid) => self.on_zoom_reset(wid),
-            Message::ListScrolled(wid, pane_idx, offset) => {
+            other => return self.record_pane_scroll(other),
+        }
+        None
+    }
+
+    pub(super) fn record_pane_scroll(&mut self, message: Message) -> Option<Message> {
+        match message {
+            Message::PaneScrolled(wid, pane_idx, offset) => {
                 if let Some(pane) = self
                     .win_mut(wid)
                     .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
                 {
-                    pane.list_scroll_y = offset;
+                    pane.scroll.record_y(offset);
+                }
+            }
+            Message::StripScrolled(wid, pane_idx, offset) => {
+                if let Some(pane) = self
+                    .win_mut(wid)
+                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+                {
+                    pane.scroll.record_strip_x(offset);
+                }
+            }
+            Message::StripColumnScrolled(wid, pane_idx, dir, offset) => {
+                if let Some(pane) = self
+                    .win_mut(wid)
+                    .and_then(|w| w.tab_mut().panes.get_mut(pane_idx))
+                {
+                    pane.scroll.record_strip_column(dir, offset);
                 }
             }
             other => return Some(other),

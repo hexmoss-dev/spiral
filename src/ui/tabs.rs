@@ -43,10 +43,14 @@ impl SpiralApp {
             self.read_again_where_moved(from_win);
             return true;
         }
-        let tab = w.tabs.remove(from_at);
+        let mut tab = w.tabs.remove(from_at);
         let emptied = w.tabs.is_empty();
+        let was_active = w.active_tab == from_at;
         if w.active_tab > from_at || w.active_tab >= w.tabs.len() {
             w.active_tab = w.active_tab.saturating_sub(1);
+        }
+        if !emptied && was_active {
+            w.tab_mut().prepare_scroll_restore();
         }
         if emptied {
             self.windows.retain(|w| w.id != from_win);
@@ -65,6 +69,7 @@ impl SpiralApp {
             return false;
         };
         let to_at = to_at.min(w.tabs.len());
+        tab.prepare_scroll_restore();
         w.tabs.insert(to_at, tab);
         w.active_tab = to_at;
         if !emptied {
@@ -160,7 +165,10 @@ impl SpiralApp {
             if idx >= w.tabs.len() {
                 return None;
             }
-            w.active_tab = idx;
+            if idx != w.active_tab {
+                w.active_tab = idx;
+                w.tab_mut().prepare_scroll_restore();
+            }
             w.context_menu = None;
             if matches!(w.dialog, Some(WindowDialog::TabOverview)) {
                 w.dialog = None;
@@ -193,10 +201,14 @@ impl SpiralApp {
                 return true;
             }
             if idx < w.tabs.len() {
+                let was_active = w.active_tab == idx;
                 let removed = w.tabs.remove(idx);
                 w.closed_tabs.push(removed.pane().location.clone());
-                if w.active_tab >= w.tabs.len() {
-                    w.active_tab = w.tabs.len() - 1;
+                if w.active_tab > idx || w.active_tab >= w.tabs.len() {
+                    w.active_tab = w.active_tab.saturating_sub(1).min(w.tabs.len() - 1);
+                }
+                if was_active {
+                    w.tab_mut().prepare_scroll_restore();
                 }
             }
             false
@@ -243,8 +255,15 @@ impl SpiralApp {
             if w.tabs.len() < 2 || index >= w.tabs.len() {
                 return None;
             }
-            let tab = w.tabs.remove(index);
-            w.active_tab = w.active_tab.min(w.tabs.len() - 1);
+            let was_active = w.active_tab == index;
+            let mut tab = w.tabs.remove(index);
+            if w.active_tab > index || w.active_tab >= w.tabs.len() {
+                w.active_tab = w.active_tab.saturating_sub(1).min(w.tabs.len() - 1);
+            }
+            if was_active {
+                w.tab_mut().prepare_scroll_restore();
+            }
+            tab.prepare_scroll_restore();
             Some(tab)
         });
         if let Some(tab) = moved {
@@ -274,7 +293,11 @@ impl SpiralApp {
                 if let Some(drag) = self.tab_drag.take() {
                     self.move_tab_to(drag.at, drag.from);
                     if let Some(w) = self.win_mut(drag.from.0) {
-                        w.active_tab = drag.shown.min(w.tabs.len().saturating_sub(1));
+                        let next = drag.shown.min(w.tabs.len().saturating_sub(1));
+                        if w.active_tab != next {
+                            w.active_tab = next;
+                            w.tab_mut().prepare_scroll_restore();
+                        }
                     }
                     self.reload_stale_active_tab(drag.from.0);
                 }
@@ -310,10 +333,15 @@ impl SpiralApp {
             if w.tabs.len() < 2 || index >= w.tabs.len() {
                 return None;
             }
-            let tab = w.tabs.remove(index);
+            let was_active = w.active_tab == index;
+            let mut tab = w.tabs.remove(index);
             if w.active_tab > index || w.active_tab >= w.tabs.len() {
                 w.active_tab -= 1;
             }
+            if was_active {
+                w.tab_mut().prepare_scroll_restore();
+            }
+            tab.prepare_scroll_restore();
             Some(tab)
         });
         if let Some(tab) = moved {
@@ -336,7 +364,11 @@ impl SpiralApp {
         if let Some(w) = self.win_mut(wid) {
             w.context_menu = None;
             if index < w.tabs.len() {
-                let kept = w.tabs.remove(index);
+                let changed = w.active_tab != index;
+                let mut kept = w.tabs.remove(index);
+                if changed {
+                    kept.prepare_scroll_restore();
+                }
                 w.closed_tabs
                     .extend(w.tabs.drain(..).map(|t| t.pane().location.clone()));
                 w.tabs = vec![kept];
@@ -359,6 +391,7 @@ impl SpiralApp {
                         tab.active_pane = 0;
                         tab.narrow_restore_pane = None;
                     }
+                    w.tab_mut().prepare_scroll_restore();
                     crate::prefs::change_window(|wp| wp.split_view = false);
                     (loads, Some(0))
                 } else {
@@ -372,6 +405,7 @@ impl SpiralApp {
                             tab.active_pane = 1;
                         }
                     }
+                    w.tab_mut().prepare_scroll_restore();
                     crate::prefs::change_window(|wp| wp.split_view = true);
                     (loads, (!w.narrow).then_some(1))
                 }

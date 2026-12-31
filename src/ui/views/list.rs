@@ -84,6 +84,9 @@ struct ListKey {
     column_widths: Rc<HashMap<&'static str, f32>>,
     cursor: Option<PathBuf>,
     stepped: u64,
+    restore_scroll_y: f32,
+    restore_gen: u64,
+    suppress_scroll_into_view: bool,
     cut: Rc<HashSet<String>>,
     dragging: Rc<HashSet<String>>,
     prefs_gen: u64,
@@ -123,6 +126,9 @@ impl PartialEq for ListKey {
             && Rc::ptr_eq(&self.column_widths, &other.column_widths)
             && self.cursor == other.cursor
             && self.stepped == other.stepped
+            && self.restore_scroll_y.to_bits() == other.restore_scroll_y.to_bits()
+            && self.restore_gen == other.restore_gen
+            && self.suppress_scroll_into_view == other.suppress_scroll_into_view
             && Rc::ptr_eq(&self.cut, &other.cut)
             && Rc::ptr_eq(&self.dragging, &other.dragging)
             && self.prefs_gen == other.prefs_gen
@@ -169,6 +175,9 @@ pub(super) fn build_list(
         column_widths: Rc::clone(&pane.column_widths),
         cursor: pane.cursor.clone(),
         stepped: pane.stepped,
+        restore_scroll_y: pane.scroll.restore_y,
+        restore_gen: pane.scroll.restore_gen,
+        suppress_scroll_into_view: pane.scroll.suppresses_step(pane.stepped),
         cut: Rc::clone(marks.cut),
         dragging: Rc::clone(marks.dragging),
         prefs_gen: crate::prefs::generation(),
@@ -613,18 +622,25 @@ fn build_list_table(
         )
     })
     .on_band(move |band| Message::BandSelect(win_id, pane_idx, band.into()))
-    .on_scrolled_bounds(move |bounds| Message::ListScrolled(win_id, pane_idx, bounds.offset))
+    .on_scrolled_bounds(move |bounds| Message::PaneScrolled(win_id, pane_idx, bounds.offset))
     .on_step(cursor, move |to, keys| {
         Message::Step(win_id, pane_idx, to, keys)
     });
+    let tbl = if key.restore_gen > 0 && key.restore_scroll_y > 0.0 {
+        tbl.scroll_to(key.restore_scroll_y, key.restore_gen)
+    } else {
+        tbl
+    };
     let tbl = if key.is_active && !key.search_open {
         tbl.autofocus()
     } else {
         tbl
     };
     let tbl: View<Message> = match cursor {
-        Some(at) => tbl.scroll_into_view(at, at, key.stepped).into(),
-        None => tbl.into(),
+        Some(at) if !key.suppress_scroll_into_view => {
+            tbl.scroll_into_view(at, at, key.stepped).into()
+        }
+        _ => tbl.into(),
     };
     tbl.key(list_table_key(
         key.pane_id,

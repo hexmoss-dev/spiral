@@ -52,11 +52,14 @@ use std::rc::Rc;
 struct ComputerKey {
     win_id: WindowId,
     pane_idx: usize,
+    pane_id: u64,
     list_mode: bool,
     show_hidden: bool,
     compact_pane: bool,
     top_clearance: f32,
     bottom_clearance: f32,
+    restore_scroll_y: f32,
+    restore_gen: u64,
     devices: Rc<Vec<DiskDevice>>,
     busy_devices: Rc<HashMap<String, DeviceOp>>,
     prefs_gen: u64,
@@ -67,11 +70,14 @@ impl PartialEq for ComputerKey {
     fn eq(&self, other: &Self) -> bool {
         self.win_id == other.win_id
             && self.pane_idx == other.pane_idx
+            && self.pane_id == other.pane_id
             && self.list_mode == other.list_mode
             && self.show_hidden == other.show_hidden
             && self.compact_pane == other.compact_pane
             && self.top_clearance.to_bits() == other.top_clearance.to_bits()
             && self.bottom_clearance.to_bits() == other.bottom_clearance.to_bits()
+            && self.restore_scroll_y.to_bits() == other.restore_scroll_y.to_bits()
+            && self.restore_gen == other.restore_gen
             && Rc::ptr_eq(&self.devices, &other.devices)
             && Rc::ptr_eq(&self.busy_devices, &other.busy_devices)
             && self.prefs_gen == other.prefs_gen
@@ -121,19 +127,34 @@ fn render_computer_pane(key: &ComputerKey) -> View<Message> {
         busy_devices: Rc::clone(&key.busy_devices),
     };
     let pane_width = key.compact_pane.then_some(COMPUTER_GRID_MIN_WIDTH - 1.0);
-    computer_page(
+    let chrome = PaneChrome {
+        top: key.top_clearance,
+        bottom: key.bottom_clearance,
+    };
+    let content = match computer_page_body(
         key.devices.as_slice(),
         key.list_mode,
         pane_width,
-        PaneChrome {
-            top: key.top_clearance,
-            bottom: key.bottom_clearance,
-        },
+        chrome,
         &actions,
-    )
-    .focusable(true)
-    .focus_within()
-    .key(pane_focus_key(win_id, pane_idx))
+    ) {
+        ComputerBody::Scroll(scroller) => {
+            let mut scroller =
+                scroller.on_scrolled(move |offset| Message::PaneScrolled(win_id, pane_idx, offset));
+            if key.restore_gen > 0 && key.restore_scroll_y > 0.0 {
+                scroller = scroller.jump_to(key.restore_scroll_y, key.restore_gen);
+            }
+            scroller
+                .expand()
+                .key(("computer-scroll", key.pane_id))
+                .into()
+        }
+        ComputerBody::Empty(empty_view) => empty_view,
+    };
+    content
+        .focusable(true)
+        .focus_within()
+        .key(pane_focus_key(win_id, pane_idx))
 }
 
 pub(super) fn pane_computer_view(
@@ -148,11 +169,14 @@ pub(super) fn pane_computer_view(
     let key = ComputerKey {
         win_id,
         pane_idx,
+        pane_id: pane.id,
         list_mode: pane.computer_list_mode,
         show_hidden: pane.computer_show_hidden,
         compact_pane: pane_width.is_some_and(|w| w < COMPUTER_GRID_MIN_WIDTH),
         top_clearance: chrome.top,
         bottom_clearance: chrome.bottom,
+        restore_scroll_y: pane.scroll.restore_y,
+        restore_gen: pane.scroll.restore_gen,
         devices: Rc::clone(devices),
         busy_devices: Rc::clone(busy_devices),
         prefs_gen: crate::prefs::generation(),
@@ -411,6 +435,11 @@ fn computer_hidden_toggle<M: Clone + 'static>(
     )
 }
 
+enum ComputerBody<M> {
+    Scroll(meridian_toolkit::Scroll<M>),
+    Empty(View<M>),
+}
+
 /// The drives of the computer by kind, as cards or a list.
 pub(crate) fn computer_page<M: Clone + 'static>(
     devices: &[DiskDevice],
@@ -419,6 +448,19 @@ pub(crate) fn computer_page<M: Clone + 'static>(
     chrome: PaneChrome,
     actions: &ComputerActions<M>,
 ) -> View<M> {
+    match computer_page_body(devices, list_mode, pane_width, chrome, actions) {
+        ComputerBody::Scroll(scroller) => scroller.expand().into(),
+        ComputerBody::Empty(empty_view) => empty_view,
+    }
+}
+
+fn computer_page_body<M: Clone + 'static>(
+    devices: &[DiskDevice],
+    list_mode: bool,
+    pane_width: Option<f32>,
+    chrome: PaneChrome,
+    actions: &ComputerActions<M>,
+) -> ComputerBody<M> {
     let hidden = crate::prefs::hidden_on_computer();
     let compact_pane = pane_width.is_some_and(|w| w < COMPUTER_GRID_MIN_WIDTH);
     let page_margin = if compact_pane { 14.0 } else { 20.0 };
@@ -451,25 +493,27 @@ pub(crate) fn computer_page<M: Clone + 'static>(
         sections_views.push(toggle);
     }
     if sections_views.is_empty() {
-        return overlay![
-            empty_state("drive-harddisk-symbolic", tr!("no-drives-found")).margin(Insets {
-                top: chrome.top,
-                bottom: chrome.bottom,
-                ..Insets::default()
-            })
-        ]
-        .expand()
-        .into();
+        return ComputerBody::Empty(
+            overlay![
+                empty_state("drive-harddisk-symbolic", tr!("no-drives-found")).margin(Insets {
+                    top: chrome.top,
+                    bottom: chrome.bottom,
+                    ..Insets::default()
+                })
+            ]
+            .expand()
+            .into(),
+        );
     }
-    scroll(
-        Axis::Down,
-        column(sections_views)
-            .spacing(20.0)
-            .margin(Insets::all(page_margin)),
+    ComputerBody::Scroll(
+        scroll(
+            Axis::Down,
+            column(sections_views)
+                .spacing(20.0)
+                .margin(Insets::all(page_margin)),
+        )
+        .scroll_insets(chrome.top, chrome.bottom),
     )
-    .scroll_insets(chrome.top, chrome.bottom)
-    .expand()
-    .into()
 }
 
 /// How large a drive's tile is on the Computer page's grid, whatever its

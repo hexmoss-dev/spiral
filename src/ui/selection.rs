@@ -40,7 +40,10 @@ impl SpiralApp {
                 Some(ViewMode::Columns) => return,
                 None => !pane.computer_list_mode,
             };
-            pane.computer_list_mode = next_list;
+            if pane.computer_list_mode != next_list {
+                pane.computer_list_mode = next_list;
+                pane.scroll.reset();
+            }
             if crate::prefs::remember_view() {
                 let remembered = if next_list {
                     ViewMode::List
@@ -57,7 +60,10 @@ impl SpiralApp {
             return;
         }
         let next_mode = mode.unwrap_or_else(|| pane.view_mode.next());
-        pane.view_mode = next_mode;
+        if pane.view_mode != next_mode {
+            pane.view_mode = next_mode;
+            pane.scroll.reset();
+        }
         pane.unfold();
         if crate::prefs::remember_view() {
             crate::prefs::set_remembered_view(

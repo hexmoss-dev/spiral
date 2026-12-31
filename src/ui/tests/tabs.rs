@@ -668,3 +668,148 @@ fn dir_watcher_coalesces_burst_writes_into_bounded_reloads() {
         "12 writes within 60ms must coalesce into at most 3 reloads, got {reloads}"
     );
 }
+
+#[test]
+fn switching_tabs_preserves_scroll_position_in_grid_list_and_columns_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    for idx in 0..80 {
+        fs::write(dir.path().join(format!("file-{idx:02}.txt")), b"x").unwrap();
+    }
+    let (mut driver, wid) = driven(dir.path(), &[]);
+    driver.send(Message::NewTab(
+        wid,
+        Some(Location::Path(other.path().to_path_buf())),
+    ));
+    driver.run_until("second tab loaded", |d| {
+        d.with(|app| !app.windows[0].pane().loading)
+    });
+    driver.send(Message::SelectTab(wid, 0));
+
+    for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+        driver.send(Message::SetViewMode(wid, mode));
+        driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
+        assert!(
+            driver.shows("file-00.txt"),
+            "{mode:?}: file-00.txt must start visible at top"
+        );
+        driver.scroll_in("file-00.txt", 900.0);
+        assert!(
+            !driver.shows("file-00.txt"),
+            "{mode:?}: scrolling down must move file-00.txt out of view (scroll_y={})",
+            driver.with(|app| app.windows[0].pane().scroll.y)
+        );
+        let visible_mid = (0..80)
+            .map(|idx| format!("file-{idx:02}.txt"))
+            .find(|name| driver.shows(name))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{mode:?}: expected a scrolled-to file in view (scroll_y={})",
+                    driver.with(|app| app.windows[0].pane().scroll.y)
+                )
+            });
+
+        driver.send(Message::SelectTab(wid, 1));
+        driver.send(Message::SelectTab(wid, 0));
+        assert!(
+            !driver.shows("file-00.txt") && driver.shows(&visible_mid),
+            "{mode:?}: returning to tab must preserve scroll position (kept {visible_mid} visible, file-00 hidden)"
+        );
+
+        driver.send(Message::Step(wid, 0, 0, Modifiers::default()));
+        assert!(
+            driver.shows("file-00.txt"),
+            "{mode:?}: stepping cursor after tab restore must reveal file-00.txt again"
+        );
+    }
+}
+
+fn synthetic_computer_devices(count: usize) -> Vec<disks::DiskDevice> {
+    (0..count)
+        .map(|idx| disks::DiskDevice {
+            id: format!("vol-{idx:02}"),
+            object_path: None,
+            drive_path: None,
+            encrypted_path: None,
+            name: format!("Drive Volume {idx:02}"),
+            mount_point: Some(PathBuf::from(format!("/mnt/vol-{idx:02}"))),
+            device_path: Some(format!("/dev/vol-{idx:02}")),
+            fs_type: "ext4".to_owned(),
+            icon_name: "drive-harddisk".to_owned(),
+            group: disks::DeviceGroup::Local,
+            is_system: idx == 0,
+            is_mounted: true,
+            is_encrypted: false,
+            can_eject: false,
+            ejectable: false,
+            can_power_off: false,
+            has_active_siblings: false,
+            protocol_tag: None,
+            free_bytes: Some(120 << 30),
+            total_bytes: Some(512 << 30),
+            vfs_mount_id: None,
+            remote_uri: None,
+            is_saved_server: false,
+            subtitle: None,
+        })
+        .collect()
+}
+
+#[test]
+fn switching_tabs_preserves_computer_scroll_and_isolates_computer_tabs() {
+    let mut driver = meridian_toolkit::testing::AppDriver::with_size(640.0, 320.0, |sender| {
+        let mut app = SpiralApp::for_test(sender, Location::Computer);
+        app.devices = Rc::new(synthetic_computer_devices(24));
+        app
+    });
+    let wid = driver.with(|app| app.windows[0].id);
+    driver.send(Message::NewTab(wid, Some(Location::Computer)));
+    driver.send(Message::SelectTab(wid, 0));
+
+    driver.scroll(480.0);
+    let scrolled_y = driver.with(|app| app.windows[0].tabs[0].pane().scroll.y);
+    assert!(
+        scrolled_y > 100.0,
+        "scrolling Computer tab 0 must record non-zero scroll offset, got {scrolled_y}"
+    );
+
+    driver.send(Message::SelectTab(wid, 1));
+    assert!(
+        driver.with(|app| app.windows[0].tabs[1].pane().scroll.y) < 1.0,
+        "second Computer tab must start at its own top scroll position"
+    );
+
+    driver.send(Message::SelectTab(wid, 0));
+    let restored_y = driver.with(|app| app.windows[0].tabs[0].pane().scroll.y);
+    assert!(
+        (restored_y - scrolled_y).abs() < 1.0,
+        "returning to Computer tab 0 must restore offset {scrolled_y}, got {restored_y}"
+    );
+}
+
+#[test]
+fn scroll_offset_messages_skip_update_changed_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let _driver = meridian_toolkit::testing::Driver::new(move |sender| {
+        let mut app = SpiralApp::for_test(sender, Location::Path(root.clone()));
+        let wid = app.windows[0].id;
+        assert!(!App::update_changed(
+            &mut app,
+            Message::PaneScrolled(wid, 0, 240.0)
+        ));
+        assert!(!App::update_changed(
+            &mut app,
+            Message::StripScrolled(wid, 0, 120.0)
+        ));
+        assert!(!App::update_changed(
+            &mut app,
+            Message::StripColumnScrolled(wid, 0, root.clone(), 80.0)
+        ));
+        let scroll = &app.windows[0].pane().scroll;
+        assert!((scroll.y - 240.0).abs() < f32::EPSILON);
+        assert!((scroll.strip_x - 120.0).abs() < f32::EPSILON);
+        assert_eq!(scroll.strip_columns.get(&root), Some(&80.0));
+        app
+    });
+}
