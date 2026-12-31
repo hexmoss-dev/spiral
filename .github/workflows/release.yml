@@ -43,7 +43,16 @@ jobs:
           with open("Cargo.lock", "rb") as f:
               lock = next(p["version"] for p in tomllib.load(f)["package"] if p["name"] == "spiral")
           release = ET.parse("data/org.hexmoss.Spiral.metainfo.xml").find("releases/release")
-          found = {"Cargo.toml": cargo, "Cargo.lock": lock, "the metainfo": release.get("version")}
+          with open("packaging/opensuse/spiral.spec", encoding="utf-8") as f:
+              opensuse_spec = re.search(r"^Version:\s*(\S+)", f.read(), re.MULTILINE)
+          if opensuse_spec is None:
+              sys.exit("packaging/opensuse/spiral.spec has no Version field")
+          found = {
+              "Cargo.toml": cargo,
+              "Cargo.lock": lock,
+              "the metainfo": release.get("version"),
+              "packaging/opensuse/spiral.spec": opensuse_spec.group(1),
+          }
           wrong = [f"{where} says {v}" for where, v in found.items() if v != version]
           if wrong:
               sys.exit(f"The tag is {version}, but " + ", ".join(wrong))
