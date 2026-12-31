@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.31.0
+Version:        0.31.1
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,10 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Thu Dec 31 2026 sachesi <xsachesi@pm.me> - 0.31.1-1
+- Preserve and restore tab scroll positions directly across List, Grid, Strip, and Computer views when switching, closing, detaching, or splitting tabs
+- Build against meridian-toolkit and meridian crates 0.12.0
+
 * Wed Dec 30 2026 sachesi <xsachesi@pm.me> - 0.31.0-1
 - Name the file chooser desktop entry org.hexmoss.Spiral.Chooser and publish File, Edit, View, and Go menus through the global menu bar
 - Build against meridian-toolkit and meridian crates 0.11.2

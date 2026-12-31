@@ -78,6 +78,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.31.1" date="2026-12-31">
+      <description>
+        <p>Tabs preserve and restore their scroll positions directly when switching, closing, detaching, or splitting tabs across List, Grid, Strip, and Computer views, keeping separate Computer tabs at independent scroll offsets and suppressing stale scroll-into-view jumps until keyboard navigation moves the cursor. Files builds against meridian-toolkit and meridian crates 0.12.0.</p>
+        <p xml:lang="uk">Вкладки зберігають і миттєво відновлюють позиції прокручування під час перемикання, закриття, відкріплення або розділення вкладок у виглядах списку, сітки, стовпчиків і «Комп’ютер», тримаючи окремі вкладки «Комп’ютер» на незалежних позиціях прокручування та пригнічуючи застаріле прокручування до курсора, доки навігація з клавіатури не перемістить курсор. «Файли» збираються з meridian-toolkit та крейтами meridian 0.12.0.</p>
+        <p xml:lang="ru">Вкладки сохраняют и мгновенно восстанавливают позиции прокрутки при переключении, закрытии, откреплении или разделении вкладок в видах списка, сетки, столбцов и «Компьютер», удерживая отдельные вкладки «Компьютер» на независимых позициях прокрутки и подавляя устаревшую прокрутку к курсору, пока навигация с клавиатуры не переместит курсор. «Файлы» собираются с meridian-toolkit и крейтами meridian 0.12.0.</p>
+      </description>
+    </release>
     <release version="0.31.0" date="2026-12-30">
       <description>
         <p>File Chooser installs a desktop entry under org.hexmoss.Spiral.Chooser with localized naming and StartupWMClass so the shell identifies chooser windows, publishes File, Edit, View, and Go menus through the global menu bar with chooser-specific About and Shortcuts metadata, and drops the redundant View submenu from the in-window menu. Files builds against meridian-toolkit 0.11.2 with inline submenu anchoring, centered tab close buttons, smooth scrolled toolbar transitions, and no underline on active tabs.</p>
