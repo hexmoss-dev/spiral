@@ -5,7 +5,7 @@
 
 Name:           spiral
 # OBS reads Version directly from this spec on main and numbers Release automatically.
-Version:        0.31.1
+Version:        0.31.2
 Release:        0
 Summary:        File manager of the Meridian desktop
 
@@ -347,5 +347,9 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Fri Jan 01 2027 sachesi <xsachesi@pm.me> - 0.31.2-0
+- Build against meridian-toolkit and meridian crates 0.12.1
+- Add openSUSE OBS and Arch AUR packaging
+
 * Thu Dec 31 2026 sachesi <xsachesi@pm.me> - 0.31.1-0
 - Package spiral 0.31.1 for openSUSE OBS

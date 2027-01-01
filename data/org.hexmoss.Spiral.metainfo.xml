@@ -78,6 +78,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.31.2" date="2027-01-01">
+      <description>
+        <p>Files builds against meridian-toolkit and meridian crates 0.12.1, painting opaque theme-polarity fallbacks for unfrosted glass panes, adapting control contrast on accent surfaces, verifying VA-API hardware video decoder profiles before use, fading overflowing scroll edges in settings dialogs, and adding openSUSE OBS and Arch AUR packaging.</p>
+        <p xml:lang="uk">«Файли» збираються з meridian-toolkit та бібліотеками meridian 0.12.1, малюючи непрозорі тла відповідно до теми для нематових скляних панелей, адаптуючи контраст елементів керування на акцентних поверхнях, перевіряючи профілі апаратного декодера VA-API перед використанням, плавно затемнюючи краї прокручування у вікнах параметрів і додаючи пакунки для openSUSE OBS та Arch AUR.</p>
+        <p xml:lang="ru">«Файлы» собираются с meridian-toolkit и библиотеками meridian 0.12.1, рисуя непрозрачный фон в соответствии с темой для нематовых стеклянных панелей, адаптируя контраст элементов управления на акцентных поверхностях, проверяя профили аппаратного декодера VA-API перед использованием, плавно затеняя края прокрутки в окнах параметров и добавляя пакеты для openSUSE OBS и Arch AUR.</p>
+      </description>
+    </release>
     <release version="0.31.1" date="2026-12-31">
       <description>
         <p>Tabs preserve and restore their scroll positions directly when switching, closing, detaching, or splitting tabs across List, Grid, Strip, and Computer views, keeping separate Computer tabs at independent scroll offsets and suppressing stale scroll-into-view jumps until keyboard navigation moves the cursor. Files builds against meridian-toolkit and meridian crates 0.12.0.</p>

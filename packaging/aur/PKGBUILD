@@ -3,7 +3,7 @@
 # pkgver and sha256sums are filled in by .github/workflows/aur.yml for each release.
 pkgname=meridian-spiral
 _name=spiral
-pkgver=0.31.1
+pkgver=0.31.2
 pkgrel=1
 pkgdesc='File manager of the Meridian desktop'
 arch=('x86_64' 'aarch64')
