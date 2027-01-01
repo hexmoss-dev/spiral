@@ -61,17 +61,38 @@ as long as its `share` directory is in `XDG_DATA_DIRS` (`/usr/local/share` and
 elsewhere, for distributions without `libexec`; build with the same `SPIRAL_LIBEXECDIR`.
 With `DESTDIR` set, the desktop and icon caches are left to the package manager.
 
-Fedora packages are published in the `sachesi/meridian` Copr repository:
+Fedora packages are published in the
+[`sachesi/meridian`](https://copr.fedorainfracloud.org/coprs/sachesi/meridian/)
+Copr repository:
 
     sudo dnf copr enable sachesi/meridian
     sudo dnf install spiral
 
-Installing `spiral` pulls in the recommended subpackages (`spiral-desktop` for
-desktop icons, `xdg-desktop-portal-spiral` for the file chooser portal, and
-`spiral-vfs` together with its `spiral-vfs-smb`, `spiral-vfs-sftp`,
-`spiral-vfs-dav`, `spiral-vfs-mtp`, and `spiral-vfs-nfs` mount backends). Pass
-`--setopt=install_weak_deps=False` to `dnf install` or remove individual
+openSUSE Tumbleweed and Slowroll packages are published in the
+[`home:sachesi:meridian`](https://build.opensuse.org/project/show/home:sachesi:meridian)
+OBS project (replace `openSUSE_Tumbleweed` with `openSUSE_Slowroll` for
+Slowroll, or `openSUSE_Factory_ARM` on aarch64):
+
+    sudo zypper addrepo https://download.opensuse.org/repositories/home:/sachesi:/meridian/openSUSE_Tumbleweed/home:sachesi:meridian.repo
+    sudo zypper refresh
+    sudo zypper install spiral
+
+On Fedora and openSUSE, installing `spiral` pulls in the recommended
+subpackages (`spiral-desktop` for desktop icons, `xdg-desktop-portal-spiral`
+for the file chooser portal, and `spiral-vfs` together with its
+`spiral-vfs-smb`, `spiral-vfs-sftp`, `spiral-vfs-dav`, `spiral-vfs-mtp`, and
+`spiral-vfs-nfs` mount backends). Pass `--setopt=install_weak_deps=False` to
+`dnf install`, `--no-recommends` to `zypper install`, or remove individual
 subpackages to install only the components you need.
+
+Arch Linux packages are published on the AUR as
+[`meridian-spiral`](https://aur.archlinux.org/packages/meridian-spiral), which
+installs Spiral, desktop icons, the file chooser portal backend, and the VFS
+helpers together (`fuse3` and `xdg-desktop-portal` are optional dependencies):
+
+    git clone https://aur.archlinux.org/meridian-spiral.git
+    cd meridian-spiral
+    makepkg -si
 
 xdg-desktop-portal older than 1.17 only reads portal files from
 `/usr/share/xdg-desktop-portal/portals`; with another prefix, symlink `spiral.portal` there.
