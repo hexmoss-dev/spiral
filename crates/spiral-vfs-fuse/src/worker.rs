@@ -3,6 +3,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, Permissions};
 use std::io;
+use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -71,6 +72,8 @@ pub struct ConnectRequest {
     pub options: BTreeMap<String, String>,
     #[zeroize(skip)]
     pub spool_dir: Option<PathBuf>,
+    #[zeroize(skip)]
+    pub resolved_addrs: Vec<IpAddr>,
 }
 
 pub struct ConnectedBackend<B> {
@@ -441,12 +444,13 @@ pub async fn run_worker_with_stream<F: WorkerFactory>(
     factory: F,
 ) -> Result<(), WorkerError> {
     let mut message = read_async_frame(&mut stream).await?;
-    let (uri, mode, options, credentials) = match &mut message {
+    let (uri, mode, options, credentials, resolved_addrs) = match &mut message {
         SupervisorToWorker::Bootstrap(payload) => (
             payload.uri.clone(),
             payload.mode.clone(),
             std::mem::take(&mut payload.options),
             payload.credentials.take(),
+            std::mem::take(&mut payload.resolved_addrs),
         ),
         SupervisorToWorker::PromptReply { .. } | SupervisorToWorker::Shutdown => {
             return Err(WorkerError::UnexpectedMessage);
@@ -462,6 +466,7 @@ pub async fn run_worker_with_stream<F: WorkerFactory>(
                 credentials,
                 options,
                 spool_dir: None,
+                resolved_addrs,
             };
             run_list_exports_mode(sandbox_profile, request, &mut prompts, factory).await
         }
@@ -475,6 +480,7 @@ pub async fn run_worker_with_stream<F: WorkerFactory>(
                 credentials,
                 options,
                 spool_dir: Some(spool_dir.clone()),
+                resolved_addrs,
             };
             let paths = MountPaths {
                 mount_path,

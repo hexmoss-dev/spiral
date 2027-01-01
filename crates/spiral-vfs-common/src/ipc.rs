@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -86,12 +87,15 @@ pub struct BootstrapPayload {
     pub credentials: Option<Credentials>,
     #[zeroize(skip)]
     pub options: BTreeMap<String, String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_addrs: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SupervisorToWorker {
-    Bootstrap(BootstrapPayload),
+    Bootstrap(Box<BootstrapPayload>),
     PromptReply { reply: PromptReply },
     Shutdown,
 }

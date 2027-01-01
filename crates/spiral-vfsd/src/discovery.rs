@@ -12,6 +12,8 @@ use crate::wsdd::WsddBrowser;
 pub const PRIORITY_WSDD: u8 = 1;
 pub const PRIORITY_MDNS: u8 = 2;
 pub const PRIORITY_USB: u8 = 3;
+// Bounds cached LAN hostname-to-IP mappings retained across discovery lease lifetimes.
+const MAX_CACHED_HOSTS: usize = 256;
 
 #[derive(Debug, Default)]
 pub struct LeaseTracker {
@@ -161,6 +163,7 @@ struct DiscoveryState {
     mdns: HashMap<String, DiscoveryRecord>,
     wsdd: HashMap<String, DiscoveryRecord>,
     mtp: HashMap<String, DiscoveryRecord>,
+    recent_hosts: HashMap<String, Vec<IpAddr>>,
     snapshot: Vec<DiscoveredEntry>,
     lan: Option<LanHandle>,
 }
@@ -237,12 +240,39 @@ impl DiscoveryHub {
         self.lock_state().snapshot.clone()
     }
 
+    pub fn cache_host_ips(&self, host: &str, ips: &[IpAddr]) {
+        let mut state = self.lock_state();
+        record_host_ips(&mut state.recent_hosts, host, ips);
+    }
+
+    pub fn resolved_ips_for_host(&self, host: &str) -> Vec<IpAddr> {
+        let Some(key) = normalize_host_key(host) else {
+            return Vec::new();
+        };
+        let state = self.lock_state();
+        let mut collected = Vec::new();
+        for record in state.mdns.values().chain(state.wsdd.values()) {
+            if normalize_host_key(&record.canonical_host).as_deref() == Some(key.as_str()) {
+                merge_ordered_ips(&mut collected, &record.resolved_ips);
+            }
+        }
+        if let Some(cached) = state.recent_hosts.get(&key) {
+            merge_ordered_ips(&mut collected, cached);
+        }
+        collected
+    }
+
     pub fn upsert_mdns(&self, generation: u64, key: String, record: DiscoveryRecord) {
         let changed = {
             let mut state = self.lock_state();
             if state.leases.len() == 0 || state.lan_generation != generation {
                 return;
             }
+            record_host_ips(
+                &mut state.recent_hosts,
+                &record.canonical_host,
+                &record.resolved_ips,
+            );
             state.mdns.insert(key, record);
             refresh_snapshot(&mut state)
         };
@@ -269,6 +299,11 @@ impl DiscoveryHub {
             if state.leases.len() == 0 || state.lan_generation != generation {
                 return;
             }
+            record_host_ips(
+                &mut state.recent_hosts,
+                &record.canonical_host,
+                &record.resolved_ips,
+            );
             state.wsdd.insert(key, record);
             refresh_snapshot(&mut state)
         };
@@ -361,4 +396,43 @@ fn refresh_snapshot(state: &mut DiscoveryState) -> bool {
     }
     state.snapshot = next;
     true
+}
+
+fn normalize_host_key(host: &str) -> Option<String> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn merge_ordered_ips(target: &mut Vec<IpAddr>, ips: &[IpAddr]) {
+    for ip in ips
+        .iter()
+        .copied()
+        .filter(IpAddr::is_ipv4)
+        .chain(ips.iter().copied().filter(IpAddr::is_ipv6))
+    {
+        if !target.contains(&ip) {
+            target.push(ip);
+        }
+    }
+}
+
+fn record_host_ips(cache: &mut HashMap<String, Vec<IpAddr>>, host: &str, ips: &[IpAddr]) {
+    if ips.is_empty() {
+        return;
+    }
+    let Some(key) = normalize_host_key(host) else {
+        return;
+    };
+    let mut ordered = Vec::with_capacity(ips.len());
+    merge_ordered_ips(&mut ordered, ips);
+    if !cache.contains_key(&key)
+        && cache.len() >= MAX_CACHED_HOSTS
+        && let Some(evict) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict);
+    }
+    cache.insert(key, ordered);
 }

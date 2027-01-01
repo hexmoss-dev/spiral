@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,12 @@ use rustls::{
     SignatureScheme, StreamOwned,
 };
 use sha2::{Digest, Sha256};
-use spiral_vfs_fuse::{VfsError, VfsResult};
+use spiral_vfs_fuse::{VfsError, VfsResult, order_fallback_addrs, resolve_host_addrs_blocking};
 use ureq::Agent;
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{
     Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
     RustlsConnector, SocksConnector, TcpConnector, Transport, TransportAdapter,
@@ -120,10 +120,81 @@ pub(crate) fn base_agent_config(https_only: bool) -> Config {
         .build()
 }
 
-pub(crate) fn build_agent(https_only: bool, pinned: Option<PinnedCert>) -> VfsResult<Agent> {
+#[derive(Debug)]
+struct FallbackResolver {
+    target_host: String,
+    fallback_ips: Vec<IpAddr>,
+    inner: DefaultResolver,
+}
+
+impl Resolver for FallbackResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        match self.inner.resolve(uri, config, timeout) {
+            Ok(addrs) if !addrs.is_empty() => Ok(addrs),
+            outcome => {
+                let Some(host) = uri.host() else {
+                    return outcome;
+                };
+                if self.fallback_ips.is_empty()
+                    || !bare_host(host).eq_ignore_ascii_case(&self.target_host)
+                {
+                    return outcome;
+                }
+                let port = uri.port_u16().unwrap_or_else(|| {
+                    if uri
+                        .scheme_str()
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+                    {
+                        443
+                    } else {
+                        80
+                    }
+                });
+                let mut resolved = self.empty();
+                // ureq::unversioned::resolver::ResolvedSocketAddrs holds at most 16 entries.
+                for addr in order_fallback_addrs(&self.fallback_ips, port)
+                    .into_iter()
+                    .take(16)
+                {
+                    resolved.push(addr);
+                }
+                if resolved.is_empty() {
+                    outcome
+                } else {
+                    Ok(resolved)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn build_agent(
+    https_only: bool,
+    pinned: Option<PinnedCert>,
+    target_host: &str,
+    fallback_ips: &[IpAddr],
+) -> VfsResult<Agent> {
     let config = base_agent_config(https_only);
+    let resolver = FallbackResolver {
+        target_host: bare_host(target_host),
+        fallback_ips: fallback_ips.to_vec(),
+        inner: DefaultResolver::default(),
+    };
     match pinned {
-        None => Ok(Agent::new_with_config(config)),
+        None if fallback_ips.is_empty() => Ok(Agent::new_with_config(config)),
+        None => {
+            let connector =
+                ().chain(SocksConnector::default())
+                    .chain(TcpConnector::default())
+                    .chain(ConnectProxyConnector::default())
+                    .chain(RustlsConnector::default());
+            Ok(Agent::with_parts(config, connector, resolver))
+        }
         Some(pin) => {
             let connector =
                 ().chain(SocksConnector::default())
@@ -131,11 +202,7 @@ pub(crate) fn build_agent(https_only: bool, pinned: Option<PinnedCert>) -> VfsRe
                     .chain(ConnectProxyConnector::default())
                     .chain(PinnedTlsConnector::build(pin)?)
                     .chain(RustlsConnector::default());
-            Ok(Agent::with_parts(
-                config,
-                connector,
-                DefaultResolver::default(),
-            ))
+            Ok(Agent::with_parts(config, connector, resolver))
         }
     }
 }
@@ -144,6 +211,7 @@ pub(crate) fn build_agent(https_only: bool, pinned: Option<PinnedCert>) -> VfsRe
 pub(crate) fn probe_peer_certificate(
     host: &str,
     port: u16,
+    fallback_ips: &[IpAddr],
     timeout: Duration,
 ) -> Option<ProbedCert> {
     install_crypto_provider();
@@ -162,7 +230,7 @@ pub(crate) fn probe_peer_certificate(
         .with_no_client_auth();
     let normalized = bare_host(host);
     let server_name = ServerName::try_from(normalized.clone()).ok()?;
-    let mut stream = connect_with_deadline(&normalized, port, deadline)?;
+    let mut stream = connect_with_deadline(&normalized, port, fallback_ips, deadline)?;
     let remaining = remaining_until(deadline)?;
     stream.set_read_timeout(Some(remaining)).ok()?;
     stream.set_write_timeout(Some(remaining)).ok()?;
@@ -182,8 +250,13 @@ fn remaining_until(deadline: Instant) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining)
 }
 
-fn connect_with_deadline(host: &str, port: u16, deadline: Instant) -> Option<TcpStream> {
-    let addrs = (host, port).to_socket_addrs().ok()?;
+fn connect_with_deadline(
+    host: &str,
+    port: u16,
+    fallback_ips: &[IpAddr],
+    deadline: Instant,
+) -> Option<TcpStream> {
+    let addrs = resolve_host_addrs_blocking(host, port, fallback_ips).ok()?;
     for addr in addrs {
         let remaining = remaining_until(deadline)?;
         if let Ok(stream) = TcpStream::connect_timeout(&addr, remaining) {

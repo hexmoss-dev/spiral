@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -84,6 +85,7 @@ pub(crate) struct DavClient {
     base_url: Url,
     base_segments: Vec<String>,
     https_only: bool,
+    fallback_ips: Vec<IpAddr>,
     auth: Arc<AuthState>,
     semaphore: Arc<Semaphore>,
 }
@@ -95,6 +97,7 @@ impl Clone for DavClient {
             base_url: self.base_url.clone(),
             base_segments: self.base_segments.clone(),
             https_only: self.https_only,
+            fallback_ips: self.fallback_ips.clone(),
             auth: Arc::clone(&self.auth),
             semaphore: Arc::clone(&self.semaphore),
         }
@@ -106,26 +109,39 @@ impl DavClient {
         base_url: Url,
         base_segments: Vec<String>,
         https_only: bool,
+        fallback_ips: Vec<IpAddr>,
         credentials: Option<AuthCredentials>,
         pinned: Option<PinnedCert>,
     ) -> VfsResult<Self> {
-        let agent = build_agent(https_only, pinned)?;
+        let target_host = base_url.host_str().unwrap_or_default();
+        let agent = build_agent(https_only, pinned, target_host, &fallback_ips)?;
         Ok(Self {
             agent,
             base_url,
             base_segments,
             https_only,
+            fallback_ips,
             auth: Arc::new(AuthState::with_credentials(credentials)),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         })
     }
 
     pub(crate) fn with_pinned_cert(&self, pinned: PinnedCert) -> VfsResult<Self> {
-        let agent = build_agent(self.https_only, Some(pinned))?;
+        let target_host = self.base_url.host_str().unwrap_or_default();
+        let agent = build_agent(
+            self.https_only,
+            Some(pinned),
+            target_host,
+            &self.fallback_ips,
+        )?;
         Ok(Self {
             agent,
             ..self.clone()
         })
+    }
+
+    pub(crate) fn fallback_ips(&self) -> &[IpAddr] {
+        &self.fallback_ips
     }
 
     pub(crate) fn set_credentials(&self, credentials: Option<AuthCredentials>) -> VfsResult<()> {

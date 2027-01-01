@@ -42,7 +42,8 @@ impl WorkerFactory for SmbWorkerFactory {
         mut request: ConnectRequest,
         prompts: &mut PromptChannel,
     ) -> Result<ConnectedBackend<Self::Backend>, VfsError> {
-        let target = parse_mount_target(&request.uri)?;
+        let mut target = parse_mount_target(&request.uri)?;
+        target.fallback_ips = std::mem::take(&mut request.resolved_addrs);
         let initial_creds = request.credentials.take();
         let (live, effective_creds) =
             authenticate_with_prompts(&request.uri, initial_creds, prompts, |creds| {
@@ -63,7 +64,8 @@ impl WorkerFactory for SmbWorkerFactory {
         mut request: ConnectRequest,
         prompts: &mut PromptChannel,
     ) -> Result<Vec<ExportEntry>, VfsError> {
-        let host = parse_host_target(&request.uri)?;
+        let mut host = parse_host_target(&request.uri)?;
+        host.fallback_ips = std::mem::take(&mut request.resolved_addrs);
         let initial_creds = request.credentials.take();
         let (shares, _creds) =
             authenticate_with_prompts(&request.uri, initial_creds, prompts, |creds| {

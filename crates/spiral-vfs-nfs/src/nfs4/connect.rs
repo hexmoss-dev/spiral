@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use nfs_rs::{
 };
 use rustix::process::{getgid, getuid};
 use spiral_vfs_common::{ExportEntry, RemoteUri};
-use spiral_vfs_fuse::{RemoteId, VfsError, VfsResult};
+use spiral_vfs_fuse::{RemoteId, VfsError, VfsResult, order_fallback_addrs};
 use tracing::debug;
 
 use super::{
@@ -32,14 +33,34 @@ const MAX_PSEUDOROOT_ENTRIES: usize = 4_096;
 
 struct UnprivilegedDialer {
     connect_timeout: Duration,
+    fallback_ips: Vec<IpAddr>,
 }
 
 #[async_trait]
 impl Dialer for UnprivilegedDialer {
     async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<Endpoint>> {
-        tokio::time::timeout(DNS_TIMEOUT, TcpDialer::new(true).resolve(host, port))
+        let lookup = tokio::time::timeout(DNS_TIMEOUT, TcpDialer::new(true).resolve(host, port))
             .await
-            .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))?
+            .map_err(|_| std::io::Error::from(ErrorKind::TimedOut));
+        match lookup {
+            Ok(Ok(endpoints)) if !endpoints.is_empty() => Ok(endpoints),
+            Ok(Ok(_)) if !self.fallback_ips.is_empty() => {
+                Ok(order_fallback_addrs(&self.fallback_ips, port)
+                    .into_iter()
+                    .map(Endpoint::from)
+                    .collect())
+            }
+            Ok(Ok(endpoints)) => Ok(endpoints),
+            Ok(Err(err)) | Err(err) => {
+                if !self.fallback_ips.is_empty() {
+                    return Ok(order_fallback_addrs(&self.fallback_ips, port)
+                        .into_iter()
+                        .map(Endpoint::from)
+                        .collect());
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn dial(&self, endpoint: &Endpoint) -> std::io::Result<BoxedRpcStream> {
@@ -81,25 +102,28 @@ pub fn build_v4_mount_url(
     }
 }
 
-pub async fn connect_v4(uri: &RemoteUri) -> V4ConnectOutcome {
+pub async fn connect_v4(uri: &RemoteUri, fallback_ips: &[IpAddr]) -> V4ConnectOutcome {
     if let Err(err) = ensure_nfs_scheme(uri) {
         return V4ConnectOutcome::Failed(err);
     }
-    let (dialect, mount) = match negotiate_v4_mount(uri).await {
+    let (dialect, mount) = match negotiate_v4_mount(uri, fallback_ips).await {
         Ok(pair) => pair,
         Err((true, err)) => return V4ConnectOutcome::FallbackToV3(err),
         Err((false, err)) => return V4ConnectOutcome::Failed(err),
     };
-    match initialize_v4_backend(uri, dialect, mount).await {
+    match initialize_v4_backend(uri, fallback_ips, dialect, mount).await {
         Ok((backend, active)) => V4ConnectOutcome::Connected(Box::new(backend), active),
         Err(err) => V4ConnectOutcome::Failed(err),
     }
 }
 
-pub async fn list_pseudoroot_exports(uri: &RemoteUri) -> VfsResult<Vec<ExportEntry>> {
+pub async fn list_pseudoroot_exports(
+    uri: &RemoteUri,
+    fallback_ips: &[IpAddr],
+) -> VfsResult<Vec<ExportEntry>> {
     ensure_nfs_scheme(uri)?;
     let root_uri = uri.host_only_uri();
-    let (_dialect, mount) = negotiate_v4_mount(&root_uri)
+    let (_dialect, mount) = negotiate_v4_mount(&root_uri, fallback_ips)
         .await
         .map_err(|(_, err)| err)?;
     let root_fh = tokio::time::timeout(RPC_TIMEOUT, mount.getfh())
@@ -115,10 +139,11 @@ pub async fn list_pseudoroot_exports(uri: &RemoteUri) -> VfsResult<Vec<ExportEnt
 
 async fn negotiate_v4_mount(
     uri: &RemoteUri,
+    fallback_ips: &[IpAddr],
 ) -> Result<(NfsDialect, Arc<dyn Mount>), (bool, VfsError)> {
     let mut dialect = NfsDialect::V4_2;
     loop {
-        match open_v4_mount(uri, dialect, CONNECT_TIMEOUT).await {
+        match open_v4_mount(uri, fallback_ips, dialect, CONNECT_TIMEOUT).await {
             Ok(mount) => return Ok((dialect, mount)),
             Err(err) => {
                 let mapped = map_nfs4_connect_error(&err, uri.host(), uri.path());
@@ -150,6 +175,7 @@ async fn negotiate_v4_mount(
 
 pub(super) async fn open_v4_mount(
     uri: &RemoteUri,
+    fallback_ips: &[IpAddr],
     dialect: NfsDialect,
     connect_timeout: Duration,
 ) -> nfs_rs::Result<Arc<dyn Mount>> {
@@ -158,13 +184,17 @@ pub(super) async fn open_v4_mount(
     let url = build_v4_mount_url(uri, dialect, uid, gid)
         .map_err(|err| NfsError::InvalidInput(err.to_string()))?;
     let options = MountOptions::from_url(&url)?;
-    let dialer = Arc::new(UnprivilegedDialer { connect_timeout });
+    let dialer = Arc::new(UnprivilegedDialer {
+        connect_timeout,
+        fallback_ips: fallback_ips.to_vec(),
+    });
     let boxed = run_raw_timed(MOUNT_TIMEOUT, mount_with(options, dialer)).await?;
     Ok(Arc::from(boxed))
 }
 
 async fn initialize_v4_backend(
     uri: &RemoteUri,
+    fallback_ips: &[IpAddr],
     dialect: NfsDialect,
     mount: Arc<dyn Mount>,
 ) -> VfsResult<(Nfs4Backend, ActiveNfs4Mount)> {
@@ -182,6 +212,7 @@ async fn initialize_v4_backend(
     };
     let backend = Nfs4Backend {
         uri: uri.clone(),
+        fallback_ips: fallback_ips.to_vec(),
         dialect,
         root_id,
         shared,

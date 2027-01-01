@@ -3,9 +3,11 @@ pub(crate) mod lifecycle;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use async_process::Child;
@@ -25,6 +27,7 @@ use self::dbus::{VfsManager, relay_prompt};
 use self::lifecycle::{build_mount_info, empty_mount_record, parse_mountable_uri};
 use crate::discovery::DiscoveryHub;
 use crate::error::{SharedError, VfsdError};
+use crate::mdns::{is_mdns_hostname, resolve_local_hostname};
 use crate::proc_mount::{cleanup_mount_artifacts, is_record_process_alive, terminate_pid_instance};
 use crate::secrets::{CredentialStore, SavedLookup};
 use crate::worker_spawn::{
@@ -34,6 +37,7 @@ use crate::worker_spawn::{
 
 const WORKER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
 const EXPORTS_EXIT_GRACE: Duration = Duration::from_secs(1);
+const MDNS_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
@@ -258,11 +262,13 @@ impl Supervisor {
         let _op_guard = ExportOpGuard::try_new(Arc::clone(self))?;
         let saved = self.secrets.lookup(&host_uri).await;
         let initial_user = saved.as_ref().map(|item| item.username.clone());
+        let resolved_addrs = self.resolve_fallback_addrs(host_uri.host()).await;
         let payload = BootstrapPayload {
             uri: host_uri.clone(),
             mode: WorkerMode::ListExports,
             credentials: saved.map(|item| item.credentials.clone()),
             options: BTreeMap::new(),
+            resolved_addrs,
         };
         let binary = resolve_worker_binary(host_uri.scheme().worker_binary());
         let (mut child, mut stream) = spawn_worker_process(&binary)?;
@@ -350,6 +356,7 @@ impl Supervisor {
         let (mount_id, mount_path, control_socket, spool_dir) = self.prepare_mount_paths(&uri)?;
         let saved = self.lookup_initial_credentials(&uri, &options).await;
         let initial_user = saved.as_ref().map(|item| item.username.clone());
+        let resolved_addrs = self.resolve_fallback_addrs(uri.host()).await;
         let payload = BootstrapPayload {
             uri: uri.clone(),
             mode: WorkerMode::Mount {
@@ -359,6 +366,7 @@ impl Supervisor {
             },
             credentials: saved.map(|item| item.credentials.clone()),
             options,
+            resolved_addrs,
         };
         let binary = resolve_worker_binary(uri.scheme().worker_binary());
         let (mut child, mut stream) = spawn_worker_process(&binary)?;
@@ -494,6 +502,36 @@ impl Supervisor {
             return None;
         }
         self.secrets.lookup(uri).await
+    }
+
+    async fn resolve_fallback_addrs(&self, host: &str) -> Vec<IpAddr> {
+        let cached = self.discovery.resolved_ips_for_host(host);
+        if !cached.is_empty() || !is_mdns_hostname(host) {
+            return cached;
+        }
+        let host_owned = host.to_owned();
+        let discovery = Arc::clone(&self.discovery);
+        let (tx, rx) = oneshot::channel();
+        let spawned = thread::Builder::new()
+            .name("vfsd-mdns-resolve".to_owned())
+            .spawn(move || {
+                // Skip multicast query when system NSS resolves the .local hostname directly.
+                let system_resolved = (host_owned.as_str(), 0)
+                    .to_socket_addrs()
+                    .is_ok_and(|mut addrs| addrs.next().is_some());
+                let ips = if system_resolved {
+                    Vec::new()
+                } else {
+                    let found = resolve_local_hostname(&host_owned, MDNS_HOST_RESOLVE_TIMEOUT);
+                    discovery.cache_host_ips(&host_owned, &found);
+                    found
+                };
+                let _ = tx.send(ips);
+            });
+        if spawned.is_err() {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     async fn apply_credentials(

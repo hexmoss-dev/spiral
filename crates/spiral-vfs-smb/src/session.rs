@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -9,13 +10,15 @@ use smb2::rpc::srvsvc::ShareInfo;
 use smb2::transport::{ConnectOptions, ReceiveProgress, TcpTransport, TransportReceive};
 use smb2::types::{Dialect, SessionId};
 use smb2::{Error as SmbError, Tree};
-use spiral_vfs_fuse::{BackoffConfig, VfsError, VfsResult, reconnect_with_backoff};
+use spiral_vfs_fuse::{
+    BackoffConfig, VfsError, VfsResult, reconnect_with_backoff, resolve_host_addrs,
+};
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
 use crate::auth::SecretCredentials;
 use crate::error::{DialError, is_connection_error, map_negotiate_error, map_smb_error};
-use crate::path::{SmbHost, SmbTarget, split_domain_user};
+use crate::path::{SmbHost, SmbTarget, format_socket_addr, split_domain_user};
 
 const SMB1_PROTOCOL_ID: &[u8; 4] = b"\xffSMB";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -150,17 +153,45 @@ impl SessionManager {
     }
 }
 
+async fn connect_tcp_transport(
+    addr: &str,
+    server_name: &str,
+    port: u16,
+    fallback_ips: &[IpAddr],
+) -> Result<Arc<TcpTransport>, DialError> {
+    if fallback_ips.is_empty() {
+        return TcpTransport::connect_with(addr, ConnectOptions::with_timeout(CONNECT_TIMEOUT))
+            .await
+            .map(Arc::new)
+            .map_err(|err| DialError::from_connect_error(&err));
+    }
+    let resolved = resolve_host_addrs(server_name, port, fallback_ips, CONNECT_TIMEOUT)
+        .await
+        .map_err(DialError::Transient)?;
+    let mut last_err = None;
+    for socket_addr in resolved {
+        let endpoint = format_socket_addr(&socket_addr.ip().to_string(), socket_addr.port());
+        match TcpTransport::connect_with(&endpoint, ConnectOptions::with_timeout(CONNECT_TIMEOUT))
+            .await
+        {
+            Ok(transport) => return Ok(Arc::new(transport)),
+            Err(err) => last_err = Some(DialError::from_connect_error(&err)),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        DialError::Transient(VfsError::Io(format!("unable to reach SMB server {addr}")))
+    }))
+}
+
 pub async fn dial_connection(
     addr: &str,
     server_name: &str,
+    port: u16,
+    fallback_ips: &[IpAddr],
     creds: &SecretCredentials,
     previous_session: Option<SessionId>,
 ) -> Result<Connection, DialError> {
-    let transport = Arc::new(
-        TcpTransport::connect_with(addr, ConnectOptions::with_timeout(CONNECT_TIMEOUT))
-            .await
-            .map_err(|err| DialError::from_connect_error(&err))?,
-    );
+    let transport = connect_tcp_transport(addr, server_name, port, fallback_ips).await?;
     let saw_smb1 = Arc::new(AtomicBool::new(false));
     let receiver = Smb1DetectReceive {
         inner: Arc::clone(&transport),
@@ -198,7 +229,15 @@ pub async fn dial_and_list_exports(
     host: &SmbHost,
     creds: &SecretCredentials,
 ) -> Result<Vec<ShareInfo>, DialError> {
-    let mut conn = dial_connection(&host.addr, &host.server_name, creds, None).await?;
+    let mut conn = dial_connection(
+        &host.addr,
+        &host.server_name,
+        host.port,
+        &host.fallback_ips,
+        creds,
+        None,
+    )
+    .await?;
     shares::list_shares(&mut conn)
         .await
         .map_err(|err| map_export_error(&err))
@@ -229,8 +268,15 @@ async fn dial_share_with_epoch(
     previous_session: Option<SessionId>,
     epoch: u64,
 ) -> Result<LiveSession, DialError> {
-    let mut conn =
-        dial_connection(&target.addr, &target.server_name, creds, previous_session).await?;
+    let mut conn = dial_connection(
+        &target.addr,
+        &target.server_name,
+        target.port,
+        &target.fallback_ips,
+        creds,
+        previous_session,
+    )
+    .await?;
     let tree = Tree::connect(&mut conn, &target.share)
         .await
         .map_err(|err| DialError::from_connect_error(&err))?;

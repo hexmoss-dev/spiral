@@ -16,7 +16,8 @@ use nfs3_client::{MountClient, Nfs3Client, Nfs3ConnectionBuilder, PortmapperClie
 use rustix::process::{getgid, getuid};
 use spiral_vfs_common::{ExportEntry, RemoteUri, Scheme};
 use spiral_vfs_fuse::{
-    BackoffConfig, VfsError, VfsResult, reconnect_with_backoff, validate_entry_name,
+    BackoffConfig, VfsError, VfsResult, reconnect_with_backoff, resolve_host_addrs,
+    validate_entry_name,
 };
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -193,10 +194,13 @@ async fn connect_nfs_with_backoff(endpoint: &NfsEndpoint) -> VfsResult<TcpNfsCli
     .await
 }
 
-pub async fn list_server_exports(uri: &RemoteUri) -> VfsResult<Vec<ExportEntry>> {
+pub async fn list_server_exports(
+    uri: &RemoteUri,
+    fallback_ips: &[IpAddr],
+) -> VfsResult<Vec<ExportEntry>> {
     ensure_nfs_scheme(uri)?;
     let credential = build_auth_unix()?;
-    let (ip, mut pmap) = connect_portmapper(uri.host(), EXPORT_PMAP_TIMEOUT).await?;
+    let (ip, mut pmap) = connect_portmapper(uri.host(), fallback_ips, EXPORT_PMAP_TIMEOUT).await?;
     let mount_port = query_port(&mut pmap, mount::PROGRAM, mount::VERSION).await?;
     drop(pmap);
     let raw_exports = fetch_exports(ip, mount_port, credential, uri.host()).await?;
@@ -211,10 +215,13 @@ pub async fn list_server_exports(uri: &RemoteUri) -> VfsResult<Vec<ExportEntry>>
     Ok(entries)
 }
 
-pub async fn connect_mount(uri: &RemoteUri) -> VfsResult<(MountedSession, ActiveMount)> {
+pub async fn connect_mount(
+    uri: &RemoteUri,
+    fallback_ips: &[IpAddr],
+) -> VfsResult<(MountedSession, ActiveMount)> {
     ensure_nfs_scheme(uri)?;
     let credential = build_auth_unix()?;
-    let (ip, mut pmap) = connect_portmapper(uri.host(), CONNECT_TIMEOUT).await?;
+    let (ip, mut pmap) = connect_portmapper(uri.host(), fallback_ips, CONNECT_TIMEOUT).await?;
     let mount_port = query_port(&mut pmap, mount::PROGRAM, mount::VERSION).await?;
     let nfs_port = match uri.port() {
         Some(port) => port,
@@ -430,9 +437,10 @@ async fn fetch_exports(
 
 async fn connect_portmapper(
     host: &str,
+    fallback_ips: &[IpAddr],
     connect_timeout: Duration,
 ) -> VfsResult<(IpAddr, PortmapperClient<TokioIo<TcpStream>>)> {
-    let addrs = resolve_host_addrs(host, PMAP_PORT).await?;
+    let addrs = resolve_host_addrs(host, PMAP_PORT, fallback_ips, DNS_TIMEOUT).await?;
     let mut last_err = VfsError::Io(format!("unable to reach portmapper on {host}"));
     for addr in addrs {
         match connect_tcp(addr, connect_timeout).await {
@@ -452,24 +460,6 @@ async fn query_port(
         .await
         .map_err(|_| VfsError::TimedOut)?
         .map_err(|err| map_portmap_error(&err))
-}
-
-async fn resolve_host_addrs(host: &str, port: u16) -> VfsResult<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let resolved: Vec<SocketAddr> =
-        tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| VfsError::TimedOut)?
-            .map_err(|err| VfsError::from_io(&err))?
-            .collect();
-    if resolved.is_empty() {
-        return Err(VfsError::Io(format!(
-            "host {host} resolved to no addresses"
-        )));
-    }
-    Ok(resolved)
 }
 
 async fn connect_tcp(addr: SocketAddr, timeout: Duration) -> VfsResult<TokioIo<TcpStream>> {

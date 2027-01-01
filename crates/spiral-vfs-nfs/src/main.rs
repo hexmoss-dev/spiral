@@ -78,7 +78,7 @@ impl WorkerFactory for NfsFactory {
         request: ConnectRequest,
         _prompts: &mut PromptChannel,
     ) -> Result<ConnectedBackend<Self::Backend>, VfsError> {
-        let (backend, active) = match connect_v4(&request.uri).await {
+        let (backend, active) = match connect_v4(&request.uri, &request.resolved_addrs).await {
             V4ConnectOutcome::Connected(backend, active) => {
                 (NfsBackend::V4(*backend), ActiveWorkerMount::V4(active))
             }
@@ -89,7 +89,8 @@ impl WorkerFactory for NfsFactory {
                     %v4_err,
                     "connecting with NFSv3 after NFSv4 fallback"
                 );
-                let (mounted, active) = connect_mount(&request.uri).await?;
+                let (mounted, active) =
+                    connect_mount(&request.uri, &request.resolved_addrs).await?;
                 let backend = match Nfs3Backend::new(mounted) {
                     Ok(backend) => backend,
                     Err(err) => {
@@ -113,7 +114,7 @@ impl WorkerFactory for NfsFactory {
         request: ConnectRequest,
         _prompts: &mut PromptChannel,
     ) -> Result<Vec<ExportEntry>, VfsError> {
-        let v3_err = match list_server_exports(&request.uri).await {
+        let v3_err = match list_server_exports(&request.uri, &request.resolved_addrs).await {
             Ok(entries) => return Ok(entries),
             Err(err) => err,
         };
@@ -125,7 +126,7 @@ impl WorkerFactory for NfsFactory {
             %v3_err,
             "NFSv3 export listing failed; probing NFSv4 pseudo-root"
         );
-        match list_pseudoroot_exports(&request.uri).await {
+        match list_pseudoroot_exports(&request.uri, &request.resolved_addrs).await {
             Ok(entries) => Ok(entries),
             Err(v4_err) => Err(pick_export_error(v3_err, v4_err)),
         }

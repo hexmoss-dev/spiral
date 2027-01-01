@@ -3,6 +3,7 @@ mod vfs_ops;
 
 use std::future::Future;
 use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -76,6 +77,7 @@ pub enum V4ConnectOutcome {
 
 pub struct Nfs4Backend {
     uri: RemoteUri,
+    fallback_ips: Vec<IpAddr>,
     dialect: NfsDialect,
     root_id: RemoteId,
     shared: Arc<SharedNfs4Mount>,
@@ -149,12 +151,13 @@ impl Nfs4Backend {
             .checked_add(1)
             .ok_or_else(|| VfsError::Io("NFSv4 mount generation overflow".to_owned()))?;
         let uri = &self.uri;
+        let fallback_ips = &self.fallback_ips;
         let dialect = self.dialect;
         let replacement = reconnect_with_backoff(
             reconnect_backoff_config(),
             |err: &VfsError| matches!(err, VfsError::Io(_) | VfsError::TimedOut),
             |_| async {
-                open_v4_mount(uri, dialect, RECONNECT_TIMEOUT)
+                open_v4_mount(uri, fallback_ips, dialect, RECONNECT_TIMEOUT)
                     .await
                     .map_err(|err| map_nfs4_error(&err))
             },

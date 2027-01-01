@@ -205,6 +205,43 @@ fn parses_wsdd_probe_matches_and_mex_name_while_rejecting_dtd() {
 }
 
 #[test]
+fn discovery_hub_retains_resolved_host_ips_for_worker_fallback() {
+    let hub = DiscoveryHub::new(Arc::new(|| {}));
+    let gen_id = hub.seed_lease_for_test(":1.42");
+    let v6: IpAddr = "fd00::55".parse().expect("ipv6");
+    let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+    hub.upsert_mdns(
+        gen_id,
+        "nas._smb._tcp.local.".to_owned(),
+        fake_record(
+            Scheme::Smb,
+            "nas.local",
+            vec![v6, v4],
+            445,
+            "/",
+            "nas",
+            PRIORITY_MDNS,
+        ),
+    );
+    assert_eq!(hub.resolved_ips_for_host("NAS.LOCAL."), vec![v4, v6]);
+
+    hub.stop_lease(":1.42");
+    assert_eq!(hub.list(), Vec::<DiscoveredEntry>::new());
+    assert_eq!(hub.resolved_ips_for_host("nas.local"), vec![v4, v6]);
+    assert_eq!(
+        hub.resolved_ips_for_host("192.168.1.77"),
+        Vec::<IpAddr>::new()
+    );
+
+    assert!(crate::mdns::is_mdns_hostname("nas.local"));
+    assert!(crate::mdns::is_mdns_hostname("NAS.LOCAL."));
+    assert!(!crate::mdns::is_mdns_hostname(".local"));
+    assert!(!crate::mdns::is_mdns_hostname("local"));
+    assert!(!crate::mdns::is_mdns_hostname("example.com"));
+    assert!(!crate::mdns::is_mdns_hostname("192.168.1.77"));
+}
+
+#[test]
 fn wsdd_ssrf_filter_rejects_loopback_public_mixed_dns_and_bad_schemes() {
     assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
     assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 4, 2))));
@@ -687,6 +724,7 @@ fn bootstrap_spawn_passes_only_socketpair_fd_and_relays_prompt() -> io::Result<(
             anonymous: false,
         }),
         options: BTreeMap::new(),
+        resolved_addrs: Vec::new(),
     };
     let report = async_io::block_on(async {
         let outcome = run_bootstrap_session(

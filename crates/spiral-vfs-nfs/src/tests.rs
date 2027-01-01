@@ -860,3 +860,35 @@ fn transfer_limits_respect_server_maximums() {
     assert_eq!(limits.dir_pref, 16384);
     assert_eq!(limits.dir_max, 32768);
 }
+
+#[tokio::test]
+async fn connect_v4_dials_fallback_ip_when_hostname_lookup_fails() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind tcp listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_task = Arc::clone(&accepted);
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            accepted_task.store(true, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let uri = RemoteUri::parse(&format!("nfs://nas-fallback.invalid:{port}/bak")).expect("uri");
+    let outcome = crate::nfs4::connect::connect_v4(&uri, &[IpAddr::V4(Ipv4Addr::LOCALHOST)]).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+    assert!(
+        accepted.load(Ordering::SeqCst),
+        "NFSv4 dialer must reach the fallback IP when hostname lookup fails"
+    );
+    assert!(matches!(
+        outcome,
+        crate::nfs4::V4ConnectOutcome::FallbackToV3(_) | crate::nfs4::V4ConnectOutcome::Failed(_)
+    ));
+}
