@@ -22,8 +22,10 @@ ExclusiveArch:  x86_64 aarch64 riscv64
 BuildRequires:  AppStream
 BuildRequires:  cargo
 BuildRequires:  clang-devel
+BuildRequires:  dbus-1-common
 BuildRequires:  desktop-file-utils
 BuildRequires:  gcc
+BuildRequires:  hicolor-icon-theme
 BuildRequires:  memory-constraints
 BuildRequires:  pkgconfig
 BuildRequires:  rust >= 1.95
@@ -177,7 +179,8 @@ PY
 %endif
 
 %build
-%limit_build -m 2400
+# Limit concurrent thin-LTO debuginfo=1 rustc links by available worker memory.
+%limit_build -m 6144
 export CARGO_BUILD_JOBS="%{_smp_build_ncpus}"
 export CARGO_HOME="$PWD/.cargo-home"
 export LIBEXECDIR="%{_libexecdir}"
@@ -303,11 +306,14 @@ done
 %license LICENSE
 %{_bindir}/spiral-desktop
 %{_datadir}/applications/%{app_id}.Desktop.desktop
+%dir %{_sysconfdir}/xdg/autostart
 %config(noreplace) %{_sysconfdir}/xdg/autostart/%{app_id}.Desktop.desktop
 
 %files -n xdg-desktop-portal-spiral
 %license LICENSE
 %{_libexecdir}/xdg-desktop-portal-spiral
+%dir %{_datadir}/xdg-desktop-portal
+%dir %{_datadir}/xdg-desktop-portal/portals
 %{_datadir}/xdg-desktop-portal/portals/spiral.portal
 %{_datadir}/applications/%{app_id}.Chooser.desktop
 %{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.spiral.service
@@ -332,6 +338,8 @@ done
 %files vfs-mtp
 %license LICENSE
 %{_libexecdir}/spiral-vfs-mtp
+%dir %{_prefix}/lib/udev
+%dir %{_udevrulesdir}
 %{_udevrulesdir}/60-spiral-mtp.rules
 
 %files vfs-nfs
