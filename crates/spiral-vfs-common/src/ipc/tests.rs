@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsFd;
 
 use super::*;
@@ -19,7 +20,7 @@ fn socketpair_round_trips_bootstrap_prompt_and_control_frames() {
             .contains(FdFlags::CLOEXEC)
     );
 
-    let bootstrap = SupervisorToWorker::Bootstrap(BootstrapPayload {
+    let bootstrap = SupervisorToWorker::Bootstrap(Box::new(BootstrapPayload {
         uri: RemoteUri::parse("smb://nas.local/media").expect("uri"),
         mode: WorkerMode::Mount {
             mount_path: PathBuf::from("/run/user/1000/spiral-vfs/smb-nas"),
@@ -33,11 +34,19 @@ fn socketpair_round_trips_bootstrap_prompt_and_control_frames() {
             anonymous: false,
         }),
         options: BTreeMap::new(),
-    });
+        resolved_addrs: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))],
+    }));
     assert!(!format!("{bootstrap:?}").contains("\"pw\""));
     write_frame(&mut supervisor, &bootstrap).expect("send bootstrap");
     let received: SupervisorToWorker = read_frame(&mut worker).expect("recv bootstrap");
     assert_eq!(received, bootstrap);
+
+    let legacy_json = br#"{"type":"bootstrap","uri":"smb://nas.local/","mode":{"mode":"list_exports"},"credentials":null,"options":{}}"#;
+    let decoded: SupervisorToWorker = decode_frame(legacy_json).expect("decode without addrs");
+    assert!(matches!(
+        decoded,
+        SupervisorToWorker::Bootstrap(ref payload) if payload.resolved_addrs.is_empty()
+    ));
 
     let prompt = WorkerToSupervisor::Prompt {
         request: PromptRequest::Credentials {

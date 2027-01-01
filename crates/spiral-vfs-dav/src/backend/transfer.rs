@@ -47,8 +47,9 @@ pub(super) async fn handle_tls_prompt(
     }
     *tls_prompted = true;
     let probe_host = host.to_owned();
+    let fallback_ips = client.fallback_ips().to_vec();
     let probed = tokio::task::spawn_blocking(move || {
-        probe_peer_certificate(&probe_host, port, CONNECT_TIMEOUT)
+        probe_peer_certificate(&probe_host, port, &fallback_ips, CONNECT_TIMEOUT)
     })
     .await
     .map_err(|err| VfsError::Io(format!("TLS certificate probe failed: {err}")))?;

@@ -350,7 +350,16 @@ async fn rejects_smb1_server_negotiate_reply_with_clear_error() {
         });
 
         let creds = SecretCredentials::anonymous_null();
-        let err = match dial_connection(&addr.to_string(), "127.0.0.1", &creds, None).await {
+        let err = match dial_connection(
+            &addr.to_string(),
+            "127.0.0.1",
+            addr.port(),
+            &[],
+            &creds,
+            None,
+        )
+        .await
+        {
             Ok(_) => panic!("SMB1 response must fail"),
             Err(err) => err.into_vfs(),
         };
@@ -703,6 +712,30 @@ async fn verify_exports_and_hidden_share(server: &TestSmbd) {
     assert_eq!(exports[0].name, "Public");
     assert_eq!(exports[0].comment, "Public folder");
     assert_eq!(exports[0].uri, server.uri("Public").as_str());
+
+    // Fallback IPs resolve unresolvable .local-style hostnames while keeping logical server_name.
+    let fallback_uri = RemoteUri::parse(&format!("smb://nas-fallback.invalid:{}/", server.port))
+        .expect("fallback uri");
+    let mut fallback_host = parse_host_target(&fallback_uri).expect("fallback host");
+    fallback_host.fallback_ips = vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+    let (fallback_shares, _) = authenticate_with_prompts(
+        &fallback_uri,
+        Some(anonymous_credentials()),
+        &mut no_prompts,
+        |creds| {
+            let host_ref = &fallback_host;
+            async move { dial_and_list_exports(host_ref, &creds).await }
+        },
+    )
+    .await
+    .expect("list exports via fallback ip");
+    let fallback_exports = filter_export_shares(&fallback_host.host_uri, fallback_shares);
+    assert_eq!(fallback_exports.len(), 1, "exports={fallback_exports:?}");
+    assert_eq!(fallback_exports[0].name, "Public");
+    assert_eq!(
+        fallback_exports[0].uri,
+        format!("smb://nas-fallback.invalid:{}/Public", server.port)
+    );
 
     // Explicitly entered $-suffixed share remains mountable.
     let hidden_uri = server.uri("Hidden$");

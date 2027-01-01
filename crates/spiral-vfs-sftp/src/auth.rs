@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use russh::keys::{
 };
 use russh::{MethodKind, MethodSet};
 use spiral_vfs_common::{AuthScope, Credentials, PromptReply, PromptRequest};
-use spiral_vfs_fuse::{PromptChannel, VfsError, VfsResult};
+use spiral_vfs_fuse::{PromptChannel, VfsError, VfsResult, resolve_host_addrs};
 use tokio::net::{TcpStream, UnixStream};
 use tracing::debug;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -269,11 +270,13 @@ async fn try_publickey_interactive<P: PromptSink + ?Sized>(
 pub async fn connect_pinned_and_authenticate(
     host: &str,
     port: u16,
+    fallback_ips: &[IpAddr],
     expected_key: &PublicKey,
     connect_timeout: Duration,
     material: &AuthMaterial,
 ) -> VfsResult<Handle<ClientHandler>> {
-    let mut handle = connect_pinned(host, port, expected_key, connect_timeout).await?;
+    let mut handle =
+        connect_pinned(host, port, fallback_ips, expected_key, connect_timeout).await?;
     let Some(remaining) = probe_none(&mut handle, &material.username, connect_timeout).await?
     else {
         return Ok(handle);
@@ -305,15 +308,27 @@ pub async fn connect_pinned_and_authenticate(
     Err(VfsError::PermissionDenied)
 }
 
-async fn connect_tcp(host: &str, port: u16, timeout: Duration) -> VfsResult<TcpStream> {
-    let stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| VfsError::TimedOut)?
-        .map_err(|err| VfsError::from_io(&err))?;
-    if let Err(err) = stream.set_nodelay(true) {
-        debug!(%err, "failed to enable TCP_NODELAY on SSH socket");
+async fn connect_tcp(
+    host: &str,
+    port: u16,
+    fallback_ips: &[IpAddr],
+    timeout: Duration,
+) -> VfsResult<TcpStream> {
+    let addrs = resolve_host_addrs(host, port, fallback_ips, timeout).await?;
+    let mut last_err = VfsError::Io(format!("unable to reach SSH server {host}:{port}"));
+    for addr in addrs {
+        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                if let Err(err) = stream.set_nodelay(true) {
+                    debug!(%err, "failed to enable TCP_NODELAY on SSH socket");
+                }
+                return Ok(stream);
+            }
+            Ok(Err(err)) => last_err = VfsError::from_io(&err),
+            Err(_) => last_err = VfsError::TimedOut,
+        }
     }
-    Ok(stream)
+    Err(last_err)
 }
 
 async fn connect_interactive<P: PromptSink + ?Sized>(
@@ -321,7 +336,13 @@ async fn connect_interactive<P: PromptSink + ?Sized>(
     timeout: Duration,
     prompts: &mut P,
 ) -> VfsResult<(Handle<ClientHandler>, PublicKey)> {
-    let stream = connect_tcp(&target.connect_host, target.port, timeout).await?;
+    let stream = connect_tcp(
+        &target.connect_host,
+        target.port,
+        &target.fallback_ips,
+        timeout,
+    )
+    .await?;
     let mut verifier = InteractiveVerifier::new(
         target.uri.as_str().to_owned(),
         target.connect_host.clone(),
@@ -359,10 +380,11 @@ async fn connect_interactive<P: PromptSink + ?Sized>(
 async fn connect_pinned(
     host: &str,
     port: u16,
+    fallback_ips: &[IpAddr],
     expected_key: &PublicKey,
     timeout: Duration,
 ) -> VfsResult<Handle<ClientHandler>> {
-    let stream = connect_tcp(host, port, timeout).await?;
+    let stream = connect_tcp(host, port, fallback_ips, timeout).await?;
     let verifier = PinnedVerifier::new(expected_key.clone());
     let handler = ClientHandler {
         host_key: verifier.policy.clone(),
@@ -774,6 +796,7 @@ async fn prompt_and_authenticate<P: PromptSink + ?Sized>(
             *handle = connect_pinned(
                 &target.connect_host,
                 target.port,
+                &target.fallback_ips,
                 host_key,
                 state.rpc_timeout,
             )

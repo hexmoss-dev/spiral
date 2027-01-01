@@ -3,6 +3,7 @@ mod vfs_ops;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -64,6 +65,7 @@ impl SftpExtensions {
 struct SessionSpec {
     host: String,
     port: u16,
+    fallback_ips: Vec<IpAddr>,
     host_key: PublicKey,
     auth: AuthMaterial,
     connect_timeout: Duration,
@@ -156,7 +158,10 @@ impl WorkerFactory for SftpFactory {
         prompts: &mut PromptChannel,
     ) -> Result<ConnectedBackend<Self::Backend>, VfsError> {
         let home = home_dir();
-        let target = ResolvedTarget::from_uri(request.uri.clone(), home.as_deref())?;
+        let mut target = ResolvedTarget::from_uri(request.uri.clone(), home.as_deref())?;
+        if target.connect_host.eq_ignore_ascii_case(request.uri.host()) {
+            target.fallback_ips = std::mem::take(&mut request.resolved_addrs);
+        }
         let credentials = request.credentials.take();
         let backend = SftpBackend::connect_target(
             &target,
@@ -222,6 +227,7 @@ impl SftpBackend {
         let spec = SessionSpec {
             host: target.connect_host.clone(),
             port: target.port,
+            fallback_ips: target.fallback_ips.clone(),
             host_key: connected.host_key,
             auth: connected.auth,
             connect_timeout,
@@ -322,6 +328,7 @@ impl SftpBackend {
                 let ssh = connect_pinned_and_authenticate(
                     &self.spec.host,
                     self.spec.port,
+                    &self.spec.fallback_ips,
                     &self.spec.host_key,
                     self.spec.connect_timeout,
                     &self.spec.auth,

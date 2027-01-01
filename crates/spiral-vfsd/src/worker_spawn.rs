@@ -156,7 +156,7 @@ where
     F: FnMut(PromptRequest) -> Fut,
     Fut: Future<Output = PromptReply>,
 {
-    let initial = SupervisorToWorker::Bootstrap(payload);
+    let initial = SupervisorToWorker::Bootstrap(Box::new(payload));
     with_timeout(
         worker_timeout,
         "bootstrap send",

@@ -16,15 +16,26 @@ const NETWORK_READ_ONLY_PATHS: &[&str] = &[
     "/etc/ssl",
     "/etc/pki",
     "/etc/ca-certificates",
+    "/var/lib/ca-certificates",
     "/usr/share/pki",
     "/usr/share/ca-certificates",
     "/etc/resolv.conf",
-    "/run/systemd/resolve",
     "/etc/hosts",
+    "/etc/host.conf",
     "/etc/nsswitch.conf",
     "/etc/gai.conf",
     "/etc/services",
+    "/etc/mdns.allow",
+    "/etc/ld.so.cache",
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
 ];
+
+// Resolver daemon directories need WriteFile for connect(2) on Unix sockets plus read access for resolv.conf.
+const NETWORK_RESOLVER_SOCKET_DIRS: &[&str] =
+    &["/run/systemd/resolve", "/run/avahi-daemon", "/run/nscd"];
 
 const USB_READ_WRITE_PATHS: &[&str] = &["/dev/bus/usb"];
 const USB_READ_ONLY_PATHS: &[&str] = &["/sys/bus/usb", "/sys/devices", "/run/udev/data"];
@@ -145,12 +156,26 @@ fn apply_landlock(
         ruleset = add_optional_rule(ruleset, spool_dir, read_write, read_write & file_mask)?;
     }
 
+    let resolver_socket_access = AccessFs::ReadDir | AccessFs::ReadFile | AccessFs::WriteFile;
+
     match profile {
         SandboxProfile::Network => {
             ruleset = add_path_list(ruleset, NETWORK_READ_ONLY_PATHS, read_only, file_mask)?;
+            ruleset = add_path_list(
+                ruleset,
+                NETWORK_RESOLVER_SOCKET_DIRS,
+                resolver_socket_access,
+                file_mask,
+            )?;
         }
         SandboxProfile::Sftp => {
             ruleset = add_path_list(ruleset, NETWORK_READ_ONLY_PATHS, read_only, file_mask)?;
+            ruleset = add_path_list(
+                ruleset,
+                NETWORK_RESOLVER_SOCKET_DIRS,
+                resolver_socket_access,
+                file_mask,
+            )?;
             if let Some(ssh_dir) = &paths.ssh_dir {
                 ruleset = add_optional_rule(ruleset, ssh_dir, read_only, read_only & file_mask)?;
             }

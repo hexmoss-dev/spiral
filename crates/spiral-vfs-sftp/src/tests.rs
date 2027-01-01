@@ -1207,6 +1207,7 @@ fn target_for(port: u16, known_hosts: PathBuf, identity_files: Vec<PathBuf>) -> 
         uri,
         connect_host: "127.0.0.1".to_owned(),
         port,
+        fallback_ips: Vec::new(),
         user: Some("alice".to_owned()),
         identity_files,
         agent_socket: None,
@@ -2010,6 +2011,7 @@ impl SshdFixture {
             uri: RemoteUri::parse(&uri_text).expect("sshd uri"),
             connect_host: "127.0.0.1".to_owned(),
             port: self.port,
+            fallback_ips: Vec::new(),
             user: Some(self.user.clone()),
             identity_files: vec![self.client_key_path.clone()],
             agent_socket: None,
@@ -2200,4 +2202,42 @@ async fn live_sshd_tofu_pubkey_and_sftp_ops() {
     assert_eq!(trusted_prompter.seen, Vec::new());
 
     verify_live_sshd_file_ops(&backend, &fixture.root_dir).await;
+
+    // Fallback IPs resolve unresolvable .local-style hosts while known_hosts stays pinned to the logical host.
+    let fallback_uri = RemoteUri::parse(&format!(
+        "sftp://{}@nas-fallback.invalid:{}{}",
+        fixture.user,
+        fixture.port,
+        fixture.root_dir.display()
+    ))
+    .expect("fallback sftp uri");
+    let fallback_target = ResolvedTarget {
+        uri: fallback_uri,
+        connect_host: "nas-fallback.invalid".to_owned(),
+        port: fixture.port,
+        fallback_ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        user: Some(fixture.user.clone()),
+        identity_files: vec![fixture.client_key_path.clone()],
+        agent_socket: None,
+        known_hosts_path: Some(fixture.known_hosts_path.clone()),
+    };
+    let mut fallback_prompter = ScriptedPrompter::new([PromptReply::Accept { remember: false }]);
+    let fallback_backend = SftpBackend::connect_target(
+        &fallback_target,
+        None,
+        Duration::from_secs(5),
+        10,
+        fast_backoff(),
+        &mut fallback_prompter,
+    )
+    .await
+    .expect("live sshd fallback ip connect");
+    assert!(matches!(
+        fallback_prompter.seen.first(),
+        Some(PromptRequest::HostKey { host, .. }) if host == "nas-fallback.invalid"
+    ));
+    let _ = fallback_backend
+        .readdir(&fallback_backend.root_id())
+        .await
+        .expect("readdir via fallback ip");
 }

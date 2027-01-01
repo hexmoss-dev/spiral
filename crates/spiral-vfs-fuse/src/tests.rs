@@ -1044,12 +1044,13 @@ async fn worker_list_exports_handles_interactive_prompt() {
     let supervisor_task = tokio::task::spawn_blocking(move || {
         write_frame(
             &mut supervisor,
-            &SupervisorToWorker::Bootstrap(BootstrapPayload {
+            &SupervisorToWorker::Bootstrap(Box::new(BootstrapPayload {
                 uri: RemoteUri::parse("smb://nas.local/").expect("uri"),
                 mode: WorkerMode::ListExports,
                 credentials: None,
                 options: BTreeMap::new(),
-            }),
+                resolved_addrs: Vec::new(),
+            })),
         )
         .expect("send bootstrap");
         let prompt: WorkerToSupervisor = read_frame(&mut supervisor).expect("read prompt");
@@ -1156,6 +1157,131 @@ fn usb_sandbox_blocks_inet_sockets_and_exec_while_allowing_spool() {
         .status()
         .expect_err("expected error");
     assert_eq!(exec_err.raw_os_error(), Some(libc::EPERM));
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "verifying glibc NSS shared libraries can be dlopen-ed after applying the network sandbox"
+)]
+fn network_sandbox_allows_nss_and_mdns_resolution() {
+    use std::ffi::CString;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    if run_in_subprocess(
+        "SPIRAL_VFS_TEST_NETWORK_SANDBOX",
+        "tests::network_sandbox_allows_nss_and_mdns_resolution",
+    ) {
+        return;
+    }
+
+    let nss_modules: Vec<&'static str> = [
+        "libnss_myhostname.so.2",
+        "libnss_mdns4_minimal.so.2",
+        "libnss_mdns_minimal.so.2",
+        "libnss_mdns4.so.2",
+        "libnss_mdns.so.2",
+        "libnss_resolve.so.2",
+    ]
+    .into_iter()
+    .filter(|soname| {
+        ["/lib64", "/usr/lib64", "/lib", "/usr/lib"]
+            .into_iter()
+            .any(|dir| std::path::Path::new(dir).join(soname).exists())
+    })
+    .collect();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outside_file = dir.path().join("outside.txt");
+    std::fs::write(&outside_file, b"secret").expect("write outside");
+
+    let paths = SandboxPaths {
+        spool_dir: None,
+        ssh_dir: None,
+        ssh_auth_sock: None,
+    };
+    let status = apply_sandbox(SandboxProfile::Network, &paths).expect("apply network sandbox");
+    if status.landlock_enforced {
+        assert_eq!(
+            std::fs::read(&outside_file)
+                .expect_err("outside file blocked by landlock")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    let exec_err = std::process::Command::new("/bin/true")
+        .status()
+        .expect_err("exec blocked by seccomp");
+    assert_eq!(exec_err.raw_os_error(), Some(libc::EPERM));
+
+    for config_path in ["/etc/host.conf", "/etc/ld.so.cache"] {
+        if std::path::Path::new(config_path).exists() {
+            std::fs::File::open(config_path)
+                .unwrap_or_else(|err| panic!("open {config_path} under sandbox failed: {err}"));
+        }
+    }
+    for soname in nss_modules {
+        let cname = CString::new(soname).expect("valid soname");
+        // SAFETY: cname is a valid NUL-terminated library name and RTLD_LAZY | RTLD_LOCAL is standard.
+        let handle = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        assert!(
+            !handle.is_null(),
+            "dlopen({soname}) failed under network sandbox"
+        );
+        // SAFETY: handle was just returned non-null by dlopen above.
+        unsafe { libc::dlclose(handle) };
+    }
+    for socket_path in [
+        "/run/avahi-daemon/socket",
+        "/run/systemd/resolve/io.systemd.Resolve",
+    ] {
+        if std::path::Path::new(socket_path).exists() {
+            StdUnixStream::connect(socket_path).unwrap_or_else(|err| {
+                panic!("connect to {socket_path} under sandbox failed: {err}")
+            });
+        }
+    }
+}
+
+#[tokio::test]
+async fn resolve_host_addrs_uses_fallback_ips_when_system_lookup_fails() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let v6 = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 7));
+    let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 12));
+    let literal = crate::resolve_host_addrs("127.0.0.1", 445, &[v4], Duration::from_secs(2))
+        .await
+        .expect("ip literal resolves directly");
+    assert_eq!(
+        literal,
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 445)]
+    );
+
+    let fallback = crate::resolve_host_addrs(
+        "nonexistent.invalid",
+        445,
+        &[v6, v4, v4],
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("fallback ips used when DNS fails");
+    assert_eq!(
+        fallback,
+        vec![SocketAddr::new(v4, 445), SocketAddr::new(v6, 445)]
+    );
+
+    let err = crate::resolve_host_addrs("nonexistent.invalid", 445, &[], Duration::from_secs(2))
+        .await
+        .expect_err("unresolvable host without fallback errors");
+    assert!(matches!(err, VfsError::Io(_) | VfsError::TimedOut));
+
+    let blocking_fallback =
+        crate::resolve_host_addrs_blocking("nonexistent.invalid", 8080, &[v6, v4])
+            .expect("blocking fallback resolves");
+    assert_eq!(
+        blocking_fallback,
+        vec![SocketAddr::new(v4, 8080), SocketAddr::new(v6, 8080)]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

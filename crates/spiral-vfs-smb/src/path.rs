@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use smb2::Tree;
 use smb2::rpc::srvsvc::{STYPE_DISKTREE, STYPE_SPECIAL, ShareInfo};
 use spiral_vfs_common::{ExportEntry, RemoteUri, Scheme};
@@ -10,6 +12,8 @@ const SHARE_TYPE_MASK: u32 = 0x0FFF_FFFF;
 pub struct SmbHost {
     pub addr: String,
     pub server_name: String,
+    pub port: u16,
+    pub fallback_ips: Vec<IpAddr>,
     pub host_uri: RemoteUri,
 }
 
@@ -17,6 +21,8 @@ pub struct SmbHost {
 pub struct SmbTarget {
     pub addr: String,
     pub server_name: String,
+    pub port: u16,
+    pub fallback_ips: Vec<IpAddr>,
     pub share: String,
     pub base_prefix: String,
 }
@@ -28,6 +34,8 @@ pub fn parse_host_target(uri: &RemoteUri) -> VfsResult<SmbHost> {
     Ok(SmbHost {
         addr: format_socket_addr(&server_name, port),
         server_name,
+        port,
+        fallback_ips: Vec::new(),
         host_uri: uri.host_only_uri(),
     })
 }
@@ -49,6 +57,8 @@ pub fn parse_mount_target(uri: &RemoteUri) -> VfsResult<SmbTarget> {
     Ok(SmbTarget {
         addr: host.addr,
         server_name: host.server_name,
+        port: host.port,
+        fallback_ips: host.fallback_ips,
         share: share.to_owned(),
         base_prefix: prefix_parts.join("/"),
     })

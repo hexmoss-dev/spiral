@@ -2,9 +2,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use mdns_sd::{Receiver, ResolvedService, ServiceDaemon, ServiceEvent, instance_name_unescaped};
+use mdns_sd::{
+    HostnameResolutionEvent, Receiver, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent,
+    instance_name_unescaped,
+};
 use spiral_vfs_common::{DiscoveredEntry, RemoteUri, Scheme};
 use tracing::{debug, warn};
 
@@ -97,12 +100,7 @@ fn record_from_resolved(scheme: Scheme, info: &ResolvedService) -> Option<Discov
     if !info.is_valid() || info.port == 0 {
         return None;
     }
-    let resolved_ips: Vec<IpAddr> = info
-        .addresses
-        .iter()
-        .map(mdns_sd::ScopedIp::to_ip_addr)
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
-        .collect();
+    let resolved_ips = filter_lan_ips(&info.addresses);
     if resolved_ips.is_empty() {
         return None;
     }
@@ -170,4 +168,77 @@ fn parse_host_port_path(scheme: Scheme, host: &str, port: u16, path: &str) -> Op
         format!("{host}:{port}")
     };
     RemoteUri::parse(&format!("{}://{authority}{path}", scheme.as_str())).ok()
+}
+
+pub fn is_mdns_hostname(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .strip_suffix(".local")
+        .is_some_and(|prefix| !prefix.is_empty() && !prefix.ends_with('.'))
+}
+
+pub fn resolve_local_hostname(host: &str, timeout: Duration) -> Vec<IpAddr> {
+    if !is_mdns_hostname(host) {
+        return Vec::new();
+    }
+    let fqdn = format!("{}.", host.trim().trim_end_matches('.'));
+    let daemon = match ServiceDaemon::new() {
+        Ok(daemon) => daemon,
+        Err(err) => {
+            debug!(host, %err, "failed to start mDNS daemon for hostname lookup");
+            return Vec::new();
+        }
+    };
+    let timeout_ms = u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let resolved = match daemon.resolve_hostname(&fqdn, Some(timeout_ms)) {
+        Ok(receiver) => collect_hostname_addrs(&receiver, timeout),
+        Err(err) => {
+            debug!(host, %err, "failed to query mDNS hostname");
+            Vec::new()
+        }
+    };
+    let _ = daemon.stop_resolve_hostname(&fqdn);
+    let _ = daemon.shutdown();
+    resolved
+}
+
+fn collect_hostname_addrs(
+    receiver: &Receiver<HostnameResolutionEvent>,
+    timeout: Duration,
+) -> Vec<IpAddr> {
+    let deadline = Instant::now() + timeout;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining.min(RECV_POLL_TIMEOUT)) {
+            Ok(HostnameResolutionEvent::AddressesFound(_, addrs)) => {
+                let ips = filter_lan_ips(&addrs);
+                if !ips.is_empty() {
+                    return ips;
+                }
+            }
+            Ok(
+                HostnameResolutionEvent::SearchTimeout(_)
+                | HostnameResolutionEvent::SearchStopped(_),
+            )
+            | Err(mdns_sd::RecvTimeoutError::Disconnected) => break,
+            Ok(_) | Err(mdns_sd::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Vec::new()
+}
+
+fn filter_lan_ips<'a>(addrs: impl IntoIterator<Item = &'a ScopedIp>) -> Vec<IpAddr> {
+    addrs
+        .into_iter()
+        .map(ScopedIp::to_ip_addr)
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+        .collect()
 }

@@ -208,6 +208,7 @@ fn connect_request(
         credentials,
         options: BTreeMap::new(),
         spool_dir: Some(spool.path().to_path_buf()),
+        resolved_addrs: Vec::new(),
     }
 }
 
@@ -1135,12 +1136,13 @@ async fn list_exports_returns_unsupported_in_sandboxed_worker() {
     }
     let (mut supervisor, worker) = UnixStream::pair().expect("unix pair");
     let uri = RemoteUri::parse("dav://127.0.0.1/").expect("valid uri");
-    let frame = encode_frame(&SupervisorToWorker::Bootstrap(BootstrapPayload {
+    let frame = encode_frame(&SupervisorToWorker::Bootstrap(Box::new(BootstrapPayload {
         uri,
         mode: WorkerMode::ListExports,
         credentials: None,
         options: BTreeMap::new(),
-    }))
+        resolved_addrs: Vec::new(),
+    })))
     .expect("encode bootstrap");
     supervisor.write_all(&frame).await.expect("write bootstrap");
     let outcome = run_worker_with_stream(worker, SandboxProfile::Network, DavFactory).await;
@@ -1479,5 +1481,38 @@ async fn cancelled_flush_aborts_in_flight_put_without_completing_upload() {
     assert!(
         !put_completed.load(Ordering::SeqCst),
         "aborted flush must cancel the underlying PUT instead of completing it in the background"
+    );
+}
+
+#[tokio::test]
+async fn fallback_ip_connects_unresolvable_hostname_and_lists_root() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let store = MemoryDav::seeded();
+    store
+        .lock()
+        .expect("lock store")
+        .files
+        .insert("/hello.txt".to_owned(), b"hello fallback".to_vec());
+    let server_store = Arc::clone(&store);
+    let server = MockServer::start(move |req| server_store.lock().expect("lock").handle(req));
+    let port = server.addr.port();
+    let spool_dir = TempDir::new().expect("spool dir");
+    let uri =
+        RemoteUri::parse(&format!("dav://nas-fallback.invalid:{port}/")).expect("fallback dav uri");
+    let mut request = connect_request(uri, &spool_dir, None);
+    request.resolved_addrs = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+
+    let backend =
+        DavBackend::connect_with_prompt(request, |_| async { panic!("unexpected prompt") })
+            .await
+            .expect("connect dav via fallback ip");
+    let entries = backend
+        .readdir(&backend.root_id())
+        .await
+        .expect("readdir via fallback ip");
+    assert!(
+        entries.iter().any(|entry| entry.name == "hello.txt"),
+        "expected seeded file in listing: {entries:?}"
     );
 }

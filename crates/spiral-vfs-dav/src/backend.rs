@@ -238,8 +238,14 @@ impl DavBackend {
             .ok_or_else(|| VfsError::InvalidInput("missing spool directory".to_owned()))?;
         let mut username = initial_username(&request);
         let initial_creds = request.credentials.as_ref().and_then(to_auth_credentials);
-        let mut client =
-            DavClient::build(base_url, base_segments, https_only, initial_creds, None)?;
+        let mut client = DavClient::build(
+            base_url,
+            base_segments,
+            https_only,
+            request.resolved_addrs.clone(),
+            initial_creds,
+            None,
+        )?;
         let uri_text = request.uri.as_str().to_owned();
         let mut tls_prompted = false;
         let mut auth_prompts = 0_usize;

@@ -1,6 +1,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use spiral_vfs_common::RemoteUri;
@@ -62,6 +63,7 @@ pub struct ResolvedTarget {
     pub uri: RemoteUri,
     pub connect_host: String,
     pub port: u16,
+    pub fallback_ips: Vec<IpAddr>,
     pub user: Option<String>,
     pub identity_files: Vec<PathBuf>,
     pub agent_socket: Option<PathBuf>,
@@ -107,6 +109,7 @@ impl ResolvedTarget {
             uri,
             connect_host,
             port,
+            fallback_ips: Vec::new(),
             user,
             identity_files,
             agent_socket,

@@ -96,6 +96,7 @@ fn https_only_client_refuses_http_redirect_downgrade_over_tcp() {
         base_url: base_url.clone(),
         base_segments: Vec::new(),
         https_only: true,
+        fallback_ips: Vec::new(),
         auth: Arc::new(AuthState::with_credentials(None)),
         semaphore: Arc::new(Semaphore::new(2)),
     };
