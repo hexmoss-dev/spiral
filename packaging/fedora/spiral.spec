@@ -6,7 +6,7 @@
 %global rustflags_debuginfo 1
 
 Name:           spiral
-Version:        0.31.1
+Version:        0.31.2
 Release:        1%{?dist}
 Summary:        File manager of the Meridian desktop
 
@@ -338,6 +338,10 @@ done
 %{_libexecdir}/spiral-vfs-nfs
 
 %changelog
+* Fri Jan 01 2027 sachesi <xsachesi@pm.me> - 0.31.2-1
+- Build against meridian-toolkit and meridian crates 0.12.1
+- Add openSUSE OBS and Arch AUR packaging
+
 * Thu Dec 31 2026 sachesi <xsachesi@pm.me> - 0.31.1-1
 - Preserve and restore tab scroll positions directly across List, Grid, Strip, and Computer views when switching, closing, detaching, or splitting tabs
 - Build against meridian-toolkit and meridian crates 0.12.0
