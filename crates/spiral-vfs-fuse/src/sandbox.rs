@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use landlock::{
     ABI, Access, AccessFs, BitFlags, PathBeneath, PathFd, PathFdError, RestrictSelfAttr, Ruleset,
-    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus,
+    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus, Scope,
 };
 use rustix::fs::{FileType, fstat};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-const LANDLOCK_ABI: ABI = ABI::V6;
+const LANDLOCK_ABI: ABI = ABI::V9;
 
 const NETWORK_READ_ONLY_PATHS: &[&str] = &[
     "/etc/ssl",
@@ -33,7 +33,7 @@ const NETWORK_READ_ONLY_PATHS: &[&str] = &[
     "/usr/lib64",
 ];
 
-// Resolver daemon directories need WriteFile for connect(2) on Unix sockets plus read access for resolv.conf.
+// Resolver daemon directories need WriteFile and ResolveUnix for connect(2) on Unix sockets plus read access for resolv.conf.
 const NETWORK_RESOLVER_SOCKET_DIRS: &[&str] =
     &["/run/systemd/resolve", "/run/avahi-daemon", "/run/nscd"];
 
@@ -148,15 +148,19 @@ fn apply_landlock(
     let all_fs = AccessFs::from_all(LANDLOCK_ABI);
     let read_only = AccessFs::from_read(LANDLOCK_ABI) & !AccessFs::Execute;
     let read_write = (AccessFs::from_read(LANDLOCK_ABI) | AccessFs::from_write(LANDLOCK_ABI))
-        & !AccessFs::Execute;
+        & !(AccessFs::Execute | AccessFs::ResolveUnix);
     let file_mask = AccessFs::from_file(LANDLOCK_ABI);
 
-    let mut ruleset = Ruleset::default().handle_access(all_fs)?.create()?;
+    let mut ruleset = Ruleset::default()
+        .handle_access(all_fs)?
+        .scope(Scope::AbstractUnixSocket)?
+        .create()?;
     if let Some(spool_dir) = &paths.spool_dir {
         ruleset = add_optional_rule(ruleset, spool_dir, read_write, read_write & file_mask)?;
     }
 
-    let resolver_socket_access = AccessFs::ReadDir | AccessFs::ReadFile | AccessFs::WriteFile;
+    let resolver_socket_access =
+        AccessFs::ReadDir | AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::ResolveUnix;
 
     match profile {
         SandboxProfile::Network => {
@@ -180,7 +184,8 @@ fn apply_landlock(
                 ruleset = add_optional_rule(ruleset, ssh_dir, read_only, read_only & file_mask)?;
             }
             if let Some(agent_sock) = &paths.ssh_auth_sock {
-                let sock_access = (AccessFs::ReadFile | AccessFs::WriteFile) & file_mask;
+                let sock_access =
+                    (AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::ResolveUnix) & file_mask;
                 ruleset = add_optional_rule(ruleset, agent_sock, sock_access, sock_access)?;
             }
         }

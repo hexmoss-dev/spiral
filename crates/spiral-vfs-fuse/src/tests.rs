@@ -1234,11 +1234,125 @@ fn network_sandbox_allows_nss_and_mdns_resolution() {
     for socket_path in [
         "/run/avahi-daemon/socket",
         "/run/systemd/resolve/io.systemd.Resolve",
+        "/run/nscd/socket",
     ] {
         if std::path::Path::new(socket_path).exists() {
             StdUnixStream::connect(socket_path).unwrap_or_else(|err| {
                 panic!("connect to {socket_path} under sandbox failed: {err}")
             });
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "querying the running kernel Landlock ABI version to verify ABI-gated restrictions"
+)]
+fn kernel_landlock_abi() -> i64 {
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    // SAFETY: Passing NULL attr and size 0 with LANDLOCK_CREATE_RULESET_VERSION reads no memory.
+    unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0_usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    }
+}
+
+#[test]
+fn sandbox_blocks_abstract_and_outside_unix_sockets_while_allowing_configured_sockets() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{
+        SocketAddr as UnixSocketAddr, UnixListener as StdUnixListener, UnixStream as StdUnixStream,
+    };
+
+    let guard = "SPIRAL_VFS_TEST_UNIX_SCOPE";
+    let test_name =
+        "tests::sandbox_blocks_abstract_and_outside_unix_sockets_while_allowing_configured_sockets";
+    if std::env::var_os(guard).is_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside_sock = dir.path().join("outside.sock");
+        let agent_sock = dir.path().join("agent.sock");
+        let _outside_listener = StdUnixListener::bind(&outside_sock).expect("bind outside sock");
+        let _agent_listener = StdUnixListener::bind(&agent_sock).expect("bind agent sock");
+
+        let abstract_name = format!("spiral-vfs-sandbox-test-{}", std::process::id());
+        let abstract_addr =
+            UnixSocketAddr::from_abstract_name(&abstract_name).expect("abstract addr");
+        let _abstract_listener =
+            StdUnixListener::bind_addr(&abstract_addr).expect("bind abstract sock");
+
+        for profile in ["network", "sftp", "usb"] {
+            let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args(["--exact", test_name, "--test-threads=1"])
+                .env(guard, profile)
+                .env("SPIRAL_TEST_OUTSIDE_SOCK", &outside_sock)
+                .env("SPIRAL_TEST_AGENT_SOCK", &agent_sock)
+                .env("SPIRAL_TEST_ABSTRACT_SOCK", &abstract_name)
+                .status()
+                .expect("spawn unix-scope sandbox subprocess");
+            assert!(
+                status.success(),
+                "unix-scope subprocess ({profile}) exited with {status}"
+            );
+        }
+        return;
+    }
+
+    let profile = match std::env::var(guard).expect("guard set").as_str() {
+        "network" => SandboxProfile::Network,
+        "sftp" => SandboxProfile::Sftp,
+        "usb" => SandboxProfile::Usb,
+        other => panic!("unexpected profile {other}"),
+    };
+    let outside_sock =
+        std::path::PathBuf::from(std::env::var_os("SPIRAL_TEST_OUTSIDE_SOCK").expect("outside"));
+    let agent_sock =
+        std::path::PathBuf::from(std::env::var_os("SPIRAL_TEST_AGENT_SOCK").expect("agent"));
+    let abstract_name = std::env::var("SPIRAL_TEST_ABSTRACT_SOCK").expect("abstract");
+    let abstract_addr = UnixSocketAddr::from_abstract_name(&abstract_name).expect("abstract addr");
+
+    let paths = SandboxPaths {
+        spool_dir: None,
+        ssh_dir: None,
+        ssh_auth_sock: (profile == SandboxProfile::Sftp).then_some(agent_sock.clone()),
+    };
+    let abi = kernel_landlock_abi();
+    let status = apply_sandbox(profile, &paths).expect("apply sandbox");
+
+    if status.landlock_enforced && abi >= 6 {
+        assert_eq!(
+            StdUnixStream::connect_addr(&abstract_addr)
+                .expect_err("abstract unix socket must be blocked by Landlock scope")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    if status.landlock_enforced && abi >= 9 {
+        assert_eq!(
+            StdUnixStream::connect(&outside_sock)
+                .expect_err("outside pathname unix socket must be blocked by Landlock ResolveUnix")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    if profile == SandboxProfile::Sftp {
+        StdUnixStream::connect(&agent_sock).expect("SFTP sandbox must allow SSH_AUTH_SOCK");
+    }
+    if matches!(profile, SandboxProfile::Network | SandboxProfile::Sftp) {
+        for socket_path in [
+            "/run/avahi-daemon/socket",
+            "/run/systemd/resolve/io.systemd.Resolve",
+            "/run/nscd/socket",
+        ] {
+            if std::path::Path::new(socket_path).exists() {
+                StdUnixStream::connect(socket_path).unwrap_or_else(|err| {
+                    panic!("connect to {socket_path} under {profile:?} sandbox failed: {err}")
+                });
+            }
         }
     }
 }
