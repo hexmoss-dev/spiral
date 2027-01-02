@@ -126,6 +126,26 @@ pub(crate) fn location_edit_row<M: Clone + 'static>(
         .into()
 }
 
+/// Toolbar path bar and edit-location capsule shared by the file manager and portal chooser.
+pub(crate) fn path_bar_row<M: Clone + 'static>(
+    path: View<M>,
+    edit_msg: M,
+    on_edit_overflow: impl Fn(bool) -> M + 'static,
+) -> View<M> {
+    let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
+        .active(false)
+        .on_press(edit_msg);
+    row![
+        path.key("path-bar"),
+        capsule([edit_btn]).overflow_priority(u32::MAX - 1),
+    ]
+    .spacing(8.0)
+    .align(Align::Center, Align::Center)
+    .on_overflow(move |left| on_edit_overflow(!left.is_empty()))
+    .key("path-bar-row")
+    .into()
+}
+
 /// The key of a window's search entry pill.
 pub(crate) fn search_bar_key(win_id: WindowId) -> (&'static str, WindowId) {
     ("search-bar", win_id)
@@ -265,9 +285,6 @@ fn toolbar_path_bar(win_id: WindowId, pane_idx: usize, pane: &PaneState) -> View
             }
         })
         .collect();
-    let edit_btn = icon_button("document-edit-symbolic", tr!("edit-location"))
-        .active(false)
-        .on_press(Message::StartEditLocation(win_id));
     let menu_targets = targets.clone();
     let path = path_bar_with(
         crumbs,
@@ -284,15 +301,10 @@ fn toolbar_path_bar(win_id: WindowId, pane_idx: usize, pane: &PaneState) -> View
             }
             _ => step,
         },
-    )
-    .key("path-bar");
-    row![path, capsule([edit_btn]).overflow_priority(u32::MAX - 1)]
-        .spacing(8.0)
-        .max_width(460.0)
-        .align(Align::Center, Align::Center)
-        .on_overflow(move |left| Message::EditLeftOut(win_id, !left.is_empty()))
-        .key("path-bar-row")
-        .into()
+    );
+    path_bar_row(path, Message::StartEditLocation(win_id), move |left_out| {
+        Message::EditLeftOut(win_id, left_out)
+    })
 }
 
 fn toolbar_middle(win_id: WindowId, pane_idx: usize, pane: &PaneState) -> View<Message> {

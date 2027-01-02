@@ -1887,3 +1887,40 @@ fn save_chooser_global_menu_exposes_new_folder() {
     assert!(new_folder_enabled);
     assert_eq!(new_folder_accel.as_deref(), Some("Ctrl+Shift+N"));
 }
+
+#[test]
+fn chooser_wide_window_path_bar_expands_past_460px() {
+    use ashpd::desktop::file_chooser::OpenFileOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir
+        .path()
+        .join("projects")
+        .join("archive")
+        .join("documents")
+        .join("notes")
+        .join("drafts");
+    std::fs::create_dir_all(&deep).unwrap();
+
+    let mut driver = chooser_driver(
+        meridian_toolkit::Density::Default,
+        Kind::Open(OpenFileOptions::default().set_current_folder(crate::portal::file_path(&deep))),
+        |_| {},
+    );
+    driver.resize(1440.0, 600.0);
+    let wide_bar = driver
+        .drawn_background_of_key("path-bar")
+        .expect("chooser path-bar drawn in wide window")
+        .rect;
+
+    assert!(
+        wide_bar.width > 460.0,
+        "chooser deep path bar in 1440 px window must grow past 460 px, got {} px",
+        wide_bar.width
+    );
+    assert!(
+        !driver.shows("…"),
+        "chooser deep path bar in 1440 px window must not fold prematurely: {:?}",
+        driver.texts()
+    );
+}
