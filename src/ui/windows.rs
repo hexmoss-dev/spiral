@@ -245,6 +245,7 @@ impl SpiralApp {
             edit_left_out: false,
             maximized: wp.maximized,
             last_size: None,
+            action_pill_clearance: Page::action_pill_clearance_for(0.0),
         };
         self.windows.push(win);
         if kind == WindowKind::Window {
@@ -423,7 +424,7 @@ impl SpiralApp {
         let chrome = views::PaneChrome {
             top: meridian_toolkit::toolbar_height(self.corner_scale),
             bottom: if toolbar::has_selection_action_pill(win.pane()) {
-                views::SELECTION_PILL_CLEARANCE
+                win.action_pill_clearance
             } else {
                 0.0
             },
@@ -513,6 +514,7 @@ impl SpiralApp {
             .maximized(wp.2);
         let clock_24h = self.clock_24h;
         let corner_scale = self.corner_scale;
+        let action_pill_clearance = win.action_pill_clearance;
         let sender = self.sender.clone();
         ExtraWindow::new(("spiral-win", wid.0), title, move |cx| {
             if cx.clock_24h() != clock_24h {
@@ -520,6 +522,10 @@ impl SpiralApp {
             }
             if (cx.style().corner_scale - corner_scale).abs() > 1e-4 {
                 sender.send(Message::CornerScaleChanged(cx.style().corner_scale));
+            }
+            let clearance = Page::action_pill_clearance(cx);
+            if (clearance - action_pill_clearance).abs() > 1e-4 {
+                sender.send(Message::ActionPillClearanceChanged(wid, clearance));
             }
             body
         })

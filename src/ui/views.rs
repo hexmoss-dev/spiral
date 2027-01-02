@@ -86,10 +86,6 @@ pub struct TabStripDrag {
     pub dragged: Option<usize>,
 }
 
-/// Bottom clearance reserved for the floating selection-mode action pill
-/// (60 px pill plus 30 px bottom offset, matching `AppWindow`'s action pill).
-pub(crate) const SELECTION_PILL_CLEARANCE: f32 = 90.0;
-
 /// Active URI sets and shared side stores used while building file views.
 #[derive(Clone, Copy)]
 pub struct FileMarks<'a> {

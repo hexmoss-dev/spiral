@@ -190,6 +190,7 @@ pub struct WindowState {
     pub edit_left_out: bool,
     pub maximized: bool,
     pub last_size: Option<(u32, u32)>,
+    pub action_pill_clearance: f32,
 }
 
 #[cfg(test)]
@@ -213,6 +214,7 @@ impl WindowState {
             edit_left_out: false,
             maximized: false,
             last_size: None,
+            action_pill_clearance: meridian_toolkit::Page::action_pill_clearance_for(0.0),
         }
     }
 }

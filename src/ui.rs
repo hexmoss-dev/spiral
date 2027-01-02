@@ -545,6 +545,15 @@ impl SpiralApp {
         }
     }
 
+    fn on_action_pill_clearance_changed(&mut self, wid: WindowId, clearance: f32) -> bool {
+        let Some(win) = self.win_mut(wid) else {
+            return false;
+        };
+        let changed = (win.action_pill_clearance - clearance).abs() > 1e-4;
+        win.action_pill_clearance = clearance;
+        changed
+    }
+
     fn update_dir_watched(&mut self, dir: PathBuf) -> bool {
         let active_changed = self.on_dir_watched_changed(dir);
         self.sync_watched_dirs();
@@ -602,6 +611,9 @@ impl App for SpiralApp {
                 let changed = (self.corner_scale - corner_scale).abs() > 1e-4;
                 self.corner_scale = corner_scale;
                 changed
+            }
+            Message::ActionPillClearanceChanged(wid, clearance) => {
+                self.on_action_pill_clearance_changed(wid, clearance)
             }
             msg @ (Message::PaneScrolled(..)
             | Message::StripScrolled(..)
