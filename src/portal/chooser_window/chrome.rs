@@ -36,7 +36,6 @@ use meridian_toolkit::WidgetLook;
 use meridian_toolkit::WidgetMotion;
 use meridian_toolkit::alert;
 use meridian_toolkit::button;
-use meridian_toolkit::capsule;
 use meridian_toolkit::column;
 use meridian_toolkit::combo_row;
 use meridian_toolkit::dropdown;
@@ -93,19 +92,11 @@ fn chooser_toolbar_middle(s: &ChooserSession) -> View<Message> {
             }
         })
         .collect();
-    let edit = icon_button("document-edit-symbolic", tr!("edit-location"))
-        .active(false)
-        .on_press(Message::StartEditLocation(id));
-    row![
-        path_bar(crumbs).key("path-bar"),
-        capsule([edit]).overflow_priority(u32::MAX - 1),
-    ]
-    .spacing(8.0)
-    .max_width(460.0)
-    .align(Align::Center, Align::Center)
-    .on_overflow(move |left| Message::EditLeftOut(id, !left.is_empty()))
-    .key("path-bar-row")
-    .into()
+    crate::ui::toolbar::path_bar_row(
+        path_bar(crumbs),
+        Message::StartEditLocation(id),
+        move |left_out| Message::EditLeftOut(id, left_out),
+    )
 }
 
 pub(super) fn chooser_sidebar_places(

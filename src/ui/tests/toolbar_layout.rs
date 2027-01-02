@@ -548,3 +548,114 @@ fn narrow_and_resized_window_keeps_location_bar_visible_and_editable() {
         "location bar must keep focus and caret when resized from wide to 360x520"
     );
 }
+
+fn deep_path_dir() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir
+        .path()
+        .join("projects")
+        .join("archive")
+        .join("documents")
+        .join("notes")
+        .join("drafts");
+    fs::create_dir_all(&deep).unwrap();
+    (dir, deep)
+}
+
+fn toolbar_capsule_rects(
+    driver: &meridian_toolkit::testing::AppDriver<SpiralApp>,
+    toolbar_h: f32,
+) -> Vec<meridian_canvas::Rect> {
+    let capsule_h = meridian_toolkit::density_metrics().capsule_height;
+    driver
+        .drawn_backgrounds()
+        .into_iter()
+        .map(|bg| bg.rect)
+        .filter(|r| (r.height - capsule_h).abs() < 1.5 && r.y + r.height <= toolbar_h + 0.5)
+        .collect()
+}
+
+#[test]
+fn wide_window_path_bar_expands_past_460px_without_overlapping_controls() {
+    let (_dir, deep) = deep_path_dir();
+    let (mut driver, _wid) = driven_sized(&deep, 2, 1440.0, 600.0);
+    driver.resize(1440.0, 600.0);
+    let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+    let wide_bar = driver
+        .drawn_background_of_key("path-bar")
+        .expect("path-bar drawn in wide window")
+        .rect;
+
+    assert!(
+        wide_bar.width > 460.0,
+        "deep path bar in 1440 px window must grow past 460 px, got {} px",
+        wide_bar.width
+    );
+    assert!(
+        !driver.shows("…"),
+        "deep path bar in 1440 px window must not fold prematurely: {:?}",
+        driver.texts()
+    );
+    for segment in ["projects", "archive", "documents", "notes", "drafts"] {
+        assert!(
+            driver.shows(segment),
+            "expected segment {segment:?} visible in wide path bar: {:?}",
+            driver.texts()
+        );
+    }
+    assert!(!driver.with(|app| app.windows[0].edit_left_out));
+    assert!(
+        wide_bar.x >= 0.0
+            && wide_bar.x + wide_bar.width <= 1440.5
+            && wide_bar.y + wide_bar.height <= toolbar_h + 0.5,
+        "wide path bar ({wide_bar:?}) must stay within toolbar bounds"
+    );
+    for rect in toolbar_capsule_rects(&driver, toolbar_h) {
+        if (rect.x - wide_bar.x).abs() < 0.5 && (rect.width - wide_bar.width).abs() < 0.5 {
+            continue;
+        }
+        let overlaps_x =
+            rect.x < wide_bar.x + wide_bar.width - 0.5 && wide_bar.x < rect.x + rect.width - 0.5;
+        assert!(
+            !overlaps_x,
+            "path bar ({wide_bar:?}) overlapped toolbar control ({rect:?})"
+        );
+    }
+}
+
+#[test]
+fn narrow_window_path_bar_folds_and_overflows_edit_button() {
+    let (_dir, deep) = deep_path_dir();
+    let (mut driver, _wid) = driven_sized(&deep, 2, 1440.0, 600.0);
+    let toolbar_h = meridian_toolkit::toolbar_height(driver.with(|app| app.corner_scale));
+
+    driver.resize(920.0, 600.0);
+    let medium_bar = driver
+        .drawn_background_of_key("path-bar")
+        .expect("path-bar drawn at 920 px")
+        .rect;
+    assert!(
+        driver.shows("…"),
+        "deep path must fold at 920 px when middle room runs short: {:?}",
+        driver.texts()
+    );
+    assert!(
+        medium_bar.x >= 0.0
+            && medium_bar.x + medium_bar.width <= 920.5
+            && medium_bar.y + medium_bar.height <= toolbar_h + 0.5,
+        "folded path bar ({medium_bar:?}) must stay within 920 px toolbar"
+    );
+
+    driver.resize(340.0, 600.0);
+    assert!(
+        driver.with(|app| app.windows[0].edit_left_out),
+        "narrow window must overflow edit button via EditLeftOut"
+    );
+    driver.press("Window Menu");
+    driver.press(&tr!("navigation"));
+    assert!(
+        driver.shows(&tr!("edit-location")),
+        "overflowed Edit Location must appear in narrow Navigation submenu: {:?}",
+        driver.texts()
+    );
+}
