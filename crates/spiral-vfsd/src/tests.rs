@@ -25,10 +25,10 @@ use crate::known_hosts::{
     MAX_KNOWN_HOSTS_BYTES, format_hashed_entry, format_host_pattern, hmac_sha1,
     record_accepted_host_key, sha256_fingerprint,
 };
-use crate::manager::SupervisorState;
 use crate::manager::lifecycle::{
     build_mount_info, load_valid_or_prune_records, parse_mountable_uri,
 };
+use crate::manager::{ActivitySnapshot, SupervisorState};
 use crate::proc_mount::{
     cleanup_mount_artifacts, is_record_process_alive, parse_mountinfo_has_path,
 };
@@ -800,6 +800,18 @@ fn unmounting_blocks_concurrent_mount_and_remove_checks_pid_instance() {
 
     state.insert_mount_for_test(replacement.clone(), info);
     assert!(!state.remove_matching_mount(&original));
+    let same_pid_old_ticks = MountRecord {
+        pid: replacement.pid,
+        start_ticks: original.start_ticks,
+        ..replacement.clone()
+    };
+    let old_pid_same_ticks = MountRecord {
+        pid: original.pid,
+        start_ticks: replacement.start_ticks,
+        ..replacement.clone()
+    };
+    assert!(!state.remove_matching_mount(&same_pid_old_ticks));
+    assert!(!state.remove_matching_mount(&old_pid_same_ticks));
     assert!(state.remove_matching_mount(&replacement));
 }
 
@@ -1110,4 +1122,266 @@ fn known_hosts_rejects_oversized_file() {
         matches!(outcome, Err(VfsdError::Io { .. })),
         "oversized known_hosts must be rejected, got {outcome:?}"
     );
+}
+
+#[test]
+fn discovery_deduplication_prefers_hostname_over_ip_and_merges_transitive_ips() {
+    let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+    let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6));
+
+    // Equal priority: IP-literal URI sorts before hostname URI, yet hostname must outrank IP.
+    let by_ip = fake_record(
+        Scheme::Smb,
+        "10.0.0.5",
+        Vec::new(),
+        445,
+        "/",
+        "IP Record",
+        PRIORITY_MDNS,
+    );
+    let by_name = fake_record(
+        Scheme::Smb,
+        "nas.local",
+        vec![ip1],
+        445,
+        "/",
+        "NAS Name",
+        PRIORITY_MDNS,
+    );
+    let ip_vs_name = deduplicate_records(&[by_ip.clone(), by_name.clone()]);
+    assert_eq!(ip_vs_name.len(), 1);
+    assert_eq!(ip_vs_name[0].uri, "smb://nas.local/");
+
+    // Reverse priority: higher-priority IP-host without resolved_ips still conflicts with lower-priority hostname carrying that IP.
+    let high_ip = fake_record(
+        Scheme::Smb,
+        "10.0.0.5",
+        Vec::new(),
+        445,
+        "/",
+        "High IP",
+        PRIORITY_MDNS,
+    );
+    let low_name = fake_record(
+        Scheme::Smb,
+        "nas.local",
+        vec![ip1],
+        445,
+        "/",
+        "Low Name",
+        PRIORITY_WSDD,
+    );
+    let cross_match = deduplicate_records(&[high_ip, low_name]);
+    assert_eq!(cross_match.len(), 1);
+    assert_eq!(cross_match[0].uri, "smb://10.0.0.5/");
+
+    // Equal priority hostnames sharing an IP pick the lexicographically smaller URI deterministically.
+    let alpha = fake_record(
+        Scheme::Smb,
+        "alpha.local",
+        vec![ip1],
+        445,
+        "/",
+        "Alpha",
+        PRIORITY_MDNS,
+    );
+    let zeta = fake_record(
+        Scheme::Smb,
+        "zeta.local",
+        vec![ip1],
+        445,
+        "/",
+        "Zeta",
+        PRIORITY_MDNS,
+    );
+    let tie = deduplicate_records(&[zeta, alpha]);
+    assert_eq!(tie.len(), 1);
+    assert_eq!(tie[0].uri, "smb://alpha.local/");
+
+    // Transitive merge across [ip1], [ip1, ip2], [ip2] relies on combining IPs during deduplication.
+    let first = fake_record(
+        Scheme::Smb,
+        "a-first.local",
+        vec![ip1],
+        445,
+        "/",
+        "First",
+        PRIORITY_MDNS,
+    );
+    let bridge = fake_record(
+        Scheme::Smb,
+        "b-bridge.local",
+        vec![ip1, ip2],
+        445,
+        "/",
+        "Bridge",
+        PRIORITY_WSDD,
+    );
+    let third = fake_record(
+        Scheme::Smb,
+        "c-third.local",
+        vec![ip2],
+        445,
+        "/",
+        "Third",
+        PRIORITY_WSDD,
+    );
+    let transitive = deduplicate_records(&[first, bridge, third]);
+    assert_eq!(transitive.len(), 1);
+    assert_eq!(transitive[0].uri, "smb://a-first.local/");
+}
+
+#[test]
+fn discovery_hub_isolates_hosts_and_enforces_mdns_generations() {
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&changes);
+    let hub = DiscoveryHub::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let gen_id = hub.seed_lease_for_test(":1.10");
+    let _ = hub.seed_lease_for_test(":1.20");
+    assert_eq!(hub.lease_count(), 2);
+
+    let ip_nas = IpAddr::V4(Ipv4Addr::new(192, 168, 2, 10));
+    let ip_other = IpAddr::V4(Ipv4Addr::new(192, 168, 2, 20));
+    hub.upsert_mdns(
+        gen_id,
+        "nas._smb._tcp.local.".to_owned(),
+        fake_record(
+            Scheme::Smb,
+            "nas.local",
+            vec![ip_nas],
+            445,
+            "/",
+            "NAS",
+            PRIORITY_MDNS,
+        ),
+    );
+    hub.upsert_mdns(
+        gen_id,
+        "other._smb._tcp.local.".to_owned(),
+        fake_record(
+            Scheme::Smb,
+            "other.local",
+            vec![ip_other],
+            445,
+            "/",
+            "Other",
+            PRIORITY_MDNS,
+        ),
+    );
+    hub.upsert_mdns(
+        gen_id.wrapping_sub(1),
+        "stale._smb._tcp.local.".to_owned(),
+        fake_record(
+            Scheme::Smb,
+            "stale.local",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 2, 99))],
+            445,
+            "/",
+            "Stale",
+            PRIORITY_MDNS,
+        ),
+    );
+    assert_eq!(hub.list().len(), 2);
+    assert_eq!(hub.resolved_ips_for_host("nas.local"), vec![ip_nas]);
+    assert_eq!(hub.resolved_ips_for_host("other.local"), vec![ip_other]);
+
+    let before_remove = changes.load(Ordering::Relaxed);
+    hub.remove_mdns(gen_id.wrapping_sub(1), "other._smb._tcp.local.");
+    assert_eq!(hub.list().len(), 2);
+    assert_eq!(changes.load(Ordering::Relaxed), before_remove);
+
+    hub.remove_mdns(gen_id, "nonexistent._smb._tcp.local.");
+    assert_eq!(changes.load(Ordering::Relaxed), before_remove);
+
+    hub.remove_mdns(gen_id, "other._smb._tcp.local.");
+    assert_eq!(hub.list().len(), 1);
+    assert_eq!(changes.load(Ordering::Relaxed), before_remove + 1);
+
+    assert_eq!(hub.release_vanished(":1.10"), 1);
+    assert_eq!(hub.lease_count(), 1);
+    assert_eq!(hub.release_vanished(":1.20"), 0);
+    assert_eq!(hub.lease_count(), 0);
+}
+
+#[test]
+fn discovery_hub_caps_host_ip_cache_without_evicting_updates() {
+    let hub = DiscoveryHub::new(Arc::new(|| {}));
+    let v6: IpAddr = "fd00::12".parse().expect("ipv6");
+    let v4 = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 12));
+    hub.cache_host_ips("", &[v4]);
+    hub.cache_host_ips("   .", &[v4]);
+    assert_eq!(hub.resolved_ips_for_host(""), Vec::<IpAddr>::new());
+    assert_eq!(hub.resolved_ips_for_host("   ."), Vec::<IpAddr>::new());
+    hub.cache_host_ips("cached.local", &[v6, v4]);
+    assert_eq!(hub.resolved_ips_for_host("cached.local"), vec![v4, v6]);
+
+    let bounded_hub = DiscoveryHub::new(Arc::new(|| {}));
+    for idx in 0..256_u16 {
+        let host = format!("host-{idx:03}.local");
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 20, (idx / 256) as u8, (idx % 256) as u8));
+        bounded_hub.cache_host_ips(&host, &[ip]);
+    }
+    let count_present = |limit: u16| -> usize {
+        (0..limit)
+            .filter(|idx| {
+                !bounded_hub
+                    .resolved_ips_for_host(&format!("host-{idx:03}.local"))
+                    .is_empty()
+            })
+            .count()
+    };
+    assert_eq!(count_present(256), 256);
+
+    bounded_hub.cache_host_ips("host-000.local", &[IpAddr::V4(Ipv4Addr::new(10, 21, 0, 1))]);
+    assert_eq!(
+        count_present(256),
+        256,
+        "updating an existing host must not evict another entry"
+    );
+
+    bounded_hub.cache_host_ips("host-256.local", &[IpAddr::V4(Ipv4Addr::new(10, 21, 0, 2))]);
+    assert_eq!(
+        count_present(257),
+        256,
+        "inserting past MAX_CACHED_HOSTS must evict one entry"
+    );
+}
+
+#[test]
+fn activity_snapshot_is_idle_only_when_all_counters_are_zero() {
+    assert!(
+        ActivitySnapshot {
+            active_mounts: 0,
+            discovery_leases: 0,
+            in_flight_ops: 0,
+        }
+        .is_idle()
+    );
+    for busy in [
+        ActivitySnapshot {
+            active_mounts: 1,
+            discovery_leases: 0,
+            in_flight_ops: 0,
+        },
+        ActivitySnapshot {
+            active_mounts: 0,
+            discovery_leases: 1,
+            in_flight_ops: 0,
+        },
+        ActivitySnapshot {
+            active_mounts: 0,
+            discovery_leases: 0,
+            in_flight_ops: 1,
+        },
+        ActivitySnapshot {
+            active_mounts: 1,
+            discovery_leases: 1,
+            in_flight_ops: 1,
+        },
+    ] {
+        assert!(!busy.is_idle(), "expected non-idle snapshot: {busy:?}");
+    }
 }
