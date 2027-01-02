@@ -1,9 +1,27 @@
 [Desktop Entry]
+Name[de]=Schreibtischsymbole
+Name[es]=Iconos del escritorio
+Name[fr]=Icônes du bureau
+Name[it]=Icone della scrivania
+Name[ja]=デスクトップアイコン
+Name[ko]=바탕 화면 아이콘
+Name[pl]=Ikony pulpitu
+Name[pt_BR]=Ícones da área de trabalho
 Name[ru]=Значки рабочего стола
 Name[uk]=Піктограми стільниці
+Name[zh_CN]=桌面图标
 Name=Desktop Icons
+Comment[de]=Dateien aus dem Schreibtischordner auf dem Hintergrundbild anzeigen
+Comment[es]=Mostrar los archivos de la carpeta del escritorio sobre el fondo de pantalla
+Comment[fr]=Afficher les fichiers du dossier Bureau sur le fond d’écran
+Comment[it]=Mostra i file della cartella Scrivania sullo sfondo
+Comment[ja]=デスクトップフォルダのファイルを壁紙上に表示
+Comment[ko]=바탕 화면 폴더의 파일을 배경 화면에 표시
+Comment[pl]=Wyświetlaj pliki z katalogu pulpitu na tapecie
+Comment[pt_BR]=Mostrar os arquivos da pasta Área de trabalho no papel de parede
 Comment[ru]=Показывать файлы папки рабочего стола на обоях
 Comment[uk]=Показувати файли теки стільниці на шпалерах
+Comment[zh_CN]=在壁纸上显示桌面文件夹中的文件
 Comment=Show the files of the desktop folder on the wallpaper
 Exec=spiral-desktop
 TryExec=spiral-desktop
