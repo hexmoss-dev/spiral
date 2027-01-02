@@ -843,3 +843,6 @@ async fn read_async_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader.read_exact(&mut payload).await?;
     decode_frame(&payload)
 }
+
+#[cfg(test)]
+mod tests;
