@@ -47,6 +47,11 @@ impl SpiralApp {
             Message::CornerScaleChanged(corner_scale) => {
                 self.corner_scale = corner_scale;
             }
+            Message::ActionPillClearanceChanged(wid, clearance) => {
+                if let Some(win) = self.win_mut(wid) {
+                    win.action_pill_clearance = clearance;
+                }
+            }
             Message::ToggleDetails(wid) => self.on_toggle_details(wid),
             Message::CloseWindow(wid) => self.close_window(wid),
             Message::Quit => self.on_quit(),

@@ -343,6 +343,7 @@ fn two_tab_window() -> WindowState {
         edit_left_out: false,
         maximized: false,
         last_size: None,
+        action_pill_clearance: meridian_toolkit::Page::action_pill_clearance_for(0.0),
     }
 }
 
@@ -1598,7 +1599,7 @@ fn pane_chrome_applies_top_and_bottom_scroll_insets() {
     let busy = Rc::new(HashMap::new());
     let top_clearance =
         meridian_toolkit::toolbar_height(1.5) + crate::ui::toolbar::tabs_strip_clearance();
-    let bottom_clearance = SELECTION_PILL_CLEARANCE;
+    let bottom_clearance = meridian_toolkit::Page::action_pill_clearance_for(0.0);
     let viewport_h = 360.0_f32;
     let mut driver = meridian_toolkit::testing::Driver::with_size(480.0, viewport_h, |_| {
         StyleProbe::new(

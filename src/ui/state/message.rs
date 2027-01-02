@@ -38,6 +38,7 @@ pub enum Message {
     },
     ClockFormatChanged(bool),
     CornerScaleChanged(f32),
+    ActionPillClearanceChanged(WindowId, f32),
     ToggleDetails(WindowId),
     CloseWindow(WindowId),
     Quit,

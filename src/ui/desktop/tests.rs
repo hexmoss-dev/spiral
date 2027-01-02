@@ -344,6 +344,7 @@ fn desktop_test_window(path: PathBuf, entries: Vec<FileEntry>) -> WindowState {
         edit_left_out: false,
         maximized: false,
         last_size: None,
+        action_pill_clearance: meridian_toolkit::Page::action_pill_clearance_for(0.0),
     };
     win.pane_mut().entries = Rc::new(entries);
     win
