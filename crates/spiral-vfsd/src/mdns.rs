@@ -12,6 +12,7 @@ use spiral_vfs_common::{DiscoveredEntry, RemoteUri, Scheme};
 use tracing::{debug, warn};
 
 use crate::discovery::{DiscoveryHub, DiscoveryRecord, PRIORITY_MDNS};
+use crate::wsdd::is_allowed_lan_ip;
 
 const RECV_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -239,6 +240,9 @@ fn filter_lan_ips<'a>(addrs: impl IntoIterator<Item = &'a ScopedIp>) -> Vec<IpAd
     addrs
         .into_iter()
         .map(ScopedIp::to_ip_addr)
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+        .filter(|&ip| is_allowed_lan_ip(ip))
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
