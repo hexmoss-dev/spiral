@@ -11,9 +11,9 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use rfuse3::raw::{Filesystem, Request, Session};
 use spiral_vfs_common::{
-    BootstrapPayload, ExportEntry, PromptReply, PromptRequest, RemoteUri, Scheme,
-    SupervisorToWorker, WorkerMode, WorkerToSupervisor, create_bootstrap_socketpair, read_frame,
-    write_frame,
+    BootstrapPayload, ControlRequest, ControlResponse, ExportEntry, PromptReply, PromptRequest,
+    RemoteUri, Scheme, SupervisorToWorker, WorkerCapabilities, WorkerMode, WorkerToSupervisor,
+    create_bootstrap_socketpair, read_frame, write_frame,
 };
 
 use crate::backend::{
@@ -26,9 +26,9 @@ use crate::fs::{FuseAdapter, FuseConfig, build_mount_options};
 use crate::inode::{InodeTable, ROOT_INO};
 use crate::name::validate_entry_name;
 use crate::retry::{BackoffConfig, reconnect_with_backoff};
-use crate::sandbox::{SandboxPaths, SandboxProfile, apply_sandbox};
+use crate::sandbox::{SandboxError, SandboxPaths, SandboxProfile, apply_sandbox};
 use crate::spool::{SpoolConfig, SpoolFile};
-use crate::worker::{ConnectRequest, ConnectedBackend, PromptChannel, WorkerFactory};
+use crate::worker::{ConnectRequest, ConnectedBackend, PromptChannel, WorkerError, WorkerFactory};
 
 #[derive(Clone)]
 struct MemNode {
@@ -1011,14 +1011,24 @@ impl WorkerFactory for ExportStubFactory {
 }
 
 fn run_in_subprocess(env_guard: &str, test_name: &str) -> bool {
+    run_in_subprocess_with_env(env_guard, test_name, &[])
+}
+
+fn run_in_subprocess_with_env(
+    env_guard: &str,
+    test_name: &str,
+    extra_envs: &[(&str, &str)],
+) -> bool {
     if std::env::var_os(env_guard).is_some() {
         return false;
     }
-    let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
-        .args(["--exact", test_name, "--test-threads=1"])
-        .env(env_guard, "1")
-        .status()
-        .expect("spawn sandbox subprocess");
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
+    cmd.args(["--exact", test_name, "--test-threads=1"])
+        .env(env_guard, "1");
+    for (key, value) in extra_envs {
+        cmd.env(key, value);
+    }
+    let status = cmd.status().expect("spawn sandbox subprocess");
     assert!(status.success(), "sandbox subprocess exited with {status}");
     true
 }
@@ -1201,12 +1211,18 @@ fn network_sandbox_allows_nss_and_mdns_resolution() {
         ssh_auth_sock: None,
     };
     let status = apply_sandbox(SandboxProfile::Network, &paths).expect("apply network sandbox");
+    let outside_read = std::fs::read(&outside_file);
     if status.landlock_enforced {
         assert_eq!(
-            std::fs::read(&outside_file)
+            outside_read
                 .expect_err("outside file blocked by landlock")
                 .kind(),
             std::io::ErrorKind::PermissionDenied
+        );
+    } else {
+        assert!(
+            outside_read.is_ok(),
+            "landlock blocked outside file while reporting landlock_enforced = false"
         );
     }
     let exec_err = std::process::Command::new("/bin/true")
@@ -1219,6 +1235,16 @@ fn network_sandbox_allows_nss_and_mdns_resolution() {
             std::fs::File::open(config_path)
                 .unwrap_or_else(|err| panic!("open {config_path} under sandbox failed: {err}"));
         }
+    }
+    for dir_path in ["/etc/ssl", "/run/systemd/resolve"] {
+        if std::path::Path::new(dir_path).is_dir() {
+            std::fs::read_dir(dir_path)
+                .unwrap_or_else(|err| panic!("read_dir {dir_path} under sandbox failed: {err}"));
+        }
+    }
+    if std::path::Path::new("/run/systemd/resolve/resolv.conf").exists() {
+        std::fs::File::open("/run/systemd/resolve/resolv.conf")
+            .expect("open /run/systemd/resolve/resolv.conf under sandbox");
     }
     for soname in nss_modules {
         let cname = CString::new(soname).expect("valid soname");
@@ -1396,6 +1422,40 @@ async fn resolve_host_addrs_uses_fallback_ips_when_system_lookup_fails() {
         blocking_fallback,
         vec![SocketAddr::new(v4, 8080), SocketAddr::new(v6, 8080)]
     );
+    assert!(crate::resolve_host_addrs_blocking("nonexistent.invalid", 8080, &[]).is_err());
+
+    let localhost = crate::resolve_host_addrs("localhost", 445, &[v4], Duration::from_secs(2))
+        .await
+        .expect("localhost resolves via system lookup");
+    assert_ne!(localhost, Vec::<SocketAddr>::new());
+    assert!(
+        localhost.iter().all(|addr| addr.ip().is_loopback()),
+        "expected loopback addresses for localhost, got {localhost:?}"
+    );
+
+    let blocking_localhost = crate::resolve_host_addrs_blocking("localhost", 8080, &[v4])
+        .expect("blocking localhost resolves via system lookup");
+    assert_ne!(blocking_localhost, Vec::<SocketAddr>::new());
+    assert!(
+        blocking_localhost
+            .iter()
+            .all(|addr| addr.ip().is_loopback()),
+        "expected loopback addresses for blocking localhost, got {blocking_localhost:?}"
+    );
+
+    let timed_out_fallback =
+        crate::resolve_host_addrs("nonexistent.invalid", 445, &[v4], Duration::ZERO)
+            .await
+            .expect("timed-out lookup falls back to provided ips");
+    assert_eq!(timed_out_fallback, vec![SocketAddr::new(v4, 445)]);
+
+    let timed_out_err = crate::resolve_host_addrs("nonexistent.invalid", 445, &[], Duration::ZERO)
+        .await
+        .expect_err("timed-out lookup without fallback errors");
+    assert!(matches!(
+        timed_out_err,
+        VfsError::TimedOut | VfsError::Io(_)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1701,4 +1761,435 @@ fn rustix_close_errno(fd: libc::c_int) -> Option<libc::c_int> {
     } else {
         std::io::Error::last_os_error().raw_os_error()
     }
+}
+
+#[test]
+fn sftp_sandbox_enforces_ssh_dir_read_only_agent_sock_and_from_env() {
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+
+    let guard = "SPIRAL_VFS_TEST_SFTP_SANDBOX";
+    let test_name = "tests::sftp_sandbox_enforces_ssh_dir_read_only_agent_sock_and_from_env";
+    if std::env::var_os(guard).is_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_str = dir.path().to_str().expect("utf8 path");
+        let agent_sock = dir.path().join("agent.sock");
+        let sock_str = agent_sock.to_str().expect("utf8 sock path");
+        assert!(run_in_subprocess_with_env(
+            guard,
+            test_name,
+            &[("HOME", home_str), ("SSH_AUTH_SOCK", sock_str)],
+        ));
+        assert!(run_in_subprocess_with_env(
+            guard,
+            test_name,
+            &[("HOME", ""), ("SSH_AUTH_SOCK", "")],
+        ));
+        return;
+    }
+
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    if home.is_empty() {
+        let empty_paths = SandboxPaths::from_env(None);
+        assert_eq!(empty_paths.ssh_dir, None);
+        assert_eq!(empty_paths.ssh_auth_sock, None);
+        return;
+    }
+
+    let home_dir = std::path::PathBuf::from(home);
+    let ssh_dir = home_dir.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create ssh dir");
+    let known_hosts = ssh_dir.join("known_hosts");
+    std::fs::write(&known_hosts, b"example ssh-ed25519 AAAA\n").expect("write known_hosts");
+
+    let agent_sock =
+        std::path::PathBuf::from(std::env::var_os("SSH_AUTH_SOCK").expect("SSH_AUTH_SOCK set"));
+    let _agent_listener = StdUnixListener::bind(&agent_sock).expect("bind agent sock");
+    let outside_file = home_dir.join("outside.txt");
+    std::fs::write(&outside_file, b"secret").expect("write outside");
+
+    let paths = SandboxPaths::from_env(None);
+    assert_eq!(paths.ssh_dir.as_deref(), Some(ssh_dir.as_path()));
+    assert_eq!(paths.ssh_auth_sock.as_deref(), Some(agent_sock.as_path()));
+
+    let status = apply_sandbox(SandboxProfile::Sftp, &paths).expect("apply sftp sandbox");
+    let outside_read = std::fs::read(&outside_file);
+    if status.landlock_enforced {
+        assert_eq!(
+            outside_read
+                .expect_err("outside file blocked by landlock")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            std::fs::write(ssh_dir.join("tamper"), b"x")
+                .expect_err("ssh_dir must be read-only under sftp sandbox")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    } else {
+        assert!(
+            outside_read.is_ok(),
+            "landlock blocked outside file while reporting landlock_enforced = false"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read(&known_hosts).expect("read known_hosts under sftp sandbox"),
+        b"example ssh-ed25519 AAAA\n"
+    );
+    assert!(std::fs::read_dir(&ssh_dir).is_ok());
+    StdUnixStream::connect(&agent_sock).expect("connect to SSH_AUTH_SOCK under sftp sandbox");
+    let exec_err = std::process::Command::new("/bin/true")
+        .status()
+        .expect_err("exec blocked by seccomp");
+    assert_eq!(exec_err.raw_os_error(), Some(libc::EPERM));
+}
+
+#[test]
+fn sandbox_propagates_non_skippable_path_errors() {
+    if run_in_subprocess(
+        "SPIRAL_VFS_TEST_SANDBOX_PATH_ERR",
+        "tests::sandbox_propagates_non_skippable_path_errors",
+    ) {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let loop_path = dir.path().join("loop");
+    std::os::unix::fs::symlink(&loop_path, &loop_path).expect("create symlink loop");
+    let paths = SandboxPaths {
+        spool_dir: Some(loop_path),
+        ssh_dir: None,
+        ssh_auth_sock: None,
+    };
+    let err = apply_sandbox(SandboxProfile::Network, &paths)
+        .expect_err("ELOOP path error must fail closed instead of being skipped");
+    assert!(matches!(err, SandboxError::PathFd(_)));
+}
+
+struct FailingExportFactory {
+    cancel_via_prompt: bool,
+}
+
+#[async_trait]
+impl WorkerFactory for FailingExportFactory {
+    type Backend = InMemoryBackend;
+
+    async fn connect(
+        &self,
+        _request: ConnectRequest,
+        _prompts: &mut PromptChannel,
+    ) -> Result<ConnectedBackend<Self::Backend>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    async fn list_exports(
+        &self,
+        request: ConnectRequest,
+        prompts: &mut PromptChannel,
+    ) -> Result<Vec<ExportEntry>, VfsError> {
+        if self.cancel_via_prompt {
+            let reply = prompts
+                .prompt(PromptRequest::DeviceTrust {
+                    uri: request.uri.as_str().to_owned(),
+                    device_name: "nas".to_owned(),
+                    message: "Confirm".to_owned(),
+                })
+                .await
+                .map_err(|err| VfsError::Io(err.to_string()))?;
+            assert_eq!(reply, PromptReply::Cancel);
+            return Err(VfsError::Canceled);
+        }
+        Err(VfsError::PermissionDenied)
+    }
+}
+
+#[tokio::test]
+async fn worker_list_exports_reports_backend_error_and_rejects_unexpected_initial_frame() {
+    if run_in_subprocess(
+        "SPIRAL_VFS_TEST_LIST_EXPORTS_ERR",
+        "tests::worker_list_exports_reports_backend_error_and_rejects_unexpected_initial_frame",
+    ) {
+        return;
+    }
+
+    let (mut sup_bad, worker_bad_std) = create_bootstrap_socketpair().expect("socketpair");
+    worker_bad_std.set_nonblocking(true).expect("nonblocking");
+    let worker_bad = tokio::net::UnixStream::from_std(worker_bad_std).expect("tokio stream");
+    write_frame(&mut sup_bad, &SupervisorToWorker::Shutdown).expect("send unexpected shutdown");
+    let unexpected = crate::worker::run_worker_with_stream(
+        worker_bad,
+        SandboxProfile::Network,
+        FailingExportFactory {
+            cancel_via_prompt: false,
+        },
+    )
+    .await;
+    assert!(matches!(unexpected, Err(WorkerError::UnexpectedMessage)));
+
+    let (mut supervisor, worker_std) = create_bootstrap_socketpair().expect("socketpair");
+    worker_std.set_nonblocking(true).expect("nonblocking");
+    let worker_stream = tokio::net::UnixStream::from_std(worker_std).expect("tokio stream");
+    let handle = tokio::spawn(crate::worker::run_worker_with_stream(
+        worker_stream,
+        SandboxProfile::Network,
+        FailingExportFactory {
+            cancel_via_prompt: true,
+        },
+    ));
+    let sup_task = tokio::task::spawn_blocking(move || {
+        write_frame(
+            &mut supervisor,
+            &SupervisorToWorker::Bootstrap(Box::new(BootstrapPayload {
+                uri: RemoteUri::parse("smb://nas.local/").expect("uri"),
+                mode: WorkerMode::ListExports,
+                credentials: None,
+                options: BTreeMap::new(),
+                resolved_addrs: Vec::new(),
+            })),
+        )
+        .expect("send bootstrap");
+        let prompt: WorkerToSupervisor = read_frame(&mut supervisor).expect("read prompt");
+        assert!(matches!(prompt, WorkerToSupervisor::Prompt { .. }));
+        write_frame(&mut supervisor, &SupervisorToWorker::Shutdown).expect("send shutdown");
+        let error_frame: WorkerToSupervisor = read_frame(&mut supervisor).expect("read error");
+        assert!(matches!(
+            error_frame,
+            WorkerToSupervisor::Error { ref code, .. } if code == "canceled"
+        ));
+    });
+    sup_task.await.expect("supervisor thread");
+    assert!(matches!(
+        handle.await.expect("worker join"),
+        Err(WorkerError::Backend(VfsError::Canceled))
+    ));
+}
+
+struct MountStubFactory {
+    backend: InMemoryBackend,
+    events: Mutex<Option<crate::backend::EventReceiver>>,
+}
+
+#[async_trait]
+impl WorkerFactory for MountStubFactory {
+    type Backend = InMemoryBackend;
+
+    async fn connect(
+        &self,
+        _request: ConnectRequest,
+        _prompts: &mut PromptChannel,
+    ) -> Result<ConnectedBackend<Self::Backend>, VfsError> {
+        Ok(ConnectedBackend {
+            backend: self.backend.clone(),
+            events: self.events.lock().expect("lock").take(),
+            fuse_config: FuseConfig::default(),
+        })
+    }
+
+    async fn list_exports(
+        &self,
+        _request: ConnectRequest,
+        _prompts: &mut PromptChannel,
+    ) -> Result<Vec<ExportEntry>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+}
+
+struct MountChildHarness {
+    child: std::process::Child,
+    mount_path: std::path::PathBuf,
+    control_socket: std::path::PathBuf,
+    uri: RemoteUri,
+    ready: WorkerToSupervisor,
+    finished: bool,
+    _dir: tempfile::TempDir,
+}
+
+impl MountChildHarness {
+    fn spawn(guard: &str, test_name: &str) -> Self {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let boot_sock = dir.path().join("boot.sock");
+        let mount_path = dir.path().join("mnt");
+        let control_socket = dir.path().join("state").join("ctl.sock");
+        let spool_dir = dir.path().join("spool");
+        let listener = StdUnixListener::bind(&boot_sock).expect("bind boot sock");
+
+        let child = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args(["--exact", test_name, "--test-threads=1"])
+            .env(guard, &boot_sock)
+            .spawn()
+            .expect("spawn mount worker child");
+
+        let (mut supervisor, _) = listener.accept().expect("accept worker boot connection");
+        let uri = RemoteUri::parse("smb://nas.local/media").expect("valid uri");
+        write_frame(
+            &mut supervisor,
+            &SupervisorToWorker::Bootstrap(Box::new(BootstrapPayload {
+                uri: uri.clone(),
+                mode: WorkerMode::Mount {
+                    mount_path: mount_path.clone(),
+                    control_socket: control_socket.clone(),
+                    spool_dir,
+                },
+                credentials: None,
+                options: BTreeMap::new(),
+                resolved_addrs: Vec::new(),
+            })),
+        )
+        .expect("send mount bootstrap");
+        let ready: WorkerToSupervisor = read_frame(&mut supervisor).expect("read ready");
+        Self {
+            child,
+            mount_path,
+            control_socket,
+            uri,
+            ready,
+            finished: false,
+            _dir: dir,
+        }
+    }
+
+    fn finish(mut self) {
+        self.finished = true;
+        let exit = self.child.wait().expect("wait child");
+        let _ = std::process::Command::new("/usr/bin/fusermount3")
+            .args(["-u", "-z"])
+            .arg(&self.mount_path)
+            .status();
+        assert!(exit.success(), "mount worker child exited with {exit}");
+    }
+}
+
+impl Drop for MountChildHarness {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::process::Command::new("/usr/bin/fusermount3")
+                .args(["-u", "-z"])
+                .arg(&self.mount_path)
+                .status();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_mount_mode_serves_control_socket_and_exits_on_unmount() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    if !std::path::Path::new("/dev/fuse").exists()
+        || !std::path::Path::new("/usr/bin/fusermount3").is_file()
+    {
+        return;
+    }
+
+    let guard = "SPIRAL_VFS_TEST_WORKER_MOUNT_BOOT";
+    let test_name = "tests::worker_mount_mode_serves_control_socket_and_exits_on_unmount";
+    if let Some(boot_sock) = std::env::var_os(guard) {
+        let std_stream = StdUnixStream::connect(&boot_sock).expect("connect boot sock");
+        std_stream.set_nonblocking(true).expect("nonblocking");
+        let stream = tokio::net::UnixStream::from_std(std_stream).expect("tokio stream");
+        let factory = MountStubFactory {
+            backend: InMemoryBackend::new(rw_caps()),
+            events: Mutex::new(None),
+        };
+        crate::worker::run_worker_with_stream(stream, SandboxProfile::Network, factory)
+            .await
+            .expect("worker mount mode ok");
+        return;
+    }
+
+    let harness = MountChildHarness::spawn(guard, test_name);
+    let expected_caps = WorkerCapabilities {
+        can_copy_range: true,
+        has_random_write: true,
+        has_xattrs: false,
+        is_read_only: false,
+    };
+    assert_eq!(
+        harness.ready,
+        WorkerToSupervisor::Ready {
+            capabilities: expected_caps,
+        }
+    );
+    assert_eq!(
+        std::fs::metadata(&harness.control_socket)
+            .expect("control socket metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let probe = harness.mount_path.join("probe.txt");
+    std::fs::write(&probe, b"mounted").expect("write through worker fuse mount");
+    assert_eq!(
+        std::fs::read(&probe).expect("read through worker fuse mount"),
+        b"mounted"
+    );
+
+    let mut status_conn =
+        StdUnixStream::connect(&harness.control_socket).expect("connect control status");
+    write_frame(&mut status_conn, &ControlRequest::Status).expect("send status");
+    let status_reply: ControlResponse = read_frame(&mut status_conn).expect("read status reply");
+    assert_eq!(
+        status_reply,
+        ControlResponse::Alive {
+            mount_id: harness.uri.mount_id(),
+            uri: harness.uri.as_str().to_owned(),
+            capabilities: expected_caps,
+        }
+    );
+    drop(status_conn);
+
+    let mut unmount_conn =
+        StdUnixStream::connect(&harness.control_socket).expect("connect control unmount");
+    write_frame(&mut unmount_conn, &ControlRequest::Unmount { force: false })
+        .expect("send unmount");
+    let unmount_reply: ControlResponse = read_frame(&mut unmount_conn).expect("read unmount reply");
+    assert_eq!(unmount_reply, ControlResponse::Ok);
+    drop(unmount_conn);
+
+    harness.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_mount_mode_exits_on_fatal_backend_event() {
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    if !std::path::Path::new("/dev/fuse").exists()
+        || !std::path::Path::new("/usr/bin/fusermount3").is_file()
+    {
+        return;
+    }
+
+    let guard = "SPIRAL_VFS_TEST_WORKER_FATAL_BOOT";
+    let test_name = "tests::worker_mount_mode_exits_on_fatal_backend_event";
+    if let Some(boot_sock) = std::env::var_os(guard) {
+        let std_stream = StdUnixStream::connect(&boot_sock).expect("connect boot sock");
+        std_stream.set_nonblocking(true).expect("nonblocking");
+        let stream = tokio::net::UnixStream::from_std(std_stream).expect("tokio stream");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let factory = MountStubFactory {
+            backend: InMemoryBackend::new(rw_caps()),
+            events: Mutex::new(Some(rx)),
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(BackendEvent::FatalDisconnect {
+                reason: "peer reset".into(),
+            });
+        });
+        crate::worker::run_worker_with_stream(stream, SandboxProfile::Network, factory)
+            .await
+            .expect("worker exits cleanly on fatal event");
+        return;
+    }
+
+    let harness = MountChildHarness::spawn(guard, test_name);
+    assert!(matches!(harness.ready, WorkerToSupervisor::Ready { .. }));
+    harness.finish();
 }
